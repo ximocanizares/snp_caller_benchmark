@@ -1193,3 +1193,60 @@ def test_variant_quality_parquet_keeps_types_and_nulls_apart_from_zero(
     assert columns["gq"] == [0, None], "a GQ of zero is not a missing GQ"
     assert columns["depth"] == [0, None]
     assert columns["qual"] == [42.5, None]
+
+
+def test_the_zero_threshold_row_is_the_unfiltered_baseline() -> None:
+    """The dashboard shows a before and an after for its QUAL control.
+
+    The 'after' is the selected threshold's row. The 'before' is only free if
+    the zero-threshold row equals the summary of the unfiltered sites, and that
+    is a property of the masking rule rather than an obvious identity: it held
+    inside the notebook, where every member had a quality record, and did not
+    hold for the pipeline's merged sites until a member without one stopped
+    being masked away. Pin it, or 'sites removed by QUAL' silently reports
+    phantom removals at a threshold that removes nothing.
+    """
+    from snp_pipeline.benchmark.mendelian import (
+        VariantQuality,
+        annotate_sites_with_quality,
+        filter_sites_by_quality,
+        summarize_sites,
+    )
+
+    def quality(pos: int, qual: float, sample_id: str) -> VariantQuality:
+        return VariantQuality(
+            sample_id, "chr1", pos, "A", "C", "PASS", "SNP", qual, "0/1"
+        )
+
+    sites = [
+        parse_site_row("chr1\t10\tA\tC\tPASS\t0/1\t0/1\t0/0"),  # all three called
+        parse_site_row("chr1\t20\tA\tC\tPASS\t0/1\t0/0\t0/0"),  # parents ref-filled
+        parse_site_row("chr1\t30\tA\tC\tPASS\t1/1\t./.\t0/1"),  # a real no-call
+    ]
+    annotated = annotate_sites_with_quality(
+        sites,
+        child_records=[quality(10, 50.0, "HG002"), quality(20, 60.0, "HG002"),
+                       quality(30, 70.0, "HG002")],
+        father_records=[quality(10, 50.0, "HG003")],
+        mother_records=[quality(10, 50.0, "HG004"), quality(30, 70.0, "HG004")],
+    )
+
+    def summarize(site_list):
+        return next(
+            record
+            for record in summarize_sites(
+                site_list,
+                run_id="run1",
+                caller="freebayes",
+                region_stratum="GIAB_TRIO_COMMON",
+                filter_mode="ALL",
+                coverage=30.0,
+                replicate=1,
+            )
+            if record.variant_type == "ALL"
+        )
+
+    unfiltered = summarize([annotated_site.site for annotated_site in annotated])
+    at_zero = summarize(filter_sites_by_quality(annotated, min_qual=0.0))
+
+    assert unfiltered == at_zero
