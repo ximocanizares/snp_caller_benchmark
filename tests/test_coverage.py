@@ -96,3 +96,160 @@ def test_invalid_output_format_is_rejected(tmp_path) -> None:
         )
 
     assert raised.value.code == "COVERAGE_OUTPUT_FORMAT_INVALID"
+
+
+def _write_samtools_stub(tmp_path, argv_log):
+    """A samtools that records every invocation and fabricates plausible output.
+
+    The downsampling pipeline is two processes joined by a pipe plus an index
+    call, and what matters about it -- which flags reach the producer, how many
+    times the source alignment is measured -- is only observable from the
+    outside. Asserting on the module's source text would pass against a
+    pipeline that cannot run.
+    """
+    stub = tmp_path / "samtools"
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'printf "%s\\n" "$*" >> "$ARGV_LOG"\n'
+        'subcommand="$1"\n'
+        'if [ "$subcommand" = "bedcov" ]; then\n'
+        '  case "${*: -1}" in\n'
+        '    *input.cram) printf "chr1\\t0\\t10\\t300\\n" ;;\n'
+        '    *) printf "chr1\\t0\\t10\\t101\\n" ;;\n'
+        "  esac\n"
+        "  exit 0\n"
+        "fi\n"
+        'if [ "$subcommand" = "index" ]; then\n'
+        '  alignment="${*: -1}"\n'
+        '  case "$alignment" in\n'
+        '    *.cram) : > "${alignment}.crai" ;;\n'
+        '    *) : > "${alignment}.bai" ;;\n'
+        "  esac\n"
+        "  exit 0\n"
+        "fi\n"
+        'if [ "$subcommand" = "view" ]; then\n'
+        "  output=\"\"\n"
+        '  while [ "$#" -gt 0 ]; do\n'
+        '    if [ "$1" = "-o" ]; then output="$2"; fi\n'
+        "    shift\n"
+        "  done\n"
+        '  if [ -n "$output" ]; then\n'
+        '    cat > "$output"\n'
+        "  else\n"
+        '    printf "alignment-records\\n"\n'
+        "  fi\n"
+        "  exit 0\n"
+        "fi\n"
+        "exit 1\n",
+        encoding="ascii",
+    )
+    stub.chmod(0o755)
+    argv_log.write_text("", encoding="ascii")
+    return stub
+
+
+def _coverage_inputs(tmp_path):
+    input_alignment = tmp_path / "input.cram"
+    reference = tmp_path / "reference.fa"
+    regions = tmp_path / "regions.bed"
+    input_alignment.write_text("cram\n", encoding="ascii")
+    reference.write_text(">chr1\nACGT\n", encoding="ascii")
+    regions.write_text("chr1\t0\t10\n", encoding="ascii")
+    return input_alignment, reference, regions
+
+
+def test_downsampling_sends_uncompressed_bam_through_the_pipe(tmp_path, monkeypatch) -> None:
+    from snp_pipeline.coverage import prepare_coverage_crams
+
+    argv_log = tmp_path / "argv.log"
+    stub = _write_samtools_stub(tmp_path, argv_log)
+    input_alignment, reference, regions = _coverage_inputs(tmp_path)
+    monkeypatch.setenv("ARGV_LOG", str(argv_log))
+
+    prepare_coverage_crams(
+        input_cram=input_alignment,
+        reference_fasta=reference,
+        regions_bed=regions,
+        output_dir=tmp_path / "out",
+        sample_id="HG002",
+        target_coverages=[10],
+        seed=42,
+        threads=2,
+        samtools=str(stub),
+        output_format="bam",
+    )
+
+    invocations = argv_log.read_text(encoding="ascii").splitlines()
+    producers = [line for line in invocations if " -s 42." in line]
+    assert len(producers) == 1
+    assert " -u " in f" {producers[0]} "
+    assert " -h " not in f" {producers[0]} "
+
+    consumers = [line for line in invocations if " -o " in line]
+    assert len(consumers) == 1
+    # -u here would leave the alignment uncompressed on disk, which at
+    # whole-genome scale costs an order of magnitude in storage.
+    assert " -u " not in f" {consumers[0]} "
+
+
+def test_source_coverage_is_measured_once_for_all_seeds(tmp_path, monkeypatch) -> None:
+    from snp_pipeline.coverage import prepare_multi_seed_coverage_crams
+
+    argv_log = tmp_path / "argv.log"
+    stub = _write_samtools_stub(tmp_path, argv_log)
+    input_alignment, reference, regions = _coverage_inputs(tmp_path)
+    monkeypatch.setenv("ARGV_LOG", str(argv_log))
+
+    records = prepare_multi_seed_coverage_crams(
+        input_cram=input_alignment,
+        reference_fasta=reference,
+        regions_bed=regions,
+        output_dir=tmp_path / "out",
+        sample_id="HG002",
+        target_coverages=[10, 20],
+        seeds=[42, 43, 44],
+        threads=2,
+        samtools=str(stub),
+        output_format="bam",
+    )
+
+    invocations = argv_log.read_text(encoding="ascii").splitlines()
+    source_measurements = [
+        line
+        for line in invocations
+        if line.startswith("bedcov") and line.endswith(str(input_alignment))
+    ]
+    assert len(source_measurements) == 1
+    assert len(records) == 6
+    # 300/10 from the input, not 101/10 from an output: the one measurement
+    # that was kept is a measurement of the source.
+    assert {record["source_coverage"] for record in records} == {30.0}
+    assert {record["achieved_coverage"] for record in records} == {10.1}
+
+
+def test_multi_seed_preparation_accepts_a_one_shot_target_iterable(
+    tmp_path, monkeypatch
+) -> None:
+    from snp_pipeline.coverage import prepare_multi_seed_coverage_crams
+
+    argv_log = tmp_path / "argv.log"
+    stub = _write_samtools_stub(tmp_path, argv_log)
+    input_alignment, reference, regions = _coverage_inputs(tmp_path)
+    monkeypatch.setenv("ARGV_LOG", str(argv_log))
+
+    records = prepare_multi_seed_coverage_crams(
+        input_cram=input_alignment,
+        reference_fasta=reference,
+        regions_bed=regions,
+        output_dir=tmp_path / "out",
+        sample_id="HG002",
+        target_coverages=(target for target in (10, 20)),
+        seeds=[42, 43],
+        threads=2,
+        samtools=str(stub),
+        output_format="bam",
+    )
+
+    assert len(records) == 4
+    assert {record["target_coverage"] for record in records} == {10, 20}

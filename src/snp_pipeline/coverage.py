@@ -241,7 +241,15 @@ def _run_downsampling_pipeline(
         str(threads),
         "-T",
         str(reference_fasta),
-        "-h",
+        # Uncompressed BAM rather than SAM text: the consumer re-encodes every
+        # record anyway, so formatting them as text and parsing them back is
+        # pure overhead, and it is the whole alignment that goes through here.
+        # It also stops float aux tags losing precision through a decimal
+        # round-trip. No "-h" is needed with it -- BAM always carries the
+        # header, and "-h" only ever affected SAM output. This holds because
+        # the command writes to stdout: "-u" only defaults the format to BAM,
+        # and an "-o" with a known suffix would override it.
+        "-u",
         "-s",
         samtools_subsample_argument(seed, fraction),
         str(input_cram),
@@ -292,21 +300,14 @@ def _run_downsampling_pipeline(
     return [view_command, output_command]
 
 
-def prepare_coverage_crams(
+def _validate_coverage_inputs(
     *,
     input_cram: Path,
     reference_fasta: Path,
     regions_bed: Path,
-    output_dir: Path,
-    sample_id: str,
-    target_coverages: Iterable[float] = DEFAULT_TARGET_COVERAGES,
-    seed: int = 42,
-    threads: int = 8,
-    force: bool = False,
-    samtools: str = "samtools",
-    output_format: str = "cram",
-) -> list[dict[str, object]]:
-    targets = validate_target_coverages(target_coverages)
+    threads: int,
+    output_format: str,
+) -> None:
     if output_format not in {"bam", "cram"}:
         raise InputValidationError(
             "output_format must be bam or cram.",
@@ -331,13 +332,31 @@ def prepare_coverage_crams(
             context={"threads": threads},
         )
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    source_measurement = measure_coverage(
-        alignment_path=input_cram,
-        reference_fasta=reference_fasta,
-        regions_bed=regions_bed,
-        samtools=samtools,
-    )
+
+def _build_coverage_outputs(
+    *,
+    input_cram: Path,
+    reference_fasta: Path,
+    regions_bed: Path,
+    output_dir: Path,
+    sample_id: str,
+    targets: tuple[float, ...],
+    seed: int,
+    threads: int,
+    force: bool,
+    samtools: str,
+    output_format: str,
+    source_measurement: CoverageMeasurement,
+) -> list[dict[str, object]]:
+    """Build one seed's downsampled alignments from an already-measured source.
+
+    Private because ``source_measurement`` has to be a measurement of
+    ``input_cram`` and nothing checks that it is. The sampling fraction is
+    derived from it, so a measurement of some other file would write
+    alignments at the wrong coverage next to metadata claiming the right one.
+    The two public entry points measure the file themselves; this exists only
+    so the multi-seed one can do it once.
+    """
     records: list[dict[str, object]] = []
     for planned in planned_coverage_outputs(
         output_dir=output_dir,
@@ -423,6 +442,57 @@ def prepare_coverage_crams(
     return records
 
 
+def prepare_coverage_crams(
+    *,
+    input_cram: Path,
+    reference_fasta: Path,
+    regions_bed: Path,
+    output_dir: Path,
+    sample_id: str,
+    target_coverages: Iterable[float] = DEFAULT_TARGET_COVERAGES,
+    seed: int = 42,
+    threads: int = 8,
+    force: bool = False,
+    samtools: str = "samtools",
+    output_format: str = "cram",
+) -> list[dict[str, object]]:
+    """Build the downsampled alignments for one seed at each target coverage.
+
+    The source alignment is measured once here; the sampling fraction for each
+    target is that measurement against the target, so every output of this call
+    is derived from the same source coverage.
+    """
+    targets = validate_target_coverages(target_coverages)
+    _validate_coverage_inputs(
+        input_cram=input_cram,
+        reference_fasta=reference_fasta,
+        regions_bed=regions_bed,
+        threads=threads,
+        output_format=output_format,
+    )
+    output_dir.mkdir(parents=True, exist_ok=True)
+    source_measurement = measure_coverage(
+        alignment_path=input_cram,
+        reference_fasta=reference_fasta,
+        regions_bed=regions_bed,
+        samtools=samtools,
+    )
+    return _build_coverage_outputs(
+        input_cram=input_cram,
+        reference_fasta=reference_fasta,
+        regions_bed=regions_bed,
+        output_dir=output_dir,
+        sample_id=sample_id,
+        targets=targets,
+        seed=seed,
+        threads=threads,
+        force=force,
+        samtools=samtools,
+        output_format=output_format,
+        source_measurement=source_measurement,
+    )
+
+
 def prepare_multi_seed_coverage_crams(
     *,
     input_cram: Path,
@@ -437,21 +507,46 @@ def prepare_multi_seed_coverage_crams(
     samtools: str = "samtools",
     output_format: str = "cram",
 ) -> list[dict[str, object]]:
+    """Build the downsampled alignments for every seed of a replicate set.
+
+    The source alignment is measured once here rather than once per seed. The
+    seed only picks which reads `samtools view -s` keeps; it says nothing about
+    the input, so re-measuring it per seed is the same `samtools bedcov` pass
+    over the same full-coverage file, repeated, and it is the most expensive
+    step in the loop.
+    """
+    normalized_seeds = validate_downsampling_seeds(seeds)
+    targets = validate_target_coverages(target_coverages)
+    _validate_coverage_inputs(
+        input_cram=input_cram,
+        reference_fasta=reference_fasta,
+        regions_bed=regions_bed,
+        threads=threads,
+        output_format=output_format,
+    )
+    output_dir.mkdir(parents=True, exist_ok=True)
+    source_measurement = measure_coverage(
+        alignment_path=input_cram,
+        reference_fasta=reference_fasta,
+        regions_bed=regions_bed,
+        samtools=samtools,
+    )
     records: list[dict[str, object]] = []
-    for seed in validate_downsampling_seeds(seeds):
+    for seed in normalized_seeds:
         records.extend(
-            prepare_coverage_crams(
+            _build_coverage_outputs(
                 input_cram=input_cram,
                 reference_fasta=reference_fasta,
                 regions_bed=regions_bed,
                 output_dir=output_dir,
                 sample_id=sample_id,
-                target_coverages=target_coverages,
+                targets=targets,
                 seed=seed,
                 threads=threads,
                 force=force,
                 samtools=samtools,
                 output_format=output_format,
+                source_measurement=source_measurement,
             )
         )
     return records
