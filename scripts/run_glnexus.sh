@@ -13,6 +13,8 @@ list=""
 output_bcf=""
 output_vcf=""
 threads="1"
+# Conservative: a job that was told nothing should not assume the machine.
+mem_gbytes="4"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -34,6 +36,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --output-vcf)
       output_vcf="$2"
+      shift 2
+      ;;
+    --mem-gbytes)
+      mem_gbytes="$2"
       shift 2
       ;;
     --threads)
@@ -76,7 +82,11 @@ run_pipeline() {
   scratch_dir="${output_bcf}.db"
   rm -rf "$scratch_dir"
   rm -f "$output_bcf" "$output_vcf" "${output_vcf}.tbi"
-  glnexus_cli --dir "$scratch_dir" --config "$config" --bed "$bed" --list "$list" --threads "$threads" > "$output_bcf"
+  # Without this GLnexus sizes its cache from TOTAL system memory, unaware
+  # that sibling partitions are doing the same. Several of those at once is
+  # a reliable OOM, and the kill lands mid-write.
+  glnexus_cli --dir "$scratch_dir" --config "$config" --bed "$bed" \
+    --list "$list" --threads "$threads" --mem-gbytes "$mem_gbytes" > "$output_bcf"
   bcftools view "$output_bcf" | bgzip -@ "$threads" -c > "$output_vcf"
   tabix -f -p vcf "$output_vcf"
 }
@@ -85,7 +95,7 @@ if [[ "${SNP_PIPELINE_IN_CONTAINER:-0}" != "1" ]] && command -v podman >/dev/nul
   podman exec \
     --env SNP_PIPELINE_IN_CONTAINER=1 \
     "${CONTAINER_NAME}" \
-    bash -lc "cd /workspace && $(declare -f run_pipeline) && config=$(printf '%q' "$config") bed=$(printf '%q' "$bed") list=$(printf '%q' "$list") output_bcf=$(printf '%q' "$output_bcf") output_vcf=$(printf '%q' "$output_vcf") threads=$(printf '%q' "$threads") run_pipeline"
+    bash -lc "cd /workspace && $(declare -f run_pipeline) && config=$(printf '%q' "$config") bed=$(printf '%q' "$bed") list=$(printf '%q' "$list") output_bcf=$(printf '%q' "$output_bcf") output_vcf=$(printf '%q' "$output_vcf") threads=$(printf '%q' "$threads") mem_gbytes=$(printf '%q' "$mem_gbytes") run_pipeline"
 else
   run_pipeline
 fi

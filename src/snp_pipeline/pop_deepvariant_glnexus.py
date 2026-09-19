@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import argparse
 import csv
 import json
@@ -35,6 +36,10 @@ from snp_pipeline.population import (
     write_canonical_normalized_vcf,
     write_fingerprinted_json_artifact,
 )
+from snp_pipeline.resources import (
+    resolve_memory_ceiling_gb,
+    resolve_thread_ceiling,
+)
 
 
 DEFAULT_OUTPUT_DIR = Path("results/ibs_population_benchmark/callers/deepvariant_glnexus")
@@ -49,6 +54,9 @@ class DeepVariantGlnexusBudget:
     max_total_threads: int
     memory_per_job_gb: float
     max_memory_gb: float
+    # DeepVariant cannot run in the 1 GB schema default, so an unset budget
+    # must not become a hard container limit.
+    memory_was_configured: bool = False
 
 
 @dataclass(frozen=True)
@@ -319,6 +327,7 @@ def _run_partition(
                     stage=stage,
                     force=force,
                     telemetry_interval=telemetry_interval,
+                    budget=budget,
                 )
             )
     except CallerExecutionError:
@@ -446,6 +455,16 @@ def _build_deepvariant_command(
     return [*command, *args]
 
 
+def whole_gigabytes(value: float) -> str:
+    """Whole gigabytes for a tool that only accepts integers, never zero.
+
+    `--mem-gbytes 0` is rejected by GLnexus, and `--memory=0g` means
+    *unlimited* to podman — the very defect these caps exist to remove. A
+    sub-gigabyte budget floors at one rather than truncating away.
+    """
+    return str(max(1, int(value)))
+
+
 def _build_glnexus_command(
     *,
     config: PopulationConfig,
@@ -470,7 +489,27 @@ def _build_glnexus_command(
         _project_path(config, output_vcf),
         "--threads",
         str(budget.threads_per_job),
+        # The budget is only a budget if it reaches the process.
+        "--mem-gbytes",
+        whole_gigabytes(budget.memory_per_job_gb),
     ]
+
+
+def _stage_environment(budget: DeepVariantGlnexusBudget) -> dict[str, str]:
+    """Carry the budget into the DeepVariant container.
+
+    `run_deepvariant.sh` takes positional arguments and passes the rest
+    straight through to the tool, so a new flag would collide; the container
+    limits are read from the environment instead. Without them every
+    concurrent job may take the whole machine.
+    """
+    environment = {
+        **os.environ,
+        "DEEPVARIANT_CPUS": str(budget.threads_per_job),
+    }
+    if budget.memory_was_configured:
+        environment["DEEPVARIANT_MEMORY_GB"] = whole_gigabytes(budget.memory_per_job_gb)
+    return environment
 
 
 def _run_stage(
@@ -481,6 +520,7 @@ def _run_stage(
     stage: _PlannedStage,
     force: bool,
     telemetry_interval: float,
+    budget: DeepVariantGlnexusBudget,
 ) -> DeepVariantGlnexusStageResult:
     output_index = Path(f"{stage.output_path}.tbi")
     output_paths = (
@@ -526,6 +566,7 @@ def _run_stage(
         stderr_path=stderr_path,
         resource_usage_path=resource_usage_path,
         sampling_interval_seconds=telemetry_interval,
+        env=_stage_environment(budget),
     )
     runtime_seconds = completed.telemetry.duration_seconds
     if completed.exit_code != 0:
@@ -963,17 +1004,20 @@ def _execution_budget(
         code="IBS_DEEPVARIANT_THREADS_PER_JOB_INVALID",
     )
     max_total_threads = _positive_int(
-        runtime.get("max_total_threads", jobs * threads_per_job),
+        # Passed through rather than used as a default, so a configured
+        # ceiling is still checked against the machine.
+        resolve_thread_ceiling(configured=runtime.get("max_total_threads")),
         field="runtime.max_total_threads",
         code="IBS_DEEPVARIANT_MAX_TOTAL_THREADS_INVALID",
     )
+    memory_was_configured = "memory_per_job_gb" in runtime
     memory_per_job_gb = _positive_float(
         runtime.get("memory_per_job_gb", 1),
         field="runtime.memory_per_job_gb",
         code="IBS_DEEPVARIANT_MEMORY_PER_JOB_INVALID",
     )
     max_memory_gb = _positive_float(
-        runtime.get("max_memory_gb", jobs * memory_per_job_gb),
+        resolve_memory_ceiling_gb(configured=runtime.get("max_memory_gb")),
         field="runtime.max_memory_gb",
         code="IBS_DEEPVARIANT_MAX_MEMORY_INVALID",
     )
@@ -995,6 +1039,7 @@ def _execution_budget(
         max_total_threads=max_total_threads,
         memory_per_job_gb=memory_per_job_gb,
         max_memory_gb=max_memory_gb,
+        memory_was_configured=memory_was_configured,
     )
 
 

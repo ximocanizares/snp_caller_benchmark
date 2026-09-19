@@ -33,6 +33,10 @@ from snp_pipeline.population import (
     write_canonical_normalized_vcf,
     write_fingerprinted_json_artifact,
 )
+from snp_pipeline.resources import (
+    resolve_memory_ceiling_gb,
+    resolve_thread_ceiling,
+)
 
 
 DEFAULT_OUTPUT_ROOT = Path("results/ibs_population_benchmark/callers")
@@ -666,7 +670,9 @@ def _execution_budget(
         code="IBS_JOIN_PER_SAMPLE_THREADS_PER_JOB_INVALID",
     )
     max_total_threads = _positive_int(
-        runtime.get("max_total_threads", jobs * threads_per_job),
+        # Passed through rather than used as a default, so a configured
+        # ceiling is still checked against the machine.
+        resolve_thread_ceiling(configured=runtime.get("max_total_threads")),
         field="runtime.max_total_threads",
         code="IBS_JOIN_PER_SAMPLE_MAX_TOTAL_THREADS_INVALID",
     )
@@ -676,7 +682,7 @@ def _execution_budget(
         code="IBS_JOIN_PER_SAMPLE_MEMORY_PER_JOB_INVALID",
     )
     max_memory_gb = _positive_float(
-        runtime.get("max_memory_gb", jobs * memory_per_job_gb),
+        resolve_memory_ceiling_gb(configured=runtime.get("max_memory_gb")),
         field="runtime.max_memory_gb",
         code="IBS_JOIN_PER_SAMPLE_MAX_MEMORY_INVALID",
     )

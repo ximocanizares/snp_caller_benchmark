@@ -82,7 +82,10 @@ if [[ -n "${SNP_PIPELINE_DEEPVARIANT_EXTRA_VOLUME:-}" ]]; then
   done
 fi
 
+# Capped so that concurrent jobs cannot each take the whole machine.
 podman run --rm \
+  --memory="${DEEPVARIANT_MEMORY_GB:-8}g" \
+  --cpus="${DEEPVARIANT_CPUS:-1}" \
   --cidfile="$OUTPUT_DIR/deepvariant.cid" \
   "${podman_volumes[@]}" \
   "$DEEPVARIANT_IMAGE" \
