@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONTAINER_NAME="${SNP_PIPELINE_CONTAINER_NAME:-snp-pipeline-dev}"
+
+print_usage() {
+  echo "Usage (managed, with telemetry): $0 --manifest <manifest.yaml> --output-dir <dir> [--caller-arg <arg> ...]"
+  echo "Usage (pipeline): $0 run-pipeline --reference <ref.fa> --alignment <sample.cram|bam> --output-vcf <raw.vcf.gz> [extra freebayes args...]"
+  echo "Usage (raw): $0 <freebayes_args...>"
+}
+
+run_freebayes() {
+  if [[ "${SNP_PIPELINE_IN_CONTAINER:-0}" != "1" ]] && command -v podman >/dev/null 2>&1; then
+    podman exec "${CONTAINER_NAME}" freebayes "$@"
+  else
+    freebayes "$@"
+  fi
+}
+
+if [[ $# -eq 0 ]]; then
+  print_usage
+  exit 1
+fi
+
+if [[ "$1" == "--manifest" ]]; then
+  manifest=""
+  output_dir=""
+  caller_args=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --manifest)
+        manifest="$2"
+        shift 2
+        ;;
+      --output-dir)
+        output_dir="$2"
+        shift 2
+        ;;
+      --caller-arg)
+        caller_args+=("$2")
+        shift 2
+        ;;
+      *)
+        echo "Unknown argument: $1" >&2
+        print_usage
+        exit 2
+        ;;
+    esac
+  done
+
+  if [[ -z "$manifest" || -z "$output_dir" ]]; then
+    echo "Both --manifest and --output-dir are required in managed mode." >&2
+    exit 2
+  fi
+
+  cmd=("./scripts/run_caller.sh" "--caller" "freebayes" "--manifest" "$manifest" "--output-dir" "$output_dir")
+  for arg in "${caller_args[@]}"; do
+    cmd+=("--caller-arg" "$arg")
+  done
+  exec "${cmd[@]}"
+fi
+
+if [[ "$1" == "run-pipeline" ]]; then
+  shift
+
+  reference=""
+  alignment=""
+  output_vcf=""
+  freebayes_args=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --reference)
+        reference="$2"
+        shift 2
+        ;;
+      --alignment)
+        alignment="$2"
+        shift 2
+        ;;
+      --output-vcf)
+        output_vcf="$2"
+        shift 2
+        ;;
+      *)
+        freebayes_args+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  if [[ -z "$reference" || -z "$alignment" || -z "$output_vcf" ]]; then
+    echo "run-pipeline requires --reference, --alignment, and --output-vcf." >&2
+    print_usage
+    exit 2
+  fi
+
+  mkdir -p "$(dirname "$output_vcf")"
+  run_freebayes -f "$reference" "${freebayes_args[@]}" "$alignment" | bgzip -c > "$output_vcf"
+  exit 0
+fi
+
+run_freebayes "$@"

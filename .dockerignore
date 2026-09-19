@@ -1,0 +1,14 @@
+.git
+.venv
+.pytest_cache
+__pycache__
+*.py[cod]
+
+source
+data
+results
+
+config/manifests/*
+!config/manifests/manifest.example.yaml
+config/*.local.yaml
+marimo/__marimo__

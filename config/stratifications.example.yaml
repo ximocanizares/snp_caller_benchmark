@@ -1,0 +1,13 @@
+stratifications:
+  - id: "GIAB_EASY"
+    bed: "source/giab_stratifications/EasyRegions.bed"
+  - id: "GIAB_DIFFICULT_TO_MAP"
+    bed: "source/giab_stratifications/DifficultToMap.bed"
+  - id: "GIAB_SEGMENTAL_DUPLICATIONS"
+    bed: "source/giab_stratifications/SegmentalDuplications.bed"
+  - id: "GIAB_LOW_MAPPABILITY"
+    bed: "source/giab_stratifications/LowMappability.bed"
+  - id: "GIAB_HOMOPOLYMERS"
+    bed: "source/giab_stratifications/Homopolymers.bed"
+  - id: "GIAB_TANDEM_REPEATS"
+    bed: "source/giab_stratifications/TandemRepeats.bed"

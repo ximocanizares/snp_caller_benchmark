@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONTAINER_NAME="${SNP_PIPELINE_CONTAINER_NAME:-snp-pipeline-dev}"
+
+print_usage() {
+  echo "Usage (managed, with telemetry): $0 --manifest <manifest.yaml> --output-dir <dir> [--caller-arg <arg> ...]"
+  echo "Usage (raw): $0 <gatk_args...>"
+}
+
+if [[ $# -eq 0 ]]; then
+  print_usage
+  exit 1
+fi
+
+if [[ "$1" == "--manifest" ]]; then
+  manifest=""
+  output_dir=""
+  caller_args=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --manifest)
+        manifest="$2"
+        shift 2
+        ;;
+      --output-dir)
+        output_dir="$2"
+        shift 2
+        ;;
+      --caller-arg)
+        caller_args+=("$2")
+        shift 2
+        ;;
+      *)
+        echo "Unknown argument: $1" >&2
+        print_usage
+        exit 2
+        ;;
+    esac
+  done
+
+  if [[ -z "$manifest" || -z "$output_dir" ]]; then
+    echo "Both --manifest and --output-dir are required in managed mode." >&2
+    exit 2
+  fi
+
+  cmd=("./scripts/run_caller.sh" "--caller" "gatk" "--manifest" "$manifest" "--output-dir" "$output_dir")
+  for arg in "${caller_args[@]}"; do
+    cmd+=("--caller-arg" "$arg")
+  done
+  exec "${cmd[@]}"
+fi
+
+if [[ "${SNP_PIPELINE_IN_CONTAINER:-0}" != "1" ]] && command -v podman >/dev/null 2>&1; then
+  podman exec "${CONTAINER_NAME}" gatk "$@"
+else
+  gatk "$@"
+fi

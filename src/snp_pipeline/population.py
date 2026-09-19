@@ -1,0 +1,2116 @@
+from __future__ import annotations
+
+import argparse
+import csv
+import gzip
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Iterable
+
+from snp_pipeline.benchmark.stratifications import load_bed
+from snp_pipeline.config_loader import load_config
+from snp_pipeline.errors import CallerExecutionError, InputValidationError
+
+
+REQUIRED_SAMPLE_COLUMNS = (
+    "sample_id",
+    "population",
+    "bam",
+    "bam_index",
+    "truth_vcf",
+    "truth_vcf_index",
+)
+OPTIONAL_SAMPLE_COLUMNS = ("sex", "source_alignment", "superpopulation", "batch")
+CONTIG_PATTERN = re.compile(r"##contig=<([^>]+)>")
+DEPENDENCY_FINGERPRINT_SCHEMA_VERSION = "ibs-dependency-fingerprint-v1"
+POP_CALLER_ENGINE_LABELS = {
+    "freebayes": "freebayes",
+    "gatk": "gatk",
+    "deepvariant_glnexus": "deepvariant_glnexus",
+    "join_per_sample": "join_per_sample",
+}
+CANONICAL_POP_CALLERS = (
+    "freebayes",
+    "gatk_combinegvcfs_by_chrom",
+    "gatk_combinegvcfs_single_bed",
+    "gatk_genomicsdb_by_chrom",
+    "gatk_genomicsdb_single_bed",
+    "deepvariant_glnexus",
+    "join_per_sample",
+    # The fidelity pair named configurations of the previous caller, `low`
+    # being its no-BAQ/no-complexity-filter ablation. The rewritten caller
+    # exposes neither flag, so new runs use the unqualified arm above. These
+    # stay listed so archived results keep parsing.
+    "join_per_sample_high_fidelity",
+    "join_per_sample_low_fidelity",
+)
+POP_AUTOSOMAL_CONTIG_MIN = 1
+POP_AUTOSOMAL_CONTIG_MAX = 22
+
+
+@dataclass(frozen=True)
+class PopulationSample:
+    sample_id: str
+    population: str
+    bam: Path
+    bam_index: Path
+    truth_vcf: Path
+    truth_vcf_index: Path
+    sex: str | None = None
+    source_alignment: str | None = None
+    superpopulation: str | None = None
+    batch: str | None = None
+
+
+@dataclass(frozen=True)
+class PopulationConfig:
+    config_path: Path
+    project_root: Path
+    benchmark_id: str
+    reference_fasta: Path
+    reference_fai: Path
+    regions_bed: Path
+    # Tandem-repeat catalog the caller segments against. Optional in the
+    # schema because only join_per_sample needs one; required by that
+    # caller's own runner, which refuses to imply it.
+    repeat_catalog: Path | None
+    sample_table: Path
+    samples: tuple[PopulationSample, ...]
+    raw: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ContigCompatibilityReport:
+    sample_count: int
+    bed_contig_count: int
+    reference_contig_count: int
+    checked_bam_count: int
+    checked_vcf_count: int
+    checked_read_group_count: int
+
+
+@dataclass(frozen=True)
+class PopMultisampleVcfOutputReport:
+    vcf_path: Path
+    index_path: Path
+    sample_count: int
+    variant_row_count: int
+    indexed_contig_count: int
+
+
+def is_pop_autosomal_contig(chrom: str) -> bool:
+    """Return whether a contig label belongs to the IBS autosomal benchmark."""
+    normalized = chrom[3:] if chrom.startswith("chr") else chrom
+    if not normalized.isdigit():
+        return False
+    contig_number = int(normalized)
+    return POP_AUTOSOMAL_CONTIG_MIN <= contig_number <= POP_AUTOSOMAL_CONTIG_MAX
+
+
+def validate_pop_autosomal_contig(
+    chrom: str,
+    *,
+    context: dict[str, Any] | None = None,
+) -> None:
+    """Reject non-autosomal contigs in IBS derived-table builders."""
+    if is_pop_autosomal_contig(chrom):
+        return
+    error_context = {"chrom": chrom}
+    if context:
+        error_context.update(context)
+    raise InputValidationError(
+        "IBS benchmark is restricted to autosomal contigs.",
+        code="IBS_NON_AUTOSOMAL_CONTIG",
+        context=error_context,
+    )
+
+
+@dataclass(frozen=True)
+class TruthGenotypeStateReport:
+    checked_vcf_count: int
+    variant_row_count: int
+    hom_ref_count: int
+    heterozygous_count: int
+    hom_alt_count: int
+    missing_count: int
+    other_count: int
+
+
+@dataclass(frozen=True)
+class CanonicalVcfNormalizationResult:
+    raw_vcf: Path
+    output_vcf: Path
+    output_index: Path
+    runtime_seconds: float
+    commands: tuple[tuple[str, ...], ...]
+    skipped: bool = False
+    dry_run: bool = False
+
+    def to_metadata(self, *, project_root: Path) -> dict[str, Any]:
+        return {
+            "tool": "bcftools",
+            "commands": [list(command) for command in self.commands],
+            "raw_vcf": _relative_or_absolute(project_root, self.raw_vcf),
+            "output_vcf": _relative_or_absolute(project_root, self.output_vcf),
+            "output_vcf_index": _relative_or_absolute(project_root, self.output_index),
+            "runtime_seconds": self.runtime_seconds,
+            "skipped": self.skipped,
+            "dry_run": self.dry_run,
+            "restricted_to_regions": True,
+            "filter": "PASS,.",
+            "split_multiallelics": True,
+            "left_aligned": True,
+        }
+
+
+@dataclass(frozen=True)
+class PopAnalysisBcfCacheResult:
+    input_vcf: Path
+    output_bcf: Path
+    output_index: Path
+    runtime_seconds: float
+    commands: tuple[tuple[str, ...], ...]
+    skipped: bool = False
+    dry_run: bool = False
+
+    def to_metadata(self, *, project_root: Path) -> dict[str, Any]:
+        return {
+            "tool": "bcftools",
+            "commands": [list(command) for command in self.commands],
+            "input_vcf": _relative_or_absolute(project_root, self.input_vcf),
+            "output_bcf": _relative_or_absolute(project_root, self.output_bcf),
+            "output_bcf_index": _relative_or_absolute(project_root, self.output_index),
+            "runtime_seconds": self.runtime_seconds,
+            "skipped": self.skipped,
+            "dry_run": self.dry_run,
+            "restricted_to_regions": True,
+            "filter": "PASS,.",
+            "split_multiallelics": True,
+            "left_aligned": True,
+        }
+
+
+@dataclass(frozen=True)
+class PopResourceTelemetry:
+    start_time_utc: str
+    end_time_utc: str
+    duration_seconds: float
+    sampling_interval_seconds: float
+    max_rss_mb: float | None
+    mean_cpu_percent: float | None
+    max_cpu_percent: float | None
+    max_process_count: int
+    resource_samples_count: int
+    resource_usage_path: Path
+
+    def to_metadata(self, *, project_root: Path) -> dict[str, Any]:
+        return {
+            "start_time_utc": self.start_time_utc,
+            "end_time_utc": self.end_time_utc,
+            "duration_seconds": self.duration_seconds,
+            "wall_seconds": self.duration_seconds,
+            "memory_sampling_interval_seconds": self.sampling_interval_seconds,
+            "max_rss_mb": self.max_rss_mb,
+            "mean_cpu_percent": self.mean_cpu_percent,
+            "max_cpu_percent": self.max_cpu_percent,
+            "max_process_count": self.max_process_count,
+            "resource_samples_count": self.resource_samples_count,
+            "resource_usage_path": _relative_or_absolute(project_root, self.resource_usage_path),
+            "telemetry_source": "process_tree",
+        }
+
+
+@dataclass(frozen=True)
+class PopCommandTelemetryResult:
+    exit_code: int
+    telemetry: PopResourceTelemetry
+
+
+@dataclass(frozen=True)
+class PopDependencyFingerprint:
+    fingerprint: str
+    payload: dict[str, Any]
+
+    def to_sidecar(self) -> dict[str, Any]:
+        return {
+            "schema_version": DEPENDENCY_FINGERPRINT_SCHEMA_VERSION,
+            "created_time_utc": _utc_now_iso(),
+            "algorithm": "sha256",
+            "fingerprint": self.fingerprint,
+            "payload": self.payload,
+        }
+
+
+def load_population_config(
+    config_path: str | Path,
+    *,
+    project_root: Path | None = None,
+    validate_files: bool = True,
+) -> PopulationConfig:
+    """Load and validate the IBS population benchmark configuration."""
+    path = Path(config_path)
+    root = project_root or path.resolve().parent.parent
+    raw = load_config(path)
+
+    try:
+        benchmark_id = _required_str(raw, ("benchmark", "id"))
+        reference_fasta = _resolve_project_path(root, _required_str(raw, ("reference", "fasta")))
+        reference_fai = _resolve_project_path(root, _required_str(raw, ("reference", "fai")))
+        regions_bed = _resolve_project_path(root, _required_str(raw, ("regions", "bed")))
+        raw_catalog = (raw.get("reference") or {}).get("repeat_catalog")
+        repeat_catalog = (
+            _resolve_project_path(root, str(raw_catalog)) if raw_catalog else None
+        )
+        sample_table = _resolve_project_path(root, _required_str(raw, ("inputs", "sample_table")))
+    except KeyError as exc:
+        raise InputValidationError(
+            f"IBS population config is missing required field: {'.'.join(exc.args[0])}",
+            code="IBS_CONFIG_FIELD_MISSING",
+            context={"path": str(path), "field": ".".join(exc.args[0])},
+        ) from exc
+
+    _require_existing_file(reference_fasta, "reference.fasta")
+    _require_existing_file(reference_fai, "reference.fai")
+    _require_existing_file(regions_bed, "regions.bed")
+    if repeat_catalog is not None:
+        _require_existing_file(repeat_catalog, "reference.repeat_catalog")
+    _require_existing_file(sample_table, "inputs.sample_table")
+
+    samples = tuple(
+        load_population_sample_table(
+            sample_table,
+            project_root=root,
+            validate_files=validate_files,
+        )
+    )
+    if not samples:
+        raise InputValidationError(
+            f"IBS sample table contains no samples: {sample_table}",
+            code="IBS_SAMPLE_TABLE_EMPTY",
+            context={"path": str(sample_table)},
+        )
+
+    return PopulationConfig(
+        config_path=path,
+        project_root=root,
+        benchmark_id=benchmark_id,
+        reference_fasta=reference_fasta,
+        reference_fai=reference_fai,
+        regions_bed=regions_bed,
+        repeat_catalog=repeat_catalog,
+        sample_table=sample_table,
+        samples=samples,
+        raw=raw,
+    )
+
+
+def load_population_sample_table(
+    sample_table: str | Path,
+    *,
+    project_root: Path,
+    validate_files: bool = True,
+) -> list[PopulationSample]:
+    """Read and validate a population sample table.
+
+    The `sex` column is optional. If present, empty values are accepted and
+    stored as `None`.
+    """
+    path = Path(sample_table)
+    try:
+        with path.open(encoding="utf-8", newline="") as handle:
+            reader = csv.DictReader(handle, delimiter="\t")
+            if reader.fieldnames is None:
+                raise InputValidationError(
+                    f"IBS sample table has no header: {path}",
+                    code="IBS_SAMPLE_TABLE_HEADER_MISSING",
+                    context={"path": str(path)},
+                )
+            _validate_sample_table_header(path, reader.fieldnames)
+            samples = [
+                _sample_from_row(
+                    row,
+                    path=path,
+                    line_number=line_number,
+                    project_root=project_root,
+                    validate_files=validate_files,
+                )
+                for line_number, row in enumerate(reader, start=2)
+            ]
+    except OSError as exc:
+        raise InputValidationError(
+            f"Unable to read IBS sample table {path}: {exc}",
+            code="IBS_SAMPLE_TABLE_UNREADABLE",
+            context={"path": str(path)},
+        ) from exc
+
+    seen: set[str] = set()
+    for sample in samples:
+        if sample.sample_id in seen:
+            raise InputValidationError(
+                f"Duplicate sample_id in IBS sample table: {sample.sample_id}",
+                code="IBS_SAMPLE_ID_DUPLICATE",
+                context={"path": str(path), "sample_id": sample.sample_id},
+            )
+        seen.add(sample.sample_id)
+    return samples
+
+
+def validate_contig_compatibility(config: PopulationConfig) -> ContigCompatibilityReport:
+    """Validate BED, BAM, and truth VCF contigs against the reference FAI."""
+    reference_contigs = _load_fai_contigs(config.reference_fai)
+    bed_intervals = load_bed(config.regions_bed)
+    bed_contigs = {interval.chrom for interval in bed_intervals}
+
+    missing_from_reference = sorted(bed_contigs - reference_contigs.keys())
+    if missing_from_reference:
+        raise InputValidationError(
+            "BED contains contigs absent from the reference FAI.",
+            code="IBS_BED_CONTIG_NOT_IN_REFERENCE",
+            context={
+                "regions_bed": str(config.regions_bed),
+                "reference_fai": str(config.reference_fai),
+                "contigs": missing_from_reference,
+            },
+        )
+
+    for interval in bed_intervals:
+        reference_length = reference_contigs[interval.chrom]
+        if interval.end > reference_length:
+            raise InputValidationError(
+                "BED interval extends beyond reference contig length.",
+                code="IBS_BED_INTERVAL_OUT_OF_REFERENCE",
+                context={
+                    "regions_bed": str(config.regions_bed),
+                    "contig": interval.chrom,
+                    "interval_end": interval.end,
+                    "reference_length": reference_length,
+                },
+            )
+
+    read_group_ids: dict[str, str] = {}
+    checked_read_group_count = 0
+    for sample in config.samples:
+        sample_read_group_ids = _validate_alignment_header(
+            sample=sample,
+            required_contigs=bed_contigs,
+            reference_contigs=reference_contigs,
+        )
+        checked_read_group_count += len(sample_read_group_ids)
+        for read_group_id in sample_read_group_ids:
+            previous_sample = read_group_ids.get(read_group_id)
+            if previous_sample is not None:
+                raise InputValidationError(
+                    "BAM read group ID is not unique across IBS samples.",
+                    code="IBS_BAM_READ_GROUP_ID_DUPLICATE",
+                    context={
+                        "read_group_id": read_group_id,
+                        "first_sample_id": previous_sample,
+                        "second_sample_id": sample.sample_id,
+                    },
+                )
+            read_group_ids[read_group_id] = sample.sample_id
+        _validate_vcf_contigs(
+            sample=sample,
+            required_contigs=bed_contigs,
+            reference_contigs=reference_contigs,
+        )
+
+    return ContigCompatibilityReport(
+        sample_count=len(config.samples),
+        bed_contig_count=len(bed_contigs),
+        reference_contig_count=len(reference_contigs),
+        checked_bam_count=len(config.samples),
+        checked_vcf_count=len(config.samples),
+        checked_read_group_count=checked_read_group_count,
+    )
+
+
+def validate_pop_multisample_vcf_output(
+    config: PopulationConfig,
+    vcf_path: Path,
+    *,
+    bcftools: str = "bcftools",
+    tabix: str = "tabix",
+) -> PopMultisampleVcfOutputReport:
+    """Validate a caller multisample VCF output against the IBS sample table."""
+    runtime_vcf = _runtime_path(config.project_root, vcf_path)
+    runtime_index = Path(f"{runtime_vcf}.tbi")
+    _require_existing_non_empty_file(runtime_vcf, "output_vcf", code="IBS_OUTPUT_VCF_MISSING")
+    _require_existing_non_empty_file(runtime_index, "output_vcf_index", code="IBS_OUTPUT_VCF_INDEX_MISSING")
+
+    observed_samples = _run_validation_command(
+        [bcftools, "query", "-l", str(runtime_vcf)],
+        path=runtime_vcf,
+        kind="output VCF samples",
+        code="IBS_OUTPUT_VCF_SAMPLE_READ_FAILED",
+    ).splitlines()
+    expected_samples = [sample.sample_id for sample in config.samples]
+    if observed_samples != expected_samples:
+        raise InputValidationError(
+            "Output VCF sample columns do not match the IBS sample table order.",
+            code="IBS_OUTPUT_VCF_SAMPLE_ORDER_MISMATCH",
+            context={
+                "vcf_path": str(runtime_vcf),
+                "expected_samples": expected_samples,
+                "observed_samples": observed_samples,
+            },
+        )
+
+    indexed_contigs = [
+        contig
+        for contig in _run_validation_command(
+            [tabix, "--list-chroms", str(runtime_vcf)],
+            path=runtime_vcf,
+            kind="output VCF index",
+            code="IBS_OUTPUT_VCF_INDEX_INVALID",
+        ).splitlines()
+        if contig.strip()
+    ]
+    variant_row_count = _count_vcf_variant_rows(runtime_vcf, max_rows=1)
+    if variant_row_count == 0:
+        raise InputValidationError(
+            "Output VCF contains no variant rows.",
+            code="IBS_OUTPUT_VCF_EMPTY",
+            context={"vcf_path": str(runtime_vcf)},
+        )
+    return PopMultisampleVcfOutputReport(
+        vcf_path=runtime_vcf,
+        index_path=runtime_index,
+        sample_count=len(observed_samples),
+        variant_row_count=variant_row_count,
+        indexed_contig_count=len(indexed_contigs),
+    )
+
+
+def validate_truth_vcf_genotype_states(config: PopulationConfig) -> TruthGenotypeStateReport:
+    """Validate that 1000 Genomes truth VCFs contain expected genotype states."""
+    counts = {
+        "hom_ref": 0,
+        "heterozygous": 0,
+        "hom_alt": 0,
+        "missing": 0,
+        "other": 0,
+    }
+    variant_row_count = 0
+    for sample in config.samples:
+        sample_counts, sample_variant_rows = _count_truth_vcf_genotypes(sample)
+        variant_row_count += sample_variant_rows
+        for key, value in sample_counts.items():
+            counts[key] += value
+
+    missing_states = [
+        state
+        for state in ("hom_ref", "heterozygous", "hom_alt", "missing")
+        if counts[state] == 0
+    ]
+    if missing_states:
+        raise InputValidationError(
+            "1000 Genomes truth VCFs do not contain all expected genotype states.",
+            code="IBS_TRUTH_VCF_GENOTYPE_STATES_MISSING",
+            context={
+                "missing_states": missing_states,
+                "counts": counts,
+                "checked_vcf_count": len(config.samples),
+                "variant_row_count": variant_row_count,
+            },
+        )
+
+    return TruthGenotypeStateReport(
+        checked_vcf_count=len(config.samples),
+        variant_row_count=variant_row_count,
+        hom_ref_count=counts["hom_ref"],
+        heterozygous_count=counts["heterozygous"],
+        hom_alt_count=counts["hom_alt"],
+        missing_count=counts["missing"],
+        other_count=counts["other"],
+    )
+
+
+def write_canonical_normalized_vcf(
+    config: PopulationConfig,
+    *,
+    raw_vcf: Path,
+    output_vcf: Path | None = None,
+    bcftools: str = "bcftools",
+    dry_run: bool = False,
+    force: bool = False,
+) -> CanonicalVcfNormalizationResult:
+    """Write the project-canonical normalized VCF for IBS caller outputs.
+
+    The canonical representation is restricted to the configured BED, keeps
+    PASS/unfiltered records, splits multiallelic records, left-aligns alleles
+    against the configured reference, and writes a bgzipped VCF plus TBI index.
+    """
+    normalized_vcf = output_vcf or raw_vcf.with_name("normalized.vcf.gz")
+    normalized_index = Path(f"{normalized_vcf}.tbi")
+    commands = _normalization_commands(
+        config=config,
+        raw_vcf=raw_vcf,
+        output_vcf=normalized_vcf,
+        bcftools=bcftools,
+    )
+    if dry_run:
+        _write_placeholder(normalized_vcf)
+        _write_placeholder(normalized_index)
+        return CanonicalVcfNormalizationResult(
+            raw_vcf=raw_vcf,
+            output_vcf=normalized_vcf,
+            output_index=normalized_index,
+            runtime_seconds=0.0,
+            commands=commands,
+            dry_run=True,
+        )
+
+    raw_path = _runtime_path(config.project_root, raw_vcf)
+    output_path = _runtime_path(config.project_root, normalized_vcf)
+    output_index_path = Path(f"{output_path}.tbi")
+    fingerprint = build_pop_dependency_fingerprint(
+        command=("bcftools view/norm/index", *[part for command in commands for part in command]),
+        input_paths=(
+            raw_vcf,
+            config.config_path,
+            config.reference_fasta,
+            config.reference_fai,
+            config.regions_bed,
+        ),
+        parameters={
+            "artifact": "canonical_normalized_vcf",
+            "filter": "PASS,.",
+            "split_multiallelics": True,
+            "left_aligned": True,
+            "output_type": "vcf.gz",
+        },
+        project_root=config.project_root,
+    )
+    fingerprint_path = fingerprint_sidecar_path(normalized_vcf)
+    if should_reuse_fingerprinted_outputs(
+        output_paths=(normalized_vcf, normalized_index),
+        fingerprint_path=fingerprint_path,
+        expected=fingerprint,
+        project_root=config.project_root,
+        force=force,
+    ):
+        return CanonicalVcfNormalizationResult(
+            raw_vcf=raw_vcf,
+            output_vcf=normalized_vcf,
+            output_index=normalized_index,
+            runtime_seconds=0.0,
+            commands=commands,
+            skipped=True,
+        )
+
+    if not raw_path.exists():
+        raise CallerExecutionError(
+            f"Cannot normalize missing IBS raw VCF: {raw_vcf}",
+            code="IBS_NORMALIZATION_RAW_VCF_MISSING",
+            context={"raw_vcf": str(raw_vcf)},
+        )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.unlink(missing_ok=True)
+    output_index_path.unlink(missing_ok=True)
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix=".ibs-normalized-vcf-", dir=output_path.parent) as tmp:
+        tmp_dir = Path(tmp)
+        filtered_bcf = tmp_dir / "filtered.bcf"
+        temp_vcf = tmp_dir / normalized_vcf.name
+        temp_index = Path(f"{temp_vcf}.tbi")
+        view_cmd = [
+            bcftools,
+            "view",
+            "-R",
+            str(config.regions_bed),
+            "-f",
+            "PASS,.",
+            "-Ou",
+            "-o",
+            str(filtered_bcf),
+            str(raw_path),
+        ]
+        norm_cmd = [
+            bcftools,
+            "norm",
+            "-f",
+            str(config.reference_fasta),
+            "-m",
+            "-any",
+            "-Oz",
+            "-o",
+            str(temp_vcf),
+            str(filtered_bcf),
+        ]
+        index_cmd = [bcftools, "index", "--force", "--tbi", str(temp_vcf)]
+        executed_commands = (tuple(view_cmd), tuple(norm_cmd), tuple(index_cmd))
+        for command in (view_cmd, norm_cmd, index_cmd):
+            _run_normalization_command(command)
+        shutil.move(str(temp_vcf), output_path)
+        shutil.move(str(temp_index), output_index_path)
+    write_dependency_fingerprint(fingerprint_path, fingerprint, project_root=config.project_root)
+
+    return CanonicalVcfNormalizationResult(
+        raw_vcf=raw_vcf,
+        output_vcf=normalized_vcf,
+        output_index=normalized_index,
+        runtime_seconds=round(time.monotonic() - started, 3),
+        commands=executed_commands,
+    )
+
+
+def write_pop_analysis_bcf_cache(
+    config: PopulationConfig,
+    *,
+    input_vcf: Path,
+    output_bcf: Path,
+    bcftools: str = "bcftools",
+    dry_run: bool = False,
+    force: bool = False,
+) -> PopAnalysisBcfCacheResult:
+    """Write an indexed analysis BCF cache with the IBS canonical policy."""
+    output_index = Path(f"{output_bcf}.csi")
+    commands = _analysis_bcf_cache_commands(
+        config=config,
+        input_vcf=input_vcf,
+        output_bcf=output_bcf,
+        bcftools=bcftools,
+    )
+    if dry_run:
+        _write_placeholder(output_bcf)
+        _write_placeholder(output_index)
+        return PopAnalysisBcfCacheResult(
+            input_vcf=input_vcf,
+            output_bcf=output_bcf,
+            output_index=output_index,
+            runtime_seconds=0.0,
+            commands=commands,
+            dry_run=True,
+        )
+
+    input_path = _runtime_path(config.project_root, input_vcf)
+    output_path = _runtime_path(config.project_root, output_bcf)
+    output_index_path = Path(f"{output_path}.csi")
+    fingerprint = build_pop_derived_artifact_fingerprint(
+        artifact_type="analysis_bcf_cache",
+        command=("bcftools view/norm/index", *[part for command in commands for part in command]),
+        input_paths=(
+            input_vcf,
+            config.config_path,
+            config.reference_fasta,
+            config.reference_fai,
+            config.regions_bed,
+        ),
+        output_paths=(output_bcf, output_index),
+        parameters={
+            "filter": "PASS,.",
+            "split_multiallelics": True,
+            "left_aligned": True,
+            "output_type": "bcf",
+            "index_type": "csi",
+        },
+        project_root=config.project_root,
+    )
+    fingerprint_path = fingerprint_sidecar_path(output_bcf)
+    if should_reuse_fingerprinted_outputs(
+        output_paths=(output_bcf, output_index),
+        fingerprint_path=fingerprint_path,
+        expected=fingerprint,
+        project_root=config.project_root,
+        force=force,
+    ):
+        return PopAnalysisBcfCacheResult(
+            input_vcf=input_vcf,
+            output_bcf=output_bcf,
+            output_index=output_index,
+            runtime_seconds=0.0,
+            commands=commands,
+            skipped=True,
+        )
+
+    if not input_path.exists():
+        raise CallerExecutionError(
+            f"Cannot create IBS analysis BCF cache from missing VCF: {input_vcf}",
+            code="IBS_ANALYSIS_BCF_INPUT_MISSING",
+            context={"input_vcf": str(input_vcf)},
+        )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.unlink(missing_ok=True)
+    output_index_path.unlink(missing_ok=True)
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix=".ibs-analysis-bcf-", dir=output_path.parent) as tmp:
+        tmp_dir = Path(tmp)
+        filtered_bcf = tmp_dir / "filtered.bcf"
+        temp_bcf = tmp_dir / output_bcf.name
+        view_cmd = [
+            bcftools,
+            "view",
+            "-R",
+            str(config.regions_bed),
+            "-f",
+            "PASS,.",
+            "-Ou",
+            "-o",
+            str(filtered_bcf),
+            str(input_path),
+        ]
+        norm_cmd = [
+            bcftools,
+            "norm",
+            "-f",
+            str(config.reference_fasta),
+            "-m",
+            "-any",
+            "-Ob",
+            "-o",
+            str(temp_bcf),
+            str(filtered_bcf),
+        ]
+        executed_commands = (tuple(view_cmd), tuple(norm_cmd))
+        for command in (view_cmd, norm_cmd):
+            _run_normalization_command(command)
+        shutil.move(str(temp_bcf), output_path)
+    index_cmd = [bcftools, "index", "--force", str(output_path)]
+    _run_normalization_command(index_cmd)
+    write_dependency_fingerprint(fingerprint_path, fingerprint, project_root=config.project_root)
+
+    return PopAnalysisBcfCacheResult(
+        input_vcf=input_vcf,
+        output_bcf=output_bcf,
+        output_index=output_index,
+        runtime_seconds=round(time.monotonic() - started, 3),
+        commands=(*executed_commands, tuple(index_cmd)),
+    )
+
+
+def telemetry_sampling_interval_seconds(raw: dict[str, Any]) -> float:
+    runtime = raw.get("runtime")
+    if not isinstance(runtime, dict):
+        return 1.0
+    value = runtime.get("telemetry_sampling_interval_seconds", 1)
+    if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
+        raise InputValidationError(
+            "runtime.telemetry_sampling_interval_seconds must be a positive number.",
+            code="IBS_TELEMETRY_INTERVAL_INVALID",
+            context={"field": "runtime.telemetry_sampling_interval_seconds", "value": value},
+        )
+    return float(value)
+
+
+def canonical_pop_gatk_caller_label(
+    *,
+    joint_calling_method: str,
+    partitioning_strategy: str,
+) -> str:
+    if joint_calling_method == "combine_gvcfs":
+        if partitioning_strategy == "single_bed":
+            return "gatk_combinegvcfs_single_bed"
+        return "gatk_combinegvcfs_by_chrom"
+    if joint_calling_method == "genomicsdb":
+        if partitioning_strategy == "single_bed":
+            return "gatk_genomicsdb_single_bed"
+        return "gatk_genomicsdb_by_chrom"
+    raise InputValidationError(
+        "Unsupported GATK joint-calling method for IBS caller label.",
+        code="IBS_CANONICAL_CALLER_LABEL_UNSUPPORTED",
+        context={"joint_calling_method": joint_calling_method},
+    )
+
+
+def validate_canonical_pop_caller_label(caller: str) -> str:
+    if caller not in CANONICAL_POP_CALLERS:
+        raise InputValidationError(
+            "Unsupported canonical IBS caller label.",
+            code="IBS_CANONICAL_CALLER_LABEL_UNSUPPORTED",
+            context={"caller": caller, "supported": list(CANONICAL_POP_CALLERS)},
+        )
+    return caller
+
+
+def validate_configured_pop_caller_label(
+    raw_label: object,
+    *,
+    expected: str,
+    field: str,
+) -> str:
+    validate_canonical_pop_caller_label(expected)
+    if raw_label is None:
+        return expected
+    if raw_label != expected:
+        raise InputValidationError(
+            "Configured IBS caller label does not match the canonical label.",
+            code="IBS_CANONICAL_CALLER_LABEL_MISMATCH",
+            context={"field": field, "value": raw_label, "expected": expected},
+        )
+    return expected
+
+
+def build_pop_dependency_fingerprint(
+    *,
+    command: Iterable[str],
+    input_paths: Iterable[Path],
+    output_paths: Iterable[Path] = (),
+    parameters: dict[str, Any] | None = None,
+    project_root: Path,
+) -> PopDependencyFingerprint:
+    payload = {
+        "command": list(command),
+        "inputs": [
+            _path_fingerprint_metadata(path, project_root=project_root)
+            for path in input_paths
+        ],
+        "parameters": _json_safe(parameters or {}),
+    }
+    outputs = tuple(output_paths)
+    if outputs:
+        payload["outputs"] = [
+            _relative_or_absolute(project_root, path)
+            for path in outputs
+        ]
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return PopDependencyFingerprint(
+        fingerprint=hashlib.sha256(encoded).hexdigest(),
+        payload=payload,
+    )
+
+
+def build_pop_derived_artifact_fingerprint(
+    *,
+    artifact_type: str,
+    input_paths: Iterable[Path],
+    output_paths: Iterable[Path],
+    project_root: Path,
+    command: Iterable[str] = (),
+    parameters: dict[str, Any] | None = None,
+) -> PopDependencyFingerprint:
+    """Build a fingerprint for derived IBS artifacts such as tables and caches."""
+    artifact_parameters = {
+        "artifact_type": artifact_type,
+        **(parameters or {}),
+    }
+    return build_pop_dependency_fingerprint(
+        command=("derived-artifact", artifact_type, *command),
+        input_paths=input_paths,
+        output_paths=output_paths,
+        parameters=artifact_parameters,
+        project_root=project_root,
+    )
+
+
+def fingerprint_sidecar_path(output_path: Path) -> Path:
+    return Path(f"{output_path}.fingerprint.json")
+
+
+def should_reuse_fingerprinted_outputs(
+    *,
+    output_paths: Iterable[Path],
+    fingerprint_path: Path,
+    expected: PopDependencyFingerprint,
+    project_root: Path,
+    force: bool,
+) -> bool:
+    if force:
+        return False
+    if not all(_runtime_path(project_root, path).exists() for path in output_paths):
+        return False
+    actual = load_dependency_fingerprint(fingerprint_path, project_root=project_root)
+    return actual is not None and actual.fingerprint == expected.fingerprint
+
+
+def write_dependency_fingerprint(
+    fingerprint_path: Path,
+    fingerprint: PopDependencyFingerprint,
+    *,
+    project_root: Path,
+) -> None:
+    path = _runtime_path(project_root, fingerprint_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(fingerprint.to_sidecar(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def write_derived_artifact_fingerprint(
+    *,
+    primary_output_path: Path,
+    artifact_type: str,
+    input_paths: Iterable[Path],
+    output_paths: Iterable[Path],
+    project_root: Path,
+    command: Iterable[str] = (),
+    parameters: dict[str, Any] | None = None,
+) -> PopDependencyFingerprint:
+    fingerprint = build_pop_derived_artifact_fingerprint(
+        artifact_type=artifact_type,
+        command=command,
+        input_paths=input_paths,
+        output_paths=output_paths,
+        parameters=parameters,
+        project_root=project_root,
+    )
+    write_dependency_fingerprint(
+        fingerprint_sidecar_path(primary_output_path),
+        fingerprint,
+        project_root=project_root,
+    )
+    return fingerprint
+
+
+def write_fingerprinted_json_artifact(
+    path: Path,
+    payload: dict[str, Any],
+    *,
+    artifact_type: str,
+    input_paths: Iterable[Path],
+    project_root: Path,
+    output_paths: Iterable[Path] = (),
+    command: Iterable[str] = (),
+    parameters: dict[str, Any] | None = None,
+) -> PopDependencyFingerprint:
+    runtime_path = _runtime_path(project_root, path)
+    runtime_path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2) + "\n"
+    runtime_path.write_text(text, encoding="utf-8")
+    declared_outputs = (path, *tuple(output_paths))
+    artifact_parameters = {
+        "content_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "json_schema_version": payload.get("schema_version"),
+        **(parameters or {}),
+    }
+    return write_derived_artifact_fingerprint(
+        primary_output_path=path,
+        artifact_type=artifact_type,
+        command=("write-json", *command),
+        input_paths=input_paths,
+        output_paths=declared_outputs,
+        parameters=artifact_parameters,
+        project_root=project_root,
+    )
+
+
+def write_fingerprinted_text_artifact(
+    path: Path,
+    text: str,
+    *,
+    artifact_type: str,
+    input_paths: Iterable[Path],
+    project_root: Path,
+    output_paths: Iterable[Path] = (),
+    command: Iterable[str] = (),
+    parameters: dict[str, Any] | None = None,
+) -> PopDependencyFingerprint:
+    runtime_path = _runtime_path(project_root, path)
+    runtime_path.parent.mkdir(parents=True, exist_ok=True)
+    runtime_path.write_text(text, encoding="utf-8")
+    declared_outputs = (path, *tuple(output_paths))
+    artifact_parameters = {
+        "content_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        **(parameters or {}),
+    }
+    return write_derived_artifact_fingerprint(
+        primary_output_path=path,
+        artifact_type=artifact_type,
+        command=("write-text", *command),
+        input_paths=input_paths,
+        output_paths=declared_outputs,
+        parameters=artifact_parameters,
+        project_root=project_root,
+    )
+
+
+def load_dependency_fingerprint(
+    fingerprint_path: Path,
+    *,
+    project_root: Path,
+) -> PopDependencyFingerprint | None:
+    path = _runtime_path(project_root, fingerprint_path)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if payload.get("schema_version") != DEPENDENCY_FINGERPRINT_SCHEMA_VERSION:
+        return None
+    fingerprint = payload.get("fingerprint")
+    fingerprint_payload = payload.get("payload")
+    if not isinstance(fingerprint, str) or not isinstance(fingerprint_payload, dict):
+        return None
+    return PopDependencyFingerprint(fingerprint=fingerprint, payload=fingerprint_payload)
+
+
+def run_command_with_resource_telemetry(
+    command: tuple[str, ...] | list[str],
+    *,
+    cwd: Path,
+    stdout_path: Path,
+    stderr_path: Path,
+    resource_usage_path: Path,
+    sampling_interval_seconds: float,
+    env: dict[str, str] | None = None,
+) -> PopCommandTelemetryResult:
+    stdout_path.parent.mkdir(parents=True, exist_ok=True)
+    stderr_path.parent.mkdir(parents=True, exist_ok=True)
+    resource_usage_path.parent.mkdir(parents=True, exist_ok=True)
+    usage_samples: list[dict[str, object]] = []
+    start_time_utc = _utc_now_iso()
+    start_monotonic = time.monotonic()
+    previous_elapsed_seconds: float | None = None
+    previous_cpu_seconds_by_pid: dict[int, float] = {}
+
+    with stdout_path.open("wb") as stdout_handle, stderr_path.open("wb") as stderr_handle, resource_usage_path.open(
+        "w", encoding="utf-8"
+    ) as usage_handle:
+        try:
+            proc = subprocess.Popen(
+                list(command),
+                cwd=cwd,
+                stdout=stdout_handle,
+                stderr=stderr_handle,
+                env=env,
+            )
+        except OSError as exc:
+            raise CallerExecutionError(
+                f"Unable to start IBS command: {exc}",
+                code="IBS_COMMAND_START_FAILED",
+                context={"command": list(command), "cwd": str(cwd)},
+            ) from exc
+
+        while True:
+            elapsed_seconds = round(time.monotonic() - start_monotonic, 3)
+            rss_mb, cpu_seconds_by_pid = _read_process_tree_usage(proc.pid)
+            cpu_percent = None
+            if previous_elapsed_seconds is not None:
+                delta_cpu = sum(
+                    max(0.0, cpu_seconds - previous_cpu_seconds_by_pid.get(pid, 0.0))
+                    for pid, cpu_seconds in cpu_seconds_by_pid.items()
+                )
+                delta_wall = elapsed_seconds - previous_elapsed_seconds
+                if delta_wall > 0:
+                    cpu_percent = round((delta_cpu / delta_wall) * 100.0, 3)
+            previous_elapsed_seconds = elapsed_seconds
+            previous_cpu_seconds_by_pid = cpu_seconds_by_pid
+
+            sample = {
+                "timestamp_utc": _utc_now_iso(),
+                "elapsed_seconds": elapsed_seconds,
+                "rss_mb": rss_mb,
+                "cpu_percent": cpu_percent,
+                "process_count": len(cpu_seconds_by_pid),
+                "telemetry_source": "process_tree",
+            }
+            usage_samples.append(sample)
+            usage_handle.write(json.dumps(sample) + "\n")
+            usage_handle.flush()
+
+            if _wait_for_process(proc, timeout_seconds=sampling_interval_seconds):
+                break
+
+    end_time_utc = _utc_now_iso()
+    duration_seconds = round(time.monotonic() - start_monotonic, 3)
+    telemetry = _summarize_resource_samples(
+        usage_samples,
+        start_time_utc=start_time_utc,
+        end_time_utc=end_time_utc,
+        duration_seconds=duration_seconds,
+        sampling_interval_seconds=sampling_interval_seconds,
+        resource_usage_path=resource_usage_path,
+    )
+    return PopCommandTelemetryResult(exit_code=int(proc.returncode or 0), telemetry=telemetry)
+
+
+def summarize_pop_resource_telemetry(
+    telemetry_records: Iterable[PopResourceTelemetry | None],
+    *,
+    project_root: Path,
+    declared_threads: int,
+    declared_memory_gb: float,
+    memory_limit_enforced: bool = False,
+) -> dict[str, Any]:
+    records = [record for record in telemetry_records if record is not None]
+    rss_values = [
+        record.max_rss_mb
+        for record in records
+        if record.max_rss_mb is not None
+    ]
+    cpu_values = [
+        record.mean_cpu_percent
+        for record in records
+        if record.mean_cpu_percent is not None
+    ]
+    max_cpu_values = [
+        record.max_cpu_percent
+        for record in records
+        if record.max_cpu_percent is not None
+    ]
+    observed_peak_rss_mb = round(max(rss_values), 3) if rss_values else None
+    observed_peak_memory_gb = (
+        round(observed_peak_rss_mb / 1024, 6)
+        if observed_peak_rss_mb is not None
+        else None
+    )
+    parallel_usage = _summarize_parallel_resource_usage(
+        records,
+        project_root=project_root,
+    )
+    memory_budget_label = (
+        "enforced_limit_gb"
+        if memory_limit_enforced
+        else "requested_not_enforced_gb"
+    )
+    return {
+        "declared_threads": declared_threads,
+        "declared_memory_gb": declared_memory_gb,
+        "requested_memory_gb": declared_memory_gb,
+        "memory_limit_enforced": memory_limit_enforced,
+        "memory_budget_label": memory_budget_label,
+        "max_rss_mb": observed_peak_rss_mb,
+        "observed_peak_memory_gb": observed_peak_memory_gb,
+        "observed_parallel_peak_rss_mb": parallel_usage["observed_parallel_peak_rss_mb"],
+        "observed_parallel_peak_memory_gb": parallel_usage["observed_parallel_peak_memory_gb"],
+        "parallel_resource_usage_paths_count": parallel_usage["resource_usage_paths_count"],
+        "parallel_resource_usage_missing_count": parallel_usage["resource_usage_missing_count"],
+        "parallel_resource_samples_count": parallel_usage["resource_samples_count"],
+        "mean_cpu_percent": round(sum(cpu_values) / len(cpu_values), 3) if cpu_values else None,
+        "max_cpu_percent": round(max(max_cpu_values), 3) if max_cpu_values else None,
+        "resource_samples_count": sum(record.resource_samples_count for record in records),
+        "max_process_count": max((record.max_process_count for record in records), default=0),
+        "stage_count_with_telemetry": len(records),
+        "resource_usage_paths": [
+            _relative_or_absolute(project_root, record.resource_usage_path)
+            for record in records
+        ],
+        "telemetry_source": "process_tree",
+    }
+
+
+def _summarize_parallel_resource_usage(
+    records: Iterable[PopResourceTelemetry],
+    *,
+    project_root: Path,
+) -> dict[str, int | float | None]:
+    events_by_time: dict[float, list[tuple[int, float]]] = {}
+    paths_count = 0
+    missing_count = 0
+    sample_count = 0
+
+    for index, record in enumerate(records):
+        usage_path = record.resource_usage_path
+        if not usage_path.is_absolute():
+            usage_path = project_root / usage_path
+        if not usage_path.exists():
+            missing_count += 1
+            continue
+        paths_count += 1
+        for line in usage_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                sample = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            timestamp = _parse_utc_timestamp(sample.get("timestamp_utc"))
+            rss_mb = sample.get("rss_mb")
+            if timestamp is None or not isinstance(rss_mb, int | float):
+                continue
+            events_by_time.setdefault(timestamp, []).append((index, float(rss_mb)))
+            sample_count += 1
+        end_timestamp = _parse_utc_timestamp(record.end_time_utc)
+        if end_timestamp is not None:
+            events_by_time.setdefault(end_timestamp, []).append((index, 0.0))
+
+    current_rss_by_stage: dict[int, float] = {}
+    peak_rss_mb: float | None = None
+    for timestamp in sorted(events_by_time):
+        for index, rss_mb in events_by_time[timestamp]:
+            if rss_mb <= 0:
+                current_rss_by_stage.pop(index, None)
+            else:
+                current_rss_by_stage[index] = rss_mb
+        current_total = sum(current_rss_by_stage.values())
+        if peak_rss_mb is None or current_total > peak_rss_mb:
+            peak_rss_mb = current_total
+
+    rounded_peak = round(peak_rss_mb, 3) if peak_rss_mb is not None else None
+    return {
+        "observed_parallel_peak_rss_mb": rounded_peak,
+        "observed_parallel_peak_memory_gb": (
+            round(rounded_peak / 1024, 6) if rounded_peak is not None else None
+        ),
+        "resource_usage_paths_count": paths_count,
+        "resource_usage_missing_count": missing_count,
+        "resource_samples_count": sample_count,
+    }
+
+
+def _parse_utc_timestamp(value: object) -> float | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC).timestamp()
+
+
+def _validate_sample_table_header(path: Path, fieldnames: Iterable[str]) -> None:
+    fields = list(fieldnames)
+    missing = [column for column in REQUIRED_SAMPLE_COLUMNS if column not in fields]
+    if missing:
+        raise InputValidationError(
+            f"IBS sample table is missing required columns: {', '.join(missing)}",
+            code="IBS_SAMPLE_TABLE_COLUMNS_MISSING",
+            context={"path": str(path), "missing_columns": missing},
+        )
+
+
+def _sample_from_row(
+    row: dict[str, str | None],
+    *,
+    path: Path,
+    line_number: int,
+    project_root: Path,
+    validate_files: bool,
+) -> PopulationSample:
+    required_values: dict[str, str] = {}
+    for column in REQUIRED_SAMPLE_COLUMNS:
+        value = (row.get(column) or "").strip()
+        if not value:
+            raise InputValidationError(
+                f"IBS sample table has an empty {column} at {path}:{line_number}",
+                code="IBS_SAMPLE_TABLE_VALUE_MISSING",
+                context={
+                    "path": str(path),
+                    "line_number": line_number,
+                    "column": column,
+                },
+            )
+        required_values[column] = value
+
+    resolved_paths = {
+        column: _resolve_project_path(project_root, required_values[column])
+        for column in ("bam", "bam_index", "truth_vcf", "truth_vcf_index")
+    }
+    if validate_files:
+        for column, resolved_path in resolved_paths.items():
+            _require_existing_file(resolved_path, column)
+
+    optional = {
+        column: _optional_str(row.get(column))
+        for column in OPTIONAL_SAMPLE_COLUMNS
+        if column in row
+    }
+    return PopulationSample(
+        sample_id=required_values["sample_id"],
+        population=required_values["population"],
+        bam=resolved_paths["bam"],
+        bam_index=resolved_paths["bam_index"],
+        truth_vcf=resolved_paths["truth_vcf"],
+        truth_vcf_index=resolved_paths["truth_vcf_index"],
+        sex=optional.get("sex"),
+        source_alignment=optional.get("source_alignment"),
+        superpopulation=optional.get("superpopulation"),
+        batch=optional.get("batch"),
+    )
+
+
+def _required_str(payload: dict[str, Any], path: tuple[str, ...]) -> str:
+    current: Any = payload
+    for key in path:
+        if not isinstance(current, dict) or key not in current:
+            raise KeyError(path)
+        current = current[key]
+    if not isinstance(current, str) or not current.strip():
+        raise InputValidationError(
+            f"IBS population config field must be a non-empty string: {'.'.join(path)}",
+            code="IBS_CONFIG_FIELD_INVALID",
+            context={"field": ".".join(path)},
+        )
+    return current
+
+
+def _optional_str(value: str | None) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
+def _resolve_project_path(project_root: Path, value: str) -> Path:
+    path = Path(value)
+    if path.is_absolute():
+        return path
+    return project_root / path
+
+
+def _require_existing_file(path: Path, field: str) -> None:
+    if not path.is_file():
+        raise InputValidationError(
+            f"Required IBS benchmark input file not found: {path}",
+            code="IBS_INPUT_FILE_MISSING",
+            context={"field": field, "path": str(path)},
+        )
+    if path.stat().st_size == 0:
+        raise InputValidationError(
+            f"Required IBS benchmark input file is empty: {path}",
+            code="IBS_INPUT_FILE_EMPTY",
+            context={"field": field, "path": str(path)},
+        )
+
+
+def _require_existing_non_empty_file(path: Path, field: str, *, code: str) -> None:
+    if not path.is_file():
+        raise InputValidationError(
+            f"Required IBS file not found: {path}",
+            code=code,
+            context={"field": field, "path": str(path)},
+        )
+    if path.stat().st_size == 0:
+        raise InputValidationError(
+            f"Required IBS file is empty: {path}",
+            code=code,
+            context={"field": field, "path": str(path)},
+        )
+
+
+def _load_fai_contigs(path: Path) -> dict[str, int]:
+    contigs: dict[str, int] = {}
+    try:
+        with path.open(encoding="utf-8") as handle:
+            for line_number, line in enumerate(handle, start=1):
+                fields = line.rstrip("\r\n").split("\t")
+                if len(fields) < 2:
+                    raise InputValidationError(
+                        f"Invalid FAI row at {path}:{line_number}",
+                        code="IBS_REFERENCE_FAI_ROW_INVALID",
+                        context={"path": str(path), "line_number": line_number},
+                    )
+                try:
+                    contigs[fields[0]] = int(fields[1])
+                except ValueError as exc:
+                    raise InputValidationError(
+                        f"Invalid FAI contig length at {path}:{line_number}",
+                        code="IBS_REFERENCE_FAI_LENGTH_INVALID",
+                        context={"path": str(path), "line_number": line_number},
+                    ) from exc
+    except OSError as exc:
+        raise InputValidationError(
+            f"Unable to read reference FAI {path}: {exc}",
+            code="IBS_REFERENCE_FAI_UNREADABLE",
+            context={"path": str(path)},
+        ) from exc
+    if not contigs:
+        raise InputValidationError(
+            f"Reference FAI contains no contigs: {path}",
+            code="IBS_REFERENCE_FAI_EMPTY",
+            context={"path": str(path)},
+        )
+    return contigs
+
+
+def _validate_alignment_header(
+    *,
+    sample: PopulationSample,
+    required_contigs: set[str],
+    reference_contigs: dict[str, int],
+) -> tuple[str, ...]:
+    header = _run_header_command(
+        ["samtools", "view", "-H", str(sample.bam)],
+        path=sample.bam,
+        kind="BAM",
+        code="IBS_BAM_HEADER_READ_FAILED",
+    )
+    contigs = _parse_sam_sq_header(header)
+    read_groups = _parse_sam_rg_header(header)
+    if not read_groups:
+        raise InputValidationError(
+            "BAM header contains no read groups (@RG).",
+            code="IBS_BAM_READ_GROUPS_MISSING",
+            context={"sample_id": sample.sample_id, "bam": str(sample.bam)},
+        )
+    read_group_ids: list[str] = []
+    observed_sample_ids: set[str] = set()
+    for index, read_group in enumerate(read_groups, start=1):
+        read_group_id = (read_group.get("ID") or "").strip()
+        if not read_group_id:
+            raise InputValidationError(
+                "BAM read group is missing ID.",
+                code="IBS_BAM_READ_GROUP_ID_MISSING",
+                context={"sample_id": sample.sample_id, "bam": str(sample.bam), "read_group_index": index},
+            )
+        sample_name = (read_group.get("SM") or "").strip()
+        if not sample_name:
+            raise InputValidationError(
+                "BAM read group is missing SM.",
+                code="IBS_BAM_READ_GROUP_SM_MISSING",
+                context={"sample_id": sample.sample_id, "bam": str(sample.bam), "read_group_id": read_group_id},
+            )
+        read_group_ids.append(read_group_id)
+        observed_sample_ids.add(sample_name)
+    if observed_sample_ids != {sample.sample_id}:
+        raise InputValidationError(
+            "BAM read group SM values do not match the IBS sample table sample_id.",
+            code="IBS_BAM_READ_GROUP_SAMPLE_MISMATCH",
+            context={
+                "sample_id": sample.sample_id,
+                "bam": str(sample.bam),
+                "observed_sample_ids": sorted(observed_sample_ids),
+            },
+        )
+    duplicate_ids = sorted({read_group_id for read_group_id in read_group_ids if read_group_ids.count(read_group_id) > 1})
+    if duplicate_ids:
+        raise InputValidationError(
+            "BAM read group IDs are duplicated within one alignment.",
+            code="IBS_BAM_READ_GROUP_ID_DUPLICATE",
+            context={"sample_id": sample.sample_id, "bam": str(sample.bam), "read_group_ids": duplicate_ids},
+        )
+    _validate_required_contigs(
+        sample_id=sample.sample_id,
+        source_path=sample.bam,
+        source_kind="BAM",
+        source_contigs=contigs,
+        required_contigs=required_contigs,
+        reference_contigs=reference_contigs,
+    )
+    return tuple(read_group_ids)
+
+
+def _validate_vcf_contigs(
+    *,
+    sample: PopulationSample,
+    required_contigs: set[str],
+    reference_contigs: dict[str, int],
+) -> None:
+    contigs = _load_vcf_contigs(sample.truth_vcf)
+    _validate_required_contigs(
+        sample_id=sample.sample_id,
+        source_path=sample.truth_vcf,
+        source_kind="truth VCF",
+        source_contigs=contigs,
+        required_contigs=required_contigs,
+        reference_contigs=reference_contigs,
+    )
+
+
+def _run_header_command(
+    command: list[str],
+    *,
+    path: Path,
+    kind: str,
+    code: str,
+) -> str:
+    try:
+        completed = subprocess.run(
+            command,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise InputValidationError(
+            f"Unable to read {kind} header from {path}: {exc}",
+            code=code,
+            context={"path": str(path), "command": command},
+        ) from exc
+    return completed.stdout
+
+
+def _run_validation_command(
+    command: list[str],
+    *,
+    path: Path,
+    kind: str,
+    code: str,
+) -> str:
+    try:
+        completed = subprocess.run(
+            command,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise InputValidationError(
+            f"Unable to validate {kind} for {path}: {exc}",
+            code=code,
+            context={"path": str(path), "command": command},
+        ) from exc
+    return completed.stdout
+
+
+def _parse_sam_sq_header(header: str) -> dict[str, int]:
+    contigs: dict[str, int] = {}
+    for line in header.splitlines():
+        if not line.startswith("@SQ\t"):
+            continue
+        fields = {
+            field.split(":", maxsplit=1)[0]: field.split(":", maxsplit=1)[1]
+            for field in line.split("\t")[1:]
+            if ":" in field
+        }
+        name = fields.get("SN")
+        length = fields.get("LN")
+        if name is None or length is None:
+            continue
+        try:
+            contigs[name] = int(length)
+        except ValueError:
+            continue
+    return contigs
+
+
+def _parse_sam_rg_header(header: str) -> list[dict[str, str]]:
+    read_groups: list[dict[str, str]] = []
+    for line in header.splitlines():
+        if not line.startswith("@RG\t"):
+            continue
+        tags = {}
+        for field in line.split("\t")[1:]:
+            if ":" not in field:
+                continue
+            key, value = field.split(":", maxsplit=1)
+            tags[key] = value
+        read_groups.append(tags)
+    return read_groups
+
+
+def _load_vcf_contigs(path: Path) -> dict[str, int]:
+    if path.suffix == ".bcf":
+        header = _run_header_command(
+            ["bcftools", "view", "-h", str(path)],
+            path=path,
+            kind="BCF",
+            code="IBS_VCF_HEADER_READ_FAILED",
+        )
+        return _parse_vcf_contig_header(header)
+
+    opener = gzip.open if path.suffix == ".gz" else Path.open
+    try:
+        with opener(path, "rt", encoding="utf-8") as handle:
+            header_lines = []
+            for line in handle:
+                if line.startswith("#CHROM"):
+                    break
+                if line.startswith("##contig="):
+                    header_lines.append(line)
+    except OSError as exc:
+        raise InputValidationError(
+            f"Unable to read truth VCF header from {path}: {exc}",
+            code="IBS_VCF_HEADER_READ_FAILED",
+            context={"path": str(path)},
+        ) from exc
+    return _parse_vcf_contig_header("".join(header_lines))
+
+
+def _count_truth_vcf_genotypes(sample: PopulationSample) -> tuple[dict[str, int], int]:
+    counts = {
+        "hom_ref": 0,
+        "heterozygous": 0,
+        "hom_alt": 0,
+        "missing": 0,
+        "other": 0,
+    }
+    variant_row_count = 0
+    sample_column_index: int | None = None
+    try:
+        with _open_text(sample.truth_vcf) as handle:
+            for line_number, line in enumerate(handle, start=1):
+                if line.startswith("##"):
+                    continue
+                if line.startswith("#CHROM"):
+                    header = line.rstrip("\r\n").split("\t")
+                    sample_columns = header[9:]
+                    if sample.sample_id not in sample_columns:
+                        raise InputValidationError(
+                            "Truth VCF sample column does not match sample table.",
+                            code="IBS_TRUTH_VCF_SAMPLE_COLUMN_MISMATCH",
+                            context={
+                                "sample_id": sample.sample_id,
+                                "truth_vcf": str(sample.truth_vcf),
+                                "sample_columns": sample_columns,
+                            },
+                        )
+                    sample_column_index = header.index(sample.sample_id)
+                    continue
+                if line.startswith("#"):
+                    continue
+                if sample_column_index is None:
+                    raise InputValidationError(
+                        "Truth VCF has no #CHROM header before variant rows.",
+                        code="IBS_TRUTH_VCF_HEADER_MISSING",
+                        context={"sample_id": sample.sample_id, "truth_vcf": str(sample.truth_vcf)},
+                    )
+                fields = line.rstrip("\r\n").split("\t")
+                if len(fields) <= sample_column_index or len(fields) < 9:
+                    raise InputValidationError(
+                        f"Invalid truth VCF row at {sample.truth_vcf}:{line_number}",
+                        code="IBS_TRUTH_VCF_ROW_INVALID",
+                        context={
+                            "sample_id": sample.sample_id,
+                            "truth_vcf": str(sample.truth_vcf),
+                            "line_number": line_number,
+                        },
+                    )
+                format_keys = fields[8].split(":")
+                try:
+                    gt_index = format_keys.index("GT")
+                except ValueError as exc:
+                    raise InputValidationError(
+                        f"Truth VCF row has no GT field at {sample.truth_vcf}:{line_number}",
+                        code="IBS_TRUTH_VCF_GT_MISSING",
+                        context={
+                            "sample_id": sample.sample_id,
+                            "truth_vcf": str(sample.truth_vcf),
+                            "line_number": line_number,
+                        },
+                    ) from exc
+                sample_values = fields[sample_column_index].split(":")
+                if len(sample_values) <= gt_index:
+                    genotype = "."
+                else:
+                    genotype = sample_values[gt_index]
+                counts[_classify_genotype(genotype)] += 1
+                variant_row_count += 1
+    except OSError as exc:
+        raise InputValidationError(
+            f"Unable to read truth VCF genotypes from {sample.truth_vcf}: {exc}",
+            code="IBS_TRUTH_VCF_UNREADABLE",
+            context={"sample_id": sample.sample_id, "truth_vcf": str(sample.truth_vcf)},
+        ) from exc
+
+    if sample_column_index is None:
+        raise InputValidationError(
+            "Truth VCF contains no #CHROM header.",
+            code="IBS_TRUTH_VCF_HEADER_MISSING",
+            context={"sample_id": sample.sample_id, "truth_vcf": str(sample.truth_vcf)},
+        )
+    return counts, variant_row_count
+
+
+def _count_vcf_variant_rows(path: Path, *, max_rows: int | None = None) -> int:
+    row_count = 0
+    try:
+        with _open_text(path) as handle:
+            for line in handle:
+                if line.startswith("#"):
+                    continue
+                if not line.strip():
+                    continue
+                row_count += 1
+                if max_rows is not None and row_count >= max_rows:
+                    return row_count
+    except OSError as exc:
+        raise InputValidationError(
+            f"Unable to read output VCF records from {path}: {exc}",
+            code="IBS_OUTPUT_VCF_UNREADABLE",
+            context={"vcf_path": str(path)},
+        ) from exc
+    return row_count
+
+
+def _open_text(path: Path):
+    if path.suffix == ".gz":
+        return gzip.open(path, "rt", encoding="utf-8")
+    return path.open("rt", encoding="utf-8")
+
+
+def _classify_genotype(genotype: str) -> str:
+    if genotype in {"", "."}:
+        return "missing"
+    alleles = re.split(r"[/|]", genotype)
+    if not alleles or any(allele == "." for allele in alleles):
+        return "missing"
+    if not all(allele.isdigit() for allele in alleles):
+        return "other"
+    unique = set(alleles)
+    if unique == {"0"}:
+        return "hom_ref"
+    if len(unique) == 1 and "0" not in unique:
+        return "hom_alt"
+    if len(unique) > 1 and any(allele != "0" for allele in unique):
+        return "heterozygous"
+    return "other"
+
+
+def _parse_vcf_contig_header(header: str) -> dict[str, int]:
+    contigs: dict[str, int] = {}
+    for line in header.splitlines():
+        match = CONTIG_PATTERN.match(line)
+        if match is None:
+            continue
+        attributes = _parse_vcf_angle_attributes(match.group(1))
+        contig_id = attributes.get("ID")
+        length = attributes.get("length")
+        if contig_id is None:
+            continue
+        if length is None:
+            contigs[contig_id] = -1
+            continue
+        try:
+            contigs[contig_id] = int(length)
+        except ValueError:
+            contigs[contig_id] = -1
+    return contigs
+
+
+def _parse_vcf_angle_attributes(text: str) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for item in text.split(","):
+        if "=" not in item:
+            continue
+        key, value = item.split("=", maxsplit=1)
+        result[key] = value.strip('"')
+    return result
+
+
+def _validate_required_contigs(
+    *,
+    sample_id: str,
+    source_path: Path,
+    source_kind: str,
+    source_contigs: dict[str, int],
+    required_contigs: set[str],
+    reference_contigs: dict[str, int],
+) -> None:
+    if not source_contigs:
+        raise InputValidationError(
+            f"{source_kind} header contains no contigs: {source_path}",
+            code="IBS_HEADER_CONTIGS_MISSING",
+            context={
+                "sample_id": sample_id,
+                "source_kind": source_kind,
+                "path": str(source_path),
+            },
+        )
+    missing = sorted(required_contigs - source_contigs.keys())
+    if missing:
+        raise InputValidationError(
+            f"{source_kind} header is missing benchmark BED contigs for {sample_id}.",
+            code="IBS_HEADER_CONTIG_MISMATCH",
+            context={
+                "sample_id": sample_id,
+                "source_kind": source_kind,
+                "path": str(source_path),
+                "missing_contigs": missing,
+            },
+        )
+    length_mismatches = []
+    for contig in sorted(required_contigs):
+        source_length = source_contigs[contig]
+        reference_length = reference_contigs[contig]
+        if source_length >= 0 and source_length != reference_length:
+            length_mismatches.append(
+                {
+                    "contig": contig,
+                    "source_length": source_length,
+                    "reference_length": reference_length,
+                }
+            )
+    if length_mismatches:
+        raise InputValidationError(
+            f"{source_kind} contig lengths disagree with the reference for {sample_id}.",
+            code="IBS_HEADER_CONTIG_LENGTH_MISMATCH",
+            context={
+                "sample_id": sample_id,
+                "source_kind": source_kind,
+                "path": str(source_path),
+                "length_mismatches": length_mismatches,
+            },
+        )
+
+
+def _normalization_commands(
+    *,
+    config: PopulationConfig,
+    raw_vcf: Path,
+    output_vcf: Path,
+    bcftools: str,
+) -> tuple[tuple[str, ...], ...]:
+    output_path = _runtime_path(config.project_root, output_vcf)
+    filtered_bcf = output_path.parent / ".normalization.filtered.bcf"
+    return (
+        (
+            bcftools,
+            "view",
+            "-R",
+            str(config.regions_bed),
+            "-f",
+            "PASS,.",
+            "-Ou",
+            "-o",
+            str(filtered_bcf),
+            str(_runtime_path(config.project_root, raw_vcf)),
+        ),
+        (
+            bcftools,
+            "norm",
+            "-f",
+            str(config.reference_fasta),
+            "-m",
+            "-any",
+            "-Oz",
+            "-o",
+            str(output_path),
+            str(filtered_bcf),
+        ),
+        (bcftools, "index", "--force", "--tbi", str(output_path)),
+    )
+
+
+def _analysis_bcf_cache_commands(
+    *,
+    config: PopulationConfig,
+    input_vcf: Path,
+    output_bcf: Path,
+    bcftools: str,
+) -> tuple[tuple[str, ...], ...]:
+    output_path = _runtime_path(config.project_root, output_bcf)
+    filtered_bcf = output_path.parent / ".analysis-cache.filtered.bcf"
+    return (
+        (
+            bcftools,
+            "view",
+            "-R",
+            str(config.regions_bed),
+            "-f",
+            "PASS,.",
+            "-Ou",
+            "-o",
+            str(filtered_bcf),
+            str(_runtime_path(config.project_root, input_vcf)),
+        ),
+        (
+            bcftools,
+            "norm",
+            "-f",
+            str(config.reference_fasta),
+            "-m",
+            "-any",
+            "-Ob",
+            "-o",
+            str(output_path),
+            str(filtered_bcf),
+        ),
+        (bcftools, "index", "--force", str(output_path)),
+    )
+
+
+def _run_normalization_command(command: list[str]) -> None:
+    try:
+        subprocess.run(command, check=True, capture_output=True, text=True)
+    except OSError as exc:
+        raise CallerExecutionError(
+            f"Unable to start IBS VCF normalization command: {exc}",
+            code="IBS_NORMALIZATION_COMMAND_UNAVAILABLE",
+            context={"command": command},
+        ) from exc
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or str(exc)).strip()
+        raise CallerExecutionError(
+            f"IBS VCF normalization command failed: {detail}",
+            code="IBS_NORMALIZATION_COMMAND_FAILED",
+            context={"command": command, "return_code": exc.returncode, "detail": detail},
+        ) from exc
+
+
+def _summarize_resource_samples(
+    samples: list[dict[str, object]],
+    *,
+    start_time_utc: str,
+    end_time_utc: str,
+    duration_seconds: float,
+    sampling_interval_seconds: float,
+    resource_usage_path: Path,
+) -> PopResourceTelemetry:
+    rss_values = [
+        float(sample["rss_mb"])
+        for sample in samples
+        if isinstance(sample.get("rss_mb"), int | float)
+    ]
+    cpu_values = [
+        float(sample["cpu_percent"])
+        for sample in samples
+        if isinstance(sample.get("cpu_percent"), int | float)
+    ]
+    process_counts = [
+        int(sample["process_count"])
+        for sample in samples
+        if isinstance(sample.get("process_count"), int)
+    ]
+    return PopResourceTelemetry(
+        start_time_utc=start_time_utc,
+        end_time_utc=end_time_utc,
+        duration_seconds=duration_seconds,
+        sampling_interval_seconds=sampling_interval_seconds,
+        max_rss_mb=round(max(rss_values), 3) if rss_values else None,
+        mean_cpu_percent=round(sum(cpu_values) / len(cpu_values), 3) if cpu_values else None,
+        max_cpu_percent=round(max(cpu_values), 3) if cpu_values else None,
+        max_process_count=max(process_counts) if process_counts else 0,
+        resource_samples_count=len(samples),
+        resource_usage_path=resource_usage_path,
+    )
+
+
+def _path_fingerprint_metadata(path: Path, *, project_root: Path) -> dict[str, Any]:
+    runtime_path = _runtime_path(project_root, path)
+    metadata: dict[str, Any] = {
+        "path": _relative_or_absolute(project_root, path),
+        "exists": runtime_path.exists(),
+    }
+    try:
+        stat = runtime_path.stat()
+    except OSError:
+        return metadata
+    metadata.update(
+        {
+            "is_file": runtime_path.is_file(),
+            "is_dir": runtime_path.is_dir(),
+            "size_bytes": stat.st_size,
+            "mtime_ns": stat.st_mtime_ns,
+        }
+    )
+    return metadata
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, Path):
+        return value.as_posix()
+    if isinstance(value, dict):
+        return {
+            str(key): _json_safe(item)
+            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+        }
+    if isinstance(value, list | tuple):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, str | int | float | bool) or value is None:
+        return value
+    return str(value)
+
+
+def _read_process_stat(pid: int) -> tuple[int, float, float] | None:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").strip()
+        close_paren = raw.rfind(")")
+        if close_paren == -1:
+            return None
+        fields = raw[close_paren + 2 :].split()
+        parent_pid = int(fields[1])
+        utime_ticks = int(fields[11])
+        stime_ticks = int(fields[12])
+        rss_pages = int(fields[21])
+        ticks_per_second = os.sysconf("SC_CLK_TCK")
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        rss_mb = rss_pages * page_size / (1024.0 * 1024.0)
+        cpu_seconds = (utime_ticks + stime_ticks) / float(ticks_per_second)
+        return parent_pid, rss_mb, cpu_seconds
+    except (OSError, ValueError, IndexError, ProcessLookupError):
+        return None
+
+
+def _snapshot_processes() -> dict[int, tuple[int, float, float]]:
+    snapshot: dict[int, tuple[int, float, float]] = {}
+    try:
+        proc_entries = Path("/proc").iterdir()
+    except OSError:
+        return snapshot
+    for entry in proc_entries:
+        if not entry.name.isdigit():
+            continue
+        process_stat = _read_process_stat(int(entry.name))
+        if process_stat is not None:
+            snapshot[int(entry.name)] = process_stat
+    return snapshot
+
+
+def _read_process_tree_usage(root_pid: int) -> tuple[float | None, dict[int, float]]:
+    snapshot = _snapshot_processes()
+    if root_pid not in snapshot:
+        return None, {}
+    process_ids = {root_pid}
+    while True:
+        descendants = {
+            pid
+            for pid, (parent_pid, _rss_mb, _cpu_seconds) in snapshot.items()
+            if parent_pid in process_ids
+        }
+        expanded = process_ids | descendants
+        if expanded == process_ids:
+            break
+        process_ids = expanded
+    rss_mb = sum(snapshot[pid][1] for pid in process_ids)
+    cpu_seconds_by_pid = {pid: snapshot[pid][2] for pid in process_ids}
+    return round(rss_mb, 3), cpu_seconds_by_pid
+
+
+def _wait_for_process(proc: subprocess.Popen, *, timeout_seconds: float) -> bool:
+    if proc.poll() is not None:
+        return True
+    try:
+        proc.wait(timeout=timeout_seconds)
+    except subprocess.TimeoutExpired:
+        return False
+    return True
+
+
+def _write_placeholder(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("dry-run placeholder\n", encoding="utf-8")
+
+
+def _runtime_path(project_root: Path, path: Path) -> Path:
+    if path.is_absolute():
+        return path
+    return project_root / path
+
+
+def _relative_or_absolute(project_root: Path, path: Path) -> str:
+    try:
+        return path.resolve().relative_to(project_root.resolve()).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Validate IBS population benchmark inputs")
+    parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--validate-contigs", action="store_true")
+    parser.add_argument("--validate-truth-genotypes", action="store_true")
+    args = parser.parse_args(argv)
+
+    config = load_population_config(args.config)
+    print(f"Loaded {len(config.samples)} IBS population samples from {config.sample_table}")
+
+    if args.validate_contigs:
+        report = validate_contig_compatibility(config)
+        print(
+            "Contig compatibility OK: "
+            f"{report.checked_bam_count} BAMs, "
+            f"{report.checked_vcf_count} truth VCFs, "
+            f"{report.bed_contig_count} BED contigs"
+        )
+    if args.validate_truth_genotypes:
+        report = validate_truth_vcf_genotype_states(config)
+        print(
+            "Truth VCF genotype states OK: "
+            f"{report.checked_vcf_count} VCFs, "
+            f"{report.variant_row_count} variant rows, "
+            f"hom_ref={report.hom_ref_count}, "
+            f"het={report.heterozygous_count}, "
+            f"hom_alt={report.hom_alt_count}, "
+            f"missing={report.missing_count}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

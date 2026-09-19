@@ -1,0 +1,88 @@
+# Where THIS machine keeps its data.
+#
+# Copy to config/machine.local.yaml — which git does not carry — and edit the
+# paths. Every machine has its own; none is the default. A project that
+# guesses a layout is a project that silently runs one machine's paths on
+# another, which is how this file came to exist.
+#
+# Paths may use ${source}, ${data} and ${results}, expanded from `roots`.
+# Relative roots resolve against the working directory; absolute roots let the
+# data live on another disk entirely.
+#
+# Validate a configuration before trusting it:
+#   uv run python -m snp_pipeline.project_config --check
+
+machine:
+  # Free text, recorded in run metadata so a result says where it was produced.
+  id: "example"
+
+roots:
+  # Original inputs: reads, references, truth callsets. Read-only.
+  source: "source"
+  # Datasets derived from source/: catalogs, subsampled alignments.
+  data: "data"
+  # Everything this project produces. Point it at a scratch disk if you like;
+  # nothing else in the project assumes it sits inside the checkout.
+  results: "results"
+
+references:
+  # A reference is named here and referred to by name everywhere else, so
+  # moving one is a one-line change.
+  grch38_giab:
+    fasta: "${source}/genomes/GRCh38_hg002.fna"
+    # fai defaults to <fasta>.fai; declare it only if it lives elsewhere.
+    # The tandem-repeat catalog join_per_sample segments against. Build it with
+    # `pop_var_caller repeat-catalog --reference <fasta>`; it is specific to
+    # the reference and is NOT portable between machines with different ones.
+    repeat_catalog: "${data}/repeat_catalogs/GRCh38_hg002.repeats.parquet"
+
+  grch38_1000g:
+    fasta: "${source}/genomes/genome_1000g/GRCh38_full_analysis_set_plus_decoy_hla.fa"
+    repeat_catalog: "${data}/repeat_catalogs/GRCh38_1000g.repeats.parquet"
+
+intervals:
+  # Region files. Their checksums and extents are in
+  # config/intervals.manifest.yaml, which git does carry: the content is data,
+  # the identity is provenance.
+  giab_trio_common_random_100.seed42: "${source}/giav/trio_common_evaluable.random_100.seed42.bed"
+  HG002_bench_azar_sorted_1000: "${source}/giav/HG002_bench_azar_sorted_1000.bed"
+
+datasets:
+  giab_trio:
+    reference: grch38_giab
+    samples:
+      HG002:
+        confident_bed: "${source}/giav/HG002_bench_azar_merged_100.bed"
+        truth_vcf: "${source}/reference_vcfs/HG002_GRCh38_1_22_v4.2.1_benchmark.selected_100.vcf.gz"
+        source_alignment: "${source}/giav/HG002_reads_selected_100_rg.cram"
+        noinconsistent_bed: "${source}/giav/HG002_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed"
+      HG003:
+        confident_bed: "${source}/giav/HG003_bench_azar_merged_100.bed"
+        truth_vcf: "${source}/reference_vcfs/HG003_GRCh38_1_22_v4.2.1_benchmark.selected_100.vcf.gz"
+        source_alignment: "${source}/giav/HG003_bench_azar_merged_100.prepared.bam"
+        noinconsistent_bed: "${source}/giav/HG003_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed"
+      HG004:
+        confident_bed: "${source}/giav/HG004_bench_azar_merged_100.bed"
+        truth_vcf: "${source}/reference_vcfs/HG004_GRCh38_1_22_v4.2.1_benchmark.selected_100.vcf.gz"
+        source_alignment: "${source}/giav/HG004_bench_azar_merged_100.prepared.bam"
+        noinconsistent_bed: "${source}/giav/HG004_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed"
+    templates:
+      # {sample}, {label} (e.g. 30x) and {seed} are filled by the caller.
+      coverage_alignment: "${source}/coverage/{sample}/{sample}.{label}.seed{seed}.bam"
+
+  giab_tandem_repeats:
+    # GIAB HG002 Tandem-Repeat benchmark v1.0.1, assembly-based. Unlike the
+    # small-variant truth it does not share a short-read caller's
+    # stutter-vs-allele failure mode, which is what makes it usable as truth
+    # for repeat genotyping.
+    reference: grch38_giab
+    samples:
+      HG002:
+        truth_vcf: "${source}/giab_tr/HG002_GRCh38_TandemRepeats_v1.0.1.vcf.gz"
+        tier1_bed: "${source}/giab_tr/HG002_GRCh38_TandemRepeats_v1.0.1_Tier1.bed.gz"
+
+  ibs_pilot:
+    reference: grch38_1000g
+    templates:
+      alignment: "${data}/1000_genomes_ibs_trial2_bench_azar_merfed_100/bams/{sample}.regions.bam"
+      truth_vcf: "${data}/1000_genomes_ibs_trial2_bench_azar_merfed_100/vcfs/{sample}.regions.vcf.gz"

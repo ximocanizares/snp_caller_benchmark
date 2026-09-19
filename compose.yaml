@@ -1,0 +1,16 @@
+services:
+  snp-pipeline:
+    build:
+      context: .
+      dockerfile: Containerfile
+    image: ${SNP_PIPELINE_IMAGE:-localhost/snp-pipeline:py3.13.12}
+    container_name: ${SNP_PIPELINE_CONTAINER_NAME:-snp-pipeline-dev}
+    working_dir: /workspace
+    environment:
+      SNP_PIPELINE_CONTAINER_NAME: ${SNP_PIPELINE_CONTAINER_NAME:-snp-pipeline-dev}
+      SNP_PIPELINE_JOIN_REPO_DIR: /opt/join_per_sample_vcfs
+    volumes:
+      - .:/workspace
+      - ${SNP_PIPELINE_JOIN_REPO:-./vendor/join_per_sample_vcfs}:/opt/join_per_sample_vcfs
+    init: true
+    tty: true

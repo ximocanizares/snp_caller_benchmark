@@ -1,0 +1,37 @@
+entries:
+  - summary: "results/hg002_5x/benchmark/freebayes.GIAB_EASY.summary.csv"
+    caller: "freebayes"
+    run_id: "hg002_5x"
+    sample_id: "HG002"
+    family_role: "child"
+    region_stratum: "GIAB_EASY"
+    coverage: 5
+    replicate: 1
+    filters: ["ALL", "PASS"]
+  - summary: "results/hg002_10x/benchmark/freebayes.GIAB_EASY.summary.csv"
+    caller: "freebayes"
+    run_id: "hg002_10x"
+    sample_id: "HG002"
+    family_role: "child"
+    region_stratum: "GIAB_EASY"
+    coverage: 10
+    replicate: 1
+    filters: ["ALL", "PASS"]
+  - summary: "results/hg002_20x/benchmark/freebayes.GIAB_EASY.summary.csv"
+    caller: "freebayes"
+    run_id: "hg002_20x"
+    sample_id: "HG002"
+    family_role: "child"
+    region_stratum: "GIAB_EASY"
+    coverage: 20
+    replicate: 1
+    filters: ["ALL", "PASS"]
+  - summary: "results/hg002_30x/benchmark/freebayes.GIAB_EASY.summary.csv"
+    caller: "freebayes"
+    run_id: "hg002_30x"
+    sample_id: "HG002"
+    family_role: "child"
+    region_stratum: "GIAB_EASY"
+    coverage: 30
+    replicate: 1
+    filters: ["ALL", "PASS"]

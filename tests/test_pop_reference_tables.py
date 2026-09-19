@@ -1,0 +1,209 @@
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+
+import pytest
+
+from snp_pipeline.errors import InputValidationError
+from snp_pipeline.population import fingerprint_sidecar_path, load_population_config
+from snp_pipeline.pop_reference_tables import (
+    POP_REFERENCE_ALLELES_SCHEMA_VERSION,
+    POP_REFERENCE_GENOTYPES_SCHEMA_VERSION,
+    POP_REFERENCE_TABLES_SCHEMA_VERSION,
+    build_pop_reference_tables,
+)
+
+
+def test_build_pop_reference_tables_writes_allele_and_genotype_tsvs(
+    tmp_path: Path,
+) -> None:
+    config_path = _write_population_config(tmp_path)
+    reference_vcf = tmp_path / "results" / "ibs_population_benchmark" / "truth" / "truth_reference_cohort.normalized.vcf.gz"
+    _write_reference_vcf(reference_vcf)
+    config = load_population_config(config_path, project_root=tmp_path)
+
+    result = build_pop_reference_tables(config, reference_vcf=reference_vcf)
+
+    assert result.allele_row_count == 3
+    assert result.genotype_row_count == 6
+    assert fingerprint_sidecar_path(result.allele_table).exists()
+    assert fingerprint_sidecar_path(result.genotype_table).exists()
+    assert fingerprint_sidecar_path(result.manifest_path).exists()
+    assert fingerprint_sidecar_path(result.pynei_adapter_manifest_path).exists()
+
+    allele_rows = _read_tsv(result.allele_table)
+    assert [row["schema_version"] for row in allele_rows] == [
+        POP_REFERENCE_ALLELES_SCHEMA_VERSION,
+        POP_REFERENCE_ALLELES_SCHEMA_VERSION,
+        POP_REFERENCE_ALLELES_SCHEMA_VERSION,
+    ]
+    snp = allele_rows[0]
+    assert snp["allele_id"] == "chr1:1:A:C"
+    assert snp["variant_type"] == "SNP"
+    assert snp["ac"] == "3"
+    assert snp["an"] == "4"
+    assert snp["af"] == "0.75"
+    assert snp["called_genotype_count"] == "2"
+    assert snp["missing_genotype_count"] == "0"
+
+    missing_site = allele_rows[1]
+    assert missing_site["allele_id"] == "chr1:2:A:G"
+    assert missing_site["ac"] == "0"
+    assert missing_site["an"] == "2"
+    assert missing_site["missing_genotype_count"] == "1"
+
+    indel = allele_rows[2]
+    assert indel["allele_id"] == "chr1:3:AT:A"
+    assert indel["variant_type"] == "INDEL"
+
+    genotype_rows = _read_tsv(result.genotype_table)
+    assert [row["schema_version"] for row in genotype_rows[:2]] == [
+        POP_REFERENCE_GENOTYPES_SCHEMA_VERSION,
+        POP_REFERENCE_GENOTYPES_SCHEMA_VERSION,
+    ]
+    assert genotype_rows[0]["sample_id"] == "S1"
+    assert genotype_rows[0]["gt"] == "0/1"
+    assert genotype_rows[0]["dosage"] == "1"
+    assert genotype_rows[0]["is_het"] == "true"
+    assert genotype_rows[1]["sample_id"] == "S2"
+    assert genotype_rows[1]["dosage"] == "2"
+    assert genotype_rows[1]["is_hom_alt"] == "true"
+    assert genotype_rows[3]["sample_id"] == "S2"
+    assert genotype_rows[3]["is_missing"] == "true"
+    assert genotype_rows[3]["dosage"] == ""
+
+    manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+    assert manifest["schema_version"] == POP_REFERENCE_TABLES_SCHEMA_VERSION
+    assert manifest["tables"]["truth_reference_alleles"]["row_count"] == 3
+    assert manifest["tables"]["truth_reference_genotypes"]["row_count"] == 6
+    assert manifest["pynei"]["status"] == "reserved_for_follow_up_adapter"
+
+
+def test_build_pop_reference_tables_reuses_matching_fingerprints(tmp_path: Path) -> None:
+    config_path = _write_population_config(tmp_path)
+    reference_vcf = tmp_path / "truth_reference_cohort.normalized.vcf"
+    _write_reference_vcf(reference_vcf)
+    config = load_population_config(config_path, project_root=tmp_path)
+
+    first = build_pop_reference_tables(config, reference_vcf=reference_vcf)
+    second = build_pop_reference_tables(config, reference_vcf=reference_vcf)
+
+    assert first.allele_table == second.allele_table
+    assert second.skipped is True
+    assert second.allele_row_count == 3
+    assert second.genotype_row_count == 6
+
+
+def test_build_pop_reference_tables_reorders_matching_samples(tmp_path: Path) -> None:
+    config_path = _write_population_config(tmp_path)
+    reference_vcf = tmp_path / "truth_reference_cohort.normalized.vcf"
+    _write_reference_vcf(reference_vcf, samples=("S2", "S1"))
+    config = load_population_config(config_path, project_root=tmp_path)
+
+    result = build_pop_reference_tables(config, reference_vcf=reference_vcf)
+
+    genotype_rows = _read_tsv(result.genotype_table)
+    assert genotype_rows[0]["sample_id"] == "S1"
+    assert genotype_rows[0]["gt"] == "1/1"
+    assert genotype_rows[0]["dosage"] == "2"
+    assert genotype_rows[1]["sample_id"] == "S2"
+    assert genotype_rows[1]["gt"] == "0/1"
+    assert genotype_rows[1]["dosage"] == "1"
+
+
+def test_build_pop_reference_tables_rejects_sample_set_mismatch(tmp_path: Path) -> None:
+    config_path = _write_population_config(tmp_path)
+    reference_vcf = tmp_path / "truth_reference_cohort.normalized.vcf"
+    _write_reference_vcf(reference_vcf, samples=("S2", "S3"))
+    config = load_population_config(config_path, project_root=tmp_path)
+
+    with pytest.raises(InputValidationError) as exc_info:
+        build_pop_reference_tables(config, reference_vcf=reference_vcf)
+
+    assert exc_info.value.code == "IBS_REFERENCE_TABLE_SAMPLE_ORDER_MISMATCH"
+
+
+def _read_tsv(path: Path) -> list[dict[str, str]]:
+    with path.open(encoding="utf-8", newline="") as handle:
+        return list(csv.DictReader(handle, delimiter="\t"))
+
+
+def _write_population_config(tmp_path: Path) -> Path:
+    reference = tmp_path / "ref.fa"
+    reference.write_text(">chr1\nAAAA\n>chr2\nAAAA\n", encoding="ascii")
+    fai = tmp_path / "ref.fa.fai"
+    fai.write_text("chr1\t100\t0\t80\t81\nchr2\t200\t0\t80\t81\n", encoding="ascii")
+    bed = tmp_path / "regions.bed"
+    bed.write_text("chr1\t0\t5\nchr2\t10\t20\n", encoding="ascii")
+    samples = tmp_path / "samples.tsv"
+    rows = []
+    for sample_id in ("S1", "S2"):
+        bam = tmp_path / f"{sample_id}.bam"
+        bai = Path(f"{bam}.bai")
+        vcf = tmp_path / f"{sample_id}.vcf"
+        tbi = Path(f"{vcf}.tbi")
+        for path in (bam, bai, vcf, tbi):
+            path.write_text("fixture\n", encoding="ascii")
+        rows.append(f"{sample_id}\tIBS\t\t{bam}\t{bai}\t{vcf}\t{tbi}\n")
+    samples.write_text(
+        "sample_id\tpopulation\tsex\tbam\tbam_index\ttruth_vcf\ttruth_vcf_index\n"
+        + "".join(rows),
+        encoding="utf-8",
+    )
+    config = tmp_path / "ibs.yaml"
+    config.write_text(
+        "benchmark:\n"
+        "  id: test_ibs\n"
+        "  population: IBS\n"
+        "  variant_types: [SNP, INDEL]\n"
+        "reference:\n"
+        f"  fasta: {reference}\n"
+        f"  fai: {fai}\n"
+        "regions:\n"
+        f"  bed: {bed}\n"
+        "inputs:\n"
+        f"  sample_table: {samples}\n"
+        "callers:\n"
+        "  freebayes:\n"
+        "    label: freebayes\n"
+        "  gatk:\n"
+        "    label: gatk_combinegvcfs_by_chrom\n"
+        "  deepvariant_glnexus:\n"
+        "    label: deepvariant_glnexus\n"
+        "  join_per_sample_high_fidelity:\n"
+        "    label: join_per_sample_high_fidelity\n"
+        "  join_per_sample_low_fidelity:\n"
+        "    label: join_per_sample_low_fidelity\n"
+        "outputs:\n"
+        "  root: results/ibs_population_benchmark\n",
+        encoding="utf-8",
+    )
+    return config
+
+
+def _write_reference_vcf(
+    path: Path,
+    *,
+    samples: tuple[str, str] = ("S1", "S2"),
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = (
+        "##fileformat=VCFv4.2\n"
+        "##contig=<ID=chr1,length=100>\n"
+        "##contig=<ID=chr2,length=200>\n"
+        "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t"
+        f"{samples[0]}\t{samples[1]}\n"
+        "chr1\t1\t.\tA\tC\t50\tPASS\t.\tGT\t0/1\t1/1\n"
+        "chr1\t2\t.\tA\tG\t50\tPASS\t.\tGT\t0/0\t./.\n"
+        "chr1\t3\t.\tAT\tA\t50\tPASS\t.\tGT\t0/1\t0/0\n"
+    )
+    if path.suffix == ".gz":
+        import gzip
+
+        with gzip.open(path, "wt", encoding="utf-8") as handle:
+            handle.write(text)
+    else:
+        path.write_text(text, encoding="utf-8")

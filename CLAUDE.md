@@ -1,0 +1,158 @@
+# CLAUDE.md
+
+Guidance for Claude Code in the `snp-caller-benchmark` toolkit.
+
+## Language policy
+
+- Team communication (chat) may be in Spanish.
+- All project artifacts must be in English: documentation, source code,
+  comments, CLI help text, logs, reports, commit messages.
+
+## What this is
+
+A toolkit for benchmarking germline SNP/INDEL callers. It holds tooling, not
+data and not a study: caller adapters behind one I/O contract, metric
+computation, canonical table builders, and read-only Marimo dashboards.
+
+A specific analysis lives in its own project and imports this one. The first
+such project is `test_giab_1000` (GIAB trio, 1000 Genomes IBS cohort, and
+regional input preparation for a downstream imputation study).
+
+**The contract is that this repository runs its tests on an empty tree.** No
+`source/`, no `data/`, no `results/`, no machine configuration. If a change
+needs one of those to pass, the change belongs in an analysis project.
+
+## Layout
+
+- `src/snp_pipeline/` — the library. Flat modules for pipeline stages plus
+  `benchmark/` (metric computation) and `reporting/` (tables, figures,
+  exports). The `pop_*` modules are cohort-benchmark machinery.
+- `scripts/` — thin CLI entry points over a `main()` in `src/`.
+- `marimo/` — read-only dashboards. **No VCF/BAM parsing in notebooks**; they
+  read precomputed canonical TSV tables only.
+- `tests/` — pytest, one file per module.
+- `design/` — the tool's contract: `design_principles.md` (normative) and
+  `common_caller_interface.md`.
+- `config/` — schemas and examples only. Real configurations belong to the
+  analysis project that owns them.
+
+## Two machines, one repository
+
+One machine develops, one runs the analyses. Their reads, references, region
+files and results live in different places, so **no path to data may be
+written into the source**. Each machine declares its own layout in
+`config/machine.local.yaml` — gitignored — from `config/machine.example.yaml`.
+
+```bash
+cp config/machine.example.yaml config/machine.local.yaml
+$EDITOR config/machine.local.yaml
+uv run python -m snp_pipeline.project_config --check
+```
+
+There is deliberately no default layout: a project that guesses one silently
+runs a machine's paths on another. A missing configuration is an error that
+says what to do. `SNP_PIPELINE_CONFIG` overrides the location.
+
+Code asks `snp_pipeline.project_config` for paths:
+
+```python
+from snp_pipeline.project_config import load_machine_config, results_root
+
+machine = load_machine_config(args.config)   # CLIs take --config
+machine.require_existing()                   # fail now, not mid-run
+reference = machine.reference("grch38_giab")
+bed = machine.dataset("giab_trio").sample("HG002")["confident_bed"]
+table = results_root("trio_benchmark", "tables", "accuracy.tsv")
+```
+
+Region files are data and live outside git. What a commit still records is
+*which* regions an experiment measured: `config/intervals.manifest.yaml`
+pins each one's SHA-256 and extent, and `--check` verifies them. A region
+file whose checksum stops matching is a different experiment, not a corrected
+one — bump the manifest entry in the same commit that regenerated it.
+
+Two tests guard the rule (`test_run_coverage_robustness_callers.py`,
+`test_repeatability_runner.py`): they fail if a data path reappears in the
+source. Tests declare their own layout through the `machine` fixture in
+`tests/conftest.py` rather than asserting against whichever machine runs them.
+
+## Core contracts
+
+- **Common caller interface** (`design/common_caller_interface.md`, v4):
+  every caller runs through `scripts/run_caller.sh` with a manifest and
+  produces a fixed output bundle (`raw.vcf.gz`, `normalized.vcf.gz`,
+  `run_metadata.json`, `effective_config.yaml`, `command.sh`, `stdout.log`,
+  `stderr.log`, `resource_usage.jsonl`, `exit_status.json`). Exit code 0 is
+  not sufficient; the runner validates the VCF, the tabix index, and
+  re-normalizes with `bcftools norm`.
+- **Canonical tables**: builders write versioned TSV plus a
+  `.metadata.json` sidecar. Dashboards consume those tables, nothing else.
+- **Schema versions**: table schemas carry explicit version strings (e.g.
+  `ibs-cnv-intervals-v1`). Changing a schema means bumping the version.
+- **Pinned launchers**: the `scripts/run_pop_bed_selected_*.sh` family
+  hard-codes the invariants of its cohort (expected sample count, interval
+  count, total bases, BED SHA-256) and refuses to run on a mismatch. They
+  also take a lock under `results/` so two runs cannot collide. Treat those
+  constants as part of the experiment definition: if an input legitimately
+  changes, update the expected values in the same commit.
+
+## Development process
+
+- **TDD is mandatory.** New behavior starts with a failing test; bug fixes
+  start with a regression test that fails before the fix.
+- No change is accepted without: tests added/updated first, relevant tests
+  passing, documented output impact, updated error handling.
+- Follow `design/design_principles.md` when a decision is underspecified:
+  explicit behavior over silent defaults, fail fast with actionable context,
+  determinism, provenance on every artifact, pure logic separated from I/O,
+  typed errors from `snp_pipeline.errors`.
+
+## Running things
+
+The suite runs with no data present — that is the contract:
+
+```bash
+.venv/bin/python -m pytest -q
+.venv/bin/python -m ruff check .
+```
+
+Or through uv (use the project cache dir to avoid re-downloads):
+
+```bash
+UV_CACHE_DIR=/tmp/giab-uv-cache uv run --extra dev pytest
+UV_CACHE_DIR=/tmp/giab-uv-cache uv run --extra dev ruff check .
+```
+
+Real caller runs go inside the Podman dev container (`snp-pipeline-dev`),
+which bundles samtools, bcftools, freebayes, GATK, GLnexus and Rust:
+
+```bash
+export SNP_PIPELINE_JOIN_REPO=/home/ximo/devel/join_per_sample_vcfs
+./scripts/container.sh up
+./scripts/container.sh test
+```
+
+`design/design_principles.md` states that pipeline scripts run inside the
+container and that execution outside it needs explicit user confirmation.
+Running the *unit test suite* on the host venv is established practice and
+does not need confirmation; running *callers or long benchmark jobs* on the
+host does.
+
+Known environment drift, worth checking before a real run:
+
+- A fresh machine needs the dev container built (`./scripts/container.sh up`,
+  Python 3.13.12 + OpenJDK 21 + Rust) and a repeat catalog per reference
+  (`pop_var_caller repeat-catalog`, ~6 min each). The catalog binds to its
+  exact reference and is **not** portable between machines with different
+  ones, so it is built locally and lives under `data/`.
+- `tests/test_happy_integration.py` is skipped unless `HAPPY_BIN` points at a
+  real hap.py install.
+
+## Conventions
+
+- Modules/functions/variables `snake_case`, classes and exceptions
+  `PascalCase`, constants `UPPER_SNAKE_CASE`. No magic numbers.
+- `ruff`, line length 100, target py313.
+- Long-running stages must be idempotent and resumable; caching must never
+  hide a parameter change (see the execution fingerprint in
+  `run_caller.py`).

@@ -1,0 +1,24 @@
+# Python environment artifacts
+.venv/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+
+# Marimo generated session state
+marimo/__marimo__/
+
+# Run manifests contain local paths and execution-specific parameters
+config/manifests/*
+!config/manifests/manifest.example.yaml
+config/*.local.yaml
+# Region files are data: their identity lives in
+# config/intervals.manifest.yaml, their content on each machine.
+config/intervals/
+
+# Pipeline data lifecycle directories (local-only)
+source/
+data/
+results/
+baselines/
+design/cosas_a_desarrolar
+scripts/container.sh

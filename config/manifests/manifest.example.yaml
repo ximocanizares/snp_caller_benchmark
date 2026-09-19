@@ -1,0 +1,42 @@
+run:
+  run_id: "example_run"
+  sample_id: "sample_id"
+  caller: "freebayes"
+
+inputs:
+  reference_build: "GRCh38"
+  reference_fasta: "source/genomes/reference.fa"
+  reference_fasta_fai: "source/genomes/reference.fa.fai"
+  reads_bam: "source/reads/sample.cram"
+  reads_bam_bai: "source/reads/sample.cram.crai"
+  intervals_bed: null
+  truth_vcf: null
+  truth_vcf_tbi: null
+  confident_bed: null
+
+# Optional checksums supplied by the data provider or local operator.
+# These are recorded for provenance but are not recalculated during each run.
+input_checksums:
+  reads_bam:
+    algorithm: "md5"
+    value: "0123456789abcdef0123456789abcdef"
+
+resources:
+  # Propagated automatically to GATK, DeepVariant, and join_per_sample.
+  # FreeBayes itself has no direct multithreading option.
+  threads: 8
+  memory_gb: 16
+
+runtime:
+  # Managed runs are globally serialized; a second caller waits for the first.
+  telemetry_sampling_interval_seconds: 1
+  calculate_output_checksums: false
+  existing_output_policy: "reuse"
+
+params:
+  model_type: null
+  emit_gvcf: false
+  min_base_quality: null
+  min_mapping_quality: null
+
+caller_args: []

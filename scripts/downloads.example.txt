@@ -1,0 +1,11 @@
+# Archivo de ejemplo con lista de descargas
+# Formato: URL [TAB] MD5_CHECKSUM
+# Si no tienes el MD5, solo pone la URL
+#
+# Para usar este archivo:
+# ./download_ftp_files.sh downloads.txt ./descargas/
+
+# Ejemplos (descomentar para usar):
+# ftp://ftp.1000genomes.ebi.ac.uk/vol1/ftp/technical/reference/human_g1k_v37.fasta.gz	d41d8cd98f00b204e9800998ecf8427e
+# ftp://example.com/archivo2.tar.gz	abc123def456
+# ftp://example.com/archivo3.bam

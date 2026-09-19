@@ -1,0 +1,54 @@
+# snp-caller-benchmark
+
+A toolkit for benchmarking germline SNP/INDEL callers — FreeBayes, GATK,
+DeepVariant + GLnexus and `join_per_sample` — against truth callsets and
+against each other.
+
+This repository holds the **tooling**: caller adapters behind one I/O
+contract, metric computation, canonical table builders, and read-only Marimo
+dashboards. It holds no data and no study. A specific analysis lives in its
+own project and imports this one.
+
+## What it gives you
+
+- **One interface for every caller** (`design/common_caller_interface.md`).
+  Each run produces a fixed bundle — normalized VCF, run metadata, effective
+  config, command, logs, resource telemetry, exit status — so runs are
+  comparable and auditable whichever caller produced them.
+- **Metrics with stated semantics**: truth-based accuracy through hap.py,
+  Mendelian consistency, repeatability across replicates, coverage
+  robustness, and cohort concordance where there is no absolute truth.
+- **Canonical tables**, versioned and with machine-readable sidecars.
+  Dashboards read those tables and nothing else.
+
+## Using it from an analysis project
+
+```bash
+uv add --editable ../snp_caller_benchmark   # while interfaces still move
+```
+
+Then declare where that machine keeps its data:
+
+```bash
+cp config/machine.example.yaml config/machine.local.yaml
+$EDITOR config/machine.local.yaml
+uv run python -m snp_pipeline.project_config --check
+```
+
+There is deliberately no default layout. Reads, references, region files and
+results live in different places on different machines, so the project asks
+rather than guesses; a missing configuration is an error that says what to do.
+
+## Development
+
+```bash
+uv run --extra dev pytest        # the suite runs with no data present
+uv run --extra dev ruff check .
+```
+
+That the tests pass on an empty tree is the contract: a toolkit that needs
+one machine's files is not a toolkit. Two tests fail if a data path is
+written back into the source.
+
+Real caller runs need the Podman image (`./scripts/container.sh up`), which
+carries samtools, bcftools, freebayes, GATK, GLnexus and Rust.

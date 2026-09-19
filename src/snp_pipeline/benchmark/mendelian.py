@@ -1,0 +1,1576 @@
+from __future__ import annotations
+
+import argparse
+import csv
+import gzip
+import os
+import subprocess
+import tempfile
+from collections import Counter
+from dataclasses import dataclass
+from math import isfinite
+from pathlib import Path
+from typing import ClassVar, Iterable, Sequence
+
+import yaml
+
+from snp_pipeline.benchmark.accuracy import CALLER_ORDER, FILTER_MODES
+from snp_pipeline.errors import ComparisonError, PipelineError
+
+
+MENDELIAN_SCHEMA_VERSION = "giab-trio-mendelian-v1"
+MENDELIAN_CALLER_ORDER = (*CALLER_ORDER, "truth")
+VARIANT_TYPES = {"SNP", "INDEL", "ALL"}
+VIOLATION_CATEGORIES = {
+    "apparent_denovo",
+    "hom_alt_missing_parental_transmission",
+    "inherited_allele_combination_invalid",
+}
+DEFAULT_GQ_THRESHOLDS = (0, 10, 20, 30, 40, 50, 60)
+
+
+@dataclass(frozen=True)
+class TrioGenotypes:
+    child: tuple[int, int] | None
+    father: tuple[int, int] | None
+    mother: tuple[int, int] | None
+
+
+@dataclass(frozen=True)
+class MendelianSite:
+    chrom: str
+    pos: int
+    ref: str
+    alt: str
+    filter_value: str
+    variant_type: str
+    child_gt: str
+    father_gt: str
+    mother_gt: str
+    child_gq: int | None
+    father_gq: int | None
+    mother_gq: int | None
+    is_testable: bool
+    is_violation: bool
+    violation_category: str
+
+    @property
+    def location(self) -> str:
+        return f"{self.chrom}:{self.pos}"
+
+    @property
+    def min_trio_gq(self) -> int | None:
+        if not self.is_testable:
+            return None
+        values = (self.child_gq, self.father_gq, self.mother_gq)
+        if any(value is None for value in values):
+            return None
+        return min(value for value in values if value is not None)
+
+    @property
+    def genotype_pattern(self) -> str:
+        return f"{self.child_gt}|{self.father_gt}|{self.mother_gt}"
+
+
+@dataclass(frozen=True)
+class VariantQuality:
+    sample_id: str
+    chrom: str
+    pos: int
+    ref: str
+    alt: str
+    filter_value: str
+    variant_type: str
+    qual: float | None
+    genotype: str
+    gq: int | None = None
+    gq_source: str = "missing"
+    depth: int | None = None
+
+    @property
+    def key(self) -> tuple[str, int, str, str]:
+        return (self.chrom, self.pos, self.ref, self.alt)
+
+
+@dataclass(frozen=True)
+class QualityAnnotatedSite:
+    site: MendelianSite
+    child: VariantQuality | None
+    father: VariantQuality | None
+    mother: VariantQuality | None
+
+
+@dataclass(frozen=True)
+class MendelianRecord:
+    run_id: str
+    caller: str
+    region_stratum: str
+    filter_mode: str
+    coverage: float
+    replicate: int
+    variant_type: str
+    total_sites: int
+    testable_sites: int
+    skipped_missing_gt: int
+    skipped_non_diploid_gt: int
+    mendelian_ok: int
+    mendelian_violation: int
+    apparent_denovo: int
+    hom_alt_missing_parental_transmission: int
+    inherited_allele_combination_invalid: int
+    schema_version: str = MENDELIAN_SCHEMA_VERSION
+
+    FIELDNAMES: ClassVar[tuple[str, ...]] = (
+        "schema_version",
+        "run_id",
+        "caller",
+        "region_stratum",
+        "filter_mode",
+        "coverage",
+        "replicate",
+        "variant_type",
+        "total_sites",
+        "testable_sites",
+        "skipped_missing_gt",
+        "skipped_non_diploid_gt",
+        "mendelian_ok",
+        "mendelian_violation",
+        "violation_rate",
+        "apparent_denovo",
+        "hom_alt_missing_parental_transmission",
+        "inherited_allele_combination_invalid",
+    )
+
+    def __post_init__(self) -> None:
+        if self.schema_version != MENDELIAN_SCHEMA_VERSION:
+            raise ComparisonError(f"Unsupported Mendelian schema: {self.schema_version}")
+        if self.caller not in MENDELIAN_CALLER_ORDER:
+            raise ComparisonError(f"Unsupported caller: {self.caller}")
+        if self.filter_mode not in FILTER_MODES:
+            raise ComparisonError(f"Unsupported filter mode: {self.filter_mode}")
+        if self.variant_type not in VARIANT_TYPES:
+            raise ComparisonError(f"Unsupported variant type: {self.variant_type}")
+        if not isfinite(self.coverage) or self.coverage <= 0:
+            raise ComparisonError("Coverage must be finite and greater than zero.")
+        if self.replicate < 1:
+            raise ComparisonError("Replicate must be at least one.")
+        counts = (
+            self.total_sites,
+            self.testable_sites,
+            self.skipped_missing_gt,
+            self.skipped_non_diploid_gt,
+            self.mendelian_ok,
+            self.mendelian_violation,
+            self.apparent_denovo,
+            self.hom_alt_missing_parental_transmission,
+            self.inherited_allele_combination_invalid,
+        )
+        if min(counts) < 0:
+            raise ComparisonError("Mendelian counts cannot be negative.")
+        if self.mendelian_ok + self.mendelian_violation != self.testable_sites:
+            raise ComparisonError("Mendelian OK + violation must equal testable sites.")
+        if (
+            self.apparent_denovo
+            + self.hom_alt_missing_parental_transmission
+            + self.inherited_allele_combination_invalid
+            != self.mendelian_violation
+        ):
+            raise ComparisonError("Violation categories must sum to Mendelian violations.")
+
+    @property
+    def violation_rate(self) -> float:
+        return self.mendelian_violation / self.testable_sites if self.testable_sites else 0.0
+
+    def as_row(self) -> dict[str, object]:
+        return {
+            "schema_version": self.schema_version,
+            "run_id": self.run_id,
+            "caller": self.caller,
+            "region_stratum": self.region_stratum,
+            "filter_mode": self.filter_mode,
+            "coverage": self.coverage,
+            "replicate": self.replicate,
+            "variant_type": self.variant_type,
+            "total_sites": self.total_sites,
+            "testable_sites": self.testable_sites,
+            "skipped_missing_gt": self.skipped_missing_gt,
+            "skipped_non_diploid_gt": self.skipped_non_diploid_gt,
+            "mendelian_ok": self.mendelian_ok,
+            "mendelian_violation": self.mendelian_violation,
+            "violation_rate": self.violation_rate,
+            "apparent_denovo": self.apparent_denovo,
+            "hom_alt_missing_parental_transmission": self.hom_alt_missing_parental_transmission,
+            "inherited_allele_combination_invalid": self.inherited_allele_combination_invalid,
+        }
+
+    @classmethod
+    def from_row(cls, row: dict[str, str]) -> MendelianRecord:
+        record = cls(
+            schema_version=row["schema_version"],
+            run_id=row["run_id"],
+            caller=row["caller"],
+            region_stratum=row["region_stratum"],
+            filter_mode=row["filter_mode"],
+            coverage=float(row["coverage"]),
+            replicate=int(row["replicate"]),
+            variant_type=row["variant_type"],
+            total_sites=int(row["total_sites"]),
+            testable_sites=int(row["testable_sites"]),
+            skipped_missing_gt=int(row["skipped_missing_gt"]),
+            skipped_non_diploid_gt=int(row["skipped_non_diploid_gt"]),
+            mendelian_ok=int(row["mendelian_ok"]),
+            mendelian_violation=int(row["mendelian_violation"]),
+            apparent_denovo=int(row["apparent_denovo"]),
+            hom_alt_missing_parental_transmission=int(
+                row["hom_alt_missing_parental_transmission"]
+            ),
+            inherited_allele_combination_invalid=int(
+                row["inherited_allele_combination_invalid"]
+            ),
+        )
+        serialized_rate = float(row["violation_rate"])
+        if not isfinite(serialized_rate):
+            raise ComparisonError("violation_rate must be finite.")
+        if abs(serialized_rate - record.violation_rate) > 1e-12:
+            raise ComparisonError("violation_rate does not match Mendelian counts.")
+        return record
+
+
+@dataclass(frozen=True)
+class MendelianGQRecord:
+    run_id: str
+    caller: str
+    region_stratum: str
+    filter_mode: str
+    coverage: float
+    replicate: int
+    variant_type: str
+    min_trio_gq: int
+    total_sites: int
+    testable_sites: int
+    sites_with_complete_gq: int
+    mendelian_ok: int
+    mendelian_violation: int
+    apparent_denovo: int
+    hom_alt_missing_parental_transmission: int
+    inherited_allele_combination_invalid: int
+    schema_version: str = "giab-trio-mendelian-gq-v1"
+
+    FIELDNAMES: ClassVar[tuple[str, ...]] = (
+        "schema_version",
+        "run_id",
+        "caller",
+        "region_stratum",
+        "filter_mode",
+        "coverage",
+        "replicate",
+        "variant_type",
+        "min_trio_gq",
+        "total_sites",
+        "testable_sites",
+        "sites_with_complete_gq",
+        "mendelian_ok",
+        "mendelian_violation",
+        "violation_rate",
+        "apparent_denovo",
+        "hom_alt_missing_parental_transmission",
+        "inherited_allele_combination_invalid",
+    )
+
+    @property
+    def violation_rate(self) -> float:
+        return self.mendelian_violation / self.testable_sites if self.testable_sites else 0.0
+
+    def as_row(self) -> dict[str, object]:
+        return {
+            "schema_version": self.schema_version,
+            "run_id": self.run_id,
+            "caller": self.caller,
+            "region_stratum": self.region_stratum,
+            "filter_mode": self.filter_mode,
+            "coverage": self.coverage,
+            "replicate": self.replicate,
+            "variant_type": self.variant_type,
+            "min_trio_gq": self.min_trio_gq,
+            "total_sites": self.total_sites,
+            "testable_sites": self.testable_sites,
+            "sites_with_complete_gq": self.sites_with_complete_gq,
+            "mendelian_ok": self.mendelian_ok,
+            "mendelian_violation": self.mendelian_violation,
+            "violation_rate": self.violation_rate,
+            "apparent_denovo": self.apparent_denovo,
+            "hom_alt_missing_parental_transmission": self.hom_alt_missing_parental_transmission,
+            "inherited_allele_combination_invalid": self.inherited_allele_combination_invalid,
+        }
+
+
+@dataclass(frozen=True)
+class GenotypePatternRecord:
+    run_id: str
+    caller: str
+    region_stratum: str
+    filter_mode: str
+    coverage: float
+    replicate: int
+    variant_type: str
+    child_gt: str
+    father_gt: str
+    mother_gt: str
+    is_testable: bool
+    is_violation: bool
+    violation_category: str
+    site_count: int
+    schema_version: str = "giab-trio-genotype-pattern-v1"
+
+    FIELDNAMES: ClassVar[tuple[str, ...]] = (
+        "schema_version",
+        "run_id",
+        "caller",
+        "region_stratum",
+        "filter_mode",
+        "coverage",
+        "replicate",
+        "variant_type",
+        "child_gt",
+        "father_gt",
+        "mother_gt",
+        "is_testable",
+        "is_violation",
+        "violation_category",
+        "site_count",
+    )
+
+    def as_row(self) -> dict[str, object]:
+        return {
+            "schema_version": self.schema_version,
+            "run_id": self.run_id,
+            "caller": self.caller,
+            "region_stratum": self.region_stratum,
+            "filter_mode": self.filter_mode,
+            "coverage": self.coverage,
+            "replicate": self.replicate,
+            "variant_type": self.variant_type,
+            "child_gt": self.child_gt,
+            "father_gt": self.father_gt,
+            "mother_gt": self.mother_gt,
+            "is_testable": self.is_testable,
+            "is_violation": self.is_violation,
+            "violation_category": self.violation_category,
+            "site_count": self.site_count,
+        }
+
+
+def parse_diploid_gt(value: str) -> tuple[tuple[int, int] | None, str]:
+    """Parse a GT value, returning (alleles, skip_reason)."""
+    gt = value.split(":", maxsplit=1)[0]
+    if not gt or gt == ".":
+        return None, "missing"
+    separator = "/" if "/" in gt else "|" if "|" in gt else None
+    if separator is None:
+        return None, "non_diploid"
+    fields = gt.split(separator)
+    if len(fields) != 2:
+        return None, "non_diploid"
+    if any(field == "." or field == "" for field in fields):
+        return None, "missing"
+    try:
+        alleles = tuple(int(field) for field in fields)
+    except ValueError:
+        return None, "non_diploid"
+    if any(allele < 0 for allele in alleles):
+        return None, "non_diploid"
+    return (alleles[0], alleles[1]), ""
+
+
+def parse_gq(value: str) -> int | None:
+    if value in {"", "."}:
+        return None
+    try:
+        gq = int(value)
+    except ValueError as exc:
+        raise ComparisonError(f"Invalid GQ value: {value}") from exc
+    if gq < 0:
+        raise ComparisonError(f"Invalid GQ value: {value}")
+    return gq
+
+
+def parse_depth(value: str) -> int | None:
+    if value in {"", "."}:
+        return None
+    try:
+        depth = int(value)
+    except ValueError as exc:
+        raise ComparisonError(f"Invalid DP value: {value}") from exc
+    if depth < 0:
+        raise ComparisonError(f"Invalid DP value: {value}")
+    return depth
+
+
+def estimate_gq_from_gl(value: str, *, cap: int = 99) -> int | None:
+    """Estimate GQ from log10 genotype likelihoods.
+
+    GL values are log10 likelihoods where larger is better. The approximation
+    uses the Phred-scaled gap between the best and second-best genotype.
+    """
+    likelihoods = _parse_numeric_vector(value)
+    if len(likelihoods) < 2:
+        return None
+    likelihoods.sort(reverse=True)
+    return min(cap, max(0, int(round(10 * (likelihoods[0] - likelihoods[1])))))
+
+
+def estimate_gq_from_pl(value: str, *, cap: int = 99) -> int | None:
+    """Estimate GQ from Phred-scaled genotype likelihoods."""
+    likelihoods = _parse_numeric_vector(value)
+    if len(likelihoods) < 2:
+        return None
+    likelihoods.sort()
+    return min(cap, max(0, int(round(likelihoods[1] - likelihoods[0]))))
+
+
+def _parse_numeric_vector(value: str) -> list[float]:
+    if value in {"", "."}:
+        return []
+    values: list[float] = []
+    for field in value.split(","):
+        if field in {"", "."}:
+            continue
+        try:
+            numeric = float(field)
+        except ValueError as exc:
+            raise ComparisonError(f"Invalid genotype likelihood value: {field}") from exc
+        if not isfinite(numeric):
+            raise ComparisonError(f"Invalid genotype likelihood value: {field}")
+        values.append(numeric)
+    return values
+
+
+def classify_variant_type(ref: str, alt: str) -> str:
+    alts = [allele for allele in alt.split(",") if allele and allele not in {".", "*"}]
+    if alts and len(ref) == 1 and all(len(allele) == 1 for allele in alts):
+        return "SNP"
+    return "INDEL"
+
+
+def is_mendelian_compatible(
+    child: tuple[int, int],
+    father: tuple[int, int],
+    mother: tuple[int, int],
+) -> bool:
+    child_counter = Counter(child)
+    for paternal in father:
+        for maternal in mother:
+            if Counter((paternal, maternal)) == child_counter:
+                return True
+    return False
+
+
+def classify_violation(
+    child: tuple[int, int],
+    father: tuple[int, int],
+    mother: tuple[int, int],
+) -> str:
+    child_alt_alleles = {allele for allele in child if allele > 0}
+    parent_alt_alleles = {allele for allele in (*father, *mother) if allele > 0}
+    if child_alt_alleles - parent_alt_alleles:
+        return "apparent_denovo"
+    if child[0] == child[1] and child[0] > 0:
+        allele = child[0]
+        if allele not in father or allele not in mother:
+            return "hom_alt_missing_parental_transmission"
+    return "inherited_allele_combination_invalid"
+
+
+def parse_site_row(row: str) -> MendelianSite:
+    fields = row.rstrip("\n").split("\t")
+    if len(fields) not in {8, 11}:
+        raise ComparisonError(
+            "Mendelian query row must have CHROM, POS, REF, ALT, FILTER, "
+            "three GTs, and optional three GQs."
+        )
+    chrom, pos_text, ref, alt, filter_value, child_gt, father_gt, mother_gt = fields[:8]
+    child_gq = father_gq = mother_gq = None
+    if len(fields) == 11:
+        child_gq = parse_gq(fields[8])
+        father_gq = parse_gq(fields[9])
+        mother_gq = parse_gq(fields[10])
+    genotypes = TrioGenotypes(
+        child=parse_diploid_gt(child_gt)[0],
+        father=parse_diploid_gt(father_gt)[0],
+        mother=parse_diploid_gt(mother_gt)[0],
+    )
+    skip_reasons = {
+        parse_diploid_gt(child_gt)[1],
+        parse_diploid_gt(father_gt)[1],
+        parse_diploid_gt(mother_gt)[1],
+    }
+    skip_reasons.discard("")
+    variant_type = classify_variant_type(ref, alt)
+    is_testable = genotypes.child is not None and genotypes.father is not None and genotypes.mother is not None
+    is_violation = False
+    violation_category = ""
+    if is_testable:
+        assert genotypes.child is not None
+        assert genotypes.father is not None
+        assert genotypes.mother is not None
+        is_violation = not is_mendelian_compatible(
+            genotypes.child,
+            genotypes.father,
+            genotypes.mother,
+        )
+        if is_violation:
+            violation_category = classify_violation(
+                genotypes.child,
+                genotypes.father,
+                genotypes.mother,
+            )
+
+    return MendelianSite(
+        chrom=chrom,
+        pos=int(pos_text),
+        ref=ref,
+        alt=alt,
+        filter_value=filter_value,
+        variant_type=variant_type,
+        child_gt=child_gt,
+        father_gt=father_gt,
+        mother_gt=mother_gt,
+        child_gq=child_gq,
+        father_gq=father_gq,
+        mother_gq=mother_gq,
+        is_testable=is_testable,
+        is_violation=is_violation,
+        violation_category=violation_category or ",".join(sorted(skip_reasons)),
+    )
+
+
+def load_vcf_qualities(vcf_path: Path, *, sample_id: str) -> list[VariantQuality]:
+    """Load site-level QUAL values from a single-sample VCF."""
+    opener = gzip.open if vcf_path.suffix == ".gz" else open
+    records: list[VariantQuality] = []
+    seen: set[tuple[str, int, str, str]] = set()
+    with opener(vcf_path, mode="rt", encoding="utf-8") as handle:
+        for line in handle:
+            if not line or line.startswith("#"):
+                continue
+            fields = line.rstrip("\n").split("\t")
+            if len(fields) < 10:
+                raise ComparisonError(f"Invalid VCF row in {vcf_path}")
+            chrom, pos_text, _, ref, alt, qual_text, filter_value = fields[:7]
+            format_keys = fields[8].split(":")
+            sample_values = fields[9].split(":")
+            if "GT" not in format_keys:
+                raise ComparisonError(f"VCF row has no GT in {vcf_path}")
+            gt_index = format_keys.index("GT")
+            genotype = sample_values[gt_index] if gt_index < len(sample_values) else "."
+            depth = None
+            if "DP" in format_keys:
+                dp_index = format_keys.index("DP")
+                depth = parse_depth(
+                    sample_values[dp_index] if dp_index < len(sample_values) else "."
+                )
+            gq = None
+            gq_source = "missing"
+            if "GQ" in format_keys:
+                gq_index = format_keys.index("GQ")
+                gq = parse_gq(sample_values[gq_index] if gq_index < len(sample_values) else ".")
+                if gq is not None:
+                    gq_source = "native"
+            if gq is None and "GL" in format_keys:
+                gl_index = format_keys.index("GL")
+                gq = estimate_gq_from_gl(
+                    sample_values[gl_index] if gl_index < len(sample_values) else "."
+                )
+                if gq is not None:
+                    gq_source = "estimated_from_GL"
+            if gq is None and "PL" in format_keys:
+                pl_index = format_keys.index("PL")
+                gq = estimate_gq_from_pl(
+                    sample_values[pl_index] if pl_index < len(sample_values) else "."
+                )
+                if gq is not None:
+                    gq_source = "estimated_from_PL"
+            try:
+                pos = int(pos_text)
+                qual = None if qual_text == "." else float(qual_text)
+            except ValueError as exc:
+                raise ComparisonError(f"Invalid POS or QUAL in {vcf_path}") from exc
+            if qual is not None and (not isfinite(qual) or qual < 0):
+                raise ComparisonError(f"Invalid QUAL in {vcf_path}: {qual_text}")
+            record = VariantQuality(
+                sample_id=sample_id,
+                chrom=chrom,
+                pos=pos,
+                ref=ref,
+                alt=alt,
+                filter_value=filter_value,
+                variant_type=classify_variant_type(ref, alt),
+                qual=qual,
+                genotype=genotype,
+                gq=gq,
+                gq_source=gq_source,
+                depth=depth,
+            )
+            if record.key in seen:
+                raise ComparisonError(f"Duplicate normalized allele in {vcf_path}: {record.key}")
+            seen.add(record.key)
+            records.append(record)
+    return records
+
+
+def filter_calls_to_regions(
+    records: Iterable[VariantQuality],
+    regions_bed: Path,
+) -> list[VariantQuality]:
+    """Keep VCF records whose REF span overlaps a zero-based BED interval."""
+    intervals: dict[str, list[tuple[int, int]]] = {}
+    with regions_bed.open(encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip() or line.startswith(("#", "track", "browser")):
+                continue
+            fields = line.rstrip("\n").split("\t")
+            if len(fields) < 3:
+                raise ComparisonError(f"Invalid BED row in {regions_bed}")
+            try:
+                start, end = int(fields[1]), int(fields[2])
+            except ValueError as exc:
+                raise ComparisonError(f"Invalid BED coordinates in {regions_bed}") from exc
+            intervals.setdefault(fields[0], []).append((start, end))
+
+    selected: list[VariantQuality] = []
+    for record in records:
+        record_start = record.pos - 1
+        record_end = record_start + len(record.ref)
+        if any(
+            record_start < interval_end and record_end > interval_start
+            for interval_start, interval_end in intervals.get(record.chrom, [])
+        ):
+            selected.append(record)
+    return selected
+
+
+def _canonical_repo_path(path: str | Path) -> str:
+    raw = str(path).strip()
+    if not raw:
+        return ""
+    return os.path.normpath(raw).replace(os.sep, "/")
+
+
+def read_vcf_effective_intervals_bed(vcf_path: Path) -> str | None:
+    """Read the intervals BED declared by the caller run that produced a VCF."""
+    effective_config_path = vcf_path.parent / "effective_config.yaml"
+    if not effective_config_path.exists():
+        return None
+    payload = yaml.safe_load(effective_config_path.read_text(encoding="utf-8")) or {}
+    inputs = payload.get("inputs", {})
+    if not isinstance(inputs, dict):
+        return None
+    intervals_bed = inputs.get("intervals_bed")
+    if not isinstance(intervals_bed, str) or not intervals_bed.strip():
+        return None
+    return _canonical_repo_path(intervals_bed)
+
+
+def select_vcf_matching_regions_bed(
+    candidate_paths: Iterable[Path],
+    regions_bed: Path,
+) -> Path | None:
+    """Select an existing VCF only when its run used the requested BED.
+
+    This keeps Mendelian trio summaries from accidentally mixing VCFs generated
+    on sample-specific regions with a dashboard or analysis using the common
+    trio BED.
+    """
+    expected = _canonical_repo_path(regions_bed)
+    mismatches: list[dict[str, str | None]] = []
+    for candidate_path in candidate_paths:
+        if not candidate_path.exists():
+            continue
+        observed = read_vcf_effective_intervals_bed(candidate_path)
+        if observed == expected:
+            return candidate_path
+        mismatches.append({"vcf": str(candidate_path), "intervals_bed": observed})
+    if mismatches:
+        raise ComparisonError(
+            "Existing VCF inputs were generated with a different intervals BED.",
+            code="MENDELIAN_VCF_REGIONS_MISMATCH",
+            context={
+                "expected_intervals_bed": expected,
+                "mismatches": mismatches,
+            },
+        )
+    return None
+
+
+def build_sites_from_calls(
+    *,
+    child_records: Iterable[VariantQuality],
+    father_records: Iterable[VariantQuality],
+    mother_records: Iterable[VariantQuality],
+) -> list[MendelianSite]:
+    """Build exact-allele trio sites from three normalized single-sample VCFs."""
+    call_maps = [
+        {record.key: record for record in records}
+        for records in (child_records, father_records, mother_records)
+    ]
+    keys = set().union(*(call_map.keys() for call_map in call_maps))
+    sites: list[MendelianSite] = []
+    for chrom, pos, ref, alt in sorted(keys, key=lambda key: (key[0], key[1], key[2], key[3])):
+        calls = tuple(call_map.get((chrom, pos, ref, alt)) for call_map in call_maps)
+        non_pass_filters = sorted(
+            {
+                call.filter_value
+                for call in calls
+                if call is not None and call.filter_value not in {"PASS", "."}
+            }
+        )
+        filter_value = ";".join(non_pass_filters) if non_pass_filters else "PASS"
+        genotypes = tuple(call.genotype if call is not None else "./." for call in calls)
+        gqs = tuple("." if call is None or call.gq is None else str(call.gq) for call in calls)
+        sites.append(
+            parse_site_row(
+                "\t".join(
+                    (
+                        chrom,
+                        str(pos),
+                        ref,
+                        alt,
+                        filter_value,
+                        *genotypes,
+                        *gqs,
+                    )
+                )
+            )
+        )
+    return sites
+
+
+def annotate_sites_with_quality(
+    sites: Iterable[MendelianSite],
+    *,
+    child_records: Iterable[VariantQuality],
+    father_records: Iterable[VariantQuality],
+    mother_records: Iterable[VariantQuality],
+) -> list[QualityAnnotatedSite]:
+    quality_maps = [
+        {record.key: record for record in records}
+        for records in (child_records, father_records, mother_records)
+    ]
+    return [
+        QualityAnnotatedSite(
+            site=site,
+            child=quality_maps[0].get((site.chrom, site.pos, site.ref, site.alt)),
+            father=quality_maps[1].get((site.chrom, site.pos, site.ref, site.alt)),
+            mother=quality_maps[2].get((site.chrom, site.pos, site.ref, site.alt)),
+        )
+        for site in sites
+    ]
+
+
+def filter_sites_by_quality(
+    sites: Iterable[QualityAnnotatedSite],
+    *,
+    min_qual: float,
+) -> list[MendelianSite]:
+    """Mask low-QUAL trio calls and discard sites absent from all three samples."""
+    if not isfinite(min_qual) or min_qual < 0:
+        raise ComparisonError("Minimum QUAL must be finite and non-negative.")
+
+    filtered: list[MendelianSite] = []
+    for annotated in sites:
+        calls = (annotated.child, annotated.father, annotated.mother)
+        passes = tuple(
+            call is not None
+            and (call.qual is None and min_qual == 0 or call.qual is not None and call.qual >= min_qual)
+            for call in calls
+        )
+        if not any(passes):
+            continue
+        genotypes = (
+            annotated.site.child_gt,
+            annotated.site.father_gt,
+            annotated.site.mother_gt,
+        )
+        gqs = (
+            annotated.site.child_gq,
+            annotated.site.father_gq,
+            annotated.site.mother_gq,
+        )
+        masked_genotypes = [
+            genotype if passes[index] else "./."
+            for index, genotype in enumerate(genotypes)
+        ]
+        masked_gqs = [
+            "." if not passes[index] or gq is None else str(gq)
+            for index, gq in enumerate(gqs)
+        ]
+        filtered.append(
+            parse_site_row(
+                "\t".join(
+                    (
+                        annotated.site.chrom,
+                        str(annotated.site.pos),
+                        annotated.site.ref,
+                        annotated.site.alt,
+                        annotated.site.filter_value,
+                        *masked_genotypes,
+                        *masked_gqs,
+                    )
+                )
+            )
+        )
+    return filtered
+
+
+def summarize_sites(
+    sites: Iterable[MendelianSite],
+    *,
+    run_id: str,
+    caller: str,
+    region_stratum: str,
+    filter_mode: str,
+    coverage: float,
+    replicate: int,
+) -> list[MendelianRecord]:
+    sites = list(sites)
+    records: list[MendelianRecord] = []
+    for variant_type in ("SNP", "INDEL", "ALL"):
+        subset = [
+            site
+            for site in sites
+            if variant_type == "ALL" or site.variant_type == variant_type
+        ]
+        missing = sum(
+            (not site.is_testable) and "missing" in site.violation_category
+            for site in subset
+        )
+        non_diploid = sum(
+            (not site.is_testable) and "non_diploid" in site.violation_category
+            for site in subset
+        )
+        violations = [site for site in subset if site.is_violation]
+        category_counts = Counter(site.violation_category for site in violations)
+        records.append(
+            MendelianRecord(
+                run_id=run_id,
+                caller=caller,
+                region_stratum=region_stratum,
+                filter_mode=filter_mode,
+                coverage=coverage,
+                replicate=replicate,
+                variant_type=variant_type,
+                total_sites=len(subset),
+                testable_sites=sum(site.is_testable for site in subset),
+                skipped_missing_gt=missing,
+                skipped_non_diploid_gt=non_diploid,
+                mendelian_ok=sum(site.is_testable and not site.is_violation for site in subset),
+                mendelian_violation=len(violations),
+                apparent_denovo=category_counts["apparent_denovo"],
+                hom_alt_missing_parental_transmission=category_counts[
+                    "hom_alt_missing_parental_transmission"
+                ],
+                inherited_allele_combination_invalid=category_counts[
+                    "inherited_allele_combination_invalid"
+                ],
+            )
+        )
+    return records
+
+
+def summarize_sites_by_min_gq(
+    sites: Iterable[MendelianSite],
+    *,
+    run_id: str,
+    caller: str,
+    region_stratum: str,
+    filter_mode: str,
+    coverage: float,
+    replicate: int,
+    gq_thresholds: Sequence[int] = DEFAULT_GQ_THRESHOLDS,
+) -> list[MendelianGQRecord]:
+    thresholds = tuple(dict.fromkeys(gq_thresholds))
+    if any(threshold < 0 for threshold in thresholds):
+        raise ComparisonError("GQ thresholds must be non-negative.")
+
+    sites = list(sites)
+    records: list[MendelianGQRecord] = []
+    for variant_type in ("SNP", "INDEL", "ALL"):
+        typed_sites = [
+            site
+            for site in sites
+            if variant_type == "ALL" or site.variant_type == variant_type
+        ]
+        gq_complete_sites = [
+            site
+            for site in typed_sites
+            if site.is_testable and site.min_trio_gq is not None
+        ]
+        for threshold in thresholds:
+            subset = [
+                site
+                for site in gq_complete_sites
+                if site.min_trio_gq is not None and site.min_trio_gq >= threshold
+            ]
+            violations = [site for site in subset if site.is_violation]
+            category_counts = Counter(site.violation_category for site in violations)
+            records.append(
+                MendelianGQRecord(
+                    run_id=run_id,
+                    caller=caller,
+                    region_stratum=region_stratum,
+                    filter_mode=filter_mode,
+                    coverage=coverage,
+                    replicate=replicate,
+                    variant_type=variant_type,
+                    min_trio_gq=threshold,
+                    total_sites=len(typed_sites),
+                    testable_sites=len(subset),
+                    sites_with_complete_gq=len(gq_complete_sites),
+                    mendelian_ok=sum(not site.is_violation for site in subset),
+                    mendelian_violation=len(violations),
+                    apparent_denovo=category_counts["apparent_denovo"],
+                    hom_alt_missing_parental_transmission=category_counts[
+                        "hom_alt_missing_parental_transmission"
+                    ],
+                    inherited_allele_combination_invalid=category_counts[
+                        "inherited_allele_combination_invalid"
+                    ],
+                )
+            )
+    return records
+
+
+def summarize_genotype_patterns(
+    sites: Iterable[MendelianSite],
+    *,
+    run_id: str,
+    caller: str,
+    region_stratum: str,
+    filter_mode: str,
+    coverage: float,
+    replicate: int,
+) -> list[GenotypePatternRecord]:
+    sites = list(sites)
+    records: list[GenotypePatternRecord] = []
+    for variant_type in ("SNP", "INDEL", "ALL"):
+        subset = [
+            site
+            for site in sites
+            if variant_type == "ALL" or site.variant_type == variant_type
+        ]
+        counts = Counter(
+            (
+                site.child_gt,
+                site.father_gt,
+                site.mother_gt,
+                site.is_testable,
+                site.is_violation,
+                site.violation_category,
+            )
+            for site in subset
+        )
+        for (
+            child_gt,
+            father_gt,
+            mother_gt,
+            is_testable,
+            is_violation,
+            violation_category,
+        ), site_count in sorted(
+            counts.items(),
+            key=lambda item: (
+                not item[0][4],
+                item[0][0],
+                item[0][1],
+                item[0][2],
+                item[0][5],
+            ),
+        ):
+            records.append(
+                GenotypePatternRecord(
+                    run_id=run_id,
+                    caller=caller,
+                    region_stratum=region_stratum,
+                    filter_mode=filter_mode,
+                    coverage=coverage,
+                    replicate=replicate,
+                    variant_type=variant_type,
+                    child_gt=child_gt,
+                    father_gt=father_gt,
+                    mother_gt=mother_gt,
+                    is_testable=is_testable,
+                    is_violation=is_violation,
+                    violation_category=violation_category,
+                    site_count=site_count,
+                )
+            )
+    return records
+
+
+def summarize_testability_against_truth(
+    *,
+    caller_sites: Iterable[MendelianSite],
+    truth_sites: Iterable[MendelianSite],
+) -> list[dict[str, object]]:
+    """Compare caller testability against exact truth alleles."""
+    caller_by_key = {
+        (site.chrom, site.pos, site.ref, site.alt): site
+        for site in caller_sites
+    }
+    truth_sites = list(truth_sites)
+    rows: list[dict[str, object]] = []
+    for variant_type in ("SNP", "INDEL", "ALL"):
+        typed_truth_sites = [
+            site
+            for site in truth_sites
+            if variant_type == "ALL" or site.variant_type == variant_type
+        ]
+        truth_testable_sites = [site for site in typed_truth_sites if site.is_testable]
+        caller_present_at_truth = [
+            caller_by_key.get((site.chrom, site.pos, site.ref, site.alt))
+            for site in typed_truth_sites
+        ]
+        truth_testable_missing_in_caller = sum(
+            1
+            for truth_site in truth_testable_sites
+            if (truth_site.chrom, truth_site.pos, truth_site.ref, truth_site.alt)
+            not in caller_by_key
+        )
+        truth_testable_called_but_not_testable = sum(
+            1
+            for truth_site in truth_testable_sites
+            if (
+                caller_site := caller_by_key.get(
+                    (truth_site.chrom, truth_site.pos, truth_site.ref, truth_site.alt)
+                )
+            )
+            is not None
+            and not caller_site.is_testable
+        )
+        caller_testable_at_truth = sum(
+            caller_site is not None and caller_site.is_testable
+            for caller_site in caller_present_at_truth
+        )
+        truth_testable_not_retained = (
+            truth_testable_missing_in_caller
+            + truth_testable_called_but_not_testable
+        )
+        rows.append(
+            {
+                "variant_type": variant_type,
+                "truth_sites": len(typed_truth_sites),
+                "truth_testable_total": len(truth_testable_sites),
+                "caller_called_at_truth_sites": sum(
+                    caller_site is not None for caller_site in caller_present_at_truth
+                ),
+                "caller_testable_at_truth_sites": caller_testable_at_truth,
+                "truth_testable_not_retained": truth_testable_not_retained,
+                "truth_testable_missing_in_caller": truth_testable_missing_in_caller,
+                "truth_testable_called_but_not_testable": (
+                    truth_testable_called_but_not_testable
+                ),
+                "truth_testable_retained_rate": (
+                    caller_testable_at_truth / len(truth_testable_sites)
+                    if truth_testable_sites
+                    else 0.0
+                ),
+            }
+        )
+    return rows
+
+
+def annotate_denovo_candidates_against_truth(
+    *,
+    caller_sites: Iterable[MendelianSite],
+    truth_sites: Iterable[MendelianSite],
+) -> list[dict[str, object]]:
+    """Annotate apparent de novo caller sites with exact-allele trio truth evidence."""
+    truth_by_key = {
+        (site.chrom, site.pos, site.ref, site.alt): site
+        for site in truth_sites
+    }
+    rows: list[dict[str, object]] = []
+    for site in caller_sites:
+        if not site.is_violation or site.violation_category != "apparent_denovo":
+            continue
+        truth_site = truth_by_key.get((site.chrom, site.pos, site.ref, site.alt))
+        child_truth_gt = truth_site.child_gt if truth_site is not None else "./."
+        father_truth_gt = truth_site.father_gt if truth_site is not None else "./."
+        mother_truth_gt = truth_site.mother_gt if truth_site is not None else "./."
+
+        child_truth_has_allele = _gt_has_alt_allele(child_truth_gt)
+        father_truth_has_allele = _gt_has_alt_allele(father_truth_gt)
+        mother_truth_has_allele = _gt_has_alt_allele(mother_truth_gt)
+        parent_truth_has_allele = father_truth_has_allele or mother_truth_has_allele
+
+        if truth_site is None:
+            status = "child_truth_lacks_allele"
+            reason = "Exact allele absent from all trio truth VCFs."
+        elif not child_truth_has_allele:
+            status = "child_truth_lacks_allele"
+            reason = "Exact allele is not present in HG002 truth genotype."
+        elif parent_truth_has_allele:
+            status = "parent_truth_has_allele"
+            reason = (
+                "Exact allele is present in HG002 truth and in at least one parent truth "
+                "genotype; caller likely missed a parental allele."
+            )
+        elif truth_site.is_testable:
+            status = "truth_supported_denovo_candidate"
+            reason = (
+                "Exact allele is present in HG002 truth and absent from both parent truth "
+                "genotypes."
+            )
+        else:
+            status = "truth_unresolved"
+            reason = (
+                "HG002 truth carries the exact allele, but one or more truth trio genotypes "
+                "are not testable."
+            )
+
+        rows.append(
+            {
+                "chrom": site.chrom,
+                "pos": site.pos,
+                "ref": site.ref,
+                "alt": site.alt,
+                "variant_type": site.variant_type,
+                "filter": site.filter_value,
+                "child_gt": site.child_gt,
+                "father_gt": site.father_gt,
+                "mother_gt": site.mother_gt,
+                "child_gq": site.child_gq,
+                "father_gq": site.father_gq,
+                "mother_gq": site.mother_gq,
+                "min_trio_gq": site.min_trio_gq,
+                "truth_child_gt": child_truth_gt,
+                "truth_father_gt": father_truth_gt,
+                "truth_mother_gt": mother_truth_gt,
+                "truth_support_status": status,
+                "truth_support_reason": reason,
+                "review_status": "needs_review",
+            }
+        )
+    return rows
+
+
+def _gt_has_alt_allele(genotype: str) -> bool:
+    alleles, _reason = parse_diploid_gt(genotype)
+    return alleles is not None and any(allele > 0 for allele in alleles)
+
+
+def _percentile(sorted_values: Sequence[int], percentile: float) -> float | None:
+    if not sorted_values:
+        return None
+    if len(sorted_values) == 1:
+        return float(sorted_values[0])
+    position = (len(sorted_values) - 1) * percentile
+    lower = int(position)
+    upper = min(lower + 1, len(sorted_values) - 1)
+    fraction = position - lower
+    return sorted_values[lower] * (1 - fraction) + sorted_values[upper] * fraction
+
+
+def summarize_genotype_quality(
+    records: Iterable[VariantQuality],
+) -> list[dict[str, object]]:
+    """Summarize sample-level genotype quality values."""
+    records = list(records)
+    sample_ids = sorted({record.sample_id for record in records})
+    rows: list[dict[str, object]] = []
+    for sample_id in sample_ids:
+        sample_records = [record for record in records if record.sample_id == sample_id]
+        for variant_type in ("SNP", "INDEL", "ALL"):
+            subset = [
+                record
+                for record in sample_records
+                if variant_type == "ALL" or record.variant_type == variant_type
+            ]
+            gqs = sorted(record.gq for record in subset if record.gq is not None)
+            source_counts = Counter(record.gq_source for record in subset)
+            rows.append(
+                {
+                    "sample_id": sample_id,
+                    "variant_type": variant_type,
+                    "variant_count": len(subset),
+                    "gq_present": len(gqs),
+                    "gq_missing": len(subset) - len(gqs),
+                    "gq_min": gqs[0] if gqs else None,
+                    "gq_p10": _percentile(gqs, 0.10),
+                    "gq_median": _percentile(gqs, 0.50),
+                    "gq_p90": _percentile(gqs, 0.90),
+                    "gq_max": gqs[-1] if gqs else None,
+                    "gq_mean": sum(gqs) / len(gqs) if gqs else None,
+                    "gq_native": source_counts["native"],
+                    "gq_estimated_from_gl": source_counts["estimated_from_GL"],
+                    "gq_estimated_from_pl": source_counts["estimated_from_PL"],
+                }
+            )
+    return rows
+
+
+def write_mendelian_tsv(records: Iterable[MendelianRecord], output_path: Path) -> None:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    ordered_records = sorted(
+        records,
+        key=lambda record: (
+            MENDELIAN_CALLER_ORDER.index(record.caller),
+            record.coverage,
+            record.replicate,
+            record.filter_mode,
+            record.variant_type,
+        ),
+    )
+    with output_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=MendelianRecord.FIELDNAMES,
+            delimiter="\t",
+        )
+        writer.writeheader()
+        writer.writerows(record.as_row() for record in ordered_records)
+
+
+def _mendelian_sort_key(
+    record: MendelianRecord | MendelianGQRecord | GenotypePatternRecord,
+) -> tuple[object, ...]:
+    return (
+        MENDELIAN_CALLER_ORDER.index(record.caller),
+        record.coverage,
+        record.replicate,
+        record.filter_mode,
+        record.variant_type,
+    )
+
+
+def write_mendelian_gq_tsv(records: Iterable[MendelianGQRecord], output_path: Path) -> None:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    ordered_records = sorted(
+        records,
+        key=lambda record: (*_mendelian_sort_key(record), record.min_trio_gq),
+    )
+    with output_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=MendelianGQRecord.FIELDNAMES,
+            delimiter="\t",
+        )
+        writer.writeheader()
+        writer.writerows(record.as_row() for record in ordered_records)
+
+
+def load_mendelian_gq_tsv(input_path: Path) -> list[dict[str, str]]:
+    with input_path.open(encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle, delimiter="\t")
+        if tuple(reader.fieldnames or ()) != MendelianGQRecord.FIELDNAMES:
+            raise ComparisonError(f"Invalid Mendelian GQ table columns in {input_path}")
+        return list(reader)
+
+
+def write_genotype_patterns_tsv(
+    records: Iterable[GenotypePatternRecord],
+    output_path: Path,
+) -> None:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    ordered_records = sorted(
+        records,
+        key=lambda record: (
+            *_mendelian_sort_key(record),
+            not record.is_violation,
+            record.child_gt,
+            record.father_gt,
+            record.mother_gt,
+        ),
+    )
+    with output_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=GenotypePatternRecord.FIELDNAMES,
+            delimiter="\t",
+        )
+        writer.writeheader()
+        writer.writerows(record.as_row() for record in ordered_records)
+
+
+def load_genotype_patterns_tsv(input_path: Path) -> list[dict[str, str]]:
+    with input_path.open(encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle, delimiter="\t")
+        if tuple(reader.fieldnames or ()) != GenotypePatternRecord.FIELDNAMES:
+            raise ComparisonError(f"Invalid genotype-pattern table columns in {input_path}")
+        return list(reader)
+
+
+def load_mendelian_tsv(input_path: Path) -> list[MendelianRecord]:
+    with input_path.open(encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle, delimiter="\t")
+        if tuple(reader.fieldnames or ()) != MendelianRecord.FIELDNAMES:
+            raise ComparisonError(f"Invalid Mendelian table columns in {input_path}")
+        return [MendelianRecord.from_row(row) for row in reader]
+
+
+def write_violating_sites_tsv(sites: Iterable[MendelianSite], output_path: Path) -> None:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = (
+        "chrom",
+        "pos",
+        "ref",
+        "alt",
+        "filter",
+        "variant_type",
+        "child_gt",
+        "father_gt",
+        "mother_gt",
+        "child_gq",
+        "father_gq",
+        "mother_gq",
+        "min_trio_gq",
+        "violation_category",
+    )
+    with output_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames, delimiter="\t")
+        writer.writeheader()
+        for site in sites:
+            if not site.is_violation:
+                continue
+            writer.writerow(
+                {
+                    "chrom": site.chrom,
+                    "pos": site.pos,
+                    "ref": site.ref,
+                    "alt": site.alt,
+                    "filter": site.filter_value,
+                    "variant_type": site.variant_type,
+                    "child_gt": site.child_gt,
+                    "father_gt": site.father_gt,
+                    "mother_gt": site.mother_gt,
+                    "child_gq": "" if site.child_gq is None else site.child_gq,
+                    "father_gq": "" if site.father_gq is None else site.father_gq,
+                    "mother_gq": "" if site.mother_gq is None else site.mother_gq,
+                    "min_trio_gq": "" if site.min_trio_gq is None else site.min_trio_gq,
+                    "violation_category": site.violation_category,
+                }
+            )
+
+
+def _run_command(command: Sequence[str], **kwargs: object) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(command, check=True, **kwargs)
+    except OSError as exc:
+        raise PipelineError(
+            f"Unable to start command: {exc}",
+            code="MENDELIAN_COMMAND_UNAVAILABLE",
+            context={"command": list(command)},
+        ) from exc
+    except subprocess.CalledProcessError as exc:
+        raise PipelineError(
+            f"Command failed with exit code {exc.returncode}.",
+            code="MENDELIAN_COMMAND_FAILED",
+            context={"command": list(command), "return_code": exc.returncode},
+        ) from exc
+
+
+def _ensure_index(vcf_path: Path, *, bcftools: str) -> None:
+    if Path(f"{vcf_path}.tbi").exists() or Path(f"{vcf_path}.csi").exists():
+        return
+    _run_command([bcftools, "index", "-t", str(vcf_path)])
+
+
+def load_sites_from_vcfs(
+    *,
+    child_vcf: Path,
+    father_vcf: Path,
+    mother_vcf: Path,
+    regions_bed: Path,
+    filter_mode: str,
+    bcftools: str = "bcftools",
+) -> list[MendelianSite]:
+    if filter_mode not in FILTER_MODES:
+        raise ComparisonError(f"Unsupported filter mode: {filter_mode}")
+    for path in (child_vcf, father_vcf, mother_vcf):
+        _ensure_index(path, bcftools=bcftools)
+
+    with tempfile.TemporaryDirectory(prefix="snp-pipeline-mendelian-") as temp_dir:
+        merged_bcf = Path(temp_dir) / "trio.bcf"
+        filtered_bcf = Path(temp_dir) / "trio.filtered.bcf"
+        _run_command(
+            [
+                bcftools,
+                "merge",
+                "-R",
+                str(regions_bed),
+                "-m",
+                "none",
+                "-0",
+                "-Ob",
+                "-o",
+                str(merged_bcf),
+                str(child_vcf),
+                str(father_vcf),
+                str(mother_vcf),
+            ],
+        )
+        view_command = [
+            bcftools,
+            "view",
+            "-Ob",
+            "-o",
+            str(filtered_bcf),
+        ]
+        if filter_mode == "PASS":
+            view_command.extend(["-f", "PASS,."])
+        view_command.append(str(merged_bcf))
+        _run_command(view_command)
+        result = _run_command(
+            [
+                bcftools,
+                "query",
+                "--allow-undef-tags",
+                "-f",
+                "%CHROM\t%POS\t%REF\t%ALT\t%FILTER[\t%GT][\t%GQ]\n",
+                str(filtered_bcf),
+            ],
+            capture_output=True,
+            text=True,
+        )
+    return [
+        parse_site_row(row)
+        for row in result.stdout.splitlines()
+        if row.strip()
+    ]
+
+
+def build_mendelian_records(
+    *,
+    child_vcf: Path,
+    father_vcf: Path,
+    mother_vcf: Path,
+    regions_bed: Path,
+    run_id: str,
+    caller: str,
+    region_stratum: str,
+    filter_modes: Sequence[str],
+    coverage: float,
+    replicate: int = 1,
+    bcftools: str = "bcftools",
+) -> tuple[list[MendelianRecord], dict[str, list[MendelianSite]]]:
+    records: list[MendelianRecord] = []
+    sites_by_filter: dict[str, list[MendelianSite]] = {}
+    for filter_mode in filter_modes:
+        sites = load_sites_from_vcfs(
+            child_vcf=child_vcf,
+            father_vcf=father_vcf,
+            mother_vcf=mother_vcf,
+            regions_bed=regions_bed,
+            filter_mode=filter_mode,
+            bcftools=bcftools,
+        )
+        sites_by_filter[filter_mode] = sites
+        records.extend(
+            summarize_sites(
+                sites,
+                run_id=run_id,
+                caller=caller,
+                region_stratum=region_stratum,
+                filter_mode=filter_mode,
+                coverage=coverage,
+                replicate=replicate,
+            )
+        )
+    return records, sites_by_filter
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Build a GT-based Mendelian violation table for HG002/HG003/HG004"
+    )
+    parser.add_argument("--child-vcf", required=True, type=Path)
+    parser.add_argument("--father-vcf", required=True, type=Path)
+    parser.add_argument("--mother-vcf", required=True, type=Path)
+    parser.add_argument("--regions-bed", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--violations-output", type=Path)
+    parser.add_argument("--gq-output", type=Path)
+    parser.add_argument("--genotype-patterns-output", type=Path)
+    parser.add_argument(
+        "--gq-threshold",
+        type=int,
+        action="append",
+        default=None,
+        help=(
+            "Minimum trio GQ threshold to summarize. May be given multiple times. "
+            "Defaults to 0,10,20,30,40,50,60."
+        ),
+    )
+    parser.add_argument("--caller", required=True)
+    parser.add_argument("--run-id", required=True)
+    parser.add_argument("--region-stratum", default="GIAB_TRIO_COMMON")
+    parser.add_argument("--coverage", required=True, type=float)
+    parser.add_argument("--replicate", type=int, default=1)
+    parser.add_argument(
+        "--filter-mode",
+        choices=sorted(FILTER_MODES),
+        action="append",
+        default=None,
+        help="Filter mode to summarize. May be given multiple times. Defaults to ALL and PASS.",
+    )
+    parser.add_argument("--bcftools", default="bcftools")
+    args = parser.parse_args(argv)
+
+    filter_modes = tuple(dict.fromkeys(args.filter_mode or ("ALL", "PASS")))
+    records, sites_by_filter = build_mendelian_records(
+        child_vcf=args.child_vcf,
+        father_vcf=args.father_vcf,
+        mother_vcf=args.mother_vcf,
+        regions_bed=args.regions_bed,
+        run_id=args.run_id,
+        caller=args.caller,
+        region_stratum=args.region_stratum,
+        filter_modes=filter_modes,
+        coverage=args.coverage,
+        replicate=args.replicate,
+        bcftools=args.bcftools,
+    )
+    write_mendelian_tsv(records, args.output)
+    if args.violations_output is not None:
+        violation_filter = "ALL" if "ALL" in sites_by_filter else filter_modes[0]
+        write_violating_sites_tsv(
+            sites_by_filter[violation_filter],
+            args.violations_output,
+        )
+    if args.gq_output is not None:
+        gq_thresholds = tuple(dict.fromkeys(args.gq_threshold or DEFAULT_GQ_THRESHOLDS))
+        write_mendelian_gq_tsv(
+            [
+                record
+                for filter_mode, sites in sites_by_filter.items()
+                for record in summarize_sites_by_min_gq(
+                    sites,
+                    run_id=args.run_id,
+                    caller=args.caller,
+                    region_stratum=args.region_stratum,
+                    filter_mode=filter_mode,
+                    coverage=args.coverage,
+                    replicate=args.replicate,
+                    gq_thresholds=gq_thresholds,
+                )
+            ],
+            args.gq_output,
+        )
+    if args.genotype_patterns_output is not None:
+        write_genotype_patterns_tsv(
+            [
+                record
+                for filter_mode, sites in sites_by_filter.items()
+                for record in summarize_genotype_patterns(
+                    sites,
+                    run_id=args.run_id,
+                    caller=args.caller,
+                    region_stratum=args.region_stratum,
+                    filter_mode=filter_mode,
+                    coverage=args.coverage,
+                    replicate=args.replicate,
+                )
+            ],
+            args.genotype_patterns_output,
+        )
+    return 0
