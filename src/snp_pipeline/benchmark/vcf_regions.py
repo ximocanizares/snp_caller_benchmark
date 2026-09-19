@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import csv
 import gzip
 import re
@@ -174,33 +175,72 @@ def load_bed_by_chromosome(path: Path) -> dict[str, list[BedInterval]]:
     return dict(by_chrom)
 
 
-def _overlaps_intervals(
-    *,
-    pos: int,
-    ref: str,
-    intervals: list[BedInterval],
-    overlap_mode: str,
-) -> bool:
+def _record_span(*, pos: int, ref: str, overlap_mode: str) -> tuple[int, int]:
+    """Return the half-open zero-based span a VCF record occupies."""
     if overlap_mode == "pos":
+        return pos - 1, pos
+    if overlap_mode == "ref-span":
         start = pos - 1
-        end = pos
-    elif overlap_mode == "ref-span":
-        start = pos - 1
-        end = start + max(1, len(ref))
-    else:
-        raise InputValidationError(
-            f"Unsupported overlap mode: {overlap_mode}",
-            code="VCF_OVERLAP_MODE_INVALID",
-            context={"overlap_mode": overlap_mode},
-        )
+        return start, start + max(1, len(ref))
+    raise InputValidationError(
+        f"Unsupported overlap mode: {overlap_mode}",
+        code="VCF_OVERLAP_MODE_INVALID",
+        context={"overlap_mode": overlap_mode},
+    )
 
-    for interval in intervals:
-        if interval.end <= start:
-            continue
-        if interval.start >= end:
-            return False
-        return True
-    return False
+
+class _IntervalIndex:
+    """A region set searchable by bisection rather than by scanning it.
+
+    The overlap test used to compare each record against every interval of its
+    chromosome. With the handful of regions a test BED holds that is nothing;
+    against the study's own 686,545-interval trio_common_evaluable.bed it is
+    about 0.6 ms per record, which a whole-genome callset turns into hours.
+
+    Merging first is what makes a single bisection sufficient: over sorted,
+    disjoint intervals the first one ending past the record's start is the only
+    candidate that can overlap it. Both halves of the merge are load-bearing --
+    a nested interval left unmerged, or one whose end overwrites a larger
+    earlier end, leaves the ends non-monotonic, and bisect reads non-monotonic
+    ends as an ordering and silently drops real variants.
+
+    The intervals are sorted here rather than assumed sorted --
+    load_bed_by_chromosome merges, so nothing in this module ever handed the
+    scan an unsorted list, but that scan stopped at the first interval starting
+    past the record and would silently have missed a later one.
+
+    Known limitation, inherited from the scan and not fixed here: the record's
+    chromosome is ignored. One index covers whatever intervals it is given, so
+    a multi-chromosome interval list yields false positives -- every caller's
+    regions are applied to every record regardless of where the record sits.
+    extract_positions_for_bed feeds one chromosome at a time and is safe, but
+    a whole-genome VCF routed through --vcf-map is not: its chr2 and chrX
+    records are tested against chr1's regions. mendelian.filter_calls_to_regions
+    keys its intervals by chromosome; this module is the odd one out, and
+    making it match would change which variants the extractor returns.
+    """
+
+    __slots__ = ("_starts", "_ends")
+
+    def __init__(self, intervals: Iterable[BedInterval]) -> None:
+        starts: list[int] = []
+        ends: list[int] = []
+        for start, end in sorted((interval.start, interval.end) for interval in intervals):
+            if ends and start <= ends[-1]:
+                ends[-1] = max(ends[-1], end)
+            else:
+                starts.append(start)
+                ends.append(end)
+        self._starts = starts
+        self._ends = ends
+
+    def overlaps(self, start: int, end: int) -> bool:
+        """Return true when the half-open span [start, end) meets any interval."""
+        # bisect_right, not bisect_left: over half-open intervals an overlap
+        # needs start < interval_end strictly, so an interval ending exactly at
+        # start must be skipped, and bisect_left would select it.
+        index = bisect.bisect_right(self._ends, start)
+        return index < len(self._starts) and self._starts[index] < end
 
 
 def extract_positions_from_vcf(
@@ -210,6 +250,7 @@ def extract_positions_from_vcf(
     overlap_mode: str = "pos",
 ) -> list[VcfPositionRecord]:
     records: list[VcfPositionRecord] = []
+    index = _IntervalIndex(intervals)
     with _open_vcf_text(vcf_path) as handle:
         for line_number, line in enumerate(handle, start=1):
             if not line or line.startswith("#"):
@@ -230,12 +271,7 @@ def extract_positions_from_vcf(
                     code="VCF_POSITION_INVALID",
                     context={"path": str(vcf_path), "line_number": line_number},
                 ) from exc
-            if _overlaps_intervals(
-                pos=pos,
-                ref=ref,
-                intervals=intervals,
-                overlap_mode=overlap_mode,
-            ):
+            if index.overlaps(*_record_span(pos=pos, ref=ref, overlap_mode=overlap_mode)):
                 records.append(
                     VcfPositionRecord(
                         source_vcf=str(vcf_path),
