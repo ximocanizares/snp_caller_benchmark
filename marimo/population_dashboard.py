@@ -9,7 +9,6 @@ def _():
     import csv
     import io
     import json
-    import math
     import os
     from collections import defaultdict
     from pathlib import Path
@@ -18,7 +17,7 @@ def _():
     import marimo as mo
     from matplotlib import pyplot as plt
 
-    return csv, defaultdict, io, json, math, mean, mo, os, Path, plt
+    return csv, defaultdict, io, json, mean, mo, os, Path, plt
 
 
 @app.cell
@@ -230,14 +229,12 @@ def _(
     ) or read_tsv(pop_root / "summaries" / "genotype_quality_summary.tsv")
     af_scatter_max_rows = int(os.environ.get("IBS_DASHBOARD_AF_SCATTER_MAX_ROWS", "2000"))
     distance_max_rows = int(os.environ.get("IBS_DASHBOARD_DISTANCE_MAX_ROWS", "250000"))
-    pcoa_max_rows = int(os.environ.get("IBS_DASHBOARD_PCOA_MAX_ROWS", "50000"))
     distance_correlation_max_rows = int(
         os.environ.get("IBS_DASHBOARD_DISTANCE_CORRELATION_MAX_ROWS", "10000")
     )
     dashboard_load_limits = {
         "comparisons/*/allele_frequency.tsv": af_scatter_max_rows,
         "population_structure/distance_metrics.tsv": distance_max_rows,
-        "population_structure/pcoa_coordinates.tsv": pcoa_max_rows,
         "population_structure/distance_matrix_correlation.tsv": distance_correlation_max_rows,
     }
     comparison_root = comparison_tables_root.parent / "comparisons"
@@ -260,10 +257,6 @@ def _(
         population_structure_dir / "distance_metrics.tsv",
         max_rows=distance_max_rows,
     )
-    pcoa_rows = read_tsv_limited(
-        population_structure_dir / "pcoa_coordinates.tsv",
-        max_rows=pcoa_max_rows,
-    )
     distance_correlation_rows = read_tsv_limited(
         population_structure_dir / "distance_matrix_correlation.tsv",
         max_rows=distance_correlation_max_rows,
@@ -281,7 +274,6 @@ def _(
         distance_rows,
         genotype_quality_summary_rows,
         genotype_summary_rows,
-        pcoa_rows,
         population_structure_dir,
         quality_summary_rows,
         runtime_rows,
@@ -2895,7 +2887,7 @@ def _(distance_correlation_rows, mo, plt, short_label, to_float):
         axes_distance_corr[0].set_axis_off()
     fig_distance_corr.subplots_adjust(left=0.08, right=0.98, bottom=0.3, wspace=0.18)
     fig_distance_corr
-    return
+    return (fig_distance_corr,)
 
 
 @app.cell
@@ -3033,66 +3025,6 @@ def _(defaultdict, distance_rows, mo, plt, scatter_caller_color, short_label, to
 
 
 @app.cell
-def _(defaultdict, math, pcoa_rows, plt, scatter_caller_color, short_label, to_float):
-    if pcoa_rows and {"axis1", "axis2"}.issubset(pcoa_rows[0]):
-        groups = defaultdict(list)
-        for _row in pcoa_rows:
-            _label = "truth" if _row.get("source") == "truth" else _row.get("caller", "unknown")
-            groups[_label].append(_row)
-        _ordered_labels = (["truth"] if "truth" in groups else []) + sorted(
-            _label for _label in groups if _label != "truth"
-        )
-        _cols = min(3, max(1, len(_ordered_labels)))
-        _rows_n = math.ceil(len(_ordered_labels) / _cols)
-        fig_pcoa, axes_pcoa = plt.subplots(
-            _rows_n,
-            _cols,
-            figsize=(5.0 * _cols, 4.4 * _rows_n),
-            squeeze=False,
-        )
-        for _axis in axes_pcoa.flatten():
-            _axis.set_axis_off()
-        for _axis, _label in zip(axes_pcoa.flatten(), _ordered_labels, strict=False):
-            _rows = groups[_label]
-            _x = [to_float(_row.get("axis1")) for _row in _rows]
-            _y = [to_float(_row.get("axis2")) for _row in _rows]
-            _axis.set_axis_on()
-            _axis.scatter(
-                _x,
-                _y,
-                s=36,
-                alpha=0.78,
-                color="#111827" if _label == "truth" else scatter_caller_color(_label),
-                edgecolors="white",
-                linewidths=0.35,
-            )
-            if _x and _y:
-                _x_span = max(_x) - min(_x)
-                _y_span = max(_y) - min(_y)
-                _x_margin = max(_x_span * 0.12, 0.001)
-                _y_margin = max(_y_span * 0.12, 0.001)
-                _axis.set_xlim(min(_x) - _x_margin, max(_x) + _x_margin)
-                _axis.set_ylim(min(_y) - _y_margin, max(_y) + _y_margin)
-            _axis.set_title(short_label(_label), color="#111827" if _label == "truth" else scatter_caller_color(_label))
-            _axis.set_xlabel("PCoA 1")
-            _axis.set_ylabel("PCoA 2")
-            _axis.grid(alpha=0.18)
-            _axis.spines["top"].set_visible(False)
-            _axis.spines["right"].set_visible(False)
-        fig_pcoa.suptitle(
-            "SNP-only Kosman PCoA by source; axes are fitted independently per panel",
-            y=0.995,
-        )
-        fig_pcoa.tight_layout(rect=(0, 0, 1, 0.97))
-    else:
-        fig_pcoa, ax_pcoa = plt.subplots(figsize=(8, 4))
-        ax_pcoa.text(0.5, 0.5, "No PCoA coordinates", ha="center", va="center")
-        ax_pcoa.set_axis_off()
-    fig_pcoa
-    return (fig_pcoa,)
-
-
-@app.cell
 def _(
     af_detail_rows,
     af_scatter_max_rows,
@@ -3105,7 +3037,7 @@ def _(
     dashboard_load_limits,
     distance_rows,
     distance_correlation_rows,
-    fig_pcoa,
+    fig_distance_corr,
     figure_to_svg_bytes,
     fmt_bytes,
     genotype_quality_summary_rows,
@@ -3115,7 +3047,6 @@ def _(
     mo,
     os,
     output_rows,
-    pcoa_rows,
     population_structure_dir,
     quality_summary_rows,
     read_json,
@@ -3266,18 +3197,6 @@ def _(
             notes=(
                 "Dashboard load capped at "
                 f"{dashboard_load_limits['population_structure/distance_metrics.tsv']} rows."
-            ),
-        ),
-        _source_row(
-            section="Population structure",
-            figure="PCoA",
-            table="pcoa_coordinates.tsv",
-            path=population_structure_dir / "pcoa_coordinates.tsv",
-            rows=len(pcoa_rows),
-            schema_version=_schema_version(pcoa_rows),
-            notes=(
-                "Dashboard load capped at "
-                f"{dashboard_load_limits['population_structure/pcoa_coordinates.tsv']} rows."
             ),
         ),
         _source_row(
@@ -3435,12 +3354,11 @@ def _(
         },
         {
             "section": "Population structure",
-            "figure_or_view": "Kosman distances, PCoA and matrix correlations",
-            "primary_sources": "population_structure/*/distance_metrics.tsv; pcoa_coordinates.tsv; distance_matrix_correlation.tsv",
+            "figure_or_view": "Kosman distances and matrix correlations",
+            "primary_sources": "population_structure/*/distance_metrics.tsv; distance_matrix_correlation.tsv",
             "notes": (
                 "Distances are SNP-only in the current implementation; dashboard rows "
                 "are capped by IBS_DASHBOARD_DISTANCE_MAX_ROWS, "
-                "IBS_DASHBOARD_PCOA_MAX_ROWS, and "
                 "IBS_DASHBOARD_DISTANCE_CORRELATION_MAX_ROWS."
             ),
         },
@@ -3500,10 +3418,10 @@ def _(
                         label="Bundle JSON",
                     ),
                     mo.download(
-                        data=lambda figure=fig_pcoa: figure_to_svg_bytes(figure),
-                        filename="ibs_population_pcoa_facets.svg",
+                        data=lambda figure=fig_distance_corr: figure_to_svg_bytes(figure),
+                        filename="ibs_population_distance_correlation.svg",
                         mimetype="image/svg+xml",
-                        label="PCoA SVG",
+                        label="Distance correlation SVG",
                     ),
                 ],
                 justify="start",

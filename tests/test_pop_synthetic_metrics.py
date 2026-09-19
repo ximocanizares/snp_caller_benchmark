@@ -188,7 +188,6 @@ def test_synthetic_dashboard_source_builders_materialize_expected_tables(
         comparison.allele_concordance_table: {"caller", "allele_status", "caller_qual"},
         comparison.genotype_concordance_table: {"caller", "sample_id", "genotype_status"},
         structure.distance_table: {"caller", "source", "kosman_distance"},
-        structure.pcoa_table: {"caller", "source", "axis1"},
         structure.distance_correlation_table: {"caller", "pearson_correlation", "mae"},
     }
     for table, required_columns in expected_tables.items():

@@ -11,7 +11,6 @@ from snp_pipeline.population import fingerprint_sidecar_path, load_population_co
 from snp_pipeline.population_structure import (
     POP_DISTANCE_MATRIX_CORRELATION_SCHEMA_VERSION,
     POP_DISTANCE_METRICS_SCHEMA_VERSION,
-    POP_PCOA_COORDINATES_SCHEMA_VERSION,
     build_population_structure,
 )
 from snp_pipeline.pop_reference_tables import build_pop_reference_tables
@@ -41,10 +40,8 @@ def test_build_population_structure_uses_union_allele_universe(tmp_path: Path) -
 
     assert result.allele_universe == "union"
     assert result.distance_row_count == 6
-    assert result.pcoa_row_count == 6
     assert result.distance_correlation_row_count == 1
     assert fingerprint_sidecar_path(result.distance_table).exists()
-    assert fingerprint_sidecar_path(result.pcoa_table).exists()
     assert fingerprint_sidecar_path(result.distance_correlation_table).exists()
     assert fingerprint_sidecar_path(result.manifest_path).exists()
 
@@ -66,20 +63,6 @@ def test_build_population_structure_uses_union_allele_universe(tmp_path: Path) -
     assert caller_s1_s2["kosman_distance"] == "0.33333333"
     assert caller_s1_s2["genotype_discordance_distance"] == "0.66666667"
     assert caller_s1_s2["allele_sharing_distance"] == "0.33333333"
-
-    pcoa_rows = _read_tsv(result.pcoa_table)
-    assert {row["schema_version"] for row in pcoa_rows} == {
-        POP_PCOA_COORDINATES_SCHEMA_VERSION
-    }
-    assert {(row["source"], row["sample_id"]) for row in pcoa_rows} == {
-        ("truth", "S1"),
-        ("truth", "S2"),
-        ("truth", "S3"),
-        ("freebayes", "S1"),
-        ("freebayes", "S2"),
-        ("freebayes", "S3"),
-    }
-    assert all(row["axis1"] != "" for row in pcoa_rows)
 
     manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
     assert manifest["allele_universe"] == "union"
@@ -269,3 +252,32 @@ def _write_caller_vcf(path: Path) -> None:
         "chr1\t3\t.\tA\tT\t50\tPASS\t.\tGT\t0/1\t0/0\t0/0\n",
         encoding="utf-8",
     )
+
+
+def test_pcoa_is_no_longer_part_of_the_benchmark() -> None:
+    """Retired on 2026-09-19 to lighten the population arm.
+
+    The ordination was the only consumer of a hand-written Jacobi
+    eigendecomposition whose iteration cap is 100*n^2 with a full matrix scan
+    per rotation — O(samples^4), about 3,164x more work at 150 samples than at
+    20. Kosman distances and the distance-matrix correlation carry the
+    population comparison on their own.
+    """
+    import snp_pipeline.population_structure as module
+
+    gone = [
+        name
+        for name in (
+            "_pcoa_rows",
+            "_classical_mds",
+            "_jacobi_eigendecomposition",
+            "_largest_off_diagonal",
+            "_rotate",
+            "_distance_matrix",
+            "PCOA_FIELDNAMES",
+            "POP_PCOA_COORDINATES_SCHEMA_VERSION",
+        )
+        if hasattr(module, name)
+    ]
+
+    assert gone == [], f"PCoA machinery still present: {gone}"

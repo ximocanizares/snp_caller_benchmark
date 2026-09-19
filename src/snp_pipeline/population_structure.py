@@ -30,9 +30,11 @@ from snp_pipeline.pop_reference_tables import (
 from snp_pipeline.project_config import results_root
 
 
-POP_POPULATION_STRUCTURE_SCHEMA_VERSION = "ibs-population-structure-v1"
+# v2: the ordination was retired on 2026-09-19, so the manifest no longer
+# lists a pcoa_coordinates table and no longer records an "ordination"
+# parameter. Same version, different table set, would defeat the string.
+POP_POPULATION_STRUCTURE_SCHEMA_VERSION = "ibs-population-structure-v2"
 POP_DISTANCE_METRICS_SCHEMA_VERSION = "ibs-distance-metrics-v2"
-POP_PCOA_COORDINATES_SCHEMA_VERSION = "ibs-pcoa-coordinates-v1"
 POP_DISTANCE_MATRIX_CORRELATION_SCHEMA_VERSION = "ibs-distance-matrix-correlation-v2"
 # Fallback when a run configuration does not name its own output root.
 # Resolved lazily: the results root is this machine's choice, and may be
@@ -54,19 +56,6 @@ DISTANCE_FIELDNAMES = (
     "kosman_distance",
     "genotype_discordance_distance",
     "allele_sharing_distance",
-)
-PCOA_FIELDNAMES = (
-    "schema_version",
-    "caller",
-    "source",
-    "allele_universe",
-    "sample_id",
-    "axis1",
-    "axis2",
-    "axis1_eigenvalue",
-    "axis2_eigenvalue",
-    "explained_variance_axis1",
-    "explained_variance_axis2",
 )
 DISTANCE_CORRELATION_FIELDNAMES = (
     "schema_version",
@@ -95,11 +84,9 @@ class StructureInput:
 class PopulationStructureResult:
     output_dir: Path
     distance_table: Path
-    pcoa_table: Path
     distance_correlation_table: Path
     manifest_path: Path
     distance_row_count: int
-    pcoa_row_count: int
     distance_correlation_row_count: int
     comparison_count: int
     allele_universe: str
@@ -116,7 +103,7 @@ def build_population_structure(
     dry_run: bool = False,
     force: bool = False,
 ) -> PopulationStructureResult:
-    """Build distance and PCoA tables from IBS genotype concordance tables."""
+    """Build Kosman distance and matrix-correlation tables from genotype concordance."""
     if allele_universe not in SUPPORTED_UNIVERSES:
         raise ValueError(f"Unsupported IBS population-structure allele universe: {allele_universe}")
     inputs = tuple(_structure_inputs(config, comparison_dirs=comparison_dirs))
@@ -152,7 +139,6 @@ def build_population_structure(
 
     if dry_run:
         _write_header_only_table(paths["distance"], DISTANCE_FIELDNAMES)
-        _write_header_only_table(paths["pcoa"], PCOA_FIELDNAMES)
         _write_header_only_table(paths["distance_correlation"], DISTANCE_CORRELATION_FIELDNAMES)
     else:
         _write_structure_tables(
@@ -170,11 +156,9 @@ def build_population_structure(
     result = PopulationStructureResult(
         output_dir=structure_dir,
         distance_table=paths["distance"],
-        pcoa_table=paths["pcoa"],
         distance_correlation_table=paths["distance_correlation"],
         manifest_path=paths["manifest"],
         distance_row_count=_count_data_rows(paths["distance"]),
-        pcoa_row_count=_count_data_rows(paths["pcoa"]),
         distance_correlation_row_count=_count_data_rows(paths["distance_correlation"]),
         comparison_count=len(inputs),
         allele_universe=allele_universe,
@@ -202,7 +186,6 @@ def _write_structure_tables(
 ) -> None:
     sample_ids = tuple(sample.sample_id for sample in config.samples)
     distance_rows = []
-    pcoa_rows = []
     for comparison in inputs:
         matrices = _source_matrices(
             comparison,
@@ -218,15 +201,6 @@ def _write_structure_tables(
                 allele_universe=allele_universe,
             )
             distance_rows.extend(distances)
-            pcoa_rows.extend(
-                _pcoa_rows(
-                    distances,
-                    sample_ids=sample_ids,
-                    caller=comparison.caller,
-                    source=source,
-                    allele_universe=allele_universe,
-                )
-            )
     distance_correlation_rows = _distance_matrix_correlation_rows(
         distance_rows,
         allele_universe=allele_universe,
@@ -236,13 +210,10 @@ def _write_structure_tables(
     with tempfile.TemporaryDirectory(prefix=".ibs-population-structure-", dir=paths["distance"].parent) as tmp:
         tmp_dir = Path(tmp)
         tmp_distance = tmp_dir / paths["distance"].name
-        tmp_pcoa = tmp_dir / paths["pcoa"].name
         tmp_correlation = tmp_dir / paths["distance_correlation"].name
         _write_rows(tmp_distance, DISTANCE_FIELDNAMES, distance_rows)
-        _write_rows(tmp_pcoa, PCOA_FIELDNAMES, pcoa_rows)
         _write_rows(tmp_correlation, DISTANCE_CORRELATION_FIELDNAMES, distance_correlation_rows)
         tmp_distance.replace(paths["distance"])
-        tmp_pcoa.replace(paths["pcoa"])
         tmp_correlation.replace(paths["distance_correlation"])
 
 
@@ -362,43 +333,6 @@ def _pairwise_distances(
     return rows
 
 
-def _pcoa_rows(
-    distance_rows: list[dict[str, str]],
-    *,
-    sample_ids: tuple[str, ...],
-    caller: str,
-    source: str,
-    allele_universe: str,
-) -> list[dict[str, str]]:
-    distance_matrix = _distance_matrix(distance_rows, sample_ids=sample_ids)
-    coordinates, eigenvalues = _classical_mds(distance_matrix, dimensions=2)
-    positive_sum = sum(value for value in eigenvalues if value > 0)
-    axis1_eigenvalue = eigenvalues[0] if eigenvalues else None
-    axis2_eigenvalue = eigenvalues[1] if len(eigenvalues) > 1 else None
-    rows = []
-    for index, sample_id in enumerate(sample_ids):
-        rows.append(
-            {
-                "schema_version": POP_PCOA_COORDINATES_SCHEMA_VERSION,
-                "caller": caller,
-                "source": source,
-                "allele_universe": allele_universe,
-                "sample_id": sample_id,
-                "axis1": _format_float(coordinates[index][0] if coordinates else None),
-                "axis2": _format_float(coordinates[index][1] if coordinates else None),
-                "axis1_eigenvalue": _format_float(axis1_eigenvalue),
-                "axis2_eigenvalue": _format_float(axis2_eigenvalue),
-                "explained_variance_axis1": _format_float(
-                    None if not axis1_eigenvalue or positive_sum == 0 else axis1_eigenvalue / positive_sum
-                ),
-                "explained_variance_axis2": _format_float(
-                    None if not axis2_eigenvalue or positive_sum == 0 else axis2_eigenvalue / positive_sum
-                ),
-            }
-        )
-    return rows
-
-
 def _distance_matrix_correlation_rows(
     distance_rows: list[dict[str, str]],
     *,
@@ -448,126 +382,6 @@ def _distance_rows_by_pair(rows: list[dict[str, str]]) -> dict[tuple[str, str], 
         (row["sample_a"], row["sample_b"]): row
         for row in rows
     }
-
-
-def _distance_matrix(
-    distance_rows: list[dict[str, str]],
-    *,
-    sample_ids: tuple[str, ...],
-) -> list[list[float]]:
-    sample_index = {sample_id: index for index, sample_id in enumerate(sample_ids)}
-    matrix = [[0.0 for _sample in sample_ids] for _sample in sample_ids]
-    for row in distance_rows:
-        if row["kosman_distance"] == "":
-            continue
-        left = sample_index[row["sample_a"]]
-        right = sample_index[row["sample_b"]]
-        value = float(row["kosman_distance"])
-        matrix[left][right] = value
-        matrix[right][left] = value
-    return matrix
-
-
-def _classical_mds(distance_matrix: list[list[float]], *, dimensions: int) -> tuple[list[list[float]], list[float]]:
-    n = len(distance_matrix)
-    if n == 0:
-        return ([], [])
-    squared = [[distance_matrix[i][j] ** 2 for j in range(n)] for i in range(n)]
-    row_means = [sum(row) / n for row in squared]
-    col_means = [sum(squared[i][j] for i in range(n)) / n for j in range(n)]
-    grand_mean = sum(row_means) / n
-    centered = [
-        [
-            -0.5 * (squared[i][j] - row_means[i] - col_means[j] + grand_mean)
-            for j in range(n)
-        ]
-        for i in range(n)
-    ]
-    eigenvalues, eigenvectors = _jacobi_eigendecomposition(centered)
-    selected = [
-        (value, vector)
-        for value, vector in zip(eigenvalues, eigenvectors, strict=True)
-        if value > 0
-    ][:dimensions]
-    coordinates = [[0.0 for _axis in range(dimensions)] for _sample in range(n)]
-    for axis, (value, vector) in enumerate(selected):
-        scale = math.sqrt(value)
-        for sample_index, component in enumerate(vector):
-            coordinates[sample_index][axis] = component * scale
-    return coordinates, [value for value, _vector in selected]
-
-
-def _jacobi_eigendecomposition(matrix: list[list[float]]) -> tuple[list[float], list[list[float]]]:
-    n = len(matrix)
-    values = [row[:] for row in matrix]
-    vectors = [[1.0 if i == j else 0.0 for j in range(n)] for i in range(n)]
-    if n == 1:
-        return ([values[0][0]], [[1.0]])
-    tolerance = 1e-12
-    for _iteration in range(max(1, 100 * n * n)):
-        p, q, largest = _largest_off_diagonal(values)
-        if largest < tolerance:
-            break
-        if values[p][p] == values[q][q]:
-            angle = math.pi / 4
-        else:
-            angle = 0.5 * math.atan2(2 * values[p][q], values[q][q] - values[p][p])
-        cosine = math.cos(angle)
-        sine = math.sin(angle)
-        _rotate(values, vectors, p=p, q=q, cosine=cosine, sine=sine)
-    pairs = [
-        (values[index][index], [vectors[row][index] for row in range(n)])
-        for index in range(n)
-    ]
-    pairs.sort(key=lambda item: item[0], reverse=True)
-    return ([value for value, _vector in pairs], [vector for _value, vector in pairs])
-
-
-def _largest_off_diagonal(matrix: list[list[float]]) -> tuple[int, int, float]:
-    p = 0
-    q = 1
-    largest = abs(matrix[p][q])
-    for i in range(len(matrix)):
-        for j in range(i + 1, len(matrix)):
-            value = abs(matrix[i][j])
-            if value > largest:
-                p = i
-                q = j
-                largest = value
-    return (p, q, largest)
-
-
-def _rotate(
-    matrix: list[list[float]],
-    vectors: list[list[float]],
-    *,
-    p: int,
-    q: int,
-    cosine: float,
-    sine: float,
-) -> None:
-    n = len(matrix)
-    app = matrix[p][p]
-    aqq = matrix[q][q]
-    apq = matrix[p][q]
-    matrix[p][p] = cosine * cosine * app - 2 * sine * cosine * apq + sine * sine * aqq
-    matrix[q][q] = sine * sine * app + 2 * sine * cosine * apq + cosine * cosine * aqq
-    matrix[p][q] = 0.0
-    matrix[q][p] = 0.0
-    for k in range(n):
-        if k in {p, q}:
-            continue
-        akp = matrix[k][p]
-        akq = matrix[k][q]
-        matrix[k][p] = cosine * akp - sine * akq
-        matrix[p][k] = matrix[k][p]
-        matrix[k][q] = sine * akp + cosine * akq
-        matrix[q][k] = matrix[k][q]
-    for k in range(n):
-        vip = vectors[k][p]
-        viq = vectors[k][q]
-        vectors[k][p] = cosine * vip - sine * viq
-        vectors[k][q] = sine * vip + cosine * viq
 
 
 def _structure_inputs(
@@ -638,7 +452,6 @@ def _structure_fingerprint(
             "variant_scope": VARIANT_SCOPE,
             "callers": [structure_input.caller for structure_input in inputs],
             "distance": "kosman_distance",
-            "ordination": "classical_mds_pcoa",
         },
         project_root=config.project_root,
     )
@@ -700,12 +513,6 @@ def _write_structure_manifest(
                 result.distance_row_count,
                 POP_DISTANCE_METRICS_SCHEMA_VERSION,
             ),
-            "pcoa_coordinates": _table_metadata(
-                config,
-                result.pcoa_table,
-                result.pcoa_row_count,
-                POP_PCOA_COORDINATES_SCHEMA_VERSION,
-            ),
             "distance_matrix_correlation": _table_metadata(
                 config,
                 result.distance_correlation_table,
@@ -746,11 +553,10 @@ def _write_structure_manifest(
                 )
             ),
             result.distance_table,
-            result.pcoa_table,
             result.distance_correlation_table,
         ),
         project_root=config.project_root,
-        output_paths=(result.distance_table, result.pcoa_table, result.distance_correlation_table),
+        output_paths=(result.distance_table, result.distance_correlation_table),
         command=("build-ibs-population-structure",),
         parameters={
             "schema_version": POP_POPULATION_STRUCTURE_SCHEMA_VERSION,
@@ -772,11 +578,9 @@ def _result_from_existing_tables(
     return PopulationStructureResult(
         output_dir=output_dir,
         distance_table=paths["distance"],
-        pcoa_table=paths["pcoa"],
         distance_correlation_table=paths["distance_correlation"],
         manifest_path=paths["manifest"],
         distance_row_count=_count_data_rows(paths["distance"]),
-        pcoa_row_count=_count_data_rows(paths["pcoa"]),
         distance_correlation_row_count=_count_data_rows(paths["distance_correlation"]),
         comparison_count=comparison_count,
         allele_universe=allele_universe,
@@ -801,7 +605,6 @@ def _table_metadata(
 def _structure_paths(output_dir: Path) -> dict[str, Path]:
     return {
         "distance": output_dir / "distance_metrics.tsv",
-        "pcoa": output_dir / "pcoa_coordinates.tsv",
         "distance_correlation": output_dir / "distance_matrix_correlation.tsv",
         "manifest": output_dir / "population_structure_manifest.json",
     }
@@ -899,7 +702,7 @@ def _utc_now_iso() -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Build IBS population-structure distance and PCoA tables."
+        description="Build IBS population-structure distance and matrix-correlation tables."
     )
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument(
@@ -925,7 +728,6 @@ def main(argv: list[str] | None = None) -> int:
         force=args.force,
     )
     print(f"IBS distance metrics -> {result.distance_table}")
-    print(f"IBS PCoA coordinates -> {result.pcoa_table}")
     print(f"IBS distance matrix correlation -> {result.distance_correlation_table}")
     return 0
 

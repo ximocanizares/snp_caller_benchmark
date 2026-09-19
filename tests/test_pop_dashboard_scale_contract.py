@@ -17,7 +17,6 @@ def test_pop_dashboard_reads_only_bounded_materialized_inputs() -> None:
 
     assert "IBS_DASHBOARD_AF_SCATTER_MAX_ROWS" in source
     assert "IBS_DASHBOARD_DISTANCE_MAX_ROWS" in source
-    assert "IBS_DASHBOARD_PCOA_MAX_ROWS" in source
     assert "IBS_DASHBOARD_DISTANCE_CORRELATION_MAX_ROWS" in source
     assert "IBS_DASHBOARD_AUDIT_COUNT_MAX_BYTES" in source
 
@@ -28,7 +27,6 @@ def test_pop_dashboard_reads_only_bounded_materialized_inputs() -> None:
         flags=re.DOTALL,
     )
     assert re.search(r"distance_rows\s*=\s*read_tsv_limited\(", source)
-    assert re.search(r"pcoa_rows\s*=\s*read_tsv_limited\(", source)
     assert re.search(r"distance_correlation_rows\s*=\s*read_tsv_limited\(", source)
 
     for detailed_table in (

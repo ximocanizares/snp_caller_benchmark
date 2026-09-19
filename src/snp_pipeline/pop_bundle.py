@@ -40,7 +40,6 @@ GLOBAL_TABLE_PATHS = {
     "genotype_concordance": Path("tables/genotype_concordance.tsv"),
     "allele_frequency": Path("tables/allele_frequency.tsv"),
     "distance_metrics": Path("tables/distance_metrics.tsv"),
-    "pcoa_coordinates": Path("tables/pcoa_coordinates.tsv"),
     "quality": Path("tables/quality.tsv"),
 }
 GLOBAL_PARQUET_PATHS = {
