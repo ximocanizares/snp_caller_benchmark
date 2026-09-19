@@ -10,6 +10,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterable
 
+import numpy as np
+
 from snp_pipeline.population import (
     PopDependencyFingerprint,
     PopulationConfig,
@@ -222,10 +224,11 @@ def _source_matrices(
     *,
     sample_ids: tuple[str, ...],
     allele_universe: str,
-) -> dict[str, dict[str, dict[str, float | None]]]:
-    allele_ids = []
-    truth: dict[str, dict[str, float | None]] = {}
-    caller: dict[str, dict[str, float | None]] = {}
+) -> dict[str, np.ndarray]:
+    sample_indices = {sample_id: index for index, sample_id in enumerate(sample_ids)}
+    allele_indices: dict[str, int] = {}
+    truth = _DosageBuffer(len(sample_ids))
+    caller = _DosageBuffer(len(sample_ids))
     with comparison.genotype_concordance.open(encoding="utf-8", newline="") as handle:
         for row in csv.DictReader(handle, delimiter="\t"):
             validate_pop_autosomal_contig(
@@ -241,24 +244,38 @@ def _source_matrices(
             if allele_universe == "reference" and row["allele_status"] == "query_only":
                 continue
             allele_id = row["allele_id"]
-            if allele_id not in truth:
-                allele_ids.append(allele_id)
-                truth[allele_id] = {sample_id: None for sample_id in sample_ids}
-                caller[allele_id] = {sample_id: None for sample_id in sample_ids}
-            sample_id = row["sample_id"]
-            truth[allele_id][sample_id] = _structure_dosage(
-                row["truth_dosage"],
-                allele_status=row["allele_status"],
-                source="truth",
+            allele_index = allele_indices.get(allele_id)
+            if allele_index is None:
+                allele_index = truth.add_allele()
+                caller.add_allele()
+                allele_indices[allele_id] = allele_index
+            sample_index = sample_indices.get(row["sample_id"])
+            if sample_index is None:
+                # A sample outside the cohort used to get a key in the allele
+                # dictionary that nothing ever read back. Ignoring it keeps the
+                # allele -- it is still part of the universe -- and the result.
+                continue
+            truth.set(
+                allele_index,
+                sample_index,
+                _structure_dosage(
+                    row["truth_dosage"],
+                    allele_status=row["allele_status"],
+                    source="truth",
+                ),
             )
-            caller[allele_id][sample_id] = _structure_dosage(
-                row["caller_dosage"],
-                allele_status=row["allele_status"],
-                source="caller",
+            caller.set(
+                allele_index,
+                sample_index,
+                _structure_dosage(
+                    row["caller_dosage"],
+                    allele_status=row["allele_status"],
+                    source="caller",
+                ),
             )
     return {
-        "truth": _matrix_by_sample(truth, allele_ids=allele_ids, sample_ids=sample_ids),
-        comparison.caller: _matrix_by_sample(caller, allele_ids=allele_ids, sample_ids=sample_ids),
+        "truth": truth.by_sample(),
+        comparison.caller: caller.by_sample(),
     }
 
 
@@ -277,44 +294,110 @@ def _structure_dosage(
     return None
 
 
-def _matrix_by_sample(
-    allele_rows: dict[str, dict[str, float | None]],
-    *,
-    allele_ids: list[str],
-    sample_ids: tuple[str, ...],
-) -> dict[str, dict[str, float | None]]:
-    return {
-        sample_id: {
-            allele_id: allele_rows[allele_id][sample_id]
-            for allele_id in allele_ids
-        }
-        for sample_id in sample_ids
-    }
+class _DosageBuffer:
+    """A growable (alleles x samples) float64 array, NaN where a dosage is missing.
+
+    The dosage matrix used to be a dictionary per sample holding a dictionary
+    per allele, which is a Python float object and two dictionary slots for
+    every cell. At the 157 samples this benchmark already runs, against the
+    whole-genome allele set the population arm is growing towards, that is tens
+    of gigabytes before any arithmetic happens; the same cells as float64 are
+    eight bytes each. Alleles arrive one row at a time from the concordance
+    table and their number is not known up front, so the array grows.
+
+    A missing dosage is NaN, which means a dosage that is itself NaN can no
+    longer be told apart from one that is absent. Nothing produces such a
+    value -- both writers of the column put an integer alt-allele count or an
+    empty string there -- but the representation cannot carry it.
+    """
+
+    _INITIAL_CAPACITY = 1024
+    # Doubling keeps the copies amortised while the matrix is small. Past a
+    # point the doubled tail is itself the problem -- at 157 samples and five
+    # million alleles it would be four gigabytes of rows nothing ever writes to
+    # -- so the step stops doubling and becomes a fixed increment. Too small a
+    # step is the opposite failure: growth becomes thousands of copies of the
+    # whole buffer.
+    _MAX_GROWTH_BYTES = 256 * 2**20
+
+    def __init__(self, sample_count: int) -> None:
+        self._sample_count = sample_count
+        self._values = np.full((self._INITIAL_CAPACITY, sample_count), np.nan)
+        self._allele_count = 0
+
+    def _growth_step(self, capacity: int) -> int:
+        """How many rows to add to a full buffer of this capacity."""
+        row_bytes = max(self._sample_count * self._values.itemsize, 1)
+        return min(capacity, max(1, self._MAX_GROWTH_BYTES // row_bytes))
+
+    def add_allele(self) -> int:
+        """Reserve a row for a newly seen allele and return its index."""
+        capacity = self._values.shape[0]
+        if self._allele_count == capacity:
+            grown = np.full((capacity + self._growth_step(capacity), self._sample_count), np.nan)
+            grown[:capacity] = self._values
+            self._values = grown
+        index = self._allele_count
+        self._allele_count += 1
+        return index
+
+    def set(self, allele_index: int, sample_index: int, dosage: float | None) -> None:
+        self._values[allele_index, sample_index] = np.nan if dosage is None else dosage
+
+    def allele_major(self) -> np.ndarray:
+        return self._values[: self._allele_count]
+
+    def by_sample(self) -> np.ndarray:
+        """Hand over the (samples x alleles) matrix and drop the buffer.
+
+        The transpose is a copy, so for a moment both layouts are resident.
+        Releasing here keeps that a moment rather than the rest of the stage,
+        and growth leaves a tail of unused rows worth releasing too.
+        """
+        matrix = _matrix_by_sample(self.allele_major())
+        self._values = np.empty((0, self._sample_count))
+        self._allele_count = 0
+        return matrix
+
+
+def _matrix_by_sample(allele_dosages: np.ndarray) -> np.ndarray:
+    """Turn the (alleles x samples) buffer into the (samples x alleles) matrix.
+
+    Every pairwise comparison walks one sample's alleles end to end, so that is
+    the axis worth making contiguous, once, rather than per pair.
+    """
+    return np.ascontiguousarray(allele_dosages.T)
 
 
 def _pairwise_distances(
-    matrix: dict[str, dict[str, float | None]],
+    matrix: np.ndarray,
     *,
     sample_ids: tuple[str, ...],
     caller: str,
     source: str,
     allele_universe: str,
 ) -> list[dict[str, str]]:
+    allele_count = matrix.shape[1]
     rows = []
     for left_index, sample_a in enumerate(sample_ids):
-        for sample_b in sample_ids[left_index + 1 :]:
-            compared = 0
-            different = 0
-            kosman_distance_sum = 0.0
-            for allele_id, dosage_a in matrix[sample_a].items():
-                dosage_b = matrix[sample_b][allele_id]
-                if dosage_a is None or dosage_b is None:
-                    continue
-                compared += 1
-                diff = abs(dosage_a - dosage_b)
-                different += int(diff > 0)
-                kosman_distance_sum += diff / 2
-            kosman_distance = None if compared == 0 else kosman_distance_sum / compared
+        left = matrix[left_index]
+        left_missing = np.isnan(left)
+        for right_index in range(left_index + 1, len(sample_ids)):
+            right = matrix[right_index]
+            # A dosage pair counts only when neither side is missing. The test
+            # is on the dosages, not on their difference: inf minus inf is NaN,
+            # and reading that as missing would drop an allele the per-allele
+            # loop did compare. A dosage that is itself NaN is the one case
+            # this cannot reproduce, because NaN is how missing is spelled.
+            incomparable = left_missing | np.isnan(right)
+            compared = allele_count - int(np.count_nonzero(incomparable))
+            difference = left - right
+            np.abs(difference, out=difference)
+            np.copyto(difference, 0.0, where=incomparable)
+            different = int(np.count_nonzero(difference > 0.0))
+            # Halving is exact in binary, so summing the differences and then
+            # halving the total is the same arithmetic as halving each one.
+            kosman_distance = None if compared == 0 else float(difference.sum()) / 2 / compared
             rows.append(
                 {
                     "schema_version": POP_DISTANCE_METRICS_SCHEMA_VERSION,
@@ -323,7 +406,7 @@ def _pairwise_distances(
                     "allele_universe": allele_universe,
                     "variant_scope": VARIANT_SCOPE,
                     "sample_a": sample_a,
-                    "sample_b": sample_b,
+                    "sample_b": sample_ids[right_index],
                     "compared_allele_count": str(compared),
                     "kosman_distance": _format_float(kosman_distance),
                     "genotype_discordance_distance": _format_ratio(different, compared),
