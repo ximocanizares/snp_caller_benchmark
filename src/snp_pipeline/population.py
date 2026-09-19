@@ -5,6 +5,7 @@ import csv
 import gzip
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterable
@@ -32,7 +34,15 @@ REQUIRED_SAMPLE_COLUMNS = (
 )
 OPTIONAL_SAMPLE_COLUMNS = ("sex", "source_alignment", "superpopulation", "batch")
 CONTIG_PATTERN = re.compile(r"##contig=<([^>]+)>")
-DEPENDENCY_FINGERPRINT_SCHEMA_VERSION = "ibs-dependency-fingerprint-v1"
+DEPENDENCY_FINGERPRINT_SCHEMA_VERSION = "ibs-dependency-fingerprint-v2"
+# v2 only adds the runtime of the run that produced the output. The fingerprint
+# itself means exactly what it meant in v1, so a v1 sidecar still proves its
+# output is current; it just cannot say what that output cost. Rejecting it
+# would re-run every archived stage to learn nothing.
+READABLE_DEPENDENCY_FINGERPRINT_SCHEMA_VERSIONS = (
+    "ibs-dependency-fingerprint-v2",
+    "ibs-dependency-fingerprint-v1",
+)
 POP_CALLER_ENGINE_LABELS = {
     "freebayes": "freebayes",
     "gatk": "gatk",
@@ -148,7 +158,7 @@ class CanonicalVcfNormalizationResult:
     raw_vcf: Path
     output_vcf: Path
     output_index: Path
-    runtime_seconds: float
+    runtime_seconds: float | None
     commands: tuple[tuple[str, ...], ...]
     skipped: bool = False
     dry_run: bool = False
@@ -175,7 +185,7 @@ class PopAnalysisBcfCacheResult:
     input_vcf: Path
     output_bcf: Path
     output_index: Path
-    runtime_seconds: float
+    runtime_seconds: float | None
     commands: tuple[tuple[str, ...], ...]
     skipped: bool = False
     dry_run: bool = False
@@ -237,15 +247,36 @@ class PopCommandTelemetryResult:
 class PopDependencyFingerprint:
     fingerprint: str
     payload: dict[str, Any]
+    runtime_seconds: float | None = dataclass_field(default=None, compare=False)
+    """Seconds the run that produced this output took, or None if not recorded.
 
-    def to_sidecar(self) -> dict[str, Any]:
-        return {
+    None is not zero. A reused stage costs nothing now but its output still cost
+    what it cost, and a total that treats the two alike makes a resumed run look
+    faster than the run it resumed.
+
+    Read-only: it is what a sidecar said, never what the next one will say. It is
+    excluded from equality because two fingerprints are the same fingerprint when
+    they hash the same inputs, whatever producing them happened to cost.
+    """
+
+    def to_sidecar(self, *, runtime_seconds: float | None = None) -> dict[str, Any]:
+        """Render the sidecar, recording ``runtime_seconds`` only if it is known.
+
+        The runtime comes from the argument alone and never from the field. A
+        fingerprint loaded from disk carries the previous run's runtime, and
+        falling back to it would stamp that number onto a sidecar the next run
+        writes -- a cost attributed to work that did not do it.
+        """
+        sidecar: dict[str, Any] = {
             "schema_version": DEPENDENCY_FINGERPRINT_SCHEMA_VERSION,
             "created_time_utc": _utc_now_iso(),
             "algorithm": "sha256",
             "fingerprint": self.fingerprint,
             "payload": self.payload,
         }
+        if runtime_seconds is not None:
+            sidecar["runtime_seconds"] = _validated_runtime_seconds(runtime_seconds)
+        return sidecar
 
 
 def load_population_config(
@@ -608,18 +639,20 @@ def write_canonical_normalized_vcf(
         project_root=config.project_root,
     )
     fingerprint_path = fingerprint_sidecar_path(normalized_vcf)
-    if should_reuse_fingerprinted_outputs(
+    reusable = reusable_fingerprint(
         output_paths=(normalized_vcf, normalized_index),
         fingerprint_path=fingerprint_path,
         expected=fingerprint,
         project_root=config.project_root,
         force=force,
-    ):
+    )
+    if reusable is not None:
         return CanonicalVcfNormalizationResult(
             raw_vcf=raw_vcf,
             output_vcf=normalized_vcf,
             output_index=normalized_index,
-            runtime_seconds=0.0,
+            # Not zero: the output still cost what it cost when it was produced.
+            runtime_seconds=reusable.runtime_seconds,
             commands=commands,
             skipped=True,
         )
@@ -670,13 +703,19 @@ def write_canonical_normalized_vcf(
             _run_normalization_command(command)
         shutil.move(str(temp_vcf), output_path)
         shutil.move(str(temp_index), output_index_path)
-    write_dependency_fingerprint(fingerprint_path, fingerprint, project_root=config.project_root)
+    runtime_seconds = round(time.monotonic() - started, 3)
+    write_dependency_fingerprint(
+        fingerprint_path,
+        fingerprint,
+        project_root=config.project_root,
+        runtime_seconds=runtime_seconds,
+    )
 
     return CanonicalVcfNormalizationResult(
         raw_vcf=raw_vcf,
         output_vcf=normalized_vcf,
         output_index=normalized_index,
-        runtime_seconds=round(time.monotonic() - started, 3),
+        runtime_seconds=runtime_seconds,
         commands=executed_commands,
     )
 
@@ -734,18 +773,20 @@ def write_pop_analysis_bcf_cache(
         project_root=config.project_root,
     )
     fingerprint_path = fingerprint_sidecar_path(output_bcf)
-    if should_reuse_fingerprinted_outputs(
+    reusable = reusable_fingerprint(
         output_paths=(output_bcf, output_index),
         fingerprint_path=fingerprint_path,
         expected=fingerprint,
         project_root=config.project_root,
         force=force,
-    ):
+    )
+    if reusable is not None:
         return PopAnalysisBcfCacheResult(
             input_vcf=input_vcf,
             output_bcf=output_bcf,
             output_index=output_index,
-            runtime_seconds=0.0,
+            # Not zero: the output still cost what it cost when it was produced.
+            runtime_seconds=reusable.runtime_seconds,
             commands=commands,
             skipped=True,
         )
@@ -795,13 +836,19 @@ def write_pop_analysis_bcf_cache(
         shutil.move(str(temp_bcf), output_path)
     index_cmd = [bcftools, "index", "--force", str(output_path)]
     _run_normalization_command(index_cmd)
-    write_dependency_fingerprint(fingerprint_path, fingerprint, project_root=config.project_root)
+    runtime_seconds = round(time.monotonic() - started, 3)
+    write_dependency_fingerprint(
+        fingerprint_path,
+        fingerprint,
+        project_root=config.project_root,
+        runtime_seconds=runtime_seconds,
+    )
 
     return PopAnalysisBcfCacheResult(
         input_vcf=input_vcf,
         output_bcf=output_bcf,
         output_index=output_index,
-        runtime_seconds=round(time.monotonic() - started, 3),
+        runtime_seconds=runtime_seconds,
         commands=(*executed_commands, tuple(index_cmd)),
     )
 
@@ -924,6 +971,31 @@ def fingerprint_sidecar_path(output_path: Path) -> Path:
     return Path(f"{output_path}.fingerprint.json")
 
 
+def reusable_fingerprint(
+    *,
+    output_paths: Iterable[Path],
+    fingerprint_path: Path,
+    expected: PopDependencyFingerprint,
+    project_root: Path,
+    force: bool,
+) -> PopDependencyFingerprint | None:
+    """Return the recorded fingerprint when the outputs can be reused, else None.
+
+    The caller wants two things from a reuse decision: whether to skip the
+    stage, and what the stage cost when it last ran. Both come off the same
+    sidecar, so returning it saves reading the file twice and keeps the runtime
+    attached to the decision that makes it relevant.
+    """
+    if force:
+        return None
+    if not all(_runtime_path(project_root, path).exists() for path in output_paths):
+        return None
+    actual = load_dependency_fingerprint(fingerprint_path, project_root=project_root)
+    if actual is None or actual.fingerprint != expected.fingerprint:
+        return None
+    return actual
+
+
 def should_reuse_fingerprinted_outputs(
     *,
     output_paths: Iterable[Path],
@@ -932,12 +1004,39 @@ def should_reuse_fingerprinted_outputs(
     project_root: Path,
     force: bool,
 ) -> bool:
-    if force:
-        return False
-    if not all(_runtime_path(project_root, path).exists() for path in output_paths):
-        return False
-    actual = load_dependency_fingerprint(fingerprint_path, project_root=project_root)
-    return actual is not None and actual.fingerprint == expected.fingerprint
+    return (
+        reusable_fingerprint(
+            output_paths=output_paths,
+            fingerprint_path=fingerprint_path,
+            expected=expected,
+            project_root=project_root,
+            force=force,
+        )
+        is not None
+    )
+
+
+def write_stable_text(path: Path, text: str) -> bool:
+    """Write ``text`` only where it differs from what is already on disk.
+
+    Returns True when the file was written.
+
+    The regenerated inputs -- partition BEDs, BAM lists -- are rebuilt from the
+    same configuration on every run, so their bytes are identical each time. The
+    dependency fingerprint hashes size and mtime rather than content, which is a
+    deliberate choice for multi-gigabyte alignments, but it means rewriting a
+    file identically still invalidates it and everything downstream. Leaving an
+    unchanged file untouched is what makes the reuse those fingerprints exist
+    for actually happen.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if path.read_text(encoding="utf-8") == text:
+            return False
+    except (OSError, UnicodeDecodeError):
+        pass
+    path.write_text(text, encoding="utf-8")
+    return True
 
 
 def write_dependency_fingerprint(
@@ -945,10 +1044,12 @@ def write_dependency_fingerprint(
     fingerprint: PopDependencyFingerprint,
     *,
     project_root: Path,
+    runtime_seconds: float | None = None,
 ) -> None:
     path = _runtime_path(project_root, fingerprint_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(fingerprint.to_sidecar(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    sidecar = fingerprint.to_sidecar(runtime_seconds=runtime_seconds)
+    path.write_text(json.dumps(sidecar, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def write_derived_artifact_fingerprint(
@@ -1049,13 +1150,44 @@ def load_dependency_fingerprint(
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
-    if payload.get("schema_version") != DEPENDENCY_FINGERPRINT_SCHEMA_VERSION:
+    if payload.get("schema_version") not in READABLE_DEPENDENCY_FINGERPRINT_SCHEMA_VERSIONS:
         return None
     fingerprint = payload.get("fingerprint")
     fingerprint_payload = payload.get("payload")
     if not isinstance(fingerprint, str) or not isinstance(fingerprint_payload, dict):
         return None
-    return PopDependencyFingerprint(fingerprint=fingerprint, payload=fingerprint_payload)
+    return PopDependencyFingerprint(
+        fingerprint=fingerprint,
+        payload=fingerprint_payload,
+        runtime_seconds=_readable_runtime_seconds(payload.get("runtime_seconds")),
+    )
+
+
+def _readable_runtime_seconds(value: Any) -> float | None:
+    """Accept a recorded runtime only if it is a number that can be summed.
+
+    A NaN sidecar would poison every total it enters while still counting as
+    known, which is worse than an honest blank: the dashboard would report a
+    corrupt sum and claim nothing was missing from it.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return float(value)
+
+
+def _validated_runtime_seconds(value: float) -> float:
+    if not math.isfinite(value) or value < 0:
+        raise InputValidationError(
+            f"Stage runtime is not a duration that can be recorded: {value!r}",
+            code="IBS_STAGE_RUNTIME_INVALID",
+            context={"runtime_seconds": repr(value)},
+        )
+    return float(value)
+
+
+
 
 
 def run_command_with_resource_telemetry(

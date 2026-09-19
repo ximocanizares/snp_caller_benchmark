@@ -27,7 +27,10 @@ from snp_pipeline.population import (
 
 POP_BUNDLE_SCHEMA_VERSION = "ibs-population-benchmark-bundle-v1"
 POP_EFFECTIVE_CONFIG_SCHEMA_VERSION = "ibs-population-effective-config-v1"
-POP_RUNTIME_SCHEMA_VERSION = "ibs-population-runtime-v1"
+# v2: rows carry a dry_run column, and runtime_seconds may now be blank for a
+# reused stage whose sidecar predates runtime recording. A v1 row's 0.0 for a
+# skipped stage and a v2 row's recorded cost are not the same measurement.
+POP_RUNTIME_SCHEMA_VERSION = "ibs-population-runtime-v2"
 # Fallback when a run configuration does not name its own output root.
 # Resolved lazily: the results root is this machine's choice, and may be
 # a scratch disk that has nothing to do with the checkout.
@@ -67,6 +70,7 @@ RUNTIME_FIELDNAMES = (
     "resource_usage_path",
     "exit_code",
     "skipped",
+    "dry_run",
     "output_path",
 )
 
@@ -103,7 +107,11 @@ def build_pop_experiment_bundle(
     missing_callers = tuple(caller for caller in expected_callers if caller not in observed_callers)
 
     runtime_table_path = bundle_root / "tables" / "runtime.tsv"
-    runtime_sources = [bundle_root / str(run["runtime_table"]) for run in caller_runs if run.get("runtime_table")]
+    runtime_sources = [
+        (bundle_root / str(run["runtime_table"]), bool(run.get("dry_run")))
+        for run in caller_runs
+        if run.get("runtime_table")
+    ]
     _write_global_runtime_table(
         config,
         runtime_table_path,
@@ -271,18 +279,19 @@ def _write_global_runtime_table(
     config: PopulationConfig,
     path: Path,
     *,
-    runtime_sources: Iterable[Path],
+    runtime_sources: Iterable[tuple[Path, bool]],
     created_at: str,
 ) -> None:
-    sources = tuple(runtime_sources)
+    runs = tuple(runtime_sources)
+    sources = tuple(source for source, _ in runs)
     rows = []
-    for source in sources:
+    for source, dry_run in runs:
         if not source.exists():
             continue
         with source.open(encoding="utf-8", newline="") as handle:
             reader = csv.DictReader(handle, delimiter="\t")
             for row in reader:
-                rows.append(_runtime_row(config.project_root, source, row))
+                rows.append(_runtime_row(config.project_root, source, row, dry_run=dry_run))
 
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="") as handle:
@@ -304,7 +313,15 @@ def _write_global_runtime_table(
     )
 
 
-def _runtime_row(project_root: Path, source: Path, row: dict[str, str]) -> dict[str, str]:
+def _runtime_row(
+    project_root: Path, source: Path, row: dict[str, str], *, dry_run: bool
+) -> dict[str, str]:
+    """Consolidate one caller's runtime row into the global table.
+
+    ``dry_run`` comes from the caller's manifest rather than the row: a dry run
+    records 0.0 for every stage because nothing executed, and without the column
+    those zeros are indistinguishable from a caller that was simply fast.
+    """
     output_path = row.get("output_path") or row.get("output_vcf") or ""
     return {
         "schema_version": POP_RUNTIME_SCHEMA_VERSION,
@@ -323,6 +340,7 @@ def _runtime_row(project_root: Path, source: Path, row: dict[str, str]) -> dict[
         "resource_samples_count": row.get("resource_samples_count", ""),
         "max_process_count": row.get("max_process_count", ""),
         "resource_usage_path": row.get("resource_usage_path", ""),
+        "dry_run": "true" if dry_run else "false",
         "exit_code": row.get("exit_code", ""),
         "skipped": row.get("skipped", ""),
         "output_path": output_path,

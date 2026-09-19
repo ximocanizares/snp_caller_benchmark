@@ -20,7 +20,7 @@ from snp_pipeline.population import (
     build_pop_derived_artifact_fingerprint,
     fingerprint_sidecar_path,
     load_population_config,
-    should_reuse_fingerprinted_outputs,
+    reusable_fingerprint,
     validate_pop_multisample_vcf_output,
     write_canonical_normalized_vcf,
     write_dependency_fingerprint,
@@ -37,7 +37,7 @@ DEFAULT_OUTPUT_ROOT = Path("results/ibs_population_benchmark/truth")
 class PopReferenceMergeResult:
     output_vcf: Path
     output_index: Path
-    runtime_seconds: float
+    runtime_seconds: float | None
     command: tuple[str, ...]
     index_command: tuple[str, ...]
     skipped: bool = False
@@ -223,17 +223,19 @@ def _write_reference_raw_vcf(
             index_command=index_command,
             dry_run=True,
         )
-    if should_reuse_fingerprinted_outputs(
+    reusable = reusable_fingerprint(
         output_paths=(output_vcf, output_index),
         fingerprint_path=fingerprint_path,
         expected=fingerprint,
         project_root=config.project_root,
         force=force,
-    ):
+    )
+    if reusable is not None:
         return PopReferenceMergeResult(
             output_vcf=output_vcf,
             output_index=output_index,
-            runtime_seconds=0.0,
+            # Not zero: the output still cost what it cost when it was produced.
+            runtime_seconds=reusable.runtime_seconds,
             command=command,
             index_command=index_command,
             skipped=True,
@@ -255,11 +257,17 @@ def _write_reference_raw_vcf(
         _run_checked(executed_index_cmd, code="IBS_REFERENCE_INDEX_FAILED")
         temp_vcf.replace(runtime_output)
         temp_index.replace(runtime_index)
-    write_dependency_fingerprint(fingerprint_path, fingerprint, project_root=config.project_root)
+    runtime_seconds = round(time.monotonic() - started, 3)
+    write_dependency_fingerprint(
+        fingerprint_path,
+        fingerprint,
+        project_root=config.project_root,
+        runtime_seconds=runtime_seconds,
+    )
     return PopReferenceMergeResult(
         output_vcf=output_vcf,
         output_index=output_index,
-        runtime_seconds=round(time.monotonic() - started, 3),
+        runtime_seconds=runtime_seconds,
         command=command,
         index_command=index_command,
     )

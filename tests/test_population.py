@@ -578,6 +578,97 @@ def test_resource_summary_estimates_parallel_peak_memory(tmp_path: Path) -> None
     assert summary["parallel_resource_usage_missing_count"] == 0
 
 
+def test_reused_stage_recovers_the_runtime_that_produced_the_output(tmp_path: Path) -> None:
+    from snp_pipeline.population import reusable_fingerprint
+
+    output_path = tmp_path / "stage.vcf.gz"
+    output_path.write_text("vcf\n", encoding="ascii")
+    fingerprint = build_pop_dependency_fingerprint(
+        command=["gatk", "HaplotypeCaller"],
+        input_paths=[output_path],
+        parameters={},
+        project_root=tmp_path,
+    )
+    sidecar = fingerprint_sidecar_path(output_path)
+    write_dependency_fingerprint(
+        sidecar, fingerprint, project_root=tmp_path, runtime_seconds=612.5
+    )
+
+    reusable = reusable_fingerprint(
+        output_paths=[output_path],
+        fingerprint_path=sidecar,
+        expected=fingerprint,
+        project_root=tmp_path,
+        force=False,
+    )
+
+    assert reusable is not None
+    assert reusable.runtime_seconds == 612.5
+
+
+def test_a_fingerprint_written_without_a_runtime_reports_it_as_unknown(
+    tmp_path: Path,
+) -> None:
+    output_path = tmp_path / "stage.vcf.gz"
+    output_path.write_text("vcf\n", encoding="ascii")
+    fingerprint = build_pop_dependency_fingerprint(
+        command=["gatk", "HaplotypeCaller"],
+        input_paths=[output_path],
+        parameters={},
+        project_root=tmp_path,
+    )
+    sidecar = fingerprint_sidecar_path(output_path)
+    write_dependency_fingerprint(sidecar, fingerprint, project_root=tmp_path)
+
+    loaded = load_dependency_fingerprint(sidecar, project_root=tmp_path)
+
+    assert loaded is not None
+    assert loaded.runtime_seconds is None
+
+
+def test_a_sidecar_from_the_previous_schema_is_still_reusable(tmp_path: Path) -> None:
+    """Adding the runtime must not invalidate months of archived results.
+
+    The fingerprint itself did not change meaning, so a sidecar written before
+    the runtime was recorded still proves its output is current. It only cannot
+    say what that output cost.
+    """
+    output_path = tmp_path / "stage.vcf.gz"
+    output_path.write_text("vcf\n", encoding="ascii")
+    fingerprint = build_pop_dependency_fingerprint(
+        command=["gatk", "HaplotypeCaller"],
+        input_paths=[output_path],
+        parameters={},
+        project_root=tmp_path,
+    )
+    sidecar = fingerprint_sidecar_path(output_path)
+    sidecar.write_text(
+        json.dumps(
+            {
+                "schema_version": "ibs-dependency-fingerprint-v1",
+                "created_time_utc": "2025-07-01T00:00:00Z",
+                "algorithm": "sha256",
+                "fingerprint": fingerprint.fingerprint,
+                "payload": fingerprint.payload,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = load_dependency_fingerprint(sidecar, project_root=tmp_path)
+
+    assert loaded is not None
+    assert loaded.fingerprint == fingerprint.fingerprint
+    assert loaded.runtime_seconds is None
+    assert should_reuse_fingerprinted_outputs(
+        output_paths=[output_path],
+        fingerprint_path=sidecar,
+        expected=fingerprint,
+        project_root=tmp_path,
+        force=False,
+    )
+
+
 def test_dependency_fingerprint_controls_output_reuse(tmp_path: Path) -> None:
     input_path = tmp_path / "input.txt"
     output_path = tmp_path / "output.txt"
@@ -818,3 +909,80 @@ def _write_synthetic_config(
         encoding="utf-8",
     )
     return config
+
+
+def test_rewriting_identical_content_leaves_the_fingerprint_alone(tmp_path: Path) -> None:
+    """Regenerated inputs must not invalidate everything downstream of them.
+
+    Partition BEDs and BAM lists are rebuilt on every run from the same config,
+    so their bytes are identical each time. The fingerprint hashes mtime rather
+    than content, so an unconditional rewrite changes the fingerprint of a file
+    that did not change -- and every stage that reads it re-runs. That is why a
+    resumed benchmark recomputed work it already had.
+    """
+    from snp_pipeline.population import write_stable_text
+
+    path = tmp_path / "inputs" / "partition.bed"
+    assert write_stable_text(path, "chr1\t0\t100\n") is True
+    before = build_pop_dependency_fingerprint(
+        command=["freebayes"], input_paths=[path], project_root=tmp_path
+    )
+
+    assert write_stable_text(path, "chr1\t0\t100\n") is False
+    assert build_pop_dependency_fingerprint(
+        command=["freebayes"], input_paths=[path], project_root=tmp_path
+    ) == before
+
+    assert write_stable_text(path, "chr1\t0\t200\n") is True
+    assert build_pop_dependency_fingerprint(
+        command=["freebayes"], input_paths=[path], project_root=tmp_path
+    ) != before
+    assert path.read_text(encoding="utf-8") == "chr1\t0\t200\n"
+
+
+def test_a_corrupt_runtime_in_a_sidecar_reads_back_as_unknown(tmp_path: Path) -> None:
+    """A poisoned number is worse than a blank: it would be summed as real."""
+    output_path = tmp_path / "stage.vcf.gz"
+    output_path.write_text("vcf\n", encoding="ascii")
+    fingerprint = build_pop_dependency_fingerprint(
+        command=["gatk"], input_paths=[output_path], project_root=tmp_path
+    )
+    sidecar = fingerprint_sidecar_path(output_path)
+
+    for corrupt in ("NaN", "Infinity", "-1.0", '"12.5"', "true", "null"):
+        sidecar.write_text(
+            '{"schema_version": "ibs-dependency-fingerprint-v2", '
+            '"algorithm": "sha256", '
+            f'"fingerprint": "{fingerprint.fingerprint}", '
+            f'"runtime_seconds": {corrupt}, '
+            f'"payload": {json.dumps(fingerprint.payload)}}}',
+            encoding="utf-8",
+        )
+        loaded = load_dependency_fingerprint(sidecar, project_root=tmp_path)
+        assert loaded is not None, corrupt
+        assert loaded.runtime_seconds is None, corrupt
+
+
+def test_a_loaded_fingerprint_does_not_carry_its_runtime_into_the_next_sidecar(
+    tmp_path: Path,
+) -> None:
+    output_path = tmp_path / "stage.vcf.gz"
+    output_path.write_text("vcf\n", encoding="ascii")
+    fingerprint = build_pop_dependency_fingerprint(
+        command=["gatk"], input_paths=[output_path], project_root=tmp_path
+    )
+    sidecar = fingerprint_sidecar_path(output_path)
+    write_dependency_fingerprint(
+        sidecar, fingerprint, project_root=tmp_path, runtime_seconds=612.5
+    )
+    loaded = load_dependency_fingerprint(sidecar, project_root=tmp_path)
+
+    # Two fingerprints over the same inputs are the same fingerprint, whatever
+    # producing them cost.
+    assert loaded == fingerprint
+
+    write_dependency_fingerprint(sidecar, loaded, project_root=tmp_path)
+
+    rewritten = load_dependency_fingerprint(sidecar, project_root=tmp_path)
+    assert rewritten is not None
+    assert rewritten.runtime_seconds is None

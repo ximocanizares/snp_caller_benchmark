@@ -442,7 +442,12 @@ def _(caller_manifests, defaultdict, fmt_seconds, mean, runtime_rows, short_labe
 
     runtime_stage_rows = []
     for _row in runtime_rows:
-        _runtime_seconds = to_float(_row.get("wall_seconds") or _row.get("runtime_seconds"))
+        # A reused stage whose sidecar predates runtime recording leaves this
+        # blank. Blank is not zero, and to_float would make it zero, so carry
+        # the distinction into the row and keep it out of the sums.
+        _runtime_raw = _row.get("wall_seconds") or _row.get("runtime_seconds")
+        _runtime_known = _runtime_raw not in (None, "")
+        _runtime_seconds = to_float(_runtime_raw)
         _skipped = str(_row.get("skipped", "")).lower() == "true"
         _exit_code = str(_row.get("exit_code", ""))
         _failed = _exit_code not in {"", "0"}
@@ -461,8 +466,9 @@ def _(caller_manifests, defaultdict, fmt_seconds, mean, runtime_rows, short_labe
                 "partition_id": _row.get("partition_id", ""),
                 "chrom": _row.get("chrom", ""),
                 "status": _status,
+                "runtime_known": _runtime_known,
                 "runtime_seconds": _runtime_seconds,
-                "runtime": fmt_seconds(_runtime_seconds),
+                "runtime": fmt_seconds(_runtime_seconds) if _runtime_known else "unknown",
                 "exit_code": _exit_code,
                 "peak_rss_mb": _peak_rss,
                 "mean_cpu_percent": _mean_cpu,
@@ -517,9 +523,10 @@ def _(caller_manifests, defaultdict, fmt_seconds, mean, runtime_rows, short_labe
         _reused = [row for row in _rows if row["status"] == "reused"]
         _failed = [row for row in _rows if row["status"] == "failed"]
         _telemetry = [row for row in _rows if row["telemetry_available"]]
-        _executed_seconds = [row["runtime_seconds"] for row in _executed]
-        _reused_seconds = [row["runtime_seconds"] for row in _reused]
-        _all_seconds = [row["runtime_seconds"] for row in _rows]
+        _unknown_runtime = [row for row in _rows if not row["runtime_known"]]
+        _executed_seconds = [row["runtime_seconds"] for row in _executed if row["runtime_known"]]
+        _reused_seconds = [row["runtime_seconds"] for row in _reused if row["runtime_known"]]
+        _all_seconds = [row["runtime_seconds"] for row in _rows if row["runtime_known"]]
         _rss = [row["peak_rss_mb"] for row in _telemetry if row["peak_rss_mb"] > 0]
         _mean_cpu = [row["mean_cpu_percent"] for row in _telemetry if row["mean_cpu_percent"] > 0]
         _max_cpu = [row["max_cpu_percent"] for row in _telemetry if row["max_cpu_percent"] > 0]
@@ -538,6 +545,7 @@ def _(caller_manifests, defaultdict, fmt_seconds, mean, runtime_rows, short_labe
                 "executed_stage_count": len(_executed),
                 "reused_stage_count": len(_reused),
                 "failed_stage_count": len(_failed),
+                "unknown_runtime_stage_count": len(_unknown_runtime),
                 "telemetry_stage_count": len(_telemetry),
                 "has_observed_resource_telemetry": _has_observed_resource,
                 "declared_threads": round(_declared_threads, 3),
@@ -557,7 +565,11 @@ def _(caller_manifests, defaultdict, fmt_seconds, mean, runtime_rows, short_labe
                 "mean_peak_rss_mb": round(mean(_rss), 3) if _rss else 0.0,
                 "mean_cpu_percent": round(mean(_mean_cpu), 3) if _mean_cpu else 0.0,
                 "max_cpu_percent": round(max(_max_cpu, default=0.0), 3),
-                "runtime_scope": "executed + reused stages where runtime_seconds is available",
+                "runtime_scope": (
+                    "every stage with a recorded runtime, executed or reused; "
+                    "a reused stage contributes what it cost when it was produced, "
+                    "and unknown_runtime_stage_count is how many are missing from the sums"
+                ),
             }
         )
         for _status in ("executed", "reused", "failed"):
@@ -568,7 +580,12 @@ def _(caller_manifests, defaultdict, fmt_seconds, mean, runtime_rows, short_labe
                     "caller": short_label(_caller),
                     "status": _status,
                     "stage_count": len(_status_rows),
-                    "runtime_seconds": sum(row["runtime_seconds"] for row in _status_rows),
+                    "runtime_seconds": sum(
+                        row["runtime_seconds"] for row in _status_rows if row["runtime_known"]
+                    ),
+                    "unknown_runtime_stage_count": sum(
+                        1 for row in _status_rows if not row["runtime_known"]
+                    ),
                 }
             )
 
@@ -599,8 +616,15 @@ def _(caller_manifests, defaultdict, fmt_seconds, mean, runtime_rows, short_labe
                     ),
                     "reused_stage_count": sum(1 for row in _stage_rows if row["status"] == "reused"),
                     "failed_stage_count": sum(1 for row in _stage_rows if row["status"] == "failed"),
-                    "runtime_seconds": sum(row["runtime_seconds"] for row in _stage_rows),
-                    "runtime": fmt_seconds(sum(row["runtime_seconds"] for row in _stage_rows)),
+                    "runtime_seconds": sum(
+                        row["runtime_seconds"] for row in _stage_rows if row["runtime_known"]
+                    ),
+                    "runtime": fmt_seconds(
+                        sum(row["runtime_seconds"] for row in _stage_rows if row["runtime_known"])
+                    ),
+                    "unknown_runtime_stage_count": sum(
+                        1 for row in _stage_rows if not row["runtime_known"]
+                    ),
                     "peak_rss_mb": round(max(_stage_rss, default=0.0), 3),
                     "mean_peak_rss_mb": round(mean(_stage_rss), 3) if _stage_rss else 0.0,
                     "mean_cpu_percent": round(mean(_stage_mean_cpu), 3)

@@ -26,7 +26,8 @@ from snp_pipeline.population import (
     PopulationSample,
     load_population_config,
     run_command_with_resource_telemetry,
-    should_reuse_fingerprinted_outputs,
+    reusable_fingerprint,
+    write_stable_text,
     summarize_pop_resource_telemetry,
     telemetry_sampling_interval_seconds,
     validate_pop_multisample_vcf_output,
@@ -64,7 +65,7 @@ class GatkStageResult:
     stage: str
     sample_id: str | None
     output_path: Path
-    runtime_seconds: float
+    runtime_seconds: float | None
     exit_code: int
     command: tuple[str, ...]
     telemetry: PopResourceTelemetry | None = None
@@ -637,20 +638,22 @@ def _run_stage(
         project_root=config.project_root,
     )
     fingerprint_path = fingerprint_sidecar_path(stage.output_path)
-    if should_reuse_fingerprinted_outputs(
+    reusable = reusable_fingerprint(
         output_paths=output_paths,
         fingerprint_path=fingerprint_path,
         expected=fingerprint,
         project_root=config.project_root,
         force=force,
-    ):
+    )
+    if reusable is not None:
         return GatkStageResult(
             partition_id=partition.partition_id,
             chrom=partition.chrom,
             stage=stage.stage,
             sample_id=stage.sample_id,
             output_path=stage.output_path,
-            runtime_seconds=0.0,
+            # Not zero: the output still cost what it cost when it was produced.
+            runtime_seconds=reusable.runtime_seconds,
             exit_code=0,
             command=stage.command,
             skipped=True,
@@ -697,7 +700,12 @@ def _run_stage(
                 "output_path": str(stage.output_path),
             },
         )
-    write_dependency_fingerprint(fingerprint_path, fingerprint, project_root=config.project_root)
+    write_dependency_fingerprint(
+        fingerprint_path,
+        fingerprint,
+        project_root=config.project_root,
+        runtime_seconds=runtime_seconds,
+    )
     return GatkStageResult(
         partition_id=partition.partition_id,
         chrom=partition.chrom,
@@ -1227,7 +1235,7 @@ def _budget_payload(budget: GatkExecutionBudget) -> dict[str, float | int]:
 
 
 def _write_list(path: Path, values: Iterable[str]) -> None:
-    path.write_text("".join(f"{value}\n" for value in values), encoding="utf-8")
+    write_stable_text(path, "".join(f"{value}\n" for value in values))
 
 
 def _write_sample_name_map(
@@ -1245,8 +1253,7 @@ def _write_sample_name_map(
 
 
 def _write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    write_stable_text(path, text)
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:

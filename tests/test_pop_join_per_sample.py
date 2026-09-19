@@ -297,3 +297,83 @@ def test_every_cohort_stage_is_executed(monkeypatch) -> None:
     assert executed.count("call-from-psps") == 1
     # The call scores with what the fit wrote, so order is part of the contract.
     assert executed.index("estimate-parameters") < executed.index("call-from-psps")
+
+
+def test_a_reused_stage_reports_what_it_cost_when_it_ran(tmp_path: Path, monkeypatch) -> None:
+    """A reused stage did not take zero seconds; its output took what it took.
+
+    Zero here is what makes a resumed benchmark look faster than the run it
+    resumed, and callers resume by different amounts depending on what each
+    already had on disk, so the error is not even even-handed between them.
+    """
+    from types import SimpleNamespace
+
+    from snp_pipeline.population import (
+        build_pop_dependency_fingerprint,
+        fingerprint_sidecar_path,
+        write_dependency_fingerprint,
+    )
+
+    output_path = tmp_path / "s1.psp"
+    output_path.write_text("psp\n", encoding="ascii")
+    stage = pop_join_per_sample._PlannedStage(
+        stage="generate-psps",
+        sample_id="S1",
+        output_path=output_path,
+        command=("pop_var_caller", "generate-psps"),
+    )
+    config = SimpleNamespace(project_root=tmp_path)
+    monkeypatch.setattr(pop_join_per_sample, "_stage_input_paths", lambda **_: ())
+
+    fingerprint = build_pop_dependency_fingerprint(
+        command=stage.command,
+        input_paths=(),
+        parameters={
+            "caller_engine": "join_per_sample",
+            "stage": stage.stage,
+            "sample_id": stage.sample_id,
+            "index_output": stage.index_output,
+        },
+        project_root=tmp_path,
+    )
+    write_dependency_fingerprint(
+        fingerprint_sidecar_path(output_path),
+        fingerprint,
+        project_root=tmp_path,
+        runtime_seconds=987.0,
+    )
+
+    result = pop_join_per_sample._run_stage(
+        config=config,
+        output_dir=tmp_path,
+        stage=stage,
+        force=False,
+        telemetry_interval=1.0,
+    )
+
+    assert result.skipped is True
+    assert result.runtime_seconds == 987.0
+
+
+def test_an_unknown_runtime_is_written_as_a_blank_cell(tmp_path: Path) -> None:
+    """Blank, not zero. A consumer that sees 0.0 cannot tell it from a fast stage."""
+    result = pop_join_per_sample.JoinPerSampleStageResult(
+        stage="generate-psps",
+        sample_id="S1",
+        output_path=tmp_path / "s1.psp",
+        runtime_seconds=None,
+        exit_code=0,
+        command=("pop_var_caller",),
+        telemetry=None,
+        skipped=True,
+    )
+    runtime_tsv = tmp_path / "runtime.tsv"
+
+    pop_join_per_sample._write_runtime_tsv(
+        runtime_tsv, [result], caller_key="join_per_sample_high_fidelity"
+    )
+
+    header, row = runtime_tsv.read_text(encoding="utf-8").splitlines()
+    cells = dict(zip(header.split("\t"), row.split("\t")))
+    assert cells["runtime_seconds"] == ""
+    assert cells["skipped"] == "true"

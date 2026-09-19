@@ -24,7 +24,8 @@ from snp_pipeline.population import (
     POP_CALLER_ENGINE_LABELS,
     load_population_config,
     run_command_with_resource_telemetry,
-    should_reuse_fingerprinted_outputs,
+    reusable_fingerprint,
+    write_stable_text,
     summarize_pop_resource_telemetry,
     telemetry_sampling_interval_seconds,
     validate_pop_multisample_vcf_output,
@@ -60,7 +61,7 @@ class FreeBayesPartitionResult:
     partition: FreeBayesPartition
     output_vcf: Path
     output_index: Path
-    runtime_seconds: float
+    runtime_seconds: float | None
     exit_code: int
     command: tuple[str, ...]
     telemetry: PopResourceTelemetry | None = None
@@ -347,13 +348,14 @@ def _run_partition(
             skipped=False,
         )
 
-    if should_reuse_fingerprinted_outputs(
+    reusable = reusable_fingerprint(
         output_paths=(output_vcf, output_index),
         fingerprint_path=fingerprint_path,
         expected=fingerprint,
         project_root=config.project_root,
         force=force,
-    ):
+    )
+    if reusable is not None:
         _write_partition_metadata(
             config=config,
             partition=partition,
@@ -362,12 +364,17 @@ def _run_partition(
             dry_run=False,
             status="reused",
             budget=budget,
+            # Without this the partition metadata says "reused" and nothing
+            # else, while runtime.tsv for the same partition carries a cost:
+            # two artifacts of one run disagreeing about the same stage.
+            runtime_seconds=reusable.runtime_seconds,
         )
         return FreeBayesPartitionResult(
             partition=partition,
             output_vcf=output_vcf,
             output_index=output_index,
-            runtime_seconds=0.0,
+            # Not zero: the output still cost what it cost when it was produced.
+            runtime_seconds=reusable.runtime_seconds,
             exit_code=0,
             command=command,
             skipped=True,
@@ -416,7 +423,12 @@ def _run_partition(
         code="IBS_FREEBAYES_PARTITION_INDEX_FAILED",
         context={"partition_id": partition.partition_id, "output_vcf": str(output_vcf)},
     )
-    write_dependency_fingerprint(fingerprint_path, fingerprint, project_root=config.project_root)
+    write_dependency_fingerprint(
+        fingerprint_path,
+        fingerprint,
+        project_root=config.project_root,
+        runtime_seconds=runtime_seconds,
+    )
     _write_partition_metadata(
         config=config,
         partition=partition,
@@ -897,20 +909,18 @@ def _load_reference_order(reference_fai: Path) -> dict[str, int]:
 
 
 def _write_bed(path: Path, intervals: Iterable[BedInterval]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
+    write_stable_text(
+        path,
         "".join(f"{interval.chrom}\t{interval.start}\t{interval.end}\n" for interval in intervals),
-        encoding="utf-8",
     )
 
 
 def _write_list(path: Path, values: Iterable[str]) -> None:
-    path.write_text("".join(f"{value}\n" for value in values), encoding="utf-8")
+    write_stable_text(path, "".join(f"{value}\n" for value in values))
 
 
 def _write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    write_stable_text(path, text)
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:

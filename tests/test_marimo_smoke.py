@@ -33,6 +33,7 @@ def test_marimo_notebooks_export_html_without_project_results(tmp_path: Path) ->
         "marimo/mendelian_dashboard.py",
         "marimo/repeatability_dashboard.py",
         "marimo/caller_version_dashboard.py",
+        "marimo/population_dashboard.py",
     ):
         output = output_dir / f"{Path(notebook).stem}.html"
         subprocess.run(

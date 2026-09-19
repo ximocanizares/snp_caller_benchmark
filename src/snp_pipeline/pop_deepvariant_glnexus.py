@@ -25,7 +25,8 @@ from snp_pipeline.population import (
     PopulationSample,
     load_population_config,
     run_command_with_resource_telemetry,
-    should_reuse_fingerprinted_outputs,
+    reusable_fingerprint,
+    write_stable_text,
     summarize_pop_resource_telemetry,
     telemetry_sampling_interval_seconds,
     validate_pop_multisample_vcf_output,
@@ -66,7 +67,7 @@ class DeepVariantGlnexusStageResult:
     stage: str
     sample_id: str | None
     output_path: Path
-    runtime_seconds: float
+    runtime_seconds: float | None
     exit_code: int
     command: tuple[str, ...]
     telemetry: PopResourceTelemetry | None = None
@@ -543,14 +544,22 @@ def _run_stage(
         project_root=config.project_root,
     )
     fingerprint_path = fingerprint_sidecar_path(stage.output_path)
-    if should_reuse_fingerprinted_outputs(
+    reusable = reusable_fingerprint(
         output_paths=output_paths,
         fingerprint_path=fingerprint_path,
         expected=fingerprint,
         project_root=config.project_root,
         force=force,
-    ):
-        return _stage_result(partition, stage, runtime_seconds=0.0, exit_code=0, skipped=True)
+    )
+    if reusable is not None:
+        # Not zero: the output still cost what it cost when it was produced.
+        return _stage_result(
+            partition,
+            stage,
+            runtime_seconds=reusable.runtime_seconds,
+            exit_code=0,
+            skipped=True,
+        )
     _remove_output_path(stage.output_path)
     if stage.index_output:
         output_index.unlink(missing_ok=True)
@@ -589,7 +598,12 @@ def _run_stage(
             code="IBS_DEEPVARIANT_STAGE_INDEX_FAILED",
             context={"partition_id": partition.partition_id, "stage": stage.stage},
         )
-    write_dependency_fingerprint(fingerprint_path, fingerprint, project_root=config.project_root)
+    write_dependency_fingerprint(
+        fingerprint_path,
+        fingerprint,
+        project_root=config.project_root,
+        runtime_seconds=runtime_seconds,
+    )
     return _stage_result(
         partition,
         stage,
@@ -663,7 +677,7 @@ def _stage_result(
     partition: FreeBayesPartition,
     stage: _PlannedStage,
     *,
-    runtime_seconds: float,
+    runtime_seconds: float | None,
     exit_code: int,
     telemetry: PopResourceTelemetry | None = None,
     skipped: bool = False,
@@ -1094,8 +1108,7 @@ def _write_list(path: Path, values: Iterable[str]) -> None:
 
 
 def _write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    write_stable_text(path, text)
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:

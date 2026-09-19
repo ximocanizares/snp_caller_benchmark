@@ -206,6 +206,7 @@ def _write_caller_bundle(
     caller_engine: str,
     mode: str,
     runtime_rows: list[dict[str, str]],
+    dry_run: bool = True,
 ) -> None:
     caller_dir = output_root / "callers" / caller
     caller_dir.mkdir(parents=True, exist_ok=True)
@@ -214,7 +215,7 @@ def _write_caller_bundle(
         "caller": caller,
         "caller_engine": caller_engine,
         "mode": mode,
-        "dry_run": True,
+        "dry_run": dry_run,
         "sample_count": 2,
         "outputs": {
             "raw_vcf": f"results/ibs_population_benchmark/callers/{caller}/raw.vcf.gz",
@@ -228,3 +229,59 @@ def _write_caller_bundle(
         writer = csv.DictWriter(handle, fieldnames=fieldnames, delimiter="\t")
         writer.writeheader()
         writer.writerows(runtime_rows)
+
+
+def test_the_global_runtime_table_says_which_rows_came_from_a_dry_run(
+    tmp_path: Path,
+) -> None:
+    """A planned stage and a stage that ran must not be indistinguishable.
+
+    The consolidated table is what a runtime comparison between callers reads.
+    A dry run records 0.0 for every stage because nothing executed, and with no
+    column saying so those zeros sit beside real measurements looking like a
+    caller that was very fast.
+    """
+    config_path = _write_population_config(tmp_path)
+    output_root = tmp_path / "results" / "ibs_population_benchmark"
+    _write_caller_bundle(
+        output_root,
+        caller="freebayes",
+        caller_engine="freebayes",
+        mode="population_multisample_partitioned",
+        dry_run=False,
+        runtime_rows=[
+            {
+                "caller": "freebayes",
+                "stage": "freebayes",
+                "runtime_seconds": "1800.0",
+                "exit_code": "0",
+                "skipped": "false",
+            }
+        ],
+    )
+    _write_caller_bundle(
+        output_root,
+        caller="gatk_joint_genotyping",
+        caller_engine="gatk",
+        mode="population_joint_genotyping",
+        dry_run=True,
+        runtime_rows=[
+            {
+                "caller": "gatk_joint_genotyping",
+                "stage": "haplotype_caller",
+                "runtime_seconds": "0.0",
+                "exit_code": "0",
+                "skipped": "false",
+            }
+        ],
+    )
+
+    build_pop_experiment_bundle(load_population_config(config_path, project_root=tmp_path))
+
+    runtime_table = output_root / "tables" / "runtime.tsv"
+    with runtime_table.open(encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle, delimiter="\t"))
+
+    by_caller = {row["caller"]: row for row in rows}
+    assert by_caller["freebayes"]["dry_run"] == "false"
+    assert by_caller["gatk_joint_genotyping"]["dry_run"] == "true"
