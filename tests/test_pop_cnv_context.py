@@ -190,3 +190,56 @@ def _write_nochr_cnv_vcf(path: Path) -> None:
     )
     with gzip.open(path, "wt", encoding="utf-8") as handle:
         handle.write(payload)
+
+
+def test_clipping_to_evaluable_keeps_only_the_overlapping_spans() -> None:
+    """Pin the clipping the CNV denominators rest on.
+
+    The interval shapes that matter here are the ones a real evaluable BED
+    produces: one CNV spanning several evaluable blocks, one evaluable block
+    spanning several CNVs, partial overlaps at both ends, a CNV with no
+    evaluable bases at all, and a chromosome present on one side only.
+    """
+    from snp_pipeline.benchmark.stratifications import BedInterval
+    from snp_pipeline.pop_cnv_context import _clip_to_evaluable
+
+    cnvs = [
+        BedInterval("chr1", 100, 400),
+        BedInterval("chr1", 600, 700),
+        BedInterval("chr1", 900, 1000),
+        BedInterval("chr2", 0, 50),
+    ]
+    evaluable = [
+        BedInterval("chr1", 0, 150),
+        BedInterval("chr1", 200, 250),
+        BedInterval("chr1", 350, 650),
+        # Past the last CNV, so that CNV is paired with a block it does not
+        # overlap: without it the scan runs out of evaluable blocks first and
+        # the "no bases in common" case is never actually reached.
+        BedInterval("chr1", 1100, 1200),
+        BedInterval("chr3", 0, 1000),
+    ]
+
+    assert _clip_to_evaluable(cnvs, evaluable) == [
+        BedInterval("chr1", 100, 150),
+        BedInterval("chr1", 200, 250),
+        BedInterval("chr1", 350, 400),
+        BedInterval("chr1", 600, 650),
+    ]
+
+
+def test_clipping_without_an_evaluable_set_merges_the_intervals() -> None:
+    from snp_pipeline.benchmark.stratifications import BedInterval
+    from snp_pipeline.pop_cnv_context import _clip_to_evaluable
+
+    overlapping = [
+        BedInterval("chr1", 100, 300),
+        BedInterval("chr1", 250, 400),
+        BedInterval("chr1", 400, 500),
+        BedInterval("chr2", 0, 10),
+    ]
+
+    assert _clip_to_evaluable(overlapping, None) == [
+        BedInterval("chr1", 100, 500),
+        BedInterval("chr2", 0, 10),
+    ]

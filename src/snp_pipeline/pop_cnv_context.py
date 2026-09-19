@@ -13,7 +13,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Iterable
 
-from snp_pipeline.benchmark.stratifications import BedInterval, load_bed, merge_intervals
+from snp_pipeline.benchmark.stratifications import (
+    BedInterval,
+    intersect_intervals,
+    load_bed,
+    merge_intervals,
+    subtract_intervals,
+)
 from snp_pipeline.project_config import results_root
 from snp_pipeline.errors import InputValidationError
 from snp_pipeline.population import (
@@ -561,14 +567,14 @@ def _coverage_rows(
     inside_gain = _clip_to_evaluable(merge_intervals(gain_intervals), evaluable)
     inside_loss = _clip_to_evaluable(merge_intervals(loss_intervals), evaluable)
     flank_any = _clip_to_evaluable(
-        _subtract_intervals(_flank_intervals(intervals, flank_bp=flank_bp), merge_intervals(intervals)),
+        subtract_intervals(_flank_intervals(intervals, flank_bp=flank_bp), merge_intervals(intervals)),
         evaluable,
     )
     flank_gain = _clip_to_evaluable(
-        _subtract_intervals(_flank_intervals(gain_intervals, flank_bp=flank_bp), merge_intervals(intervals)),
+        subtract_intervals(_flank_intervals(gain_intervals, flank_bp=flank_bp), merge_intervals(intervals)),
         evaluable,
     )
-    outside = [] if evaluable is None else _subtract_intervals(evaluable, merge_intervals([*inside_any, *flank_any]))
+    outside = [] if evaluable is None else subtract_intervals(evaluable, merge_intervals([*inside_any, *flank_any]))
     if evaluable_bed is not None:
         denominator_scope = "evaluable_bed"
     elif evaluable_fai is not None:
@@ -878,51 +884,7 @@ def _clip_to_evaluable(
 ) -> list[BedInterval]:
     if evaluable is None:
         return merge_intervals(intervals)
-    return _intersect_intervals(intervals, evaluable)
-
-
-def _intersect_intervals(
-    left: Iterable[BedInterval],
-    right: Iterable[BedInterval],
-) -> list[BedInterval]:
-    right_by_chrom: dict[str, list[BedInterval]] = {}
-    for interval in merge_intervals(right):
-        right_by_chrom.setdefault(interval.chrom, []).append(interval)
-    intersections: list[BedInterval] = []
-    for left_interval in merge_intervals(left):
-        for right_interval in right_by_chrom.get(left_interval.chrom, []):
-            start = max(left_interval.start, right_interval.start)
-            end = min(left_interval.end, right_interval.end)
-            if start < end:
-                intersections.append(BedInterval(left_interval.chrom, start, end))
-            if right_interval.start > left_interval.end:
-                break
-    return merge_intervals(intersections)
-
-
-def _subtract_intervals(
-    left: Iterable[BedInterval],
-    right: Iterable[BedInterval],
-) -> list[BedInterval]:
-    right_by_chrom: dict[str, list[BedInterval]] = {}
-    for interval in merge_intervals(right):
-        right_by_chrom.setdefault(interval.chrom, []).append(interval)
-    result: list[BedInterval] = []
-    for interval in merge_intervals(left):
-        cursor = interval.start
-        for mask in right_by_chrom.get(interval.chrom, []):
-            if mask.end <= cursor:
-                continue
-            if mask.start >= interval.end:
-                break
-            if cursor < mask.start:
-                result.append(BedInterval(interval.chrom, cursor, min(mask.start, interval.end)))
-            cursor = max(cursor, mask.end)
-            if cursor >= interval.end:
-                break
-        if cursor < interval.end:
-            result.append(BedInterval(interval.chrom, cursor, interval.end))
-    return result
+    return intersect_intervals(intervals, evaluable)
 
 
 def _interval_bp(intervals: Iterable[BedInterval]) -> int:

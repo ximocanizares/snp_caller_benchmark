@@ -118,6 +118,48 @@ def intersect_intervals(
     return intersections
 
 
+def subtract_intervals(
+    left: Iterable[BedInterval],
+    right: Iterable[BedInterval],
+) -> list[BedInterval]:
+    """Return the parts of ``left`` that ``right`` does not cover.
+
+    Both sides are merged first, so each is sorted and disjoint, and the masks
+    are then swept once alongside the intervals rather than re-scanned from the
+    start for each of them. ``mask_index`` only ever advances past a mask that
+    ends before the current interval begins, and since the intervals are
+    disjoint and ascending such a mask cannot matter to any later one either; a
+    mask spanning several intervals stays in view for all of them.
+    """
+    left_by_chrom: dict[str, list[BedInterval]] = defaultdict(list)
+    right_by_chrom: dict[str, list[BedInterval]] = defaultdict(list)
+    for interval in merge_intervals(left):
+        left_by_chrom[interval.chrom].append(interval)
+    for interval in merge_intervals(right):
+        right_by_chrom[interval.chrom].append(interval)
+
+    remainder: list[BedInterval] = []
+    for chrom in sorted(left_by_chrom):
+        masks = right_by_chrom.get(chrom, [])
+        mask_index = 0
+        for interval in left_by_chrom[chrom]:
+            cursor = interval.start
+            while mask_index < len(masks) and masks[mask_index].end <= cursor:
+                mask_index += 1
+            scan = mask_index
+            while scan < len(masks) and masks[scan].start < interval.end:
+                mask = masks[scan]
+                if cursor < mask.start:
+                    remainder.append(BedInterval(chrom, cursor, mask.start))
+                cursor = max(cursor, mask.end)
+                if cursor >= interval.end:
+                    break
+                scan += 1
+            if cursor < interval.end:
+                remainder.append(BedInterval(chrom, cursor, interval.end))
+    return remainder
+
+
 def _write_bed(path: Path, intervals: Iterable[BedInterval]) -> tuple[int, int]:
     intervals = list(intervals)
     path.parent.mkdir(parents=True, exist_ok=True)

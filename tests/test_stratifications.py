@@ -8,6 +8,7 @@ from snp_pipeline.benchmark.stratifications import (
     intersect_intervals,
     merge_intervals,
     prepare_stratification_beds,
+    subtract_intervals,
 )
 
 
@@ -29,6 +30,62 @@ def test_merge_and_intersect_bed_intervals() -> None:
     assert intersect_intervals(confident, stratum) == [
         BedInterval("chr1", 5, 12),
         BedInterval("chr2", 3, 5),
+    ]
+
+
+def test_subtract_intervals_removes_only_the_masked_bases() -> None:
+    evaluable = [
+        BedInterval("chr1", 0, 100),
+        BedInterval("chr1", 200, 300),
+        BedInterval("chr2", 0, 50),
+    ]
+    masks = [
+        # splits the first interval in two
+        BedInterval("chr1", 20, 40),
+        # trims its tail, and the adjacent mask must not re-open it
+        BedInterval("chr1", 80, 120),
+        # swallows the second interval whole
+        BedInterval("chr1", 190, 310),
+        # a chromosome with nothing to mask is left alone
+        BedInterval("chr3", 0, 10),
+    ]
+
+    assert subtract_intervals(evaluable, masks) == [
+        BedInterval("chr1", 0, 20),
+        BedInterval("chr1", 40, 80),
+        BedInterval("chr2", 0, 50),
+    ]
+
+
+def test_subtract_intervals_keeps_a_mask_spanning_several_intervals() -> None:
+    """A mask wider than the interval it first meets must stay in view.
+
+    This is what a sweep gets wrong if it advances past a mask once it has been
+    used: the mask still covers everything that follows, and dropping it would
+    hand back bases that are masked.
+    """
+    intervals = [
+        BedInterval("chr1", 0, 10),
+        BedInterval("chr1", 20, 30),
+        BedInterval("chr1", 40, 50),
+    ]
+
+    assert subtract_intervals(intervals, [BedInterval("chr1", 5, 45)]) == [
+        BedInterval("chr1", 0, 5),
+        BedInterval("chr1", 45, 50),
+    ]
+
+
+def test_subtract_intervals_with_nothing_to_subtract_returns_the_merged_left() -> None:
+    intervals = [
+        BedInterval("chr1", 100, 300),
+        BedInterval("chr1", 250, 400),
+        BedInterval("chr2", 0, 10),
+    ]
+
+    assert subtract_intervals(intervals, []) == [
+        BedInterval("chr1", 100, 400),
+        BedInterval("chr2", 0, 10),
     ]
 
 
