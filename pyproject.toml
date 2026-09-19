@@ -5,6 +5,12 @@ build-backend = "hatchling.build"
 [tool.hatch.metadata]
 allow-direct-references = true
 
+[tool.hatch.build.targets.wheel]
+# The distribution is `snp-caller-benchmark`; the importable package kept the
+# name it has had since the start. Hatchling would otherwise infer the latter
+# from the former and find nothing.
+packages = ["src/snp_pipeline"]
+
 [project]
 name = "snp-caller-benchmark"
 version = "0.1.0"

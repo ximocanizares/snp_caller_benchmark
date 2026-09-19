@@ -9,7 +9,7 @@
 # corrected one. Bump the entry in the same commit as whatever regenerated it,
 # and say why in the commit message.
 #
-# Recovering a file this project no longer carries
+# Example: what an analysis project records here
 # -----------------------------------------------
 # These BEDs were tracked until the layout became per-machine. Three of them
 # (ibs_imputation_core_2mb, ibs_imputation_processing_4mb, sl4ch00) existed
@@ -25,28 +25,8 @@
 # expected_bed_sha256 in the script. This generalises that.
 
 intervals:
-  HG002_bench_azar_sorted_1000:
-    bases: 5078968
-    contigs: 22
-    intervals: 1000
-    sha256: bf6931356c7d07126824298bb57dc47d06b69b32a292a34e704a64b11db56e4e
-  giab_trio_common_random_100.seed42:
+  example_regions:
     bases: 452288
     contigs: 21
     intervals: 100
-    sha256: c7a4826e54a7ef56326805d859a2e4416a9c1ee91cbb6c8a7312b3723683f041
-  ibs_imputation_core_2mb:
-    bases: 12000000
-    contigs: 6
-    intervals: 6
-    sha256: a8f199ff04f9463ea215b96478ba0764a9cc90d19e33497f2663ad21a8dd5e73
-  ibs_imputation_processing_4mb:
-    bases: 24000000
-    contigs: 6
-    intervals: 6
-    sha256: f9cb00394750acf055656714b8917b0511f6d8b2f61b3867096e77102d82508d
-  sl4ch00:
-    bases: 9643250
-    contigs: 1
-    intervals: 1
-    sha256: f0e6f072c156e31cabb789f59f0d4cae63d23c77fde8f26a02229f4831fa0683
+    sha256: '0000000000000000000000000000000000000000000000000000000000000000'
