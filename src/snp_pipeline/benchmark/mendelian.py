@@ -1362,23 +1362,41 @@ MENDELIAN_QUAL_SWEEP_FIELDNAMES = ("min_qual", *MendelianRecord.FIELDNAMES)
 
 
 def require_quality_records(annotated_sites: Sequence[QualityAnnotatedSite]) -> None:
-    """Fail when sites exist but no QUAL value reached any of them.
+    """Fail on the two shapes a contig-naming mismatch takes.
 
     An all-zero sweep, or an empty de novo candidate list, reads as a clean
-    result and is not one: it is what a contig-naming mismatch between the BED
-    and the VCFs produces, sites on one side and quality records on the other.
-    Every entry point that derives something from QUAL checks this, not only
-    the sweep that first needed it.
+    result and is not one. A BED and a set of VCFs that disagree about contig
+    names produce it in one of two ways, and both are refused here:
+
+    No sites at all, because ``bcftools merge -R`` restricted to regions no
+    record lies in returns nothing. The previous version of this guard returned
+    early on an empty list and so passed exactly the case it was written for.
+
+    Sites but no quality records, because the region filter on the per-sample
+    VCFs kept different contigs than the merge did. Every site is then dropped
+    at every threshold, including zero.
+
+    What is *not* refused is a trio whose records carry no QUAL -- ``QUAL=.``
+    is legal VCF, the records did reach the sites, and the zero-threshold table
+    built from them is correct. That sweep collapses to a single threshold, but
+    it collapses to the right one. This guard can tell a missing record from a
+    missing QUAL, and only the first is evidence of a join that failed.
     """
     if not annotated_sites:
-        return
+        raise ComparisonError(
+            "No trio sites to summarize. A region-restricted merge returns "
+            "nothing when the BED and the VCFs disagree about contig names.",
+            code="MENDELIAN_NO_SITES",
+        )
     for site in annotated_sites:
         for member in (site.child, site.father, site.mother):
-            if member is not None and member.qual is not None:
+            if member is not None:
                 return
     raise ComparisonError(
-        "No QUAL values reached the trio sites: "
-        f"{len(annotated_sites)} sites, none with a quality record.",
+        "No quality records reached the trio sites: "
+        f"{len(annotated_sites)} sites, not one with a record for any member. "
+        "The sites and the per-sample VCF records were filtered to different "
+        "contigs.",
         code="MENDELIAN_NO_QUAL_RECORDS",
     )
 
@@ -1396,7 +1414,14 @@ def qual_sweep_grid(
     threshold and the dashboard can index all four with one control value.
     """
     if thresholds is not None:
-        return tuple(sorted(dict.fromkeys(float(threshold) for threshold in thresholds)))
+        grid = tuple(sorted(dict.fromkeys(float(threshold) for threshold in thresholds)))
+        # The same rule filter_sites_by_quality applies to a single threshold.
+        # The fast path never calls it, so a negative or infinite threshold
+        # would have summarized happily where the straightforward
+        # implementation raised.
+        if any(not isfinite(threshold) or threshold < 0 for threshold in grid):
+            raise ComparisonError("Minimum QUAL must be finite and non-negative.")
+        return grid
     require_quality_records(annotated_sites)
     observed = [
         member.qual
@@ -2253,6 +2278,13 @@ def write_table_metadata(
 
     Grids are per filter mode, because they are drawn from the QUALs of the
     sites that mode kept and a PASS view is a different callset.
+
+    The thresholds themselves are written out, not just a digest of them. A
+    fingerprint lets a consumer detect a mismatch; it does not let one holding
+    only the de novo table -- which is what ``--denovo-review-output`` alone
+    produces -- know which thresholds ``min_member_qual`` is meant to be
+    compared against. The grid is drawn at ranks of the variants, so it cannot
+    be reconstructed from its size and its ends either.
     """
     metadata_path = output_path.with_suffix(".metadata.json")
     metadata_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2274,6 +2306,7 @@ def write_table_metadata(
                     "min_qual": grid[0] if grid else None,
                     "max_qual": grid[-1] if grid else None,
                     "fingerprint": qual_sweep_grid_fingerprint(grid),
+                    "thresholds": [float(threshold) for threshold in grid],
                 }
                 for filter_mode, grid in sorted(grids.items())
             },
@@ -2410,6 +2443,13 @@ def build_denovo_review_rows(
     # candidates", which is exactly what a BED/VCF contig-naming mismatch
     # produces, and this path used to reach it without ever asking.
     require_quality_records(annotated)
+    # Last entry wins on a repeated allele key, while the rows below are
+    # emitted per site -- so two sites with one key would take their
+    # min_member_qual from the same entry. That is what this did before the
+    # sweep learned to resolve repeats properly in _effective_states_over_grid,
+    # and the two paths now disagree about whether repeats can happen. A merged
+    # BCF is not guaranteed to be free of them; if one ever is, this is the
+    # side that needs fixing.
     annotated_by_key = {
         (site.site.chrom, site.site.pos, site.site.ref, site.site.alt): site
         for site in annotated
@@ -3017,22 +3057,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bcftools", default="bcftools")
     args = parser.parse_args(argv)
 
-    filter_modes = tuple(dict.fromkeys(args.filter_mode or ("ALL", "PASS")))
-    records, sites_by_filter = build_mendelian_records(
-        child_vcf=args.child_vcf,
-        father_vcf=args.father_vcf,
-        mother_vcf=args.mother_vcf,
-        regions_bed=args.regions_bed,
-        run_id=args.run_id,
-        caller=args.caller,
-        region_stratum=args.region_stratum,
-        filter_modes=filter_modes,
-        coverage=args.coverage,
-        replicate=args.replicate,
-        bcftools=args.bcftools,
-    )
-    write_mendelian_tsv(records, args.output)
-
     sweep_families = tuple(
         family
         for family, requested in (
@@ -3049,11 +3073,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     # The de novo table is not swept, but its min_member_qual column is only
     # meaningful against a grid, so its sidecar records one -- which also puts
-    # that path behind the same "no QUAL reached these sites" guard.
+    # that path behind the same guard on the sites.
     needs_grid = bool(sweep_families) or args.denovo_review_output is not None
     needs_quality = needs_grid or args.variant_quality_output is not None
 
+    # Everything below this point is argument checking, and it runs before any
+    # of the work: the merges this command starts are region-restricted and
+    # measured in hours, and refusing an argument after paying for them --
+    # and after writing --output -- is refusing it too late to help anyone.
     truth_vcfs = (args.truth_child_vcf, args.truth_father_vcf, args.truth_mother_vcf)
+    if needs_truth and any(path is None for path in truth_vcfs):
+        raise ComparisonError(
+            "--testability-qual-sweep-output and --denovo-review-output compare "
+            "the caller's trio against the truth trio, so they need "
+            "--truth-child-vcf, --truth-father-vcf and --truth-mother-vcf.",
+            code="MENDELIAN_TRUTH_VCFS_MISSING",
+        )
     if not needs_truth and any(path is not None for path in truth_vcfs):
         raise ComparisonError(
             "The truth trio VCFs are only read by --testability-qual-sweep-output "
@@ -3071,6 +3106,22 @@ def main(argv: list[str] | None = None) -> int:
         if args.qual_sweep_points is None
         else args.qual_sweep_points
     )
+
+    filter_modes = tuple(dict.fromkeys(args.filter_mode or ("ALL", "PASS")))
+    records, sites_by_filter = build_mendelian_records(
+        child_vcf=args.child_vcf,
+        father_vcf=args.father_vcf,
+        mother_vcf=args.mother_vcf,
+        regions_bed=args.regions_bed,
+        run_id=args.run_id,
+        caller=args.caller,
+        region_stratum=args.region_stratum,
+        filter_modes=filter_modes,
+        coverage=args.coverage,
+        replicate=args.replicate,
+        bcftools=args.bcftools,
+    )
+    write_mendelian_tsv(records, args.output)
 
     quality_by_sample: dict[str, list[VariantQuality]] = {}
     if needs_quality:
@@ -3091,13 +3142,6 @@ def main(argv: list[str] | None = None) -> int:
 
     truth_sites_by_filter: dict[str, list[MendelianSite]] = {}
     if needs_truth:
-        if any(path is None for path in truth_vcfs):
-            raise ComparisonError(
-                "--testability-qual-sweep-output and --denovo-review-output compare "
-                "the caller's trio against the truth trio, so they need "
-                "--truth-child-vcf, --truth-father-vcf and --truth-mother-vcf.",
-                code="MENDELIAN_TRUTH_VCFS_MISSING",
-            )
         truth_sites_by_filter = _load_truth_sites_by_filter(
             child_vcf=args.truth_child_vcf,
             father_vcf=args.truth_father_vcf,

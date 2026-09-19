@@ -1031,7 +1031,7 @@ def test_a_sweep_over_sites_with_no_quality_fails_instead_of_writing_zeros(
             replicate=1,
         )
 
-    assert "QUAL" in str(raised.value)
+    assert raised.value.code == "MENDELIAN_NO_QUAL_RECORDS"
 
 
 def _naive_filter_calls_to_regions(records, regions_bed: Path):
@@ -1467,15 +1467,18 @@ def _cell(value: object) -> str:
 def _grid_from_metadata(table_path: Path) -> list[float]:
     """The grid a table was written on, read from its own sidecar.
 
-    Reading it back here is what makes the sidecar load-bearing: a table whose
-    recorded grid disagreed with its rows would fail every family's comparison.
+    Reading the thresholds back is what makes the sidecar load-bearing: every
+    family below is compared at the thresholds this returns, so a sidecar that
+    recorded a grid its table was not built on fails those comparisons. An
+    earlier version of this helper checked the sidecar's shape and then
+    returned the hardcoded grid, which tested nothing.
     """
     from snp_pipeline.benchmark.mendelian import load_table_metadata
 
     metadata = load_table_metadata(table_path)
     by_filter_mode = metadata["qual_sweep_grid"]["by_filter_mode"]
     assert list(by_filter_mode) == ["ALL"], by_filter_mode
-    return _FIXTURE_GRID
+    return [float(threshold) for threshold in by_filter_mode["ALL"]["thresholds"]]
 
 
 # The fixture's QUAL values are chosen, not sampled, so the grid they produce
@@ -1986,7 +1989,7 @@ def test_the_denovo_table_fails_when_no_qual_reached_the_sites(tmp_path: Path) -
             ]
         )
 
-    assert "QUAL" in str(raised.value)
+    assert raised.value.code == "MENDELIAN_NO_QUAL_RECORDS"
     assert not (tmp_path / "denovo.tsv").exists()
 
 
@@ -2278,3 +2281,351 @@ def test_two_sites_with_one_allele_key_resolve_as_the_filter_would() -> None:
     # testable and drops out first, so the earlier one answers above 30.
     assert observed[(0.0, "ALL")]["caller_testable_at_truth_sites"] == 0
     assert observed[(50.0, "ALL")]["caller_testable_at_truth_sites"] == 1
+
+
+def test_a_region_restricted_merge_that_returns_nothing_is_refused(
+    tmp_path: Path,
+) -> None:
+    """The shape a contig-naming mismatch actually takes.
+
+    `bcftools merge -R` restricted to regions no record lies in returns
+    nothing, so there are no sites for a guard on the sites to object to. The
+    previous guard returned early on an empty list, which meant it passed
+    exactly the case it was written for: a BED on `1` and VCFs on `chr1` exited
+    0 with a header-only de novo table and an all-zero sweep on a one-point
+    grid.
+    """
+    regions = tmp_path / "regions.bed"
+    regions.write_text("1\t0\t1000\n", encoding="ascii")
+    for sample_id, name in (("HG002", "child"), ("HG003", "father"), ("HG004", "mother")):
+        _write_single_sample_vcf(
+            tmp_path / f"{name}.vcf.gz",
+            "chr1\t10\t.\tA\tC\t50.0\tPASS\t.\tGT:GQ:DP\t0/1:30:30\n",
+            sample_id,
+        )
+        _write_single_sample_vcf(
+            tmp_path / f"truth_{name}.vcf.gz",
+            "chr1\t10\t.\tA\tC\t50.0\tPASS\t.\tGT:GQ:DP\t0/1:30:30\n",
+            sample_id,
+        )
+    # A merge restricted to regions nothing overlaps: no rows come back.
+    stub = _write_trio_bcftools_stub(tmp_path, caller_rows="", truth_rows="")
+
+    with pytest.raises(ComparisonError) as raised:
+        main(
+            [
+                "--child-vcf", str(tmp_path / "child.vcf.gz"),
+                "--father-vcf", str(tmp_path / "father.vcf.gz"),
+                "--mother-vcf", str(tmp_path / "mother.vcf.gz"),
+                "--truth-child-vcf", str(tmp_path / "truth_child.vcf.gz"),
+                "--truth-father-vcf", str(tmp_path / "truth_father.vcf.gz"),
+                "--truth-mother-vcf", str(tmp_path / "truth_mother.vcf.gz"),
+                "--regions-bed", str(regions),
+                "--output", str(tmp_path / "mendelian.tsv"),
+                "--denovo-review-output", str(tmp_path / "denovo.tsv"),
+                "--qual-sweep-output", str(tmp_path / "qual_sweep.tsv"),
+                "--filter-mode", "ALL",
+                "--caller", "freebayes",
+                "--run-id", "run1",
+                "--coverage", "30",
+                "--bcftools", str(stub),
+            ]
+        )
+
+    assert raised.value.code == "MENDELIAN_NO_SITES"
+    assert not (tmp_path / "denovo.tsv").exists()
+    assert not (tmp_path / "qual_sweep.tsv").exists()
+
+
+def test_a_trio_whose_records_carry_no_qual_is_summarized_not_refused() -> None:
+    """`QUAL=.` is legal VCF, and the table built from it is correct.
+
+    The guard refuses a join that failed, and a record with no QUAL is not
+    that: the record reached the site. The sweep collapses to a single zero
+    threshold, which is the right answer rather than a degenerate one, and it
+    has to match what filtering at zero produces.
+    """
+    from snp_pipeline.benchmark.mendelian import (
+        VariantQuality,
+        annotate_sites_with_quality,
+        build_denovo_review_rows,
+        build_mendelian_qual_sweep_tables,
+    )
+
+    site = parse_site_row("chr1\t10\tA\tC\tPASS\t0/1\t0/0\t0/0\t40\t40\t40")
+
+    def _quality(sample_id: str) -> VariantQuality:
+        return VariantQuality(
+            sample_id=sample_id,
+            chrom="chr1",
+            pos=10,
+            ref="A",
+            alt="C",
+            filter_value="PASS",
+            variant_type="SNP",
+            qual=None,
+            genotype="0/1",
+            gq=40,
+        )
+
+    annotated = annotate_sites_with_quality(
+        [site],
+        child_records=[_quality("HG002")],
+        father_records=[_quality("HG003")],
+        mother_records=[_quality("HG004")],
+    )
+
+    tables = build_mendelian_qual_sweep_tables(
+        annotated, families=("summary",), **_RUN_CONTEXT
+    )
+
+    assert tables.thresholds == (0.0,)
+    expected = {
+        record.variant_type: record.as_row()
+        for record in summarize_sites(
+            filter_sites_by_quality(annotated, min_qual=0.0), **_RUN_CONTEXT
+        )
+    }
+    assert {
+        row.record.variant_type: row.record.as_row() for row in tables.summary
+    } == expected
+    assert expected["ALL"]["total_sites"] == 1
+
+    # And the de novo path, which runs the same guard, still finds the candidate.
+    rows = build_denovo_review_rows(annotated, truth_sites=[], **_RUN_CONTEXT)
+    assert [row["pos"] for row in rows] == [10]
+    # A record with no QUAL passes only a zero threshold, which is what a QUAL
+    # of 0 does, so that is what it contributes to the minimum.
+    assert rows[0]["min_member_qual"] == 0.0
+
+
+def test_a_site_no_member_has_a_record_for_is_dropped_at_every_threshold() -> None:
+    """A site nothing vouches for cannot be kept alive by a threshold of zero.
+
+    filter_sites_by_quality drops it because no member both passes and has a
+    record. The fast path has to agree, and this is reachable in a real run:
+    one site whose three members all failed to join, in a callset where other
+    sites carry QUALs and so satisfy the global guard.
+    """
+    from snp_pipeline.benchmark.mendelian import (
+        VariantQuality,
+        annotate_sites_with_quality,
+        build_mendelian_qual_sweep_tables,
+        site_states_over_grid,
+    )
+
+    joined = parse_site_row("chr1\t10\tA\tC\tPASS\t0/1\t0/1\t0/0\t40\t40\t40")
+    orphan = parse_site_row("chr1\t20\tA\tG\tPASS\t0/1\t0/0\t0/0\t40\t40\t40")
+    annotated = annotate_sites_with_quality(
+        [joined, orphan],
+        child_records=[
+            VariantQuality(
+                sample_id="HG002",
+                chrom="chr1",
+                pos=10,
+                ref="A",
+                alt="C",
+                filter_value="PASS",
+                variant_type="SNP",
+                qual=60.0,
+                genotype="0/1",
+                gq=40,
+            )
+        ],
+        father_records=[],
+        mother_records=[],
+    )
+    orphan_entry = next(entry for entry in annotated if entry.site.pos == 20)
+    assert (orphan_entry.child, orphan_entry.father, orphan_entry.mother) == (
+        None,
+        None,
+        None,
+    )
+
+    grid = [0.0, 30.0, 60.0]
+    assert site_states_over_grid(orphan_entry, grid) == []
+
+    tables = build_mendelian_qual_sweep_tables(
+        annotated,
+        families=("summary", "gq", "genotype_patterns", "testability"),
+        truth_sites=[joined, orphan],
+        thresholds=grid,
+        **_RUN_CONTEXT,
+    )
+    for threshold in grid:
+        retained = filter_sites_by_quality(annotated, min_qual=threshold)
+        assert [site.pos for site in retained] == [10], threshold
+        assert {
+            row.record.variant_type: row.record.as_row()
+            for row in tables.summary
+            if row.min_qual == threshold
+        } == {
+            record.variant_type: record.as_row()
+            for record in summarize_sites(retained, **_RUN_CONTEXT)
+        }
+        assert {
+            row.variant_type: row.as_row()["caller_called_at_truth_sites"]
+            for row in tables.testability
+            if row.min_qual == threshold
+        } == {
+            row["variant_type"]: row["caller_called_at_truth_sites"]
+            for row in summarize_testability_against_truth(
+                caller_sites=retained, truth_sites=[joined, orphan]
+            )
+        }
+    # The orphan must never appear as a pattern, at any threshold.
+    assert all(
+        row.record.child_gt != "0/1" or row.record.mother_gt != "0/0"
+        for row in tables.genotype_patterns
+        if row.record.variant_type == "SNP" and row.record.father_gt == "0/0"
+    )
+
+
+@pytest.mark.parametrize("thresholds", [[-5.0, 0.0, 10.0], [float("inf")]])
+def test_an_impossible_threshold_is_refused_as_the_filter_refuses_it(
+    thresholds: list[float],
+) -> None:
+    """The fast path never calls filter_sites_by_quality, so it lost its check.
+
+    A negative or infinite threshold used to raise from inside the filter. The
+    CLI cannot produce one, but a library caller can, and summarizing it
+    happily would be worse than refusing it.
+    """
+    from snp_pipeline.benchmark.mendelian import (
+        VariantQuality,
+        annotate_sites_with_quality,
+        build_mendelian_qual_sweep_tables,
+    )
+
+    annotated = annotate_sites_with_quality(
+        [parse_site_row("chr1\t10\tA\tC\tPASS\t0/1\t0/1\t0/0\t40\t40\t40")],
+        child_records=[
+            VariantQuality(
+                sample_id="HG002",
+                chrom="chr1",
+                pos=10,
+                ref="A",
+                alt="C",
+                filter_value="PASS",
+                variant_type="SNP",
+                qual=60.0,
+                genotype="0/1",
+                gq=40,
+            )
+        ],
+        father_records=[],
+        mother_records=[],
+    )
+
+    with pytest.raises(ComparisonError) as raised:
+        build_mendelian_qual_sweep_tables(
+            annotated, families=("summary",), thresholds=thresholds, **_RUN_CONTEXT
+        )
+
+    assert "finite and non-negative" in str(raised.value)
+    # Which is the message the straightforward implementation gives.
+    with pytest.raises(ComparisonError):
+        filter_sites_by_quality(annotated, min_qual=thresholds[0])
+
+
+@pytest.mark.parametrize(
+    ("extra_arguments", "expected_code"),
+    [
+        (["--truth-child-vcf", "truth.vcf.gz"], "MENDELIAN_TRUTH_VCFS_UNUSED"),
+        (["--qual-sweep-points", "10"], "MENDELIAN_QUAL_SWEEP_POINTS_UNUSED"),
+        (
+            ["--denovo-review-output", "denovo.tsv"],
+            "MENDELIAN_TRUTH_VCFS_MISSING",
+        ),
+    ],
+)
+def test_an_argument_is_refused_before_any_merge_runs(
+    tmp_path: Path, extra_arguments: list[str], expected_code: str
+) -> None:
+    """Argument checking must not cost a region-restricted merge to reach.
+
+    These merges are measured in hours on a whole-genome BED, and --output is
+    written before the outputs these arguments belong to are even considered.
+    Refusing afterwards refuses too late to be worth anything.
+    """
+    import snp_pipeline.benchmark.mendelian as mendelian_module
+
+    fixture = _build_trio_fixture(tmp_path)
+    caller_vcfs = fixture["caller_vcfs"]
+
+    merges: list[str] = []
+    original = mendelian_module.load_sites_from_vcfs
+
+    def counting_load(**kwargs):
+        merges.append(kwargs["filter_mode"])
+        return original(**kwargs)
+
+    mendelian_module.load_sites_from_vcfs = counting_load
+    try:
+        with pytest.raises(ComparisonError) as raised:
+            main(
+                [
+                    "--child-vcf", str(caller_vcfs["HG002"]),
+                    "--father-vcf", str(caller_vcfs["HG003"]),
+                    "--mother-vcf", str(caller_vcfs["HG004"]),
+                    "--regions-bed", str(fixture["regions"]),
+                    "--output", str(tmp_path / "mendelian.tsv"),
+                    "--filter-mode", "ALL",
+                    "--caller", "freebayes",
+                    "--run-id", "run1",
+                    "--coverage", "30",
+                    "--bcftools", str(fixture["bcftools"]),
+                    *extra_arguments,
+                ]
+            )
+    finally:
+        mendelian_module.load_sites_from_vcfs = original
+
+    assert raised.value.code == expected_code
+    assert merges == []
+    assert not (tmp_path / "mendelian.tsv").exists()
+
+
+def test_the_sidecar_carries_the_thresholds_not_only_a_digest_of_them(
+    tmp_path: Path,
+) -> None:
+    """A consumer holding only the de novo table must be able to recover the grid.
+
+    min_member_qual is selected against thresholds the de novo table does not
+    contain, and the grid is drawn at ranks of the variants, so it cannot be
+    reconstructed from its size and its ends. A fingerprint detects a mismatch;
+    it does not say what to compare against.
+    """
+    from snp_pipeline.benchmark.mendelian import (
+        load_mendelian_gq_qual_sweep_tsv,
+        load_table_metadata,
+        qual_sweep_grid_fingerprint,
+    )
+
+    fixture = _build_trio_fixture(tmp_path)
+    _run_main_for_all_families(tmp_path, fixture)
+
+    recorded = load_table_metadata(tmp_path / "denovo.tsv")["qual_sweep_grid"]
+    thresholds = [
+        float(value) for value in recorded["by_filter_mode"]["ALL"]["thresholds"]
+    ]
+
+    assert thresholds == _FIXTURE_GRID
+    assert qual_sweep_grid_fingerprint(thresholds) == (
+        recorded["by_filter_mode"]["ALL"]["fingerprint"]
+    )
+    # The thresholds a swept table actually used, recovered from the de novo
+    # table's sidecar alone.
+    assert sorted(
+        {
+            float(row["min_qual"])
+            for row in load_mendelian_gq_qual_sweep_tsv(tmp_path / "gq_sweep.tsv")
+        }
+    ) == thresholds
+    # Not recoverable from the summary fields: the grid is rank-based, so its
+    # interior is not evenly spaced between its ends.
+    spacings = {
+        round(second - first, 6)
+        for first, second in zip(thresholds, thresholds[1:])
+    }
+    assert len(spacings) > 1
