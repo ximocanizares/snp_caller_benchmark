@@ -582,7 +582,7 @@ def _write_single_sample_vcf(path: Path, rows: str, sample_id: str) -> None:
         )
 
 
-def test_variant_quality_tsv_round_trip(tmp_path: Path) -> None:
+def test_variant_quality_parquet_round_trip(tmp_path: Path) -> None:
     """The per-variant quality records must survive a write and read unchanged.
 
     The Mendelian dashboard used to obtain these by parsing every truth and
@@ -592,8 +592,8 @@ def test_variant_quality_tsv_round_trip(tmp_path: Path) -> None:
     """
     from snp_pipeline.benchmark.mendelian import (
         VariantQuality,
-        load_variant_quality_tsv,
-        write_variant_quality_tsv,
+        load_variant_quality_parquet,
+        write_variant_quality_parquet,
     )
 
     records = [
@@ -626,10 +626,10 @@ def test_variant_quality_tsv_round_trip(tmp_path: Path) -> None:
             depth=None,
         ),
     ]
-    output_path = tmp_path / "variant_quality.tsv"
+    output_path = tmp_path / "variant_quality.parquet"
 
-    write_variant_quality_tsv(records, output_path, caller="freebayes", run_id="run1")
-    loaded = load_variant_quality_tsv(output_path)
+    write_variant_quality_parquet(records, output_path, caller="freebayes", run_id="run1")
+    loaded = load_variant_quality_parquet(output_path)
 
     assert [record for _, _, record in loaded] == records
     assert {caller for caller, _, _ in loaded} == {"freebayes"}
@@ -638,7 +638,7 @@ def test_variant_quality_tsv_round_trip(tmp_path: Path) -> None:
 
 def test_main_writes_the_per_variant_quality_table(tmp_path: Path) -> None:
     """The dashboard reads this instead of opening the VCFs itself."""
-    from snp_pipeline.benchmark.mendelian import load_variant_quality_tsv
+    from snp_pipeline.benchmark.mendelian import load_variant_quality_parquet
 
     regions = tmp_path / "regions.bed"
     regions.write_text("chr1\t0\t100\n", encoding="ascii")
@@ -657,7 +657,7 @@ def test_main_writes_the_per_variant_quality_table(tmp_path: Path) -> None:
             "--mother-vcf", str(tmp_path / "mother.vcf.gz"),
             "--regions-bed", str(regions),
             "--output", str(tmp_path / "mendelian.tsv"),
-            "--variant-quality-output", str(tmp_path / "variant_quality.tsv"),
+            "--variant-quality-output", str(tmp_path / "variant_quality.parquet"),
             "--caller", "freebayes",
             "--run-id", "run1",
             "--coverage", "30",
@@ -666,7 +666,7 @@ def test_main_writes_the_per_variant_quality_table(tmp_path: Path) -> None:
     )
 
     assert exit_code == 0
-    loaded = load_variant_quality_tsv(tmp_path / "variant_quality.tsv")
+    loaded = load_variant_quality_parquet(tmp_path / "variant_quality.parquet")
 
     # Three samples, one variant each: the chr1:500 row is outside the BED and
     # the table must already be region-filtered, or the notebook would have to
@@ -990,7 +990,7 @@ def test_both_outputs_read_the_vcfs_once_between_them(tmp_path: Path) -> None:
                 "--regions-bed", str(regions),
                 "--output", str(tmp_path / "mendelian.tsv"),
                 "--qual-sweep-output", str(tmp_path / "qual_sweep.tsv"),
-                "--variant-quality-output", str(tmp_path / "variant_quality.tsv"),
+                "--variant-quality-output", str(tmp_path / "variant_quality.parquet"),
                 "--filter-mode", "ALL",
                 "--caller", "freebayes",
                 "--run-id", "run1",
@@ -1153,3 +1153,43 @@ def test_filter_calls_to_regions_rejects_a_bed_row_spanning_no_base(
     inverted.write_text("chr1\t20\t10\n", encoding="utf-8")
     with pytest.raises(ComparisonError):
         filter_calls_to_regions([record], inverted)
+def test_variant_quality_parquet_keeps_types_and_nulls_apart_from_zero(
+    tmp_path: Path,
+) -> None:
+    """Typed columns are the reason for Parquet here, not just the container.
+
+    Written as strings this table is about 132 bytes a row, which at
+    whole-genome scale is roughly 1.8 GB per caller, coverage and replicate.
+    Typed and dictionary-encoded it is a fraction of that -- and a missing GQ
+    has to stay null, because a GQ of 0 is a real and very different value.
+    """
+    import pyarrow.parquet as pq
+
+    from snp_pipeline.benchmark.mendelian import (
+        VariantQuality,
+        write_variant_quality_parquet,
+    )
+
+    records = [
+        VariantQuality(
+            "HG002", "chr1", 10, "A", "C", "PASS", "SNP", 42.5, "0/1", 0, "FORMAT/GQ", 0
+        ),
+        VariantQuality(
+            "HG002", "chr1", 20, "A", "G", "PASS", "SNP", None, "1/1", None, "missing", None
+        ),
+    ]
+    output_path = tmp_path / "variant_quality.parquet"
+
+    write_variant_quality_parquet(records, output_path, caller="freebayes", run_id="run1")
+    table = pq.read_table(output_path)
+
+    types = {field.name: str(field.type) for field in table.schema}
+    assert types["pos"] == "int32"
+    assert types["qual"] == "double"
+    assert types["gq"] == "int32"
+    assert types["depth"] == "int32"
+
+    columns = table.to_pydict()
+    assert columns["gq"] == [0, None], "a GQ of zero is not a missing GQ"
+    assert columns["depth"] == [0, None]
+    assert columns["qual"] == [42.5, None]

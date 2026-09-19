@@ -1456,9 +1456,8 @@ def load_mendelian_qual_sweep_tsv(input_path: Path) -> list[MendelianQualSweepRo
         ]
 
 
-VARIANT_QUALITY_SCHEMA_VERSION = "giab-trio-variant-quality-v1"
+VARIANT_QUALITY_SCHEMA_VERSION = "giab-trio-variant-quality-v2"
 VARIANT_QUALITY_FIELDNAMES = (
-    "schema_version",
     "run_id",
     "caller",
     "sample_id",
@@ -1474,14 +1473,60 @@ VARIANT_QUALITY_FIELDNAMES = (
     "gq_source",
     "depth",
 )
+VARIANT_QUALITY_CHUNK_ROWS = 200_000
 
 
-def write_variant_quality_tsv(
+def _variant_quality_schema():
+    """Typed columns, which is the point of writing Parquet here.
+
+    As strings this table runs to about 132 bytes a row, which at whole-genome
+    scale is roughly 1.8 GB per caller, coverage and replicate. The low
+    cardinality columns are dictionary-encoded and the numbers are stored as
+    numbers; a missing GQ stays null rather than becoming an empty string,
+    because a GQ of 0 is a real and very different value.
+    """
+    import pyarrow as pa
+
+    dictionary = pa.dictionary(pa.int32(), pa.string())
+    return pa.schema(
+        [
+            ("run_id", dictionary),
+            ("caller", dictionary),
+            ("sample_id", dictionary),
+            ("chrom", dictionary),
+            ("pos", pa.int32()),
+            ("ref", pa.string()),
+            ("alt", pa.string()),
+            ("filter_value", dictionary),
+            ("variant_type", dictionary),
+            ("qual", pa.float64()),
+            ("genotype", dictionary),
+            ("gq", pa.int32()),
+            ("gq_source", dictionary),
+            ("depth", pa.int32()),
+        ],
+        metadata={"schema_version": VARIANT_QUALITY_SCHEMA_VERSION},
+    )
+
+
+def _require_pyarrow(output_path: Path):
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+    except ModuleNotFoundError as exc:
+        raise ComparisonError(
+            f"pyarrow is required to read or write {output_path}",
+        ) from exc
+    return pa, pq
+
+
+def write_variant_quality_parquet(
     records: Iterable[VariantQuality],
     output_path: Path,
     *,
     caller: str,
     run_id: str,
+    chunk_rows: int = VARIANT_QUALITY_CHUNK_ROWS,
 ) -> None:
     """Write the per-variant quality records the Mendelian views are built on.
 
@@ -1492,69 +1537,81 @@ def write_variant_quality_tsv(
 
     Records are written region-filtered, in the form the notebook consumed them:
     a reader that still had to filter would be back to holding the whole callset
-    in memory.
+    in memory. They are written in row-group chunks for the same reason, so the
+    writer's own footprint does not scale with the callset.
     """
+    pa, pq = _require_pyarrow(output_path)
+    schema = _variant_quality_schema()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     ordered = sorted(
         records,
         key=lambda record: (record.sample_id, record.chrom, record.pos, record.ref, record.alt),
     )
-    with output_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(
-            handle, fieldnames=VARIANT_QUALITY_FIELDNAMES, delimiter="\t"
-        )
-        writer.writeheader()
-        for record in ordered:
-            writer.writerow(
-                {
-                    "schema_version": VARIANT_QUALITY_SCHEMA_VERSION,
-                    "run_id": run_id,
-                    "caller": caller,
-                    "sample_id": record.sample_id,
-                    "chrom": record.chrom,
-                    "pos": record.pos,
-                    "ref": record.ref,
-                    "alt": record.alt,
-                    "filter_value": record.filter_value,
-                    "variant_type": record.variant_type,
-                    "qual": "" if record.qual is None else record.qual,
-                    "genotype": record.genotype,
-                    "gq": "" if record.gq is None else record.gq,
-                    "gq_source": record.gq_source,
-                    "depth": "" if record.depth is None else record.depth,
-                }
+    writer = pq.ParquetWriter(output_path, schema, compression="zstd")
+    try:
+        for offset in range(0, max(len(ordered), 1), chunk_rows):
+            chunk = ordered[offset : offset + chunk_rows]
+            writer.write_table(
+                pa.Table.from_pydict(
+                    {
+                        "run_id": [run_id] * len(chunk),
+                        "caller": [caller] * len(chunk),
+                        "sample_id": [record.sample_id for record in chunk],
+                        "chrom": [record.chrom for record in chunk],
+                        "pos": [record.pos for record in chunk],
+                        "ref": [record.ref for record in chunk],
+                        "alt": [record.alt for record in chunk],
+                        "filter_value": [record.filter_value for record in chunk],
+                        "variant_type": [record.variant_type for record in chunk],
+                        "qual": [record.qual for record in chunk],
+                        "genotype": [record.genotype for record in chunk],
+                        "gq": [record.gq for record in chunk],
+                        "gq_source": [record.gq_source for record in chunk],
+                        "depth": [record.depth for record in chunk],
+                    },
+                    schema=schema,
+                )
             )
+            if not chunk:
+                break
+    finally:
+        writer.close()
 
 
-def load_variant_quality_tsv(
+def load_variant_quality_parquet(
     input_path: Path,
+    *,
+    columns: Sequence[str] | None = None,
 ) -> list[tuple[str, str, VariantQuality]]:
-    """Read the per-variant quality table as (caller, run_id, record) triples."""
-    with input_path.open(encoding="utf-8", newline="") as handle:
-        reader = csv.DictReader(handle, delimiter="\t")
-        if tuple(reader.fieldnames or ()) != VARIANT_QUALITY_FIELDNAMES:
-            raise ComparisonError(f"Invalid variant quality table columns in {input_path}")
-        return [
-            (
-                row["caller"],
-                row["run_id"],
-                VariantQuality(
-                    sample_id=row["sample_id"],
-                    chrom=row["chrom"],
-                    pos=int(row["pos"]),
-                    ref=row["ref"],
-                    alt=row["alt"],
-                    filter_value=row["filter_value"],
-                    variant_type=row["variant_type"],
-                    qual=None if row["qual"] == "" else float(row["qual"]),
-                    genotype=row["genotype"],
-                    gq=None if row["gq"] == "" else int(row["gq"]),
-                    gq_source=row["gq_source"],
-                    depth=None if row["depth"] == "" else int(row["depth"]),
-                ),
-            )
-            for row in reader
-        ]
+    """Read the per-variant quality table as (caller, run_id, record) triples.
+
+    ``columns`` is passed through to Parquet so a reader that needs three
+    columns pays for three, which is the other half of why this is not a TSV.
+    """
+    _, pq = _require_pyarrow(input_path)
+    table = pq.read_table(input_path, columns=list(columns) if columns else None)
+    data = table.to_pydict()
+    return [
+        (
+            data["caller"][index],
+            data["run_id"][index],
+            VariantQuality(
+                sample_id=data["sample_id"][index],
+                chrom=data["chrom"][index],
+                pos=data["pos"][index],
+                ref=data["ref"][index],
+                alt=data["alt"][index],
+                filter_value=data["filter_value"][index],
+                variant_type=data["variant_type"][index],
+                qual=data["qual"][index],
+                genotype=data["genotype"][index],
+                gq=data["gq"][index],
+                gq_source=data["gq_source"][index],
+                depth=data["depth"][index],
+            ),
+        )
+        for index in range(table.num_rows)
+    ]
 
 
 def write_mendelian_gq_tsv(records: Iterable[MendelianGQRecord], output_path: Path) -> None:
@@ -1826,8 +1883,9 @@ def main(argv: list[str] | None = None) -> int:
         "--variant-quality-output",
         type=Path,
         help=(
-            "Write the per-variant quality records for the three samples. The "
-            "Mendelian dashboard reads this instead of parsing the VCFs itself."
+            "Write the per-variant quality records for the three samples as "
+            "Parquet. The Mendelian dashboard reads this instead of parsing "
+            "the VCFs itself."
         ),
     )
     parser.add_argument(
@@ -1911,7 +1969,7 @@ def main(argv: list[str] | None = None) -> int:
             args.qual_sweep_output,
         )
     if args.variant_quality_output is not None:
-        write_variant_quality_tsv(
+        write_variant_quality_parquet(
             [
                 record
                 for records_for_sample in quality_by_sample.values()
