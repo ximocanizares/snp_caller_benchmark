@@ -1293,7 +1293,7 @@ def write_mendelian_tsv(records: Iterable[MendelianRecord], output_path: Path) -
 
 
 def _mendelian_sort_key(
-    record: MendelianRecord | MendelianGQRecord | GenotypePatternRecord,
+    record: MendelianRecord | MendelianGQRecord | GenotypePatternRecord | TestabilityRecord,
 ) -> tuple[object, ...]:
     return (
         MENDELIAN_CALLER_ORDER.index(record.caller),
@@ -1357,6 +1357,204 @@ class MendelianQualSweepRow:
 MENDELIAN_QUAL_SWEEP_FIELDNAMES = ("min_qual", *MendelianRecord.FIELDNAMES)
 
 
+def qual_sweep_grid(
+    annotated_sites: Sequence[QualityAnnotatedSite],
+    *,
+    thresholds: Iterable[float] | None = None,
+    points: int = DEFAULT_QUAL_SWEEP_POINTS,
+) -> tuple[float, ...]:
+    """The thresholds every swept family runs over.
+
+    Shared rather than derived per family, so the summary, the GQ table, the
+    genotype patterns and the testability comparison line up threshold for
+    threshold and the dashboard can index all four with one control value.
+    """
+    if thresholds is not None:
+        return tuple(sorted(dict.fromkeys(float(threshold) for threshold in thresholds)))
+    observed = [
+        member.qual
+        for site in annotated_sites
+        for member in (site.child, site.father, site.mother)
+        if member is not None and member.qual is not None
+    ]
+    if annotated_sites and not observed:
+        # Otherwise the grid collapses to a single zero threshold and the
+        # sweep writes all-zero rows that read as a clean result. This is
+        # what a contig-naming mismatch between the BED and the VCFs looks
+        # like: sites on one side, quality records on the other.
+        raise ComparisonError(
+            "No QUAL values reached the sites being swept: "
+            f"{len(annotated_sites)} sites, none with a quality record.",
+        )
+    return tuple(sorted(dict.fromkeys((0.0, *qual_sweep_thresholds(observed, points=points)))))
+
+
+@dataclass(frozen=True)
+class MendelianGQQualSweepRow:
+    """One minimum-trio-GQ summary at one QUAL threshold."""
+
+    min_qual: float
+    record: MendelianGQRecord
+
+
+@dataclass(frozen=True)
+class GenotypePatternQualSweepRow:
+    """One trio genotype pattern count at one QUAL threshold."""
+
+    min_qual: float
+    record: GenotypePatternRecord
+
+
+TESTABILITY_QUAL_SWEEP_SCHEMA_VERSION = "giab-trio-testability-qual-sweep-v1"
+
+
+@dataclass(frozen=True)
+class TestabilityRecord:
+    """What a caller retains of the truth trio's testable sites at one threshold."""
+
+    min_qual: float
+    run_id: str
+    caller: str
+    region_stratum: str
+    filter_mode: str
+    coverage: float
+    replicate: int
+    variant_type: str
+    truth_sites: int
+    truth_testable_total: int
+    caller_called_at_truth_sites: int
+    caller_testable_at_truth_sites: int
+    truth_testable_not_retained: int
+    truth_testable_missing_in_caller: int
+    truth_testable_called_but_not_testable: int
+    truth_testable_retained_rate: float
+    schema_version: str = TESTABILITY_QUAL_SWEEP_SCHEMA_VERSION
+
+    FIELDNAMES: ClassVar[tuple[str, ...]] = (
+        "min_qual",
+        "schema_version",
+        "run_id",
+        "caller",
+        "region_stratum",
+        "filter_mode",
+        "coverage",
+        "replicate",
+        "variant_type",
+        "truth_sites",
+        "truth_testable_total",
+        "caller_called_at_truth_sites",
+        "caller_testable_at_truth_sites",
+        "truth_testable_not_retained",
+        "truth_testable_missing_in_caller",
+        "truth_testable_called_but_not_testable",
+        "truth_testable_retained_rate",
+    )
+
+    def as_row(self) -> dict[str, object]:
+        return {name: getattr(self, name) for name in self.FIELDNAMES}
+
+
+QUAL_SWEEP_FAMILIES = ("summary", "gq", "genotype_patterns", "testability")
+
+
+@dataclass(frozen=True)
+class MendelianQualSweepTables:
+    """Every swept family for one filter mode, over one shared grid."""
+
+    thresholds: tuple[float, ...]
+    summary: list[MendelianQualSweepRow]
+    gq: list[MendelianGQQualSweepRow]
+    genotype_patterns: list[GenotypePatternQualSweepRow]
+    testability: list[TestabilityRecord]
+
+
+def build_mendelian_qual_sweep_tables(
+    annotated_sites: Iterable[QualityAnnotatedSite],
+    *,
+    run_id: str,
+    caller: str,
+    region_stratum: str,
+    filter_mode: str,
+    coverage: float,
+    replicate: int,
+    families: Iterable[str] = ("summary",),
+    truth_sites: Iterable[MendelianSite] | None = None,
+    gq_thresholds: Sequence[int] = DEFAULT_GQ_THRESHOLDS,
+    thresholds: Iterable[float] | None = None,
+    points: int = DEFAULT_QUAL_SWEEP_POINTS,
+) -> MendelianQualSweepTables:
+    """Summarize the trio once per QUAL threshold, for every requested family.
+
+    The dashboard recomputed all of these on every move of its QUAL control,
+    over every variant. Precomputing them turns the control into a lookup.
+
+    The families share one pass because the pass is what costs: masking and
+    re-parsing every site is the expensive half, and it is identical whichever
+    summary is taken afterwards. Building them separately would repeat it once
+    per family, at a grid size the whole point of which is to be large.
+
+    Only the requested families are summarized, though: the genotype patterns
+    alone are a few hundred rows per grid point, and nothing is gained by
+    writing them for a run that asked for the trio summary.
+    """
+    requested = frozenset(families)
+    unknown = sorted(requested - set(QUAL_SWEEP_FAMILIES))
+    if unknown:
+        raise ComparisonError(f"Unsupported QUAL sweep family: {', '.join(unknown)}")
+    if "testability" in requested and truth_sites is None:
+        raise ComparisonError("Testability against truth needs the truth trio sites.")
+
+    annotated = list(annotated_sites)
+    truth = list(truth_sites) if truth_sites is not None else []
+    grid = qual_sweep_grid(annotated, thresholds=thresholds, points=points)
+
+    summary: list[MendelianQualSweepRow] = []
+    gq: list[MendelianGQQualSweepRow] = []
+    genotype_patterns: list[GenotypePatternQualSweepRow] = []
+    testability: list[TestabilityRecord] = []
+    context = {
+        "run_id": run_id,
+        "caller": caller,
+        "region_stratum": region_stratum,
+        "filter_mode": filter_mode,
+        "coverage": coverage,
+        "replicate": replicate,
+    }
+    for threshold in grid:
+        retained = filter_sites_by_quality(annotated, min_qual=threshold)
+        if "summary" in requested:
+            summary.extend(
+                MendelianQualSweepRow(min_qual=threshold, record=record)
+                for record in summarize_sites(retained, **context)
+            )
+        if "gq" in requested:
+            gq.extend(
+                MendelianGQQualSweepRow(min_qual=threshold, record=record)
+                for record in summarize_sites_by_min_gq(
+                    retained, gq_thresholds=gq_thresholds, **context
+                )
+            )
+        if "genotype_patterns" in requested:
+            genotype_patterns.extend(
+                GenotypePatternQualSweepRow(min_qual=threshold, record=record)
+                for record in summarize_genotype_patterns(retained, **context)
+            )
+        if "testability" in requested:
+            testability.extend(
+                TestabilityRecord(min_qual=threshold, **context, **row)
+                for row in summarize_testability_against_truth(
+                    caller_sites=retained, truth_sites=truth
+                )
+            )
+    return MendelianQualSweepTables(
+        thresholds=grid,
+        summary=summary,
+        gq=gq,
+        genotype_patterns=genotype_patterns,
+        testability=testability,
+    )
+
+
 def build_mendelian_qual_sweep(
     annotated_sites: Iterable[QualityAnnotatedSite],
     *,
@@ -1369,48 +1567,19 @@ def build_mendelian_qual_sweep(
     thresholds: Iterable[float] | None = None,
     points: int = DEFAULT_QUAL_SWEEP_POINTS,
 ) -> list[MendelianQualSweepRow]:
-    """Summarize the trio once per QUAL threshold on the grid.
-
-    The dashboard did this on every move of its QUAL control, over every
-    variant. Precomputing it turns the control into a lookup.
-    """
-    annotated = list(annotated_sites)
-    if thresholds is None:
-        observed = [
-            member.qual
-            for site in annotated
-            for member in (site.child, site.father, site.mother)
-            if member is not None and member.qual is not None
-        ]
-        if annotated and not observed:
-            # Otherwise the grid collapses to a single zero threshold and the
-            # sweep writes all-zero rows that read as a clean result. This is
-            # what a contig-naming mismatch between the BED and the VCFs looks
-            # like: sites on one side, quality records on the other.
-            raise ComparisonError(
-                "No QUAL values reached the sites being swept: "
-                f"{len(annotated)} sites, none with a quality record.",
-            )
-        grid = (0.0, *qual_sweep_thresholds(observed, points=points))
-    else:
-        grid = tuple(float(threshold) for threshold in thresholds)
-
-    rows: list[MendelianQualSweepRow] = []
-    for threshold in sorted(dict.fromkeys(grid)):
-        retained = filter_sites_by_quality(annotated, min_qual=threshold)
-        rows.extend(
-            MendelianQualSweepRow(min_qual=threshold, record=record)
-            for record in summarize_sites(
-                retained,
-                run_id=run_id,
-                caller=caller,
-                region_stratum=region_stratum,
-                filter_mode=filter_mode,
-                coverage=coverage,
-                replicate=replicate,
-            )
-        )
-    return rows
+    """Summarize the trio once per QUAL threshold on the grid."""
+    return build_mendelian_qual_sweep_tables(
+        annotated_sites,
+        run_id=run_id,
+        caller=caller,
+        region_stratum=region_stratum,
+        filter_mode=filter_mode,
+        coverage=coverage,
+        replicate=replicate,
+        families=("summary",),
+        thresholds=thresholds,
+        points=points,
+    ).summary
 
 
 def write_mendelian_qual_sweep_tsv(
@@ -1454,6 +1623,247 @@ def load_mendelian_qual_sweep_tsv(input_path: Path) -> list[MendelianQualSweepRo
             )
             for row in reader
         ]
+
+
+MENDELIAN_GQ_QUAL_SWEEP_SCHEMA_VERSION = "giab-trio-mendelian-gq-qual-sweep-v1"
+MENDELIAN_GQ_QUAL_SWEEP_FIELDNAMES = ("min_qual", *MendelianGQRecord.FIELDNAMES)
+GENOTYPE_PATTERN_QUAL_SWEEP_SCHEMA_VERSION = "giab-trio-genotype-pattern-qual-sweep-v1"
+GENOTYPE_PATTERN_QUAL_SWEEP_FIELDNAMES = ("min_qual", *GenotypePatternRecord.FIELDNAMES)
+
+
+def _write_qual_sweep_rows(
+    rows: Iterable[MendelianGQQualSweepRow | GenotypePatternQualSweepRow],
+    output_path: Path,
+    *,
+    fieldnames: Sequence[str],
+    schema_version: str,
+    record_sort_key,
+) -> None:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    ordered = sorted(rows, key=lambda row: (row.min_qual, *record_sort_key(row.record)))
+    with output_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(fieldnames), delimiter="\t")
+        writer.writeheader()
+        for row in ordered:
+            payload = row.record.as_row()
+            payload["schema_version"] = schema_version
+            writer.writerow({"min_qual": row.min_qual, **payload})
+
+
+def write_mendelian_gq_qual_sweep_tsv(
+    rows: Iterable[MendelianGQQualSweepRow], output_path: Path
+) -> None:
+    _write_qual_sweep_rows(
+        rows,
+        output_path,
+        fieldnames=MENDELIAN_GQ_QUAL_SWEEP_FIELDNAMES,
+        schema_version=MENDELIAN_GQ_QUAL_SWEEP_SCHEMA_VERSION,
+        record_sort_key=lambda record: (*_mendelian_sort_key(record), record.min_trio_gq),
+    )
+
+
+def write_genotype_pattern_qual_sweep_tsv(
+    rows: Iterable[GenotypePatternQualSweepRow], output_path: Path
+) -> None:
+    _write_qual_sweep_rows(
+        rows,
+        output_path,
+        fieldnames=GENOTYPE_PATTERN_QUAL_SWEEP_FIELDNAMES,
+        schema_version=GENOTYPE_PATTERN_QUAL_SWEEP_SCHEMA_VERSION,
+        record_sort_key=lambda record: (
+            *_mendelian_sort_key(record),
+            not record.is_violation,
+            record.child_gt,
+            record.father_gt,
+            record.mother_gt,
+        ),
+    )
+
+
+def write_testability_qual_sweep_tsv(
+    records: Iterable[TestabilityRecord], output_path: Path
+) -> None:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    ordered = sorted(records, key=lambda record: (record.min_qual, *_mendelian_sort_key(record)))
+    with output_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(
+            handle, fieldnames=list(TestabilityRecord.FIELDNAMES), delimiter="\t"
+        )
+        writer.writeheader()
+        writer.writerows(record.as_row() for record in ordered)
+
+
+def _load_table_rows(
+    input_path: Path, *, fieldnames: Sequence[str], label: str
+) -> list[dict[str, str]]:
+    with input_path.open(encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle, delimiter="\t")
+        if tuple(reader.fieldnames or ()) != tuple(fieldnames):
+            raise ComparisonError(f"Invalid {label} columns in {input_path}")
+        return list(reader)
+
+
+def load_mendelian_gq_qual_sweep_tsv(input_path: Path) -> list[dict[str, str]]:
+    return _load_table_rows(
+        input_path,
+        fieldnames=MENDELIAN_GQ_QUAL_SWEEP_FIELDNAMES,
+        label="Mendelian GQ QUAL sweep table",
+    )
+
+
+def load_genotype_pattern_qual_sweep_tsv(input_path: Path) -> list[dict[str, str]]:
+    return _load_table_rows(
+        input_path,
+        fieldnames=GENOTYPE_PATTERN_QUAL_SWEEP_FIELDNAMES,
+        label="genotype-pattern QUAL sweep table",
+    )
+
+
+def load_testability_qual_sweep_tsv(input_path: Path) -> list[dict[str, str]]:
+    return _load_table_rows(
+        input_path,
+        fieldnames=TestabilityRecord.FIELDNAMES,
+        label="testability QUAL sweep table",
+    )
+
+
+DENOVO_REVIEW_SCHEMA_VERSION = "giab-trio-denovo-review-v1"
+DENOVO_REVIEW_FIELDNAMES = (
+    "schema_version",
+    "run_id",
+    "caller",
+    "region_stratum",
+    "filter_mode",
+    "coverage",
+    "replicate",
+    "min_member_qual",
+    "chrom",
+    "pos",
+    "ref",
+    "alt",
+    "variant_type",
+    "filter",
+    "child_gt",
+    "father_gt",
+    "mother_gt",
+    "child_gq",
+    "father_gq",
+    "mother_gq",
+    "min_trio_gq",
+    "truth_child_gt",
+    "truth_father_gt",
+    "truth_mother_gt",
+    "truth_support_status",
+    "truth_support_reason",
+    "review_status",
+)
+
+
+def _min_member_qual(annotated: QualityAnnotatedSite) -> float | None:
+    """The greatest QUAL threshold at which every trio member still passes.
+
+    A member with no quality record always passes -- a ``bcftools merge -0``
+    ref-fill has no VCF row and therefore no QUAL -- so it does not enter the
+    minimum. A member that has a record but no QUAL passes only at a zero
+    threshold, which is what a QUAL of 0 would do too, so it enters as 0.
+    """
+    quals = [
+        0.0 if member.qual is None else member.qual
+        for member in (annotated.child, annotated.father, annotated.mother)
+        if member is not None
+    ]
+    return min(quals) if quals else None
+
+
+def build_denovo_review_rows(
+    annotated_sites: Iterable[QualityAnnotatedSite],
+    *,
+    truth_sites: Iterable[MendelianSite],
+    run_id: str,
+    caller: str,
+    region_stratum: str,
+    filter_mode: str,
+    coverage: float,
+    replicate: int,
+) -> list[dict[str, object]]:
+    """The apparent de novo candidates, each carrying the threshold it survives to.
+
+    This family is per-variant detail, not an aggregate, so it is the one that
+    must not be crossed with the QUAL grid: a few hundred candidates times two
+    hundred grid points is a table two hundred times larger than the callset
+    fact it reports, most of it repeated.
+
+    It does not need to be. Raising the threshold can only mask a member back
+    to ``./.``, which makes the site untestable and therefore no longer a
+    violation of any category: the candidate set shrinks monotonically and a
+    candidate never appears that was not one at a zero threshold. So the whole
+    sweep is recoverable from the zero-threshold candidates plus, per
+    candidate, the highest threshold at which it still stands -- the minimum
+    QUAL over its trio members. The dashboard keeps the rows whose
+    ``min_member_qual`` is at least the chosen threshold, with no recomputation
+    and no cross product.
+    """
+    annotated = list(annotated_sites)
+    annotated_by_key = {
+        (site.site.chrom, site.site.pos, site.site.ref, site.site.alt): site
+        for site in annotated
+    }
+    rows: list[dict[str, object]] = []
+    for row in annotate_denovo_candidates_against_truth(
+        caller_sites=filter_sites_by_quality(annotated, min_qual=0.0),
+        truth_sites=truth_sites,
+    ):
+        candidate = annotated_by_key.get((row["chrom"], row["pos"], row["ref"], row["alt"]))
+        rows.append(
+            {
+                "schema_version": DENOVO_REVIEW_SCHEMA_VERSION,
+                "run_id": run_id,
+                "caller": caller,
+                "region_stratum": region_stratum,
+                "filter_mode": filter_mode,
+                "coverage": coverage,
+                "replicate": replicate,
+                "min_member_qual": (
+                    None if candidate is None else _min_member_qual(candidate)
+                ),
+                **row,
+            }
+        )
+    return rows
+
+
+def write_denovo_review_tsv(rows: Iterable[dict[str, object]], output_path: Path) -> None:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    ordered = sorted(
+        rows,
+        key=lambda row: (
+            MENDELIAN_CALLER_ORDER.index(str(row["caller"])),
+            row["coverage"],
+            row["replicate"],
+            str(row["filter_mode"]),
+            str(row["chrom"]),
+            int(str(row["pos"])),
+            str(row["ref"]),
+            str(row["alt"]),
+        ),
+    )
+    with output_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(
+            handle, fieldnames=list(DENOVO_REVIEW_FIELDNAMES), delimiter="\t"
+        )
+        writer.writeheader()
+        writer.writerows(
+            {name: "" if row.get(name) is None else row[name] for name in DENOVO_REVIEW_FIELDNAMES}
+            for row in ordered
+        )
+
+
+def load_denovo_review_tsv(input_path: Path) -> list[dict[str, str]]:
+    return _load_table_rows(
+        input_path,
+        fieldnames=DENOVO_REVIEW_FIELDNAMES,
+        label="de novo review table",
+    )
 
 
 VARIANT_QUALITY_SCHEMA_VERSION = "giab-trio-variant-quality-v2"
@@ -1880,6 +2290,51 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--gq-qual-sweep-output",
+        type=Path,
+        help=(
+            "Write the minimum-trio-GQ summary at each QUAL threshold on the "
+            "grid. --gq-output covers the zero threshold only."
+        ),
+    )
+    parser.add_argument(
+        "--genotype-pattern-qual-sweep-output",
+        type=Path,
+        help=(
+            "Write the trio genotype pattern counts at each QUAL threshold on "
+            "the grid."
+        ),
+    )
+    parser.add_argument(
+        "--testability-qual-sweep-output",
+        type=Path,
+        help=(
+            "Write what the caller retains of the truth trio's testable sites "
+            "at each QUAL threshold on the grid. Needs the truth trio VCFs."
+        ),
+    )
+    parser.add_argument(
+        "--denovo-review-output",
+        type=Path,
+        help=(
+            "Write the apparent de novo candidates with the truth trio's "
+            "evidence for each. One row per candidate, carrying the highest "
+            "QUAL threshold at which it still stands, rather than one row per "
+            "candidate per grid point. Needs the truth trio VCFs."
+        ),
+    )
+    parser.add_argument("--truth-child-vcf", type=Path)
+    parser.add_argument("--truth-father-vcf", type=Path)
+    parser.add_argument(
+        "--truth-mother-vcf",
+        type=Path,
+        help=(
+            "The truth trio VCFs, required by --testability-qual-sweep-output "
+            "and --denovo-review-output, which compare the caller's trio "
+            "against the truth trio's exact alleles."
+        ),
+    )
+    parser.add_argument(
         "--variant-quality-output",
         type=Path,
         help=(
@@ -1929,11 +2384,32 @@ def main(argv: list[str] | None = None) -> int:
     )
     write_mendelian_tsv(records, args.output)
 
+    sweep_families = tuple(
+        family
+        for family, requested in (
+            ("summary", args.qual_sweep_output),
+            ("gq", args.gq_qual_sweep_output),
+            ("genotype_patterns", args.genotype_pattern_qual_sweep_output),
+            ("testability", args.testability_qual_sweep_output),
+        )
+        if requested is not None
+    )
+    needs_truth = (
+        args.testability_qual_sweep_output is not None
+        or args.denovo_review_output is not None
+    )
+    needs_quality = (
+        bool(sweep_families)
+        or args.variant_quality_output is not None
+        or args.denovo_review_output is not None
+    )
+
     quality_by_sample: dict[str, list[VariantQuality]] = {}
-    if args.qual_sweep_output is not None or args.variant_quality_output is not None:
-        # Read once. Both outputs are derived from the same records, and the
-        # region filter that dominates this read costs hours on a whole-genome
-        # BED -- paying it twice for the same three files is pure waste.
+    if needs_quality:
+        # Read once. Every output below is derived from the same records, and
+        # the region filter that dominates this read costs hours on a
+        # whole-genome BED -- paying it twice for the same three files is pure
+        # waste.
         quality_by_sample = {
             sample_id: filter_calls_to_regions(
                 load_vcf_qualities(vcf_path, sample_id=sample_id), args.regions_bed
@@ -1945,28 +2421,95 @@ def main(argv: list[str] | None = None) -> int:
             )
         }
 
+    truth_sites_by_filter: dict[str, list[MendelianSite]] = {}
+    if needs_truth:
+        truth_vcfs = (args.truth_child_vcf, args.truth_father_vcf, args.truth_mother_vcf)
+        if any(path is None for path in truth_vcfs):
+            raise ComparisonError(
+                "--testability-qual-sweep-output and --denovo-review-output compare "
+                "the caller's trio against the truth trio, so they need "
+                "--truth-child-vcf, --truth-father-vcf and --truth-mother-vcf.",
+                code="MENDELIAN_TRUTH_VCFS_MISSING",
+            )
+        for filter_mode in filter_modes:
+            truth_sites_by_filter[filter_mode] = load_sites_from_vcfs(
+                child_vcf=args.truth_child_vcf,
+                father_vcf=args.truth_father_vcf,
+                mother_vcf=args.truth_mother_vcf,
+                regions_bed=args.regions_bed,
+                filter_mode=filter_mode,
+                bcftools=args.bcftools,
+            )
+
+    annotated_by_filter: dict[str, list[QualityAnnotatedSite]] = {}
+    if needs_quality:
+        annotated_by_filter = {
+            filter_mode: annotate_sites_with_quality(
+                sites,
+                child_records=quality_by_sample["HG002"],
+                father_records=quality_by_sample["HG003"],
+                mother_records=quality_by_sample["HG004"],
+            )
+            for filter_mode, sites in sites_by_filter.items()
+        }
+
+    sweep_tables: dict[str, MendelianQualSweepTables] = {}
+    if sweep_families:
+        gq_thresholds = tuple(dict.fromkeys(args.gq_threshold or DEFAULT_GQ_THRESHOLDS))
+        sweep_tables = {
+            filter_mode: build_mendelian_qual_sweep_tables(
+                annotated,
+                run_id=args.run_id,
+                caller=args.caller,
+                region_stratum=args.region_stratum,
+                filter_mode=filter_mode,
+                coverage=args.coverage,
+                replicate=args.replicate,
+                families=sweep_families,
+                truth_sites=truth_sites_by_filter.get(filter_mode),
+                gq_thresholds=gq_thresholds,
+                points=args.qual_sweep_points,
+            )
+            for filter_mode, annotated in annotated_by_filter.items()
+        }
+
     if args.qual_sweep_output is not None:
         write_mendelian_qual_sweep_tsv(
+            [row for tables in sweep_tables.values() for row in tables.summary],
+            args.qual_sweep_output,
+        )
+    if args.gq_qual_sweep_output is not None:
+        write_mendelian_gq_qual_sweep_tsv(
+            [row for tables in sweep_tables.values() for row in tables.gq],
+            args.gq_qual_sweep_output,
+        )
+    if args.genotype_pattern_qual_sweep_output is not None:
+        write_genotype_pattern_qual_sweep_tsv(
+            [row for tables in sweep_tables.values() for row in tables.genotype_patterns],
+            args.genotype_pattern_qual_sweep_output,
+        )
+    if args.testability_qual_sweep_output is not None:
+        write_testability_qual_sweep_tsv(
+            [row for tables in sweep_tables.values() for row in tables.testability],
+            args.testability_qual_sweep_output,
+        )
+    if args.denovo_review_output is not None:
+        write_denovo_review_tsv(
             [
                 row
-                for filter_mode, sites in sites_by_filter.items()
-                for row in build_mendelian_qual_sweep(
-                    annotate_sites_with_quality(
-                        sites,
-                        child_records=quality_by_sample["HG002"],
-                        father_records=quality_by_sample["HG003"],
-                        mother_records=quality_by_sample["HG004"],
-                    ),
+                for filter_mode, annotated in annotated_by_filter.items()
+                for row in build_denovo_review_rows(
+                    annotated,
+                    truth_sites=truth_sites_by_filter[filter_mode],
                     run_id=args.run_id,
                     caller=args.caller,
                     region_stratum=args.region_stratum,
                     filter_mode=filter_mode,
                     coverage=args.coverage,
                     replicate=args.replicate,
-                    points=args.qual_sweep_points,
                 )
             ],
-            args.qual_sweep_output,
+            args.denovo_review_output,
         )
     if args.variant_quality_output is not None:
         write_variant_quality_parquet(

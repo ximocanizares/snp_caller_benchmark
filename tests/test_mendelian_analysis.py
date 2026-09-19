@@ -1250,3 +1250,500 @@ def test_the_zero_threshold_row_is_the_unfiltered_baseline() -> None:
     at_zero = summarize(filter_sites_by_quality(annotated, min_qual=0.0))
 
     assert unfiltered == at_zero
+
+
+def _write_trio_bcftools_stub(tmp_path: Path, *, caller_rows: str, truth_rows: str) -> Path:
+    """A bcftools whose `query` returns the rows of whichever trio was merged.
+
+    `_write_bcftools_stub` answers every query with the same rows, which makes
+    the truth trio identical to the caller's and turns every comparison between
+    them into a tautology. The merge, the view and the query of one call share a
+    temporary directory, so the merge can leave that trio's rows there for the
+    query to read.
+    """
+    stub = tmp_path / "bcftools"
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"caller_rows={shlex_quote(caller_rows)}\n"
+        f"truth_rows={shlex_quote(truth_rows)}\n"
+        'command="$1"\n'
+        "shift\n"
+        'if [ "$command" = "merge" ]; then\n'
+        '  rows="$caller_rows"\n'
+        '  output=""\n'
+        '  previous=""\n'
+        '  for argument in "$@"; do\n'
+        '    if [ "$previous" = "-o" ]; then output="$argument"; fi\n'
+        '    case "$argument" in *truth_child.vcf.gz) rows="$truth_rows";; esac\n'
+        '    previous="$argument"\n'
+        "  done\n"
+        '  printf %s "$rows" > "$(dirname "$output")/rows.txt"\n'
+        'elif [ "$command" = "query" ]; then\n'
+        '  last=""\n'
+        '  for argument in "$@"; do last="$argument"; done\n'
+        '  cat "$(dirname "$last")/rows.txt"\n'
+        "fi\n"
+        "exit 0\n",
+        encoding="ascii",
+    )
+    stub.chmod(0o755)
+    return stub
+
+
+# One trio, written once and reused by every family's test. The QUAL of each
+# member is distinct so that raising the threshold masks members one at a time,
+# and the truth trio deliberately disagrees with the caller: it carries a site
+# the caller never called, a parental allele the caller missed, and it lacks one
+# of the caller's apparent de novo alleles entirely.
+_CALLER_CALLS = {
+    # position: (ref, alt, (child gt, qual, gq), (father ...), (mother ...))
+    10: ("A", "C", ("0/1", 80.0, 50), ("0/1", 75.0, 40), ("0/0", 70.0, 30)),
+    20: ("A", "G", ("0/1", 60.0, 60), ("0/0", 55.0, 55), ("0/0", 50.0, 45)),
+    30: ("A", "T", ("1/1", 40.0, 35), ("0/1", 35.0, 25), ("0/0", 30.0, 15)),
+    40: ("AT", "A", ("0/1", 20.0, 20), ("0/0", 15.0, 20), ("0/0", 10.0, 20)),
+    50: ("A", "C", ("./.", 90.0, None), ("0/1", 65.0, 30), ("0/0", 60.0, 30)),
+    60: ("A", "G", ("0/1", 95.0, 70), ("0/1", 92.0, 70), ("0/1", 88.0, 70)),
+    # Both parents silent: bcftools merge -0 ref-fills them, so they have a
+    # genotype but no quality record at all.
+    70: ("A", "C", ("0/1", 55.0, 45), None, None),
+    # A record that exists but carries no QUAL. It clears a zero threshold and
+    # nothing above it, exactly as a QUAL of 0 would -- which is how it has to
+    # enter the minimum the de novo table carries.
+    90: ("A", "C", ("0/1", None, 40), None, None),
+}
+_TRUTH_SITE_ROWS = (
+    "chr1\t10\tA\tC\tPASS\t0/1\t0/1\t0/0\t50\t50\t50\n"
+    "chr1\t20\tA\tG\tPASS\t0/1\t0/1\t0/0\t50\t50\t50\n"
+    "chr1\t40\tAT\tA\tPASS\t0/1\t0/0\t0/0\t50\t50\t50\n"
+    "chr1\t50\tA\tC\tPASS\t0/1\t0/1\t0/0\t50\t50\t50\n"
+    "chr1\t60\tA\tG\tPASS\t0/1\t0/1\t0/1\t50\t50\t50\n"
+    "chr1\t80\tA\tC\tPASS\t0/1\t0/0\t0/1\t50\t50\t50\n"
+)
+
+
+def _caller_site_rows() -> str:
+    rows = []
+    for position, (ref, alt, *members) in sorted(_CALLER_CALLS.items()):
+        genotypes = [member[0] if member is not None else "0/0" for member in members]
+        gqs = [
+            "." if member is None or member[2] is None else str(member[2])
+            for member in members
+        ]
+        rows.append(
+            "\t".join(("chr1", str(position), ref, alt, "PASS", *genotypes, *gqs)) + "\n"
+        )
+    return "".join(rows)
+
+
+def _build_trio_fixture(tmp_path: Path) -> dict[str, object]:
+    regions = tmp_path / "regions.bed"
+    regions.write_text("chr1\t0\t1000\n", encoding="ascii")
+    for index, (sample_id, name) in enumerate(
+        (("HG002", "child"), ("HG003", "father"), ("HG004", "mother"))
+    ):
+        rows = ""
+        for position, (ref, alt, *members) in sorted(_CALLER_CALLS.items()):
+            member = members[index]
+            if member is None:
+                continue
+            genotype, qual, gq = member
+            gq_text = "." if gq is None else str(gq)
+            qual_text = "." if qual is None else f"{qual:.1f}"
+            rows += (
+                f"chr1\t{position}\t.\t{ref}\t{alt}\t{qual_text}\tPASS\t.\t"
+                f"GT:GQ:DP\t{genotype}:{gq_text}:30\n"
+            )
+        _write_single_sample_vcf(tmp_path / f"{name}.vcf.gz", rows, sample_id)
+        _write_single_sample_vcf(
+            tmp_path / f"truth_{name}.vcf.gz",
+            "chr1\t10\t.\tA\tC\t50.0\tPASS\t.\tGT:GQ:DP\t0/1:50:30\n",
+            sample_id,
+        )
+    stub = _write_trio_bcftools_stub(
+        tmp_path, caller_rows=_caller_site_rows(), truth_rows=_TRUTH_SITE_ROWS
+    )
+    return {
+        "regions": regions,
+        "bcftools": stub,
+        "caller_vcfs": {
+            "HG002": tmp_path / "child.vcf.gz",
+            "HG003": tmp_path / "father.vcf.gz",
+            "HG004": tmp_path / "mother.vcf.gz",
+        },
+        "truth_vcfs": {
+            "HG002": tmp_path / "truth_child.vcf.gz",
+            "HG003": tmp_path / "truth_father.vcf.gz",
+            "HG004": tmp_path / "truth_mother.vcf.gz",
+        },
+    }
+
+
+def _notebook_inputs(fixture: dict[str, object]):
+    """Rebuild what the dashboard cell held: annotated caller sites and truth sites.
+
+    Same three VCFs, same region BED, same annotation step -- this is the
+    notebook's own construction, so a family summarized from it is the reference
+    the precomputed table has to match.
+    """
+    caller_vcfs = fixture["caller_vcfs"]
+    truth_vcfs = fixture["truth_vcfs"]
+    quality_by_sample = {
+        sample_id: filter_calls_to_regions(
+            load_vcf_qualities(path, sample_id=sample_id), fixture["regions"]
+        )
+        for sample_id, path in caller_vcfs.items()
+    }
+    annotated = annotate_sites_with_quality(
+        load_sites_from_vcfs(
+            child_vcf=caller_vcfs["HG002"],
+            father_vcf=caller_vcfs["HG003"],
+            mother_vcf=caller_vcfs["HG004"],
+            regions_bed=fixture["regions"],
+            filter_mode="ALL",
+            bcftools=str(fixture["bcftools"]),
+        ),
+        child_records=quality_by_sample["HG002"],
+        father_records=quality_by_sample["HG003"],
+        mother_records=quality_by_sample["HG004"],
+    )
+    truth_sites = load_sites_from_vcfs(
+        child_vcf=truth_vcfs["HG002"],
+        father_vcf=truth_vcfs["HG003"],
+        mother_vcf=truth_vcfs["HG004"],
+        regions_bed=fixture["regions"],
+        filter_mode="ALL",
+        bcftools=str(fixture["bcftools"]),
+    )
+    return annotated, truth_sites
+
+
+_RUN_CONTEXT = {
+    "run_id": "run1",
+    "caller": "freebayes",
+    "region_stratum": "GIAB_TRIO_COMMON",
+    "filter_mode": "ALL",
+    "coverage": 30.0,
+    "replicate": 1,
+}
+
+
+def _run_main_for_all_families(tmp_path: Path, fixture: dict[str, object]) -> None:
+    caller_vcfs = fixture["caller_vcfs"]
+    truth_vcfs = fixture["truth_vcfs"]
+    assert (
+        main(
+            [
+                "--child-vcf", str(caller_vcfs["HG002"]),
+                "--father-vcf", str(caller_vcfs["HG003"]),
+                "--mother-vcf", str(caller_vcfs["HG004"]),
+                "--truth-child-vcf", str(truth_vcfs["HG002"]),
+                "--truth-father-vcf", str(truth_vcfs["HG003"]),
+                "--truth-mother-vcf", str(truth_vcfs["HG004"]),
+                "--regions-bed", str(fixture["regions"]),
+                "--output", str(tmp_path / "mendelian.tsv"),
+                "--gq-qual-sweep-output", str(tmp_path / "gq_sweep.tsv"),
+                "--genotype-pattern-qual-sweep-output", str(tmp_path / "patterns.tsv"),
+                "--testability-qual-sweep-output", str(tmp_path / "testability.tsv"),
+                "--denovo-review-output", str(tmp_path / "denovo.tsv"),
+                "--qual-sweep-points", "6",
+                "--filter-mode", "ALL",
+                "--caller", "freebayes",
+                "--run-id", "run1",
+                "--coverage", "30",
+                "--bcftools", str(fixture["bcftools"]),
+            ]
+        )
+        == 0
+    )
+
+
+def _cell(value: object) -> str:
+    return "" if value is None else str(value)
+
+
+def _swept_threshold(rows: list[dict[str, str]]) -> float:
+    """A grid threshold that actually masks part of the trio.
+
+    Comparing at zero would pass with the QUAL filtering removed altogether,
+    which is the mistake this whole family of tests exists to catch.
+    """
+    thresholds = sorted({float(row["min_qual"]) for row in rows})
+    assert len(thresholds) > 2, thresholds
+    return thresholds[len(thresholds) // 2]
+
+
+def test_gq_qual_sweep_reproduces_the_notebook_at_the_same_threshold(
+    tmp_path: Path,
+) -> None:
+    """`gq_rows` came from summarize_sites_by_min_gq over the QUAL-filtered sites.
+
+    The notebook crossed the reader's QUAL threshold with the minimum-trio-GQ
+    axis on every move of the control. `mendelian.gq.tsv` only ever covered the
+    zero threshold, so the second axis is what this table adds.
+    """
+    from snp_pipeline.benchmark.mendelian import (
+        MENDELIAN_GQ_QUAL_SWEEP_SCHEMA_VERSION,
+        load_mendelian_gq_qual_sweep_tsv,
+    )
+
+    fixture = _build_trio_fixture(tmp_path)
+    _run_main_for_all_families(tmp_path, fixture)
+    rows = load_mendelian_gq_qual_sweep_tsv(tmp_path / "gq_sweep.tsv")
+    threshold = _swept_threshold(rows)
+
+    annotated, _truth = _notebook_inputs(fixture)
+    expected = {}
+    for record in summarize_sites_by_min_gq(
+        filter_sites_by_quality(annotated, min_qual=threshold), **_RUN_CONTEXT
+    ):
+        payload = record.as_row()
+        payload["schema_version"] = MENDELIAN_GQ_QUAL_SWEEP_SCHEMA_VERSION
+        expected[(record.variant_type, record.min_trio_gq)] = {
+            name: _cell(value) for name, value in payload.items()
+        }
+
+    observed = {
+        (row["variant_type"], int(row["min_trio_gq"])): {
+            name: value for name, value in row.items() if name != "min_qual"
+        }
+        for row in rows
+        if float(row["min_qual"]) == threshold
+    }
+
+    assert observed == expected
+    # The reference must not be the empty summary, or it would match anything.
+    assert any(int(row["testable_sites"]) > 0 for row in observed.values())
+
+
+def test_genotype_pattern_qual_sweep_reproduces_the_notebook_at_the_same_threshold(
+    tmp_path: Path,
+) -> None:
+    """`genotype_pattern_rows` came from summarize_genotype_patterns over the same sites."""
+    from snp_pipeline.benchmark.mendelian import (
+        GENOTYPE_PATTERN_QUAL_SWEEP_SCHEMA_VERSION,
+        load_genotype_pattern_qual_sweep_tsv,
+    )
+
+    fixture = _build_trio_fixture(tmp_path)
+    _run_main_for_all_families(tmp_path, fixture)
+    rows = load_genotype_pattern_qual_sweep_tsv(tmp_path / "patterns.tsv")
+    threshold = _swept_threshold(rows)
+
+    annotated, _truth = _notebook_inputs(fixture)
+    expected = {}
+    for record in summarize_genotype_patterns(
+        filter_sites_by_quality(annotated, min_qual=threshold), **_RUN_CONTEXT
+    ):
+        payload = record.as_row()
+        payload["schema_version"] = GENOTYPE_PATTERN_QUAL_SWEEP_SCHEMA_VERSION
+        expected[
+            (
+                record.variant_type,
+                record.child_gt,
+                record.father_gt,
+                record.mother_gt,
+                record.violation_category,
+            )
+        ] = {name: _cell(value) for name, value in payload.items()}
+
+    observed = {
+        (
+            row["variant_type"],
+            row["child_gt"],
+            row["father_gt"],
+            row["mother_gt"],
+            row["violation_category"],
+        ): {name: value for name, value in row.items() if name != "min_qual"}
+        for row in rows
+        if float(row["min_qual"]) == threshold
+    }
+
+    assert observed == expected
+    # The threshold must have masked something, or this would also pass with
+    # the QUAL filtering dropped.
+    assert any(pattern[1] == "./." for pattern in expected)
+
+
+def test_testability_qual_sweep_reproduces_the_notebook_at_the_same_threshold(
+    tmp_path: Path,
+) -> None:
+    """`testability_rows` needed the truth trio, which the CLI did not take.
+
+    The comparison is asymmetric -- what the caller retains of the truth's
+    testable sites -- so it is only right if the truth trio goes in as the truth
+    trio.
+    """
+    from snp_pipeline.benchmark.mendelian import (
+        TESTABILITY_QUAL_SWEEP_SCHEMA_VERSION,
+        load_testability_qual_sweep_tsv,
+    )
+
+    fixture = _build_trio_fixture(tmp_path)
+    _run_main_for_all_families(tmp_path, fixture)
+    rows = load_testability_qual_sweep_tsv(tmp_path / "testability.tsv")
+    threshold = _swept_threshold(rows)
+
+    annotated, truth_sites = _notebook_inputs(fixture)
+    expected = {
+        row["variant_type"]: {
+            **{name: _cell(value) for name, value in row.items()},
+            **{name: _cell(value) for name, value in _RUN_CONTEXT.items()},
+            "schema_version": TESTABILITY_QUAL_SWEEP_SCHEMA_VERSION,
+        }
+        for row in summarize_testability_against_truth(
+            caller_sites=filter_sites_by_quality(annotated, min_qual=threshold),
+            truth_sites=truth_sites,
+        )
+    }
+    observed = {
+        row["variant_type"]: {
+            name: value for name, value in row.items() if name != "min_qual"
+        }
+        for row in rows
+        if float(row["min_qual"]) == threshold
+    }
+
+    assert observed == expected
+    # The truth trio really does disagree with the caller's, so the comparison
+    # has something to report.
+    assert int(expected["ALL"]["truth_testable_missing_in_caller"]) > 0
+    assert int(expected["ALL"]["truth_testable_called_but_not_testable"]) > 0
+
+
+def test_denovo_review_rows_reproduce_the_notebook_at_every_threshold(
+    tmp_path: Path,
+) -> None:
+    """One row per candidate, filtered by its own minimum member QUAL.
+
+    `denovo_review_rows` is per-variant detail, not an aggregate, so crossing it
+    with the grid would multiply it by the grid size. It does not need to be
+    crossed: raising the threshold only masks members, a masked member makes the
+    site untestable, and an untestable site is a violation of nothing. So every
+    grid point's candidate list is a subset of the zero-threshold one, selected
+    by the minimum QUAL across the site's trio members.
+    """
+    from snp_pipeline.benchmark.mendelian import (
+        DENOVO_REVIEW_FIELDNAMES,
+        load_denovo_review_tsv,
+        load_mendelian_gq_qual_sweep_tsv,
+    )
+
+    fixture = _build_trio_fixture(tmp_path)
+    _run_main_for_all_families(tmp_path, fixture)
+    rows = load_denovo_review_tsv(tmp_path / "denovo.tsv")
+    grid = sorted(
+        {
+            float(row["min_qual"])
+            for row in load_mendelian_gq_qual_sweep_tsv(tmp_path / "gq_sweep.tsv")
+        }
+    )
+    annotated, truth_sites = _notebook_inputs(fixture)
+    variant_fields = DENOVO_REVIEW_FIELDNAMES[DENOVO_REVIEW_FIELDNAMES.index("chrom") :]
+
+    candidate_counts = set()
+    for threshold in grid:
+        expected = sorted(
+            tuple(_cell(row[name]) for name in variant_fields)
+            for row in annotate_denovo_candidates_against_truth(
+                caller_sites=filter_sites_by_quality(annotated, min_qual=threshold),
+                truth_sites=truth_sites,
+            )
+        )
+        observed = sorted(
+            tuple(row[name] for name in variant_fields)
+            for row in rows
+            if float(row["min_member_qual"]) >= threshold
+        )
+        assert observed == expected, threshold
+        candidate_counts.add(len(expected))
+
+    # The candidate list must actually shrink across the grid, or selecting by
+    # min_member_qual would be untested.
+    assert len(candidate_counts) > 1
+    assert max(candidate_counts) > 0
+
+
+def test_the_denovo_table_is_not_crossed_with_the_qual_grid(tmp_path: Path) -> None:
+    """Per-variant detail times the grid is the table this deliberately is not.
+
+    At the default 200 grid points that would be a table two hundred times the
+    size of the candidate list, carrying the same variants over and over.
+    """
+    from snp_pipeline.benchmark.mendelian import (
+        load_denovo_review_tsv,
+        load_mendelian_gq_qual_sweep_tsv,
+    )
+
+    fixture = _build_trio_fixture(tmp_path)
+    _run_main_for_all_families(tmp_path, fixture)
+    rows = load_denovo_review_tsv(tmp_path / "denovo.tsv")
+    thresholds = {
+        float(row["min_qual"])
+        for row in load_mendelian_gq_qual_sweep_tsv(tmp_path / "gq_sweep.tsv")
+    }
+
+    annotated, truth_sites = _notebook_inputs(fixture)
+    candidates_at_zero = annotate_denovo_candidates_against_truth(
+        caller_sites=filter_sites_by_quality(annotated, min_qual=0.0),
+        truth_sites=truth_sites,
+    )
+
+    assert len(thresholds) > 1
+    assert len(rows) == len(candidates_at_zero)
+    assert {(row["chrom"], int(row["pos"])) for row in rows} == {
+        (row["chrom"], row["pos"]) for row in candidates_at_zero
+    }
+
+
+def test_testability_and_denovo_outputs_require_the_truth_trio(tmp_path: Path) -> None:
+    """Both compare against the truth trio, so neither can be asked for without it."""
+    fixture = _build_trio_fixture(tmp_path)
+    caller_vcfs = fixture["caller_vcfs"]
+
+    with pytest.raises(ComparisonError) as raised:
+        main(
+            [
+                "--child-vcf", str(caller_vcfs["HG002"]),
+                "--father-vcf", str(caller_vcfs["HG003"]),
+                "--mother-vcf", str(caller_vcfs["HG004"]),
+                "--regions-bed", str(fixture["regions"]),
+                "--output", str(tmp_path / "mendelian.tsv"),
+                "--denovo-review-output", str(tmp_path / "denovo.tsv"),
+                "--filter-mode", "ALL",
+                "--caller", "freebayes",
+                "--run-id", "run1",
+                "--coverage", "30",
+                "--bcftools", str(fixture["bcftools"]),
+            ]
+        )
+
+    assert "--truth-child-vcf" in str(raised.value)
+
+
+def test_the_swept_families_share_one_pass_over_the_sites(tmp_path: Path) -> None:
+    """Masking and re-parsing every site is the expensive half of a sweep.
+
+    Four families each taking their own pass would pay it four times, at a grid
+    size whose whole purpose is to be large.
+    """
+    import snp_pipeline.benchmark.mendelian as mendelian_module
+
+    fixture = _build_trio_fixture(tmp_path)
+    calls: list[float] = []
+    original = mendelian_module.filter_sites_by_quality
+
+    def counting_filter(sites, *, min_qual):
+        calls.append(min_qual)
+        return original(sites, min_qual=min_qual)
+
+    mendelian_module.filter_sites_by_quality = counting_filter
+    try:
+        _run_main_for_all_families(tmp_path, fixture)
+    finally:
+        mendelian_module.filter_sites_by_quality = original
+
+    thresholds = sorted(set(calls))
+    # One pass per grid point for the three swept families, plus the single
+    # zero-threshold pass the de novo table needs.
+    assert len(calls) == len(thresholds) + 1
