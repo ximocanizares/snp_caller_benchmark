@@ -4,6 +4,8 @@ import csv
 import json
 from pathlib import Path
 
+import pytest
+
 from snp_pipeline.pop_comparison import build_pop_caller_comparison
 from snp_pipeline.pop_comparison_summary import (
     POP_ALLELE_CONCORDANCE_SUMMARY_SCHEMA_VERSION,
@@ -376,3 +378,99 @@ def _write_deepvariant_vcf(path: Path) -> None:
         "chr1\t2\t.\tA\tG\t50\tPASS\t.\tGT\t0/1\t0/0\n",
         encoding="utf-8",
     )
+
+
+def test_genotype_quality_stats_do_not_retain_per_row_values() -> None:
+    """Counts and means need a sum and a count, not every value.
+
+    At whole-genome scale each row fans out to five aggregation keys, so
+    retaining the values costs hundreds of gigabytes per caller for two
+    numbers that a running total gives exactly.
+    """
+    from snp_pipeline.pop_comparison_summary import _GenotypeQualityStats
+
+    stats = _GenotypeQualityStats(
+        caller="c",
+        variant_type="SNP",
+        truth_af_bin="all",
+        genotype_status="all",
+        gq_bin="all",
+        dp_bin="all",
+    )
+    for value in (10.0, 20.0, 60.0):
+        stats.observe_gq(value)
+    for value in (4.0, 8.0):
+        stats.observe_dp(value)
+
+    assert stats.gq_observed == 3
+    assert stats.mean_gq == pytest.approx(30.0)
+    assert stats.dp_observed == 2
+    assert stats.mean_dp == pytest.approx(6.0)
+    # No attribute may hold the individual observations.
+    retained = [
+        name
+        for name, value in vars(stats).items()
+        if isinstance(value, (list, set, dict)) and value
+    ]
+    assert retained == [], f"per-row values retained in {retained}"
+
+
+def test_mean_of_no_observations_is_absent_not_zero() -> None:
+    """An absent mean and a mean of zero are different claims."""
+    from snp_pipeline.pop_comparison_summary import _GenotypeQualityStats
+
+    stats = _GenotypeQualityStats(
+        caller="c",
+        variant_type="SNP",
+        truth_af_bin="all",
+        genotype_status="all",
+        gq_bin="all",
+        dp_bin="all",
+    )
+
+    assert stats.gq_observed == 0
+    assert stats.mean_gq is None
+    assert stats.mean_dp is None
+
+
+def test_running_mean_matches_sum_over_the_retained_values() -> None:
+    """The lists this replaced were summed with builtin `sum()`, which has used
+    compensated summation since CPython 3.12. A naive `+=` is not equivalent
+    for non-integer floats — and FreeBayes declares GQ as Float — so the
+    accumulator compensates too, and these means stay bit-identical to the
+    ones previously published."""
+    import random
+
+    from snp_pipeline.pop_comparison_summary import _GenotypeQualityStats
+
+    random.seed(20260919)
+    values = [random.uniform(0.0, 200.0) for _ in range(20000)]
+    stats = _GenotypeQualityStats(
+        caller="c",
+        variant_type="SNP",
+        truth_af_bin="all",
+        genotype_status="all",
+        gq_bin="all",
+        dp_bin="all",
+    )
+    for value in values:
+        stats.observe_gq(value)
+
+    assert stats.mean_gq == sum(values) / len(values)
+
+
+def test_running_mean_is_exact_for_the_classic_repeating_decimal() -> None:
+    from snp_pipeline.pop_comparison_summary import _GenotypeQualityStats
+
+    stats = _GenotypeQualityStats(
+        caller="c",
+        variant_type="SNP",
+        truth_af_bin="all",
+        genotype_status="all",
+        gq_bin="all",
+        dp_bin="all",
+    )
+    for _ in range(10):
+        stats.observe_dp(0.1)
+
+    assert stats.dp_total == 1.0

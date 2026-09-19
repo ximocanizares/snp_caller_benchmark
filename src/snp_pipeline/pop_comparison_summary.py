@@ -254,12 +254,49 @@ class _GenotypeQualityStats:
     compared: int = 0
     concordant: int = 0
     discordant: int = 0
-    gqs: list[float] = field(default_factory=list)
-    dps: list[float] = field(default_factory=list)
+    # Running totals, not the values themselves: only a count and a mean are
+    # ever read from these, and each row fans out to five aggregation keys, so
+    # retaining the observations costs hundreds of gigabytes per caller at
+    # whole-genome scale for two numbers a sum gives exactly.
+    gq_observed: int = 0
+    _gq_sum: float = 0.0
+    _gq_compensation: float = 0.0
+    dp_observed: int = 0
+    _dp_sum: float = 0.0
+    _dp_compensation: float = 0.0
     gq_native: int = 0
     gq_estimated_from_gl: int = 0
     gq_estimated_from_pl: int = 0
     gq_missing: int = 0
+
+    def observe_gq(self, value: float) -> None:
+        self.gq_observed += 1
+        self._gq_sum, self._gq_compensation = _neumaier_add(
+            self._gq_sum, self._gq_compensation, value
+        )
+
+    def observe_dp(self, value: float) -> None:
+        self.dp_observed += 1
+        self._dp_sum, self._dp_compensation = _neumaier_add(
+            self._dp_sum, self._dp_compensation, value
+        )
+
+    @property
+    def gq_total(self) -> float:
+        return self._gq_sum + self._gq_compensation
+
+    @property
+    def dp_total(self) -> float:
+        return self._dp_sum + self._dp_compensation
+
+    @property
+    def mean_gq(self) -> float | None:
+        """None rather than zero: no observations is not an average of zero."""
+        return self.gq_total / self.gq_observed if self.gq_observed else None
+
+    @property
+    def mean_dp(self) -> float | None:
+        return self.dp_total / self.dp_observed if self.dp_observed else None
 
 
 def build_pop_comparison_summary(
@@ -562,14 +599,14 @@ def _add_genotype_quality_row(stats: _GenotypeQualityStats, row: dict[str, str])
     gq = _optional_float(row.get("caller_gq"))
     dp = _optional_float(row.get("caller_dp"))
     if gq is not None:
-        stats.gqs.append(gq)
+        stats.observe_gq(gq)
     source = row.get("caller_gq_source", "missing") or "missing"
     stats.gq_native += int(source == "native")
     stats.gq_estimated_from_gl += int(source == "estimated_from_GL")
     stats.gq_estimated_from_pl += int(source == "estimated_from_PL")
     stats.gq_missing += int(source == "missing")
     if dp is not None:
-        stats.dps.append(dp)
+        stats.observe_dp(dp)
 
 
 def _allele_summary_row(stats: _AlleleStats) -> dict[str, str]:
@@ -689,14 +726,14 @@ def _genotype_quality_summary_row(stats: _GenotypeQualityStats) -> dict[str, str
         "genotype_concordant_count": str(stats.concordant),
         "genotype_discordant_count": str(stats.discordant),
         "genotype_concordance": _format_ratio(stats.concordant, stats.compared),
-        "gq_observed_count": str(len(stats.gqs)),
+        "gq_observed_count": str(stats.gq_observed),
         "gq_native_count": str(stats.gq_native),
         "gq_estimated_from_gl_count": str(stats.gq_estimated_from_gl),
         "gq_estimated_from_pl_count": str(stats.gq_estimated_from_pl),
         "gq_missing_count": str(stats.gq_missing),
-        "dp_observed_count": str(len(stats.dps)),
-        "mean_gq": _format_float(_mean(stats.gqs)),
-        "mean_dp": _format_float(_mean(stats.dps)),
+        "dp_observed_count": str(stats.dp_observed),
+        "mean_gq": _format_float(stats.mean_gq),
+        "mean_dp": _format_float(stats.mean_dp),
     }
 
 
@@ -1251,6 +1288,23 @@ def _optional_float(value: str | None) -> float | None:
     if not math.isfinite(parsed):
         return None
     return parsed
+
+
+def _neumaier_add(total: float, compensation: float, value: float) -> tuple[float, float]:
+    """One step of Neumaier compensated summation.
+
+    Builtin `sum()` has compensated float addition since CPython 3.12, so a
+    plain `total += value` is not equivalent to summing the list it replaced.
+    FreeBayes declares GQ as Float, so the difference is reachable, and these
+    means are a published artifact — the compensation keeps them bit-identical
+    for one extra float per accumulator.
+    """
+    updated = total + value
+    if abs(total) >= abs(value):
+        compensation += (total - updated) + value
+    else:
+        compensation += (value - updated) + total
+    return updated, compensation
 
 
 def _mean(values: list[float]) -> float | None:
