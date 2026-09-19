@@ -56,6 +56,7 @@ CANONICAL_POP_CALLERS = (
 )
 POP_AUTOSOMAL_CONTIG_MIN = 1
 POP_AUTOSOMAL_CONTIG_MAX = 22
+REQUIRED_TRUTH_GENOTYPE_STATES = ("hom_ref", "heterozygous", "hom_alt", "missing")
 
 
 @dataclass(frozen=True)
@@ -138,12 +139,8 @@ def validate_pop_autosomal_contig(
 @dataclass(frozen=True)
 class TruthGenotypeStateReport:
     checked_vcf_count: int
-    variant_row_count: int
-    hom_ref_count: int
-    heterozygous_count: int
-    hom_alt_count: int
-    missing_count: int
-    other_count: int
+    inspected_row_count: int
+    observed_states: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -493,7 +490,28 @@ def validate_pop_multisample_vcf_output(
 
 
 def validate_truth_vcf_genotype_states(config: PopulationConfig) -> TruthGenotypeStateReport:
-    """Validate that 1000 Genomes truth VCFs contain expected genotype states."""
+    """Validate that 1000 Genomes truth VCFs contain expected genotype states.
+
+    The question is about the cohort, not about any single VCF: the check passes
+    once every required state has been seen somewhere. Scanning stops there, and
+    the cut-off cannot change that answer -- it fires only after every required
+    state is already accounted for, and a cohort genuinely missing one keeps
+    every sample's scan running to the end, so the failure costs exactly what it
+    always did. It is the slow case that is still slow.
+
+    What the cut-off does give up is the incidental row-level validation this
+    function used to perform on the way. A truncated row or a FORMAT column
+    without GT is still reported when it lies before the cut-off and is silently
+    accepted after it, so this is a genotype-state check and not a truth VCF
+    integrity check. Every sample's header is read either way, which is where
+    the per-sample guarantee lives: a VCF whose sample column does not match the
+    sample table is still rejected, however satisfied the cohort already is.
+
+    The report says what was established and nothing more -- how many VCFs were
+    opened, how many rows were read, which states turned up. Tallies per state
+    would be counts of the prefix that happened to settle the question, which is
+    not a fact about the callset.
+    """
     counts = {
         "hom_ref": 0,
         "heterozygous": 0,
@@ -501,18 +519,19 @@ def validate_truth_vcf_genotype_states(config: PopulationConfig) -> TruthGenotyp
         "missing": 0,
         "other": 0,
     }
-    variant_row_count = 0
+    inspected_row_count = 0
     for sample in config.samples:
-        sample_counts, sample_variant_rows = _count_truth_vcf_genotypes(sample)
-        variant_row_count += sample_variant_rows
+        outstanding = frozenset(
+            state for state in REQUIRED_TRUTH_GENOTYPE_STATES if counts[state] == 0
+        )
+        sample_counts, sample_inspected_rows = _count_truth_vcf_genotypes(
+            sample, outstanding_states=outstanding
+        )
+        inspected_row_count += sample_inspected_rows
         for key, value in sample_counts.items():
             counts[key] += value
 
-    missing_states = [
-        state
-        for state in ("hom_ref", "heterozygous", "hom_alt", "missing")
-        if counts[state] == 0
-    ]
+    missing_states = [state for state in REQUIRED_TRUTH_GENOTYPE_STATES if counts[state] == 0]
     if missing_states:
         raise InputValidationError(
             "1000 Genomes truth VCFs do not contain all expected genotype states.",
@@ -521,18 +540,14 @@ def validate_truth_vcf_genotype_states(config: PopulationConfig) -> TruthGenotyp
                 "missing_states": missing_states,
                 "counts": counts,
                 "checked_vcf_count": len(config.samples),
-                "variant_row_count": variant_row_count,
+                "inspected_row_count": inspected_row_count,
             },
         )
 
     return TruthGenotypeStateReport(
         checked_vcf_count=len(config.samples),
-        variant_row_count=variant_row_count,
-        hom_ref_count=counts["hom_ref"],
-        heterozygous_count=counts["heterozygous"],
-        hom_alt_count=counts["hom_alt"],
-        missing_count=counts["missing"],
-        other_count=counts["other"],
+        inspected_row_count=inspected_row_count,
+        observed_states=tuple(state for state, count in counts.items() if count),
     )
 
 
@@ -1608,7 +1623,14 @@ def _load_vcf_contigs(path: Path) -> dict[str, int]:
     return _parse_vcf_contig_header("".join(header_lines))
 
 
-def _count_truth_vcf_genotypes(sample: PopulationSample) -> tuple[dict[str, int], int]:
+def _count_truth_vcf_genotypes(
+    sample: PopulationSample, *, outstanding_states: frozenset[str]
+) -> tuple[dict[str, int], int]:
+    """Count genotype states until ``outstanding_states`` have all been observed.
+
+    An empty set means the cohort has already seen every required state, so the
+    header is validated and no variant row is read.
+    """
     counts = {
         "hom_ref": 0,
         "heterozygous": 0,
@@ -1616,7 +1638,8 @@ def _count_truth_vcf_genotypes(sample: PopulationSample) -> tuple[dict[str, int]
         "missing": 0,
         "other": 0,
     }
-    variant_row_count = 0
+    inspected_row_count = 0
+    pending = set(outstanding_states)
     sample_column_index: int | None = None
     try:
         with _open_text(sample.truth_vcf) as handle:
@@ -1646,6 +1669,10 @@ def _count_truth_vcf_genotypes(sample: PopulationSample) -> tuple[dict[str, int]
                         code="IBS_TRUTH_VCF_HEADER_MISSING",
                         context={"sample_id": sample.sample_id, "truth_vcf": str(sample.truth_vcf)},
                     )
+                if not pending:
+                    break
+                if not line.strip():
+                    continue
                 fields = line.rstrip("\r\n").split("\t")
                 if len(fields) <= sample_column_index or len(fields) < 9:
                     raise InputValidationError(
@@ -1675,8 +1702,10 @@ def _count_truth_vcf_genotypes(sample: PopulationSample) -> tuple[dict[str, int]
                     genotype = "."
                 else:
                     genotype = sample_values[gt_index]
-                counts[_classify_genotype(genotype)] += 1
-                variant_row_count += 1
+                state = _classify_genotype(genotype)
+                counts[state] += 1
+                inspected_row_count += 1
+                pending.discard(state)
     except OSError as exc:
         raise InputValidationError(
             f"Unable to read truth VCF genotypes from {sample.truth_vcf}: {exc}",
@@ -1690,7 +1719,7 @@ def _count_truth_vcf_genotypes(sample: PopulationSample) -> tuple[dict[str, int]
             code="IBS_TRUTH_VCF_HEADER_MISSING",
             context={"sample_id": sample.sample_id, "truth_vcf": str(sample.truth_vcf)},
         )
-    return counts, variant_row_count
+    return counts, inspected_row_count
 
 
 def _count_vcf_variant_rows(path: Path, *, max_rows: int | None = None) -> int:
@@ -2103,11 +2132,8 @@ def main(argv: list[str] | None = None) -> int:
         print(
             "Truth VCF genotype states OK: "
             f"{report.checked_vcf_count} VCFs, "
-            f"{report.variant_row_count} variant rows, "
-            f"hom_ref={report.hom_ref_count}, "
-            f"het={report.heterozygous_count}, "
-            f"hom_alt={report.hom_alt_count}, "
-            f"missing={report.missing_count}"
+            f"{report.inspected_row_count} variant rows inspected, "
+            f"states observed: {', '.join(report.observed_states)}"
         )
     return 0
 

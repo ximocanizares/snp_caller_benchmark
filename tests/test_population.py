@@ -236,11 +236,142 @@ def test_truth_vcf_genotype_state_validation_accepts_expected_states(tmp_path: P
     report = validate_truth_vcf_genotype_states(config)
 
     assert report.checked_vcf_count == 1
-    assert report.variant_row_count == 4
-    assert report.hom_ref_count == 1
-    assert report.heterozygous_count == 1
-    assert report.hom_alt_count == 1
-    assert report.missing_count == 1
+    assert report.inspected_row_count == 4
+    assert set(report.observed_states) == {"hom_ref", "heterozygous", "hom_alt", "missing"}
+
+
+def test_truth_vcf_genotype_state_validation_stops_once_states_are_observed(
+    tmp_path: Path,
+) -> None:
+    padding = "".join(
+        f"chr1\t{position}\t.\tA\tC\t50\tPASS\t.\tGT\t0/1\n"
+        for position in range(10, 210)
+    )
+    config_path = _write_synthetic_config(
+        tmp_path,
+        vcf_rows=(
+            "chr1\t1\t.\tA\tC\t50\tPASS\t.\tGT\t0/0\n"
+            "chr1\t2\t.\tA\tC\t50\tPASS\t.\tGT\t0/1\n"
+            "chr1\t3\t.\tA\tC\t50\tPASS\t.\tGT\t1/1\n"
+            "chr1\t4\t.\tA\tC\t50\tPASS\t.\tGT\t./.\n" + padding
+        ),
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+
+    report = validate_truth_vcf_genotype_states(config)
+
+    assert report.inspected_row_count == 4
+    assert set(report.observed_states) == {"hom_ref", "heterozygous", "hom_alt", "missing"}
+
+
+def test_truth_vcf_genotype_state_validation_reads_on_until_the_cohort_is_satisfied(
+    tmp_path: Path,
+) -> None:
+    config_path = _write_synthetic_config(
+        tmp_path,
+        vcf_rows="chr1\t1\t.\tA\tC\t50\tPASS\t.\tGT\t0/0\n",
+        extra_samples=(
+            ("S2", "chr1\t1\t.\tA\tC\t50\tPASS\t.\tGT\t0/1\n"),
+            (
+                "S3",
+                "chr1\t1\t.\tA\tC\t50\tPASS\t.\tGT\t1/1\n"
+                "chr1\t2\t.\tA\tC\t50\tPASS\t.\tGT\t./.\n",
+            ),
+        ),
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+
+    report = validate_truth_vcf_genotype_states(config)
+
+    assert report.checked_vcf_count == 3
+    assert report.inspected_row_count == 4
+    assert set(report.observed_states) == {"hom_ref", "heterozygous", "hom_alt", "missing"}
+
+
+def test_truth_vcf_genotype_state_validation_reads_the_last_sample_for_a_last_state(
+    tmp_path: Path,
+) -> None:
+    config_path = _write_synthetic_config(
+        tmp_path,
+        vcf_rows=(
+            "chr1\t1\t.\tA\tC\t50\tPASS\t.\tGT\t0/0\n"
+            "chr1\t2\t.\tA\tC\t50\tPASS\t.\tGT\t0/1\n"
+            "chr1\t3\t.\tA\tC\t50\tPASS\t.\tGT\t1/1\n"
+        ),
+        extra_samples=(("S2", "chr1\t1\t.\tA\tC\t50\tPASS\t.\tGT\t./.\n"),),
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+
+    report = validate_truth_vcf_genotype_states(config)
+
+    assert report.inspected_row_count == 4
+    assert "missing" in report.observed_states
+
+
+def test_truth_vcf_genotype_state_validation_ignores_blank_rows(tmp_path: Path) -> None:
+    config_path = _write_synthetic_config(
+        tmp_path,
+        vcf_rows=(
+            "chr1\t1\t.\tA\tC\t50\tPASS\t.\tGT\t0/0\n"
+            "\n"
+            "chr1\t2\t.\tA\tC\t50\tPASS\t.\tGT\t0/1\n"
+            "chr1\t3\t.\tA\tC\t50\tPASS\t.\tGT\t1/1\n"
+            "chr1\t4\t.\tA\tC\t50\tPASS\t.\tGT\t./.\n"
+        ),
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+
+    report = validate_truth_vcf_genotype_states(config)
+
+    assert report.inspected_row_count == 4
+
+
+def test_truth_vcf_genotype_state_validation_still_checks_every_sample_header(
+    tmp_path: Path,
+) -> None:
+    config_path = _write_synthetic_config(
+        tmp_path,
+        vcf_rows=(
+            "chr1\t1\t.\tA\tC\t50\tPASS\t.\tGT\t0/0\n"
+            "chr1\t2\t.\tA\tC\t50\tPASS\t.\tGT\t0/1\n"
+            "chr1\t3\t.\tA\tC\t50\tPASS\t.\tGT\t1/1\n"
+            "chr1\t4\t.\tA\tC\t50\tPASS\t.\tGT\t./.\n"
+        ),
+        extra_samples=(("S2", "chr1\t1\t.\tA\tC\t50\tPASS\t.\tGT\t0/1\n"),),
+    )
+    wrong_column_vcf = tmp_path / "S2.vcf"
+    wrong_column_vcf.write_text(
+        wrong_column_vcf.read_text(encoding="ascii").replace("FORMAT\tS2", "FORMAT\tNA12878"),
+        encoding="ascii",
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+
+    with pytest.raises(InputValidationError) as raised:
+        validate_truth_vcf_genotype_states(config)
+
+    assert raised.value.code == "IBS_TRUTH_VCF_SAMPLE_COLUMN_MISMATCH"
+    assert raised.value.context["sample_id"] == "S2"
+
+
+def test_truth_vcf_genotype_state_validation_skips_rows_of_satisfied_cohort(
+    tmp_path: Path,
+) -> None:
+    config_path = _write_synthetic_config(
+        tmp_path,
+        vcf_rows=(
+            "chr1\t1\t.\tA\tC\t50\tPASS\t.\tGT\t0/0\n"
+            "chr1\t2\t.\tA\tC\t50\tPASS\t.\tGT\t0/1\n"
+            "chr1\t3\t.\tA\tC\t50\tPASS\t.\tGT\t1/1\n"
+            "chr1\t4\t.\tA\tC\t50\tPASS\t.\tGT\t./.\n"
+        ),
+        extra_samples=(("S2", "chr1\t1\t.\tA\tC\t50\tPASS\t.\tGT\n"),),
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+
+    report = validate_truth_vcf_genotype_states(config)
+
+    assert report.checked_vcf_count == 2
+    assert report.inspected_row_count == 4
 
 
 def test_truth_vcf_genotype_state_validation_rejects_missing_state(tmp_path: Path) -> None:
@@ -630,6 +761,7 @@ def _write_synthetic_config(
         "##contig=<ID=chr2,length=200>\n",
     ),
     vcf_rows: str = "",
+    extra_samples: tuple[tuple[str, str], ...] = (),
 ) -> Path:
     reference = tmp_path / "ref.fa"
     reference.write_text(">chr1\nAAAA\n", encoding="ascii")
@@ -651,10 +783,25 @@ def _write_synthetic_config(
         encoding="ascii",
     )
     tbi.write_text("index\n", encoding="ascii")
+    sample_rows = [f"S1\tIBS\t\t{bam}\t{bai}\t{vcf}\t{tbi}\n"]
+    for sample_id, extra_rows in extra_samples:
+        extra_vcf = tmp_path / f"{sample_id}.vcf"
+        extra_tbi = tmp_path / f"{sample_id}.vcf.tbi"
+        extra_vcf.write_text(
+            "##fileformat=VCFv4.2\n"
+            + "".join(vcf_contigs)
+            + f"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample_id}\n"
+            + extra_rows,
+            encoding="ascii",
+        )
+        extra_tbi.write_text("index\n", encoding="ascii")
+        sample_rows.append(
+            f"{sample_id}\tIBS\t\t{bam}\t{bai}\t{extra_vcf}\t{extra_tbi}\n"
+        )
     samples = tmp_path / "samples.tsv"
     samples.write_text(
         "sample_id\tpopulation\tsex\tbam\tbam_index\ttruth_vcf\ttruth_vcf_index\n"
-        f"S1\tIBS\t\t{bam}\t{bai}\t{vcf}\t{tbi}\n",
+        + "".join(sample_rows),
         encoding="utf-8",
     )
     config = tmp_path / "ibs.yaml"
