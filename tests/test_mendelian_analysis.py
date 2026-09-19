@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from shlex import quote as shlex_quote
 
 import pytest
 
@@ -567,3 +568,467 @@ def test_main_writes_pass_violations_when_all_filter_is_not_requested(
 
     assert exit_code == 0
     assert captured_sites == [pass_site]
+
+
+def _write_single_sample_vcf(path: Path, rows: str, sample_id: str) -> None:
+    import gzip
+
+    with gzip.open(path, "wt", encoding="utf-8") as handle:
+        handle.write(
+            "##fileformat=VCFv4.2\n"
+            "##contig=<ID=chr1,length=1000>\n"
+            f"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample_id}\n"
+            + rows
+        )
+
+
+def test_variant_quality_tsv_round_trip(tmp_path: Path) -> None:
+    """The per-variant quality records must survive a write and read unchanged.
+
+    The Mendelian dashboard used to obtain these by parsing every truth and
+    caller VCF in the notebook process on each open. Moving that into the
+    pipeline is only an improvement if the table carries the same records, GQ
+    provenance and missing values included.
+    """
+    from snp_pipeline.benchmark.mendelian import (
+        VariantQuality,
+        load_variant_quality_tsv,
+        write_variant_quality_tsv,
+    )
+
+    records = [
+        VariantQuality(
+            sample_id="HG002",
+            chrom="chr1",
+            pos=10,
+            ref="A",
+            alt="C",
+            filter_value="PASS",
+            variant_type="SNP",
+            qual=42.5,
+            genotype="0/1",
+            gq=30,
+            gq_source="FORMAT/GQ",
+            depth=25,
+        ),
+        VariantQuality(
+            sample_id="HG003",
+            chrom="chr1",
+            pos=20,
+            ref="AT",
+            alt="A",
+            filter_value=".",
+            variant_type="INDEL",
+            qual=None,
+            genotype="1/1",
+            gq=None,
+            gq_source="missing",
+            depth=None,
+        ),
+    ]
+    output_path = tmp_path / "variant_quality.tsv"
+
+    write_variant_quality_tsv(records, output_path, caller="freebayes", run_id="run1")
+    loaded = load_variant_quality_tsv(output_path)
+
+    assert [record for _, _, record in loaded] == records
+    assert {caller for caller, _, _ in loaded} == {"freebayes"}
+    assert {run_id for _, run_id, _ in loaded} == {"run1"}
+
+
+def test_main_writes_the_per_variant_quality_table(tmp_path: Path) -> None:
+    """The dashboard reads this instead of opening the VCFs itself."""
+    from snp_pipeline.benchmark.mendelian import load_variant_quality_tsv
+
+    regions = tmp_path / "regions.bed"
+    regions.write_text("chr1\t0\t100\n", encoding="ascii")
+    for sample_id, name in (("HG002", "child"), ("HG003", "father"), ("HG004", "mother")):
+        _write_single_sample_vcf(
+            tmp_path / f"{name}.vcf.gz",
+            "chr1\t10\t.\tA\tC\t50\tPASS\t.\tGT:GQ:DP\t0/1:30:25\n"
+            "chr1\t500\t.\tA\tG\t60\tPASS\t.\tGT:GQ:DP\t1/1:40:30\n",
+            sample_id,
+        )
+
+    exit_code = main(
+        [
+            "--child-vcf", str(tmp_path / "child.vcf.gz"),
+            "--father-vcf", str(tmp_path / "father.vcf.gz"),
+            "--mother-vcf", str(tmp_path / "mother.vcf.gz"),
+            "--regions-bed", str(regions),
+            "--output", str(tmp_path / "mendelian.tsv"),
+            "--variant-quality-output", str(tmp_path / "variant_quality.tsv"),
+            "--caller", "freebayes",
+            "--run-id", "run1",
+            "--coverage", "30",
+            "--bcftools", "true",
+        ]
+    )
+
+    assert exit_code == 0
+    loaded = load_variant_quality_tsv(tmp_path / "variant_quality.tsv")
+
+    # Three samples, one variant each: the chr1:500 row is outside the BED and
+    # the table must already be region-filtered, or the notebook would have to
+    # filter it and we would be back where we started.
+    assert {record.sample_id for _, _, record in loaded} == {"HG002", "HG003", "HG004"}
+    assert {record.pos for _, _, record in loaded} == {10}
+    assert all(caller == "freebayes" for caller, _, _ in loaded)
+
+
+def test_qual_sweep_thresholds_follow_the_variants_not_the_distinct_values() -> None:
+    """The grid must be dense where the variants are, not where the values are.
+
+    Ranking distinct values spends the budget on a sparse tail and steps over
+    the mode. Measured on real data that put 5,105 deepvariant variants -- 11.9%
+    of the callset -- inside one skipped interval, because its QUAL is rounded
+    to one decimal and ties heavily.
+    """
+    from snp_pipeline.benchmark.mendelian import qual_sweep_thresholds
+
+    # A thin low tail, a thousand variants piled on one value in the middle,
+    # then a thin high tail. Ranking distinct values spends nine of its ten
+    # points on the two tails and steps straight over the mode.
+    quals = (
+        [float(index) for index in range(200)]
+        + [500.0] * 1000
+        + [600.0 + index for index in range(200)]
+    )
+
+    thresholds = qual_sweep_thresholds(quals, points=10)
+
+    gap_start = max((value for value in thresholds if value <= 500.0), default=0.0)
+    gap_end = min((value for value in thresholds if value > 500.0), default=max(quals))
+    variants_in_gap = sum(1 for qual in quals if gap_start < qual < gap_end)
+    assert variants_in_gap < len(quals) * 0.2, (
+        f"{variants_in_gap} of {len(quals)} variants fall between two adjacent "
+        f"thresholds: {thresholds}"
+    )
+
+
+def test_qual_sweep_thresholds_are_bounded_by_the_grid_not_the_callset() -> None:
+    """The grid size is what makes a sweep survive a whole genome.
+
+    Sweeping every distinct observed QUAL is what the existing quality sweep
+    does, and with a float QUAL nearly every variant contributes its own value:
+    the sweep table then grows with the callset it was meant to summarize.
+    """
+    from snp_pipeline.benchmark.mendelian import qual_sweep_thresholds
+
+    distinct_quals = [float(index) / 7 for index in range(10_000)]
+
+    thresholds = qual_sweep_thresholds(distinct_quals, points=50)
+
+    assert len(thresholds) <= 50
+    assert thresholds == tuple(sorted(thresholds))
+    assert len(set(thresholds)) == len(thresholds)
+    # The ends of the distribution are what the reader looks at first.
+    assert thresholds[0] == min(distinct_quals)
+    assert thresholds[-1] == max(distinct_quals)
+
+
+def test_qual_sweep_thresholds_keep_a_small_callset_exact() -> None:
+    """Below the grid size there is nothing to approximate."""
+    from snp_pipeline.benchmark.mendelian import qual_sweep_thresholds
+
+    assert qual_sweep_thresholds([30.0, 10.0, 20.0, 10.0], points=50) == (10.0, 20.0, 30.0)
+    assert qual_sweep_thresholds([], points=50) == ()
+
+
+def test_mendelian_qual_sweep_reproduces_what_the_dashboard_recomputed(
+    tmp_path: Path,
+) -> None:
+    """One row per threshold, carrying the summary the notebook derived live.
+
+    The dashboard filtered the annotated sites by a QUAL the reader chose and
+    re-ran summarize_sites on every move of the control. The same numbers now
+    come off a table, so the reader's control selects a row instead of starting
+    a computation over every variant.
+    """
+    from snp_pipeline.benchmark.mendelian import (
+        VariantQuality,
+        annotate_sites_with_quality,
+        build_mendelian_qual_sweep,
+        load_mendelian_qual_sweep_tsv,
+        write_mendelian_qual_sweep_tsv,
+    )
+
+    sites = [
+        parse_site_row("chr1\t10\tA\tC\tPASS\t0/1\t0/1\t0/0"),
+        parse_site_row("chr1\t20\tA\tG\tPASS\t1/1\t0/0\t0/0"),
+    ]
+
+    def _quality(pos: int, qual: float, sample_id: str) -> VariantQuality:
+        return VariantQuality(
+            sample_id=sample_id,
+            chrom="chr1",
+            pos=pos,
+            ref="A",
+            alt="C" if pos == 10 else "G",
+            filter_value="PASS",
+            variant_type="SNP",
+            qual=qual,
+            genotype="0/1",
+        )
+
+    annotated = annotate_sites_with_quality(
+        sites,
+        child_records=[_quality(10, 10.0, "HG002"), _quality(20, 90.0, "HG002")],
+        father_records=[_quality(10, 10.0, "HG003"), _quality(20, 90.0, "HG003")],
+        mother_records=[_quality(10, 10.0, "HG004"), _quality(20, 90.0, "HG004")],
+    )
+
+    rows = build_mendelian_qual_sweep(
+        annotated,
+        run_id="run1",
+        caller="freebayes",
+        region_stratum="GIAB_TRIO_COMMON",
+        filter_mode="ALL",
+        coverage=30.0,
+        replicate=1,
+        thresholds=(0.0, 50.0, 100.0),
+    )
+
+    by_threshold = {
+        (row.min_qual, row.record.variant_type): row.record for row in rows
+    }
+    # Both sites survive a zero threshold; only the QUAL 90 site survives 50;
+    # nothing survives 100.
+    assert by_threshold[(0.0, "ALL")].total_sites == 2
+    assert by_threshold[(50.0, "ALL")].total_sites == 1
+    assert by_threshold[(100.0, "ALL")].total_sites == 0
+
+    output_path = tmp_path / "mendelian_qual_sweep.tsv"
+    write_mendelian_qual_sweep_tsv(rows, output_path)
+    loaded = load_mendelian_qual_sweep_tsv(output_path)
+
+    assert len(loaded) == len(rows)
+    assert {row.min_qual for row in loaded} == {0.0, 50.0, 100.0}
+    # Parsed back into real records, not raw cells: a sweep row carries the
+    # sweep's schema_version, so a reader calling MendelianRecord.from_row on it
+    # would be rejected.
+    assert {
+        (row.min_qual, row.record.variant_type): row.record.total_sites for row in loaded
+    } == {
+        (row.min_qual, row.record.variant_type): row.record.total_sites for row in rows
+    }
+
+
+def _write_bcftools_stub(tmp_path: Path, site_rows: str) -> Path:
+    """A bcftools whose `query` returns the merged trio rows.
+
+    `--bcftools true` looks like it stubs the tool, but true writes nothing, so
+    load_sites_from_vcfs returns zero sites and anything built on them is
+    silently empty. A test written that way passes on a degenerate result and
+    proves nothing about the code it names.
+    """
+    stub = tmp_path / "bcftools"
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'if [ "$1" = "query" ]; then\n'
+        f'  printf %s {shlex_quote(site_rows)}\n'
+        "fi\n"
+        "exit 0\n",
+        encoding="ascii",
+    )
+    stub.chmod(0o755)
+    return stub
+
+
+def test_main_writes_the_qual_sweep_on_a_bounded_grid(tmp_path: Path) -> None:
+    """The grid, not the callset, sets the size of the sweep table."""
+    from snp_pipeline.benchmark.mendelian import load_mendelian_qual_sweep_tsv
+
+    regions = tmp_path / "regions.bed"
+    regions.write_text("chr1\t0\t1000\n", encoding="ascii")
+    positions = range(10, 210)
+    # A distinct QUAL per variant, which is what a float QUAL gives in practice:
+    # without a grid the sweep would carry one row per variant.
+    vcf_rows = "".join(
+        f"chr1\t{position}\t.\tA\tC\t{position / 3:.4f}\tPASS\t.\tGT:GQ:DP\t0/1:30:25\n"
+        for position in positions
+    )
+    for sample_id, name in (("HG002", "child"), ("HG003", "father"), ("HG004", "mother")):
+        _write_single_sample_vcf(tmp_path / f"{name}.vcf.gz", vcf_rows, sample_id)
+    site_rows = "".join(
+        f"chr1\t{position}\tA\tC\tPASS\t0/1\t0/1\t0/0\t30\t30\t30\n"
+        for position in positions
+    )
+    stub = _write_bcftools_stub(tmp_path, site_rows)
+
+    exit_code = main(
+        [
+            "--child-vcf", str(tmp_path / "child.vcf.gz"),
+            "--father-vcf", str(tmp_path / "father.vcf.gz"),
+            "--mother-vcf", str(tmp_path / "mother.vcf.gz"),
+            "--regions-bed", str(regions),
+            "--output", str(tmp_path / "mendelian.tsv"),
+            "--qual-sweep-output", str(tmp_path / "qual_sweep.tsv"),
+            "--qual-sweep-points", "10",
+            "--filter-mode", "ALL",
+            "--caller", "freebayes",
+            "--run-id", "run1",
+            "--coverage", "30",
+            "--bcftools", str(stub),
+        ]
+    )
+
+    assert exit_code == 0
+    sweep_rows = load_mendelian_qual_sweep_tsv(tmp_path / "qual_sweep.tsv")
+    thresholds = {row.min_qual for row in sweep_rows}
+
+    # 200 variants, 200 distinct QUALs, and the table still has the grid size.
+    assert 2 <= len(thresholds) <= 11
+    assert len(sweep_rows) == len(thresholds) * 3
+    # The sweep must actually see the sites, or it proves nothing.
+    at_zero = {
+        row.record.variant_type: row.record for row in sweep_rows if row.min_qual == 0.0
+    }
+    assert at_zero["ALL"].total_sites == len(positions)
+    # And it must fall as the threshold rises.
+    highest = max(thresholds)
+    at_top = {
+        row.record.variant_type: row.record for row in sweep_rows if row.min_qual == highest
+    }
+    assert at_top["ALL"].total_sites < at_zero["ALL"].total_sites
+
+
+def test_a_call_without_a_quality_record_is_not_masked_away(tmp_path: Path) -> None:
+    """A genotype with no QUAL cannot fail a QUAL threshold.
+
+    The trio sites the pipeline builds come from `bcftools merge -0`, which
+    ref-fills a sample that has no row at a site to 0/0. That sample has no VCF
+    record, so it has no QUAL either -- and masking it back to ./. for that
+    reason erased every apparent de novo where a parent was simply silent,
+    making the sweep contradict the mendelian table built from the same run.
+
+    Absence of a quality record is not evidence of low quality.
+    """
+    from snp_pipeline.benchmark.mendelian import (
+        VariantQuality,
+        annotate_sites_with_quality,
+        filter_sites_by_quality,
+        summarize_sites,
+    )
+
+    # Child calls a het; both parents are ref-filled 0/0 with no VCF row.
+    site = parse_site_row("chr1\t10\tA\tC\tPASS\t0/1\t0/0\t0/0")
+    child_call = VariantQuality(
+        sample_id="HG002",
+        chrom="chr1",
+        pos=10,
+        ref="A",
+        alt="C",
+        filter_value="PASS",
+        variant_type="SNP",
+        qual=90.0,
+        genotype="0/1",
+    )
+    annotated = annotate_sites_with_quality(
+        [site], child_records=[child_call], father_records=[], mother_records=[]
+    )
+
+    retained = filter_sites_by_quality(annotated, min_qual=0.0)
+
+    assert len(retained) == 1
+    assert (retained[0].child_gt, retained[0].father_gt, retained[0].mother_gt) == (
+        "0/1",
+        "0/0",
+        "0/0",
+    )
+    summary = next(
+        record
+        for record in summarize_sites(
+            retained,
+            run_id="run1",
+            caller="freebayes",
+            region_stratum="GIAB_TRIO_COMMON",
+            filter_mode="ALL",
+            coverage=30.0,
+            replicate=1,
+        )
+        if record.variant_type == "ALL"
+    )
+    assert summary.testable_sites == 1
+    assert summary.apparent_denovo == 1
+
+    # The child's own QUAL still filters, and once it goes the site has no
+    # called sample left.
+    assert filter_sites_by_quality(annotated, min_qual=95.0) == []
+
+
+def test_both_outputs_read_the_vcfs_once_between_them(tmp_path: Path) -> None:
+    """The region filter dominates this read and costs hours on a real BED.
+
+    Paying it twice for the same three files, once per requested output, was
+    measured at roughly double the trio's whole cost.
+    """
+    import snp_pipeline.benchmark.mendelian as mendelian_module
+
+    regions = tmp_path / "regions.bed"
+    regions.write_text("chr1\t0\t1000\n", encoding="ascii")
+    vcf_rows = "chr1\t10\t.\tA\tC\t50\tPASS\t.\tGT:GQ:DP\t0/1:30:25\n"
+    for sample_id, name in (("HG002", "child"), ("HG003", "father"), ("HG004", "mother")):
+        _write_single_sample_vcf(tmp_path / f"{name}.vcf.gz", vcf_rows, sample_id)
+    stub = _write_bcftools_stub(tmp_path, "chr1\t10\tA\tC\tPASS\t0/1\t0/1\t0/0\t30\t30\t30\n")
+
+    reads: list[str] = []
+    original = mendelian_module.load_vcf_qualities
+
+    def counting_load(vcf_path, *, sample_id):
+        reads.append(sample_id)
+        return original(vcf_path, sample_id=sample_id)
+
+    mendelian_module.load_vcf_qualities = counting_load
+    try:
+        exit_code = main(
+            [
+                "--child-vcf", str(tmp_path / "child.vcf.gz"),
+                "--father-vcf", str(tmp_path / "father.vcf.gz"),
+                "--mother-vcf", str(tmp_path / "mother.vcf.gz"),
+                "--regions-bed", str(regions),
+                "--output", str(tmp_path / "mendelian.tsv"),
+                "--qual-sweep-output", str(tmp_path / "qual_sweep.tsv"),
+                "--variant-quality-output", str(tmp_path / "variant_quality.tsv"),
+                "--filter-mode", "ALL",
+                "--caller", "freebayes",
+                "--run-id", "run1",
+                "--coverage", "30",
+                "--bcftools", str(stub),
+            ]
+        )
+    finally:
+        mendelian_module.load_vcf_qualities = original
+
+    assert exit_code == 0
+    assert sorted(reads) == ["HG002", "HG003", "HG004"]
+
+
+def test_a_sweep_over_sites_with_no_quality_fails_instead_of_writing_zeros(
+    tmp_path: Path,
+) -> None:
+    """A silent all-zero sweep looks like a clean result and is not one.
+
+    It is what a contig naming mismatch between the BED and the VCFs produces:
+    sites on one side, quality records on the other, nothing joining them.
+    """
+    from snp_pipeline.benchmark.mendelian import build_mendelian_qual_sweep
+
+    site = parse_site_row("chr1\t10\tA\tC\tPASS\t0/1\t0/1\t0/0")
+    annotated = annotate_sites_with_quality(
+        [site], child_records=[], father_records=[], mother_records=[]
+    )
+
+    with pytest.raises(ComparisonError) as raised:
+        build_mendelian_qual_sweep(
+            annotated,
+            run_id="run1",
+            caller="freebayes",
+            region_stratum="GIAB_TRIO_COMMON",
+            filter_mode="ALL",
+            coverage=30.0,
+            replicate=1,
+        )
+
+    assert "QUAL" in str(raised.value)

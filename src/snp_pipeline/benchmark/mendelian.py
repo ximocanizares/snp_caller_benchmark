@@ -772,7 +772,16 @@ def filter_sites_by_quality(
     *,
     min_qual: float,
 ) -> list[MendelianSite]:
-    """Mask low-QUAL trio calls and discard sites absent from all three samples."""
+    """Mask low-QUAL trio calls and discard sites absent from all three samples.
+
+    A member with no quality record keeps its genotype. Those come from
+    ``bcftools merge -0``, which ref-fills a sample with no row at the site to
+    0/0: it has no VCF record and therefore no QUAL, and absence of a QUAL is
+    not evidence of a low one. Masking it erased every apparent de novo where a
+    parent was simply silent, which made this disagree with the summary built
+    from the same sites. A member that does carry a QUAL is filtered on it as
+    before, and a record with no QUAL at all survives only a zero threshold.
+    """
     if not isfinite(min_qual) or min_qual < 0:
         raise ComparisonError("Minimum QUAL must be finite and non-negative.")
 
@@ -780,11 +789,19 @@ def filter_sites_by_quality(
     for annotated in sites:
         calls = (annotated.child, annotated.father, annotated.mother)
         passes = tuple(
-            call is not None
-            and (call.qual is None and min_qual == 0 or call.qual is not None and call.qual >= min_qual)
+            call is None
+            or call.qual is None and min_qual == 0
+            or call.qual is not None and call.qual >= min_qual
             for call in calls
         )
-        if not any(passes):
+        # A ref-filled member rides along with whatever genotype the merge gave
+        # it, but it cannot keep a site alive on its own: the site survives only
+        # while some member that actually carries a QUAL still clears the
+        # threshold. With a record for every member -- which is what the sites
+        # built inside the dashboard always had -- this is the original rule.
+        if not any(
+            passes[index] and call is not None for index, call in enumerate(calls)
+        ):
             continue
         genotypes = (
             annotated.site.child_gt,
@@ -1243,6 +1260,259 @@ def _mendelian_sort_key(
     )
 
 
+MENDELIAN_QUAL_SWEEP_SCHEMA_VERSION = "giab-trio-mendelian-qual-sweep-v1"
+DEFAULT_QUAL_SWEEP_POINTS = 200
+
+
+def qual_sweep_thresholds(
+    quals: Iterable[float],
+    *,
+    points: int = DEFAULT_QUAL_SWEEP_POINTS,
+) -> tuple[float, ...]:
+    """A bounded grid of QUAL thresholds drawn from the observed distribution.
+
+    Sweeping every distinct observed QUAL makes the sweep grow with the callset:
+    a float QUAL gives almost every variant its own value, so summarizing a
+    million variants would take a million rows.
+
+    The grid is taken at evenly spaced ranks of the **variants**, not of the set
+    of distinct values. That distinction is the whole point. Ranking distinct
+    values spends the budget where the values are rather than where the variants
+    are, so a caller whose QUAL ties heavily -- DeepVariant rounds to one
+    decimal -- gets its sparse tail finely sampled while the mode is stepped
+    over entirely, leaving a large share of the callset inside a single gap.
+    Ranking variants puts a threshold wherever enough of them accumulate.
+
+    Both ends are kept exact, because that is where a reader looks first, and
+    ties collapse, so a distribution concentrated on few values yields fewer
+    than ``points`` thresholds rather than repeating one.
+    """
+    if points < 2:
+        raise ComparisonError(
+            f"A QUAL sweep needs at least two grid points, got {points}",
+        )
+    ordered = sorted(float(qual) for qual in quals)
+    if not ordered:
+        return ()
+    last_index = len(ordered) - 1
+    selected = {
+        ordered[round(index * last_index / (points - 1))] for index in range(points)
+    }
+    selected.update((ordered[0], ordered[-1]))
+    return tuple(sorted(selected))
+
+
+@dataclass(frozen=True)
+class MendelianQualSweepRow:
+    """One summary of the trio at one QUAL threshold."""
+
+    min_qual: float
+    record: MendelianRecord
+
+
+MENDELIAN_QUAL_SWEEP_FIELDNAMES = ("min_qual", *MendelianRecord.FIELDNAMES)
+
+
+def build_mendelian_qual_sweep(
+    annotated_sites: Iterable[QualityAnnotatedSite],
+    *,
+    run_id: str,
+    caller: str,
+    region_stratum: str,
+    filter_mode: str,
+    coverage: float,
+    replicate: int,
+    thresholds: Iterable[float] | None = None,
+    points: int = DEFAULT_QUAL_SWEEP_POINTS,
+) -> list[MendelianQualSweepRow]:
+    """Summarize the trio once per QUAL threshold on the grid.
+
+    The dashboard did this on every move of its QUAL control, over every
+    variant. Precomputing it turns the control into a lookup.
+    """
+    annotated = list(annotated_sites)
+    if thresholds is None:
+        observed = [
+            member.qual
+            for site in annotated
+            for member in (site.child, site.father, site.mother)
+            if member is not None and member.qual is not None
+        ]
+        if annotated and not observed:
+            # Otherwise the grid collapses to a single zero threshold and the
+            # sweep writes all-zero rows that read as a clean result. This is
+            # what a contig-naming mismatch between the BED and the VCFs looks
+            # like: sites on one side, quality records on the other.
+            raise ComparisonError(
+                "No QUAL values reached the sites being swept: "
+                f"{len(annotated)} sites, none with a quality record.",
+            )
+        grid = (0.0, *qual_sweep_thresholds(observed, points=points))
+    else:
+        grid = tuple(float(threshold) for threshold in thresholds)
+
+    rows: list[MendelianQualSweepRow] = []
+    for threshold in sorted(dict.fromkeys(grid)):
+        retained = filter_sites_by_quality(annotated, min_qual=threshold)
+        rows.extend(
+            MendelianQualSweepRow(min_qual=threshold, record=record)
+            for record in summarize_sites(
+                retained,
+                run_id=run_id,
+                caller=caller,
+                region_stratum=region_stratum,
+                filter_mode=filter_mode,
+                coverage=coverage,
+                replicate=replicate,
+            )
+        )
+    return rows
+
+
+def write_mendelian_qual_sweep_tsv(
+    rows: Iterable[MendelianQualSweepRow], output_path: Path
+) -> None:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    ordered = sorted(
+        rows, key=lambda row: (*_mendelian_sort_key(row.record), row.min_qual)
+    )
+    with output_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(
+            handle, fieldnames=MENDELIAN_QUAL_SWEEP_FIELDNAMES, delimiter="\t"
+        )
+        writer.writeheader()
+        for row in ordered:
+            payload = row.record.as_row()
+            payload["schema_version"] = MENDELIAN_QUAL_SWEEP_SCHEMA_VERSION
+            writer.writerow({"min_qual": row.min_qual, **payload})
+
+
+def load_mendelian_qual_sweep_tsv(input_path: Path) -> list[MendelianQualSweepRow]:
+    """Read the sweep back as threshold plus summary.
+
+    Rows are returned parsed rather than raw. A sweep row has a MendelianRecord's
+    exact layout but the sweep table's own schema_version, so handing it to
+    MendelianRecord.from_row raises -- which is exactly what a reader would
+    reach for. Parsing here means no caller has to know that.
+    """
+    with input_path.open(encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle, delimiter="\t")
+        if tuple(reader.fieldnames or ()) != MENDELIAN_QUAL_SWEEP_FIELDNAMES:
+            raise ComparisonError(
+                f"Invalid Mendelian QUAL sweep table columns in {input_path}"
+            )
+        return [
+            MendelianQualSweepRow(
+                min_qual=float(row["min_qual"]),
+                record=MendelianRecord.from_row(
+                    {**row, "schema_version": MENDELIAN_SCHEMA_VERSION}
+                ),
+            )
+            for row in reader
+        ]
+
+
+VARIANT_QUALITY_SCHEMA_VERSION = "giab-trio-variant-quality-v1"
+VARIANT_QUALITY_FIELDNAMES = (
+    "schema_version",
+    "run_id",
+    "caller",
+    "sample_id",
+    "chrom",
+    "pos",
+    "ref",
+    "alt",
+    "filter_value",
+    "variant_type",
+    "qual",
+    "genotype",
+    "gq",
+    "gq_source",
+    "depth",
+)
+
+
+def write_variant_quality_tsv(
+    records: Iterable[VariantQuality],
+    output_path: Path,
+    *,
+    caller: str,
+    run_id: str,
+) -> None:
+    """Write the per-variant quality records the Mendelian views are built on.
+
+    These were being produced inside the dashboard, which opened every truth and
+    caller VCF and parsed it in Python on each page load. The records are a
+    product of the run, not of looking at it, so the pipeline writes them once
+    and the notebook reads the table.
+
+    Records are written region-filtered, in the form the notebook consumed them:
+    a reader that still had to filter would be back to holding the whole callset
+    in memory.
+    """
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    ordered = sorted(
+        records,
+        key=lambda record: (record.sample_id, record.chrom, record.pos, record.ref, record.alt),
+    )
+    with output_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(
+            handle, fieldnames=VARIANT_QUALITY_FIELDNAMES, delimiter="\t"
+        )
+        writer.writeheader()
+        for record in ordered:
+            writer.writerow(
+                {
+                    "schema_version": VARIANT_QUALITY_SCHEMA_VERSION,
+                    "run_id": run_id,
+                    "caller": caller,
+                    "sample_id": record.sample_id,
+                    "chrom": record.chrom,
+                    "pos": record.pos,
+                    "ref": record.ref,
+                    "alt": record.alt,
+                    "filter_value": record.filter_value,
+                    "variant_type": record.variant_type,
+                    "qual": "" if record.qual is None else record.qual,
+                    "genotype": record.genotype,
+                    "gq": "" if record.gq is None else record.gq,
+                    "gq_source": record.gq_source,
+                    "depth": "" if record.depth is None else record.depth,
+                }
+            )
+
+
+def load_variant_quality_tsv(
+    input_path: Path,
+) -> list[tuple[str, str, VariantQuality]]:
+    """Read the per-variant quality table as (caller, run_id, record) triples."""
+    with input_path.open(encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle, delimiter="\t")
+        if tuple(reader.fieldnames or ()) != VARIANT_QUALITY_FIELDNAMES:
+            raise ComparisonError(f"Invalid variant quality table columns in {input_path}")
+        return [
+            (
+                row["caller"],
+                row["run_id"],
+                VariantQuality(
+                    sample_id=row["sample_id"],
+                    chrom=row["chrom"],
+                    pos=int(row["pos"]),
+                    ref=row["ref"],
+                    alt=row["alt"],
+                    filter_value=row["filter_value"],
+                    variant_type=row["variant_type"],
+                    qual=None if row["qual"] == "" else float(row["qual"]),
+                    genotype=row["genotype"],
+                    gq=None if row["gq"] == "" else int(row["gq"]),
+                    gq_source=row["gq_source"],
+                    depth=None if row["depth"] == "" else int(row["depth"]),
+                ),
+            )
+            for row in reader
+        ]
+
+
 def write_mendelian_gq_tsv(records: Iterable[MendelianGQRecord], output_path: Path) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     ordered_records = sorted(
@@ -1492,6 +1762,31 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--gq-output", type=Path)
     parser.add_argument("--genotype-patterns-output", type=Path)
     parser.add_argument(
+        "--qual-sweep-output",
+        type=Path,
+        help=(
+            "Write the trio summary at each QUAL threshold on a bounded grid. "
+            "The dashboard's QUAL control selects a row instead of recomputing."
+        ),
+    )
+    parser.add_argument(
+        "--qual-sweep-points",
+        type=int,
+        default=DEFAULT_QUAL_SWEEP_POINTS,
+        help=(
+            "Grid size for --qual-sweep-output. The grid is what bounds the "
+            "table: sweeping every observed QUAL grows it with the callset."
+        ),
+    )
+    parser.add_argument(
+        "--variant-quality-output",
+        type=Path,
+        help=(
+            "Write the per-variant quality records for the three samples. The "
+            "Mendelian dashboard reads this instead of parsing the VCFs itself."
+        ),
+    )
+    parser.add_argument(
         "--gq-threshold",
         type=int,
         action="append",
@@ -1531,6 +1826,57 @@ def main(argv: list[str] | None = None) -> int:
         bcftools=args.bcftools,
     )
     write_mendelian_tsv(records, args.output)
+
+    quality_by_sample: dict[str, list[VariantQuality]] = {}
+    if args.qual_sweep_output is not None or args.variant_quality_output is not None:
+        # Read once. Both outputs are derived from the same records, and the
+        # region filter that dominates this read costs hours on a whole-genome
+        # BED -- paying it twice for the same three files is pure waste.
+        quality_by_sample = {
+            sample_id: filter_calls_to_regions(
+                load_vcf_qualities(vcf_path, sample_id=sample_id), args.regions_bed
+            )
+            for sample_id, vcf_path in (
+                ("HG002", args.child_vcf),
+                ("HG003", args.father_vcf),
+                ("HG004", args.mother_vcf),
+            )
+        }
+
+    if args.qual_sweep_output is not None:
+        write_mendelian_qual_sweep_tsv(
+            [
+                row
+                for filter_mode, sites in sites_by_filter.items()
+                for row in build_mendelian_qual_sweep(
+                    annotate_sites_with_quality(
+                        sites,
+                        child_records=quality_by_sample["HG002"],
+                        father_records=quality_by_sample["HG003"],
+                        mother_records=quality_by_sample["HG004"],
+                    ),
+                    run_id=args.run_id,
+                    caller=args.caller,
+                    region_stratum=args.region_stratum,
+                    filter_mode=filter_mode,
+                    coverage=args.coverage,
+                    replicate=args.replicate,
+                    points=args.qual_sweep_points,
+                )
+            ],
+            args.qual_sweep_output,
+        )
+    if args.variant_quality_output is not None:
+        write_variant_quality_tsv(
+            [
+                record
+                for records_for_sample in quality_by_sample.values()
+                for record in records_for_sample
+            ],
+            args.variant_quality_output,
+            caller=args.caller,
+            run_id=args.run_id,
+        )
     if args.violations_output is not None:
         violation_filter = "ALL" if "ALL" in sites_by_filter else filter_modes[0]
         write_violating_sites_tsv(
