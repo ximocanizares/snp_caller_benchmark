@@ -21,7 +21,12 @@ dependencies = [
   "pyyaml>=6.0.2",
   "marimo>=0.9.0",
   "matplotlib>=3.9.0",
-  "pyNei @ git+https://github.com/JoseBlanca/pynei.git@c71b2b1d7f3402c662698172b21df3b0f79d317e",
+  # Declared because this project uses them, not because something else
+  # happens to pull them in. They arrived transitively through pyNei until
+  # 2026-09-19, which meant a change in a separately developed project could
+  # break Parquet writing here with no commit on this side.
+  "numpy>=2.0",
+  "pyarrow>=17.0",
 ]
 
 [project.optional-dependencies]
