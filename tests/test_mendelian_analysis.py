@@ -1032,3 +1032,124 @@ def test_a_sweep_over_sites_with_no_quality_fails_instead_of_writing_zeros(
         )
 
     assert "QUAL" in str(raised.value)
+
+
+def _naive_filter_calls_to_regions(records, regions_bed: Path):
+    """What the region filter did before: every interval, for every record."""
+    intervals: dict[str, list[tuple[int, int]]] = {}
+    with regions_bed.open(encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip() or line.startswith(("#", "track", "browser")):
+                continue
+            fields = line.rstrip("\n").split("\t")
+            intervals.setdefault(fields[0], []).append((int(fields[1]), int(fields[2])))
+    selected = []
+    for record in records:
+        record_start = record.pos - 1
+        record_end = record_start + len(record.ref)
+        if any(
+            record_start < interval_end and record_end > interval_start
+            for interval_start, interval_end in intervals.get(record.chrom, [])
+        ):
+            selected.append(record)
+    return selected
+
+
+def test_filter_calls_to_regions_handles_overlapping_and_adjacent_intervals(
+    tmp_path: Path,
+) -> None:
+    """A BED is not required to be sorted, disjoint, or on one chromosome."""
+    bed = tmp_path / "regions.bed"
+    bed.write_text(
+        "chr2\t100\t200\n"
+        "chr1\t50\t60\n"
+        "chr1\t10\t20\n"
+        "chr1\t18\t30\n"  # overlaps the previous one
+        "chr1\t30\t40\n",  # abuts it
+        encoding="utf-8",
+    )
+
+    def call(chrom: str, pos: int, ref: str = "A"):
+        return VariantQuality("HG002", chrom, pos, ref, "C", "PASS", "SNP", 20, "0/1")
+
+    records = [
+        call("chr1", 10),  # first base of the first interval
+        call("chr1", 9),  # one before it
+        call("chr1", 25),  # inside the overlap
+        call("chr1", 40),  # first base past the abutting pair
+        call("chr1", 45),  # in the gap
+        call("chr1", 50),  # the later interval
+        call("chr1", 40, "AAAAAAAAAAAA"),  # spans the gap into 50-60
+        call("chr2", 150),  # another chromosome
+        call("chr3", 150),  # a chromosome the BED does not mention
+    ]
+
+    assert filter_calls_to_regions(records, bed) == _naive_filter_calls_to_regions(
+        records, bed
+    )
+
+
+def test_filter_calls_to_regions_matches_the_naive_scan_it_replaced(
+    tmp_path: Path,
+) -> None:
+    """A bisect over merged intervals must answer exactly what the scan did.
+
+    The scan cost one comparison per interval per record, which against the
+    study's real 686,545-interval BED is milliseconds per record and hours per
+    sample. Indexing it only helps if the answer is identical.
+    """
+    import random
+
+    random.seed(20260919)
+    bed = tmp_path / "regions.bed"
+    bed.write_text(
+        "".join(
+            f"{chrom}\t{start}\t{start + random.randrange(1, 30)}\n"
+            for chrom in ("chr1", "chr2")
+            for start in random.sample(range(0, 4000), 400)
+        ),
+        encoding="utf-8",
+    )
+    records = [
+        VariantQuality(
+            "HG002",
+            random.choice(("chr1", "chr2", "chr3")),
+            random.randrange(1, 4100),
+            "A" * random.randrange(1, 12),
+            "C",
+            "PASS",
+            "SNP",
+            20,
+            "0/1",
+        )
+        for _ in range(3000)
+    ]
+
+    assert filter_calls_to_regions(records, bed) == _naive_filter_calls_to_regions(
+        records, bed
+    )
+
+
+def test_filter_calls_to_regions_rejects_a_bed_row_spanning_no_base(
+    tmp_path: Path,
+) -> None:
+    """A zero-length or inverted row is rejected, not quietly skipped.
+
+    The scan this replaced did match such a row -- an indel whose REF span
+    strictly straddled the point satisfied its predicate -- so skipping it
+    silently would be a behaviour change disguised as a no-op. Worse, an
+    inverted row leaves the merged interval ends non-monotonic, and bisection
+    reads that as an ordering and drops real variants without a word.
+    """
+    record = VariantQuality("HG002", "chr1", 10, "AA", "A", "PASS", "INDEL", 20, "0/1")
+
+    zero_length = tmp_path / "zero_length.bed"
+    zero_length.write_text("chr1\t0\t100\nchr1\t10\t10\n", encoding="utf-8")
+    with pytest.raises(ComparisonError) as raised:
+        filter_calls_to_regions([record], zero_length)
+    assert "zero_length.bed:2" in str(raised.value)
+
+    inverted = tmp_path / "inverted.bed"
+    inverted.write_text("chr1\t20\t10\n", encoding="utf-8")
+    with pytest.raises(ComparisonError):
+        filter_calls_to_regions([record], inverted)

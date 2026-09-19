@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import csv
 import gzip
 import os
@@ -622,10 +623,21 @@ def filter_calls_to_regions(
     records: Iterable[VariantQuality],
     regions_bed: Path,
 ) -> list[VariantQuality]:
-    """Keep VCF records whose REF span overlaps a zero-based BED interval."""
-    intervals: dict[str, list[tuple[int, int]]] = {}
+    """Keep VCF records whose REF span overlaps a zero-based BED interval.
+
+    The BED is merged per chromosome and searched by bisection rather than
+    scanned. The scan cost one comparison per interval per record, which the
+    study's own 686,545-interval evaluable BED turns into milliseconds per
+    record and hours per sample -- and this runs for the truth VCF and every
+    caller's, three samples each.
+
+    Merging first is what makes a single bisection sufficient: over sorted,
+    disjoint intervals the first one ending past the record's start is the only
+    candidate that can overlap it.
+    """
+    raw_intervals: dict[str, list[tuple[int, int]]] = {}
     with regions_bed.open(encoding="utf-8") as handle:
-        for line in handle:
+        for line_number, line in enumerate(handle, start=1):
             if not line.strip() or line.startswith(("#", "track", "browser")):
                 continue
             fields = line.rstrip("\n").split("\t")
@@ -635,16 +647,48 @@ def filter_calls_to_regions(
                 start, end = int(fields[1]), int(fields[2])
             except ValueError as exc:
                 raise ComparisonError(f"Invalid BED coordinates in {regions_bed}") from exc
-            intervals.setdefault(fields[0], []).append((start, end))
+            if end <= start:
+                # The scan this replaced did match such a row: an indel whose
+                # REF span strictly straddled the point satisfied its predicate.
+                # It matched nothing a reader would call a region, though, and
+                # one inverted row would leave the merged ends non-monotonic,
+                # which bisection reads as an ordering and silently drops real
+                # variants from. Rejecting it is the same call load_bed makes in
+                # benchmark/stratifications.py, and it is deliberately stricter
+                # than what this replaced.
+                raise ComparisonError(
+                    f"BED interval does not span any base at {regions_bed}:{line_number}: "
+                    f"{fields[0]} {start} {end}",
+                )
+            raw_intervals.setdefault(fields[0], []).append((start, end))
+
+    starts_by_chrom: dict[str, list[int]] = {}
+    ends_by_chrom: dict[str, list[int]] = {}
+    # Drained rather than iterated: holding the raw rows alive while the merged
+    # lists are built doubles the peak for a BED with hundreds of thousands.
+    while raw_intervals:
+        chrom, chrom_intervals = raw_intervals.popitem()
+        merged_starts: list[int] = []
+        merged_ends: list[int] = []
+        for start, end in sorted(chrom_intervals):
+            if merged_ends and start <= merged_ends[-1]:
+                merged_ends[-1] = max(merged_ends[-1], end)
+            else:
+                merged_starts.append(start)
+                merged_ends.append(end)
+        starts_by_chrom[chrom] = merged_starts
+        ends_by_chrom[chrom] = merged_ends
 
     selected: list[VariantQuality] = []
     for record in records:
+        starts = starts_by_chrom.get(record.chrom)
+        if not starts:
+            continue
+        ends = ends_by_chrom[record.chrom]
         record_start = record.pos - 1
         record_end = record_start + len(record.ref)
-        if any(
-            record_start < interval_end and record_end > interval_start
-            for interval_start, interval_end in intervals.get(record.chrom, [])
-        ):
+        index = bisect.bisect_right(ends, record_start)
+        if index < len(starts) and starts[index] < record_end:
             selected.append(record)
     return selected
 
