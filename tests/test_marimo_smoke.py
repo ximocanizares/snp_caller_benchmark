@@ -712,3 +712,38 @@ def test_an_unreadable_variant_detail_table_costs_only_its_own_panel(
         assert _rendered_table_with(_rendered_tables(page), keys) == (
             _rendered_table_with(_rendered_tables(intact), keys)
         )
+
+
+# Appended to tests/test_marimo_smoke.py: the trio dashboard's genotype panels.
+
+
+# What `marimo/trio_dashboard.py` used to do to fill its GQ and DP panels: open
+# the truth VCF of each sample and every caller VCF of every run, parse them in
+# Python and join the result against `quality.tsv`. It reads
+# `genotype_quality_histograms.tsv` instead. `parse_diploid_gt` is on the list
+# with the parser because the page only ever called it to classify genotypes it
+# had just parsed itself.
+_TRIO_VCF_PARSING_NAMES = (
+    "load_vcf_qualities",
+    "parse_diploid_gt",
+    "GenotypeQualityRecord",
+)
+
+
+def test_the_trio_dashboard_parses_no_vcfs() -> None:
+    """The last page in this project that parsed a VCF to fill itself.
+
+    A substring scan, and so a tripwire rather than a closed door, for the same
+    reason the Mendelian one is: what it catches is someone adding the obvious
+    import back to get one more number onto the page.
+    """
+    source = (
+        Path(__file__).resolve().parents[1] / "marimo" / "trio_dashboard.py"
+    ).read_text(encoding="utf-8")
+
+    present = sorted(name for name in _TRIO_VCF_PARSING_NAMES if name in source)
+    assert present == [], present
+    for module in ("pysam", "gzip", "subprocess"):
+        assert f"import {module}" not in source, module
+    # And it reads the table it replaced them with.
+    assert "genotype_quality_tables" in source

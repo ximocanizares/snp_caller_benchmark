@@ -46,7 +46,19 @@ from snp_pipeline.benchmark.quality import (
     write_quality_tsv,
 )
 from snp_pipeline.coverage import coverage_label
+from snp_pipeline.errors import ComparisonError
 from snp_pipeline.reporting.accuracy import summarize_caller_overlap
+
+# The genotype histogram's schema version and columns are imported from the
+# module that reads the table, not restated here. Their values are the ones
+# the table was merged with; what changes is that there is one spelling of
+# them, so a column renamed on the writing side cannot pass a reader that
+# still expects the old name.
+from snp_pipeline.reporting.genotype_quality_tables import (
+    GENOTYPE_QUALITY_HISTOGRAM_FIELDNAMES,
+    GENOTYPE_QUALITY_HISTOGRAM_SCHEMA_VERSION,
+    PASS_FILTER_VALUES,
+)
 from snp_pipeline.reporting.quality import quality_sweep
 
 
@@ -153,22 +165,6 @@ GENOTYPE_QUALITY_SUMMARY_FIELDNAMES = (
     "gq_missing_count",
     "mean_gq",
     "mean_dp",
-)
-GENOTYPE_QUALITY_HISTOGRAM_SCHEMA_VERSION = "giab-genotype-quality-histogram-v1"
-GENOTYPE_QUALITY_HISTOGRAM_FIELDNAMES = (
-    "schema_version",
-    "run_id",
-    "sample_id",
-    "coverage",
-    "caller",
-    "variant_type",
-    "genotype_status",
-    "zygosity",
-    "gq_source",
-    "metric",
-    "bin",
-    "bin_start",
-    "genotype_count",
 )
 RUN_SUMMARY_SCHEMA_VERSION = "giab-coverage-benchmark-run-summary-v1"
 RUN_HISTORY_FIELDNAMES = (
@@ -1454,6 +1450,15 @@ class ClassifiedGenotype:
     gq_source: str
     gq: int | None
     depth: int | None
+    # Neither genotype table publishes these three, and they are here because
+    # of that rather than in spite of it. `non_pass_alt_genotypes` decides
+    # whether those tables may be built at all, and it runs over genotypes
+    # rather than over a VCF, so the one walk that sees a FILTER has to carry
+    # it out; the site is what lets the refusal name a call somebody can go
+    # and look at instead of a count.
+    filter_value: str
+    chrom: str
+    pos: int
 
 
 def classify_genotypes(
@@ -1464,6 +1469,14 @@ def classify_genotypes(
     Both published genotype tables are built from the result, so the VCF walk
     -- the expensive part -- happens once per run of the materializer rather
     than once per table.
+
+    Each genotype carries the FILTER it was called under. Neither table has a
+    column for it, and that is the point: `non_pass_alt_genotypes` reads it to
+    decide whether the two genotype tables may be built at all, and this walk
+    is the only thing that sees a FILTER. The decision is not taken here --
+    `write_dashboard_materialized_quality_tables` takes it, because three of
+    the five tables it writes are built from the quality records and have no
+    stake in the answer.
     """
     records = list(records)
     status_by_key = {
@@ -1537,6 +1550,9 @@ def classify_genotypes(
                     gq_source=variant.gq_source if variant.gq is not None else "missing",
                     gq=variant.gq,
                     depth=variant.depth,
+                    filter_value=variant.filter_value,
+                    chrom=variant.chrom,
+                    pos=variant.pos,
                 )
             )
     return genotypes, tuple(sorted(input_paths))
@@ -1739,13 +1755,109 @@ def genotype_quality_histogram_rows(
     ]
 
 
+# The two of the five dashboard tables that are built from classified
+# genotypes rather than from the quality records, and so the two the FILTER
+# invariant below decides.
+GENOTYPE_TABLE_FILENAMES = {
+    "genotype_quality_summary": "genotype_quality_summary.tsv",
+    "genotype_quality_histograms": "genotype_quality_histograms.tsv",
+}
+
+
+def non_pass_alt_genotypes(
+    genotypes: Iterable[ClassifiedGenotype],
+) -> list[ClassifiedGenotype]:
+    """The ALT-carrying genotypes that did not pass their caller's filters.
+
+    Empty on this caller set, and that is what makes the two genotype tables
+    publishable without a FILTER dimension. The trio dashboard's GQ and DP
+    panels used to apply its filter selector while walking the VCFs; reading
+    the tables instead, they cannot, and it changes no figure because the
+    selector is already a no-op on them: `load_normalized_bcf` selects on
+    `GT="alt"`, and over the study's 305 normalized VCFs all 231,372
+    ALT-carrying genotypes are PASS -- DeepVariant's 3,414 non-PASS records
+    carry no ALT allele, and the other three callers emit none at all.
+
+    A property of this caller set, not of the design. Add one with VQSR or
+    hard filters and a non-PASS ALT call would land in the same
+    undifferentiated row as a PASS one, with no control on the page able to
+    separate them.
+    """
+    return [
+        genotype
+        for genotype in genotypes
+        if genotype.filter_value not in PASS_FILTER_VALUES
+    ]
+
+
+def non_pass_alt_error(
+    offenders: Sequence[ClassifiedGenotype],
+    *,
+    published: Sequence[Path],
+    refused: Sequence[Path],
+) -> ComparisonError:
+    """The refusal, naming what it cost and what it did not.
+
+    A run that writes three of five tables and then raises is a run somebody
+    has to reconstruct afterwards, so the error says which files are new and
+    which were left exactly as they were, rather than leaving that to be
+    inferred from a traceback and a directory listing.
+    """
+    sites = ", ".join(
+        f"{genotype.caller} {genotype.sample_id} "
+        f"{genotype.chrom}:{genotype.pos} FILTER={genotype.filter_value}"
+        for genotype in sorted(
+            offenders,
+            key=lambda genotype: (
+                genotype.caller,
+                genotype.sample_id,
+                genotype.chrom,
+                genotype.pos,
+            ),
+        )[:5]
+    )
+    return ComparisonError(
+        f"{len(offenders)} ALT-carrying genotypes are not PASS, for example "
+        f"{sites}. The genotype tables carry no FILTER dimension, and the "
+        "trio dashboard's GQ and DP panels read them without one, so "
+        "publishing these would mix filtered and unfiltered genotypes into "
+        "the same rows. Give the tables a filter dimension, or stop the "
+        "filter selector claiming those panels, before rebuilding.\n\n"
+        "Nothing else in this run was held back: "
+        + ", ".join(path.name for path in published)
+        + " published as usual. "
+        + ", ".join(path.name for path in refused)
+        + " were not written, and their dependency manifests were left "
+        "untouched, so whatever version of them is on disk is the one the "
+        "last successful run wrote.",
+        code="GENOTYPE_TABLE_NON_PASS_ALT",
+        context={
+            "non_pass_genotypes": len(offenders),
+            "callers": sorted({genotype.caller for genotype in offenders}),
+            "published": [str(path) for path in published],
+            "refused": [str(path) for path in refused],
+        },
+    )
+
+
 def write_dashboard_materialized_quality_tables(
     *,
     records: list[QualityRecord],
     quality_table_path: Path,
     tables_dir: Path,
 ) -> None:
+    """Write the dashboard's five tables, refusing only the two a break costs.
+
+    Three of the five are built from the quality records and are read by no
+    control that claims to filter them, so a callset that breaks the genotype
+    tables' FILTER invariant is not their problem and does not hold them back.
+    The two that are built from classified genotypes are refused whole --
+    neither the table nor its dependency manifest is rewritten -- and the run
+    then fails, because a caller whose non-PASS ALT calls have started
+    reaching these tables is a thing to decide about, not to warn about.
+    """
     genotypes, genotype_quality_inputs = classify_genotypes(records)
+    offenders = non_pass_alt_genotypes(genotypes)
     outputs = {
         "qual_histograms": (
             tables_dir / "qual_histograms.tsv",
@@ -1765,19 +1877,21 @@ def write_dashboard_materialized_quality_tables(
             (*CALLER_OVERLAP_BASE_FIELDNAMES, *CALLERS),
             (),
         ),
-        "genotype_quality_summary": (
-            tables_dir / "genotype_quality_summary.tsv",
+    }
+    if not offenders:
+        outputs["genotype_quality_summary"] = (
+            tables_dir / GENOTYPE_TABLE_FILENAMES["genotype_quality_summary"],
             genotype_quality_summary_rows(genotypes),
             GENOTYPE_QUALITY_SUMMARY_FIELDNAMES,
             genotype_quality_inputs,
-        ),
-        "genotype_quality_histograms": (
-            tables_dir / "genotype_quality_histograms.tsv",
+        )
+        outputs["genotype_quality_histograms"] = (
+            tables_dir / GENOTYPE_TABLE_FILENAMES["genotype_quality_histograms"],
             genotype_quality_histogram_rows(genotypes),
             GENOTYPE_QUALITY_HISTOGRAM_FIELDNAMES,
             genotype_quality_inputs,
-        ),
-    }
+        )
+    published: list[Path] = []
     for artifact_name, (output_path, rows, fieldnames, extra_inputs) in outputs.items():
         write_dict_tsv(rows, output_path, fieldnames=fieldnames)
         write_dependency_manifest(
@@ -1791,6 +1905,14 @@ def write_dashboard_materialized_quality_tables(
             },
             command=["materialize_dashboard_quality_table", artifact_name],
         )
+        published.append(output_path)
+    if offenders:
+        refused = [tables_dir / name for name in GENOTYPE_TABLE_FILENAMES.values()]
+        for output_path in published:
+            print(f"PUBLISHED {output_path}", flush=True)
+        for output_path in refused:
+            print(f"REFUSED {output_path}", flush=True)
+        raise non_pass_alt_error(offenders, published=published, refused=refused)
 
 
 def load_or_build_quality_cache(

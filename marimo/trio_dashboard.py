@@ -13,8 +13,8 @@ def _():
 
     from snp_pipeline.benchmark.accuracy import load_accuracy_tsv
     from snp_pipeline.benchmark.false_negatives import load_false_negative_snps_tsv
-    from snp_pipeline.benchmark.mendelian import load_vcf_qualities, parse_diploid_gt
-    from snp_pipeline.benchmark.quality import GenotypeQualityRecord, load_quality_tsv
+    from snp_pipeline.benchmark.quality import load_quality_tsv
+    from snp_pipeline.errors import ComparisonError
     from snp_pipeline.reporting.accuracy import (
         plot_accuracy_metrics,
         plot_caller_overlap_upset,
@@ -28,6 +28,18 @@ def _():
         summarize_confusion_counts,
         summarize_coverage_accuracy,
         summarize_stratified_accuracy,
+    )
+    from snp_pipeline.reporting.genotype_quality_tables import (
+        GENOTYPE_QUALITY_TABLE_COMMAND,
+        depth_panel_points,
+        genotype_depth_axis_max,
+        genotype_depth_points,
+        genotype_quality_axis_max,
+        genotype_quality_histogram_path,
+        genotype_quality_points,
+        load_genotype_quality_histogram_tsv,
+        quality_panel_points,
+        select_histogram_rows,
     )
     from snp_pipeline.reporting.export import (
         figure_to_svg_bytes,
@@ -61,18 +73,25 @@ def _():
     }
 
     return (
+        ComparisonError,
+        GENOTYPE_QUALITY_TABLE_COMMAND,
         Path,
         best_genotype_quality_thresholds,
         best_quality_thresholds,
+        depth_panel_points,
         figure_to_svg_bytes,
-        GenotypeQualityRecord,
+        genotype_depth_axis_max,
+        genotype_depth_points,
+        genotype_quality_axis_max,
+        genotype_quality_histogram_path,
+        genotype_quality_points,
         genotype_quality_sweep,
         load_accuracy_tsv,
         load_false_negative_snps_tsv,
+        load_genotype_quality_histogram_tsv,
         load_quality_tsv,
         load_runtime_rows,
         load_titv_rows,
-        load_vcf_qualities,
         metadata_to_json_bytes,
         mo,
         os,
@@ -91,10 +110,11 @@ def _():
         plot_quality_sweep,
         plot_runtime_resources,
         plot_titv,
-        parse_diploid_gt,
+        quality_panel_points,
         quality_sweep,
         report_callers,
         rows_to_tsv_bytes,
+        select_histogram_rows,
         summarize_accuracy,
         summarize_caller_overlap,
         summarize_confusion_counts,
@@ -120,10 +140,12 @@ def _(mo, os):
 
 @app.cell
 def _(
-
+    ComparisonError,
     Path,
+    genotype_quality_histogram_path,
     load_accuracy_tsv,
     load_false_negative_snps_tsv,
+    load_genotype_quality_histogram_tsv,
     load_quality_tsv,
     mo,
     os,
@@ -137,6 +159,12 @@ def _(
     if not accuracy_path.is_file():
         accuracy_path = results_root("trio_benchmark", "tables", "accuracy.tsv")
     quality_path = results_root("trio_benchmark", "tables", "quality.tsv")
+    # The genotype panels read this one. It replaces the VCF walk they used to
+    # do in a cell; there is no fallback to that walk, because reopening the
+    # VCFs is the behaviour being removed.
+    genotype_histogram_path = genotype_quality_histogram_path(
+        results_root("trio_benchmark", "tables")
+    )
     false_negative_snps_path = Path(
         "results/trio_benchmark/tables/false_negative_snps.tsv"
     )
@@ -171,6 +199,20 @@ def _(
         if false_negative_snps_path.exists()
         else []
     )
+    genotype_histogram_rows = []
+    genotype_histogram_problem = None
+    if not genotype_histogram_path.is_file():
+        genotype_histogram_problem = (
+            f"`{genotype_histogram_path}` is not there, so the genotype-quality "
+            "and genotype-depth panels have nothing to read."
+        )
+    else:
+        try:
+            genotype_histogram_rows = load_genotype_quality_histogram_tsv(
+                genotype_histogram_path
+            )
+        except ComparisonError as _histogram_error:
+            genotype_histogram_problem = str(_histogram_error)
     mo.hstack(
         [
             mo.callout(
@@ -194,9 +236,23 @@ def _(
                 ),
                 kind="success" if false_negative_snp_records else "neutral",
             ),
+            mo.callout(
+                mo.md(
+                    "`genotype_quality_histograms.tsv`: "
+                    f"**{len(genotype_histogram_rows)} rows**"
+                ),
+                kind="success" if genotype_histogram_rows else "warn",
+            ),
         ]
     )
-    return accuracy_records, false_negative_snp_records, fixed_sample_id, quality_records
+    return (
+        accuracy_records,
+        false_negative_snp_records,
+        fixed_sample_id,
+        genotype_histogram_problem,
+        genotype_histogram_rows,
+        quality_records,
+    )
 
 
 @app.cell
@@ -1273,208 +1329,43 @@ def _(mo):
 
 
 @app.cell
-def _(
-    GenotypeQualityRecord,
-    Path,
-    filter_selector,
-    load_vcf_qualities,
-    parse_diploid_gt,
-    selected_quality_records,
-    selected_records,
-):
-    _status_by_key = {
-        (
-            _record.run_id,
-            _record.caller,
-            _record.chrom,
-            _record.pos,
-            _record.ref,
-            _record.alt,
-        ): (_record.status, _record.truth_total)
-        for _record in selected_quality_records
-    }
-
-    def _coverage_label(_coverage):
-        return (
-            f"{int(_coverage)}x"
-            if float(_coverage).is_integer()
-            else f"{_coverage:g}x"
-        )
-
-    def _candidate_vcf_paths(_run_id, _caller, _sample_id, _coverage):
-        _coverage_path = _coverage_label(_coverage)
-        _seed = _run_id.rsplit("_seed", 1)[-1] if "_seed" in _run_id else None
-        _new_coverage_path = (
-            Path("results")
-            / f"coverage_{_coverage_path}.seed{_seed}"
-            / _caller
-            / _sample_id
-            / "normalized.vcf.gz"
-            if _seed is not None
-            else None
-        )
-        if _caller == "join_per_sample_no_dust_no_baq":
-            _paths = [
-                Path("results")
-                / f"{_run_id}_no_dust_no_baq"
-                / "join_per_sample"
-                / _sample_id
-                / "normalized.vcf.gz",
-                Path("results")
-                / _run_id
-                / _caller
-                / _sample_id
-                / "normalized.vcf.gz",
-                Path("results")
-                / "coverage"
-                / _sample_id
-                / _coverage_path
-                / _caller
-                / _sample_id
-                / "normalized.vcf.gz",
-            ]
-            return ([_new_coverage_path] if _new_coverage_path is not None else []) + _paths
-        _paths = [
-            Path("results")
-            / _run_id
-            / _caller
-            / _sample_id
-            / "normalized.vcf.gz",
-            Path("results")
-            / "coverage"
-            / _sample_id
-            / _coverage_path
-            / _caller
-            / _sample_id
-            / "normalized.vcf.gz",
-        ]
-        return ([_new_coverage_path] if _new_coverage_path is not None else []) + _paths
-
-    def _truth_vcf_path(_sample_id):
-        _candidates = [
-            Path("source")
-            / "reference_vcfs"
-            / f"{_sample_id}_GRCh38_1_22_v4.2.1_benchmark.selected_100.vcf.gz",
-            Path("source")
-            / "giav"
-            / f"{_sample_id}_GRCh38_1_22_v4.2.1_benchmark.trio_common_random_100.vcf.gz",
-        ]
-        return next((_path for _path in _candidates if _path.exists()), None)
-
-    def _normalized_gt(_genotype):
-        _alleles, _reason = parse_diploid_gt(_genotype)
-        return tuple(sorted(_alleles)) if _alleles is not None else None
-
-    def _genotype_status(_caller_status, _caller_genotype, _truth_record):
-        if _caller_status == "FP" or _truth_record is None:
-            return "caller_only"
-        _caller_gt = _normalized_gt(_caller_genotype)
-        _truth_gt = _normalized_gt(_truth_record.genotype)
-        if _caller_gt is None or _truth_gt is None:
-            return "discordant"
-        return "concordant" if _caller_gt == _truth_gt else "discordant"
-
-    def _genotype_zygosity(_genotype):
-        _gt = _normalized_gt(_genotype)
-        if _gt is None:
-            return "unknown"
-        return "homozygous" if _gt[0] == _gt[1] else "heterozygous"
-
-    genotype_quality_records = []
-    missing_genotype_quality_inputs = []
-    _truth_by_sample = {}
-    for _sample_id in sorted({_record.sample_id for _record in selected_records}):
-        _truth_path = _truth_vcf_path(_sample_id)
-        if _truth_path is None:
-            missing_genotype_quality_inputs.append(
-                Path("source")
-                / "reference_vcfs"
-                / f"{_sample_id}_GRCh38_1_22_v4.2.1_benchmark.selected_100.vcf.gz"
-            )
-            continue
-        _truth_by_sample[_sample_id] = {
-            _record.key: _record
-            for _record in load_vcf_qualities(_truth_path, sample_id=_sample_id)
-        }
-    _run_keys = sorted(
-        {
-            (
-                _record.run_id,
-                _record.caller,
-                _record.sample_id,
-                _record.coverage,
-            )
-            for _record in selected_records
-        }
-    )
-    for _run_id, _caller, _sample_id, _coverage in _run_keys:
-        _vcf_path = next(
-            (
-                _path
-                for _path in _candidate_vcf_paths(
-                    _run_id,
-                    _caller,
-                    _sample_id,
-                    _coverage,
-                )
-                if _path.exists()
-            ),
-            None,
-        )
-        if _vcf_path is None:
-            missing_genotype_quality_inputs.append(
-                _candidate_vcf_paths(_run_id, _caller, _sample_id, _coverage)[0]
-            )
-            continue
-        for _variant in load_vcf_qualities(_vcf_path, sample_id=_sample_id):
-            if filter_selector.value != "ALL" and _variant.filter_value not in {"PASS", "."}:
-                continue
-            _status_payload = _status_by_key.get(
-                (
-                    _run_id,
-                    _caller,
-                    _variant.chrom,
-                    _variant.pos,
-                    _variant.ref,
-                    _variant.alt,
-                )
-            )
-            if _status_payload is None or _variant.gq is None:
-                continue
-            _status, _truth_total = _status_payload
-            _truth_record = _truth_by_sample.get(_sample_id, {}).get(_variant.key)
-            genotype_quality_records.append(
-                GenotypeQualityRecord(
-                    run_id=_run_id,
-                    caller=_caller,
-                    sample_id=_sample_id,
-                    coverage=_coverage,
-                    variant_type=_variant.variant_type,
-                    status=_genotype_status(_status, _variant.genotype, _truth_record),
-                    zygosity=_genotype_zygosity(_variant.genotype),
-                    gq=_variant.gq,
-                    gq_source=_variant.gq_source,
-                    depth=_variant.depth,
-                    truth_total=_truth_total,
-                    chrom=_variant.chrom,
-                    pos=_variant.pos,
-                    ref=_variant.ref,
-                    alt=_variant.alt,
-                )
-            )
-    return genotype_quality_records, missing_genotype_quality_inputs
+def _(GENOTYPE_QUALITY_TABLE_COMMAND, genotype_histogram_problem, mo):
+    mo.callout(
+        mo.md(
+            f"{genotype_histogram_problem}\n\nBuild it with:\n\n"
+            f"```\n{GENOTYPE_QUALITY_TABLE_COMMAND}\n```"
+        ),
+        kind="warn",
+    ) if genotype_histogram_problem else None
+    return
 
 
 @app.cell
-def _(missing_genotype_quality_inputs, mo):
-    mo.callout(
-        mo.md(
-            "Missing VCF inputs for genotype-quality plots:\n"
-            + "\n".join(f"- `{path}`" for path in missing_genotype_quality_inputs)
-        ),
-        kind="warn",
-    ) if missing_genotype_quality_inputs else None
-    return
+def _(
+    genotype_depth_points,
+    genotype_histogram_rows,
+    genotype_quality_points,
+    select_histogram_rows,
+    selected_records,
+):
+    # The genotype panels read `genotype_quality_histograms.tsv`. They used to
+    # open the truth VCF of each sample and every caller VCF of every run and
+    # parse them here, which is not what a notebook in this project does and
+    # does not survive a whole-genome callset.
+    #
+    # The two marginals are read separately and never joined: the table
+    # publishes GQ per value and DP per value, not their joint distribution,
+    # and none of the four panels below needs the joint.
+    _rows = select_histogram_rows(
+        genotype_histogram_rows,
+        run_ids={_record.run_id for _record in selected_records},
+        sample_ids={_record.sample_id for _record in selected_records},
+        coverages={_record.coverage for _record in selected_records},
+        callers={_record.caller for _record in selected_records},
+    )
+    genotype_gq_points = genotype_quality_points(_rows)
+    genotype_dp_points = genotype_depth_points(_rows)
+    return genotype_dp_points, genotype_gq_points
 
 
 @app.cell
@@ -1532,6 +1423,15 @@ def _(mo):
     to compare. When a caller does not emit native `GQ`, the dashboard uses the
     same estimate as the Mendelian dashboard: Phred-scaled gap between the best
     and second-best genotype likelihood from `GL` or `PL`.
+
+    This panel and the three below it read `genotype_quality_histograms.tsv`,
+    which has no FILTER dimension, so the **filter mode** selector does not
+    reach them: they show every ALT-carrying genotype of the selected sample
+    and coverage. On this caller set that is the same population PASS selects
+    -- none of the 231,372 ALT-carrying genotypes in the study's callsets is
+    filtered -- and the pipeline refuses to build the table from a callset
+    where that stops being true. The selector still drives the accuracy panels
+    above.
     """)
     return
 
@@ -1539,23 +1439,22 @@ def _(mo):
 @app.cell
 def _(
     figure_to_svg_bytes,
-    genotype_quality_records,
+    genotype_gq_points,
+    genotype_quality_axis_max,
     mo,
     plot_genotype_quality_distributions,
+    quality_panel_points,
     variant_types,
 ):
     _gq_panels = []
     for _variant_type in variant_types:
-        _records = [
-            record
-            for record in genotype_quality_records
-            if record.variant_type == _variant_type
-        ]
-        if not _records:
+        _points = quality_panel_points(genotype_gq_points, variant_type=_variant_type)
+        if not _points:
             continue
-        _gq_max = max(99, max(record.gq for record in _records))
+        _limit = genotype_quality_axis_max(_points)
+        _gq_max = _limit.value
         _figure = plot_genotype_quality_distributions(
-            _records,
+            _points,
             variant_type=_variant_type,
             bins=min(100, max(10, int(_gq_max) + 1)),
             gq_max=_gq_max,
@@ -1565,6 +1464,11 @@ def _(
             mo.vstack(
                 [
                     mo.md(f"### {_variant_type}"),
+                    *(
+                        [mo.callout(mo.md(_limit.note), kind="warn")]
+                        if _limit.note
+                        else []
+                    ),
                     _figure,
                     mo.download(
                         data=lambda figure=_figure: figure_to_svg_bytes(figure),
@@ -1594,23 +1498,22 @@ def _(mo):
 @app.cell
 def _(
     figure_to_svg_bytes,
-    genotype_quality_records,
+    genotype_gq_points,
+    genotype_quality_axis_max,
     mo,
     plot_genotype_quality_zygosity_distributions,
+    quality_panel_points,
     variant_types,
 ):
     _gq_zygosity_panels = []
     for _variant_type in variant_types:
-        _records = [
-            record
-            for record in genotype_quality_records
-            if record.variant_type == _variant_type
-        ]
-        if not _records:
+        _points = quality_panel_points(genotype_gq_points, variant_type=_variant_type)
+        if not _points:
             continue
-        _gq_max = max(99, max(record.gq for record in _records))
+        _limit = genotype_quality_axis_max(_points)
+        _gq_max = _limit.value
         _figure = plot_genotype_quality_zygosity_distributions(
-            _records,
+            _points,
             variant_type=_variant_type,
             bins=min(100, max(10, int(_gq_max) + 1)),
             gq_max=_gq_max,
@@ -1620,6 +1523,11 @@ def _(
             mo.vstack(
                 [
                     mo.md(f"### {_variant_type}"),
+                    *(
+                        [mo.callout(mo.md(_limit.note), kind="warn")]
+                        if _limit.note
+                        else []
+                    ),
                     _figure,
                     mo.download(
                         data=lambda figure=_figure: figure_to_svg_bytes(figure),
@@ -1651,36 +1559,39 @@ def _(mo):
 
 @app.cell
 def _(
+    depth_panel_points,
     figure_to_svg_bytes,
-    genotype_quality_records,
+    genotype_depth_axis_max,
+    genotype_dp_points,
     mo,
     plot_genotype_depth_zygosity_distributions,
     variant_types,
 ):
     _depth_zygosity_panels = []
     for _variant_type in variant_types:
-        _records = [
-            record
-            for record in genotype_quality_records
-            if record.variant_type == _variant_type
-            and record.depth is not None
-            and record.status in {"concordant", "discordant"}
-        ]
-        if not _records:
+        # Not every genotype with a DP: the genotypes this view has always been
+        # drawn over are the ones that also report a GQ, which is what
+        # `depth_panel_points` keeps.
+        _points = depth_panel_points(genotype_dp_points, variant_type=_variant_type)
+        if not _points:
             continue
-        _depths = sorted(record.depth for record in _records if record.depth is not None)
-        _depth_max = _depths[min(len(_depths) - 1, int(0.99 * len(_depths)))]
+        _limit = genotype_depth_axis_max(_points)
         _figure = plot_genotype_depth_zygosity_distributions(
-            _records,
+            _points,
             variant_type=_variant_type,
             bins=60,
-            depth_max=max(1.0, _depth_max),
+            depth_max=max(1.0, _limit.value),
             density=True,
         )
         _depth_zygosity_panels.append(
             mo.vstack(
                 [
                     mo.md(f"### {_variant_type}"),
+                    *(
+                        [mo.callout(mo.md(_limit.note), kind="warn")]
+                        if _limit.note
+                        else []
+                    ),
                     _figure,
                     mo.download(
                         data=lambda figure=_figure: figure_to_svg_bytes(figure),
@@ -1713,28 +1624,35 @@ def _(mo):
 def _(
     best_genotype_quality_thresholds,
     figure_to_svg_bytes,
-    genotype_quality_records,
+    genotype_gq_points,
+    genotype_quality_axis_max,
     genotype_quality_sweep,
     mo,
     plot_genotype_quality_sweep,
+    quality_panel_points,
     variant_types,
 ):
     _gq_sweep_panels = []
     for _variant_type in variant_types:
-        _records = [
-            record
-            for record in genotype_quality_records
-            if record.variant_type == _variant_type
-        ]
-        if not _records:
+        _points = quality_panel_points(genotype_gq_points, variant_type=_variant_type)
+        if not _points:
             continue
-        _sweep_rows = genotype_quality_sweep(_records)
+        # The sweep's grid is taken at ranks of the observed GQ values, so an
+        # unresolved overflow moves its thresholds too, not only the axis of
+        # the figures above.
+        _limit = genotype_quality_axis_max(_points)
+        _sweep_rows = genotype_quality_sweep(_points)
         _best_rows = best_genotype_quality_thresholds(_sweep_rows)
         _figure = plot_genotype_quality_sweep(_sweep_rows, variant_type=_variant_type)
         _gq_sweep_panels.append(
             mo.vstack(
                 [
                     mo.md(f"### {_variant_type}"),
+                    *(
+                        [mo.callout(mo.md(_limit.note), kind="warn")]
+                        if _limit.note
+                        else []
+                    ),
                     _figure,
                     mo.ui.table(_best_rows),
                     mo.download(
