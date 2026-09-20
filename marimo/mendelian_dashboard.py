@@ -6,52 +6,61 @@ app = marimo.App(width="full")
 
 @app.cell
 def _():
-    from pathlib import Path
-
     import marimo as mo
     from matplotlib import pyplot as plt
 
     from snp_pipeline.benchmark.accuracy import CALLER_ORDER
-    from snp_pipeline.benchmark.mendelian import (
-        annotate_denovo_candidates_against_truth,
-        annotate_sites_with_quality,
-        build_sites_from_calls,
-        filter_calls_to_regions,
-        filter_sites_by_quality,
-        load_mendelian_tsv,
-        load_vcf_qualities,
-        select_vcf_matching_regions_bed,
-        summarize_genotype_quality,
-        summarize_genotype_patterns,
-        summarize_sites,
-        summarize_sites_by_min_gq,
-        summarize_testability_against_truth,
-    )
+    from snp_pipeline.benchmark.mendelian import load_mendelian_tsv
+    from snp_pipeline.errors import ComparisonError
     from snp_pipeline.reporting.accuracy import CALLER_COLORS, CALLER_LABELS
     from snp_pipeline.reporting.export import figure_to_svg_bytes, rows_to_tsv_bytes
+    from snp_pipeline.reporting.mendelian_tables import (
+        MENDELIAN_TABLE_COMMAND,
+        denovo_rows_at,
+        genotype_pattern_rows_at,
+        genotype_quality_rows,
+        gq_rows_at,
+        load_mendelian_table_set,
+        load_truth_variant_quality,
+        load_violation_sites,
+        mendelian_parts_root,
+        missing_mendelian_tables,
+        qual_filter_row,
+        require_grid_threshold,
+        select_variant_quality,
+        summary_records_at,
+        summary_rows,
+        testability_rows_at,
+        truth_variant_quality_path,
+    )
 
     return (
         CALLER_COLORS,
         CALLER_LABELS,
         CALLER_ORDER,
-        Path,
-        annotate_denovo_candidates_against_truth,
-        annotate_sites_with_quality,
-        build_sites_from_calls,
+        ComparisonError,
+        MENDELIAN_TABLE_COMMAND,
+        denovo_rows_at,
         figure_to_svg_bytes,
-        filter_calls_to_regions,
-        filter_sites_by_quality,
+        genotype_pattern_rows_at,
+        genotype_quality_rows,
+        gq_rows_at,
+        load_mendelian_table_set,
         load_mendelian_tsv,
-        load_vcf_qualities,
+        load_truth_variant_quality,
+        load_violation_sites,
+        mendelian_parts_root,
+        missing_mendelian_tables,
         mo,
         plt,
+        qual_filter_row,
+        require_grid_threshold,
         rows_to_tsv_bytes,
-        select_vcf_matching_regions_bed,
-        summarize_genotype_quality,
-        summarize_genotype_patterns,
-        summarize_sites,
-        summarize_sites_by_min_gq,
-        summarize_testability_against_truth,
+        select_variant_quality,
+        summary_records_at,
+        summary_rows,
+        testability_rows_at,
+        truth_variant_quality_path,
     )
 
 
@@ -60,22 +69,61 @@ def _(mo):
     mo.md("""
     # Mendelian consistency dashboard
 
-    GT-based trio check for HG002/HG003/HG004 on the common 100-region BED.
-    A site is testable only when child, father, and mother retain a diploid,
-    non-missing `GT` after applying the caller-specific QUAL threshold.
+    GT-based trio check for HG002/HG003/HG004 on the common evaluable BED.
+    Every figure and table below is selected from tables the pipeline wrote;
+    this page opens no VCF and no BAM, and its QUAL control picks a
+    precomputed row rather than starting a computation.
     """)
     return
 
 
 @app.cell
-def _(CALLER_ORDER, Path, load_mendelian_tsv, mo):
+def _(mo):
+    mo.callout(
+        mo.md("""
+    **The testable denominator changed, and with it every number on this page.**
 
+    A site is testable when child, father and mother all have a genotype. This
+    project works with VCFs, not gVCFs, and the standard reading applies to
+    every caller: a member with no row at a position is `0/0`, not `./.`. The
+    pipeline merges the trio with `bcftools merge -0` and so reads it that way.
+
+    This page used to build its own trio sites from the three per-sample VCFs
+    and leave an absent member missing, which counted far fewer sites as
+    testable. On `trio_common_100` that cut freebayes's testable denominator
+    from 1,779 sites to 661.
+
+    What the old reading did was not shift the rates: it shrank three of the
+    four denominators until no violation survived in them. freebayes, gatk and
+    join_per_sample each scored exactly 0.0000, and only DeepVariant, at
+    0.0142, had a rate to report at all. Under the standard reading every
+    caller has one — DeepVariant 0.0070, join_per_sample 0.0040, gatk 0.0013,
+    freebayes 0.0006.
+
+    The ranking does not reverse; DeepVariant is the highest under both
+    readings. What changes is that the old one turned a 1.75x spread into
+    three perfect scores, and a benchmark reporting three callers at exactly
+    zero violations should have been read as a broken denominator rather than
+    as three flawless callers.
+
+    **Figures produced before this change are not comparable with these.**
+    """),
+        kind="warn",
+    )
+    return
+
+
+@app.cell
+def _(CALLER_ORDER, load_mendelian_tsv, mendelian_parts_root, mo):
     from snp_pipeline.project_config import results_root
 
-    mendelian_path = results_root("trio_benchmark", "tables", "mendelian.tsv")
+    tables_root = results_root("trio_benchmark", "tables")
+    parts_root = mendelian_parts_root(tables_root)
+    mendelian_path = tables_root / "mendelian.tsv"
     mendelian_records = (
         load_mendelian_tsv(mendelian_path) if mendelian_path.exists() else []
     )
+    sample_ids = ("HG002", "HG003", "HG004")
     callers = [
         caller
         for caller in CALLER_ORDER
@@ -86,172 +134,99 @@ def _(CALLER_ORDER, Path, load_mendelian_tsv, mo):
     }
     run_id = next(iter(run_ids)) if len(run_ids) == 1 else "trio_common_100"
     region_strata = {record.region_stratum for record in mendelian_records}
-    if "GIAB_CONFIDENT_SELECTED_100" in region_strata:
-        region_stratum = "GIAB_CONFIDENT_SELECTED_100"
-        regions_bed = Path("source/giav/HG002_bench_azar_merged_100.bed")
-    else:
-        region_stratum = "GIAB_TRIO_COMMON"
-        regions_bed = Path("source/giav/trio_common_evaluable.random_100.seed42.bed")
+    region_stratum = (
+        "GIAB_CONFIDENT_SELECTED_100"
+        if "GIAB_CONFIDENT_SELECTED_100" in region_strata
+        else "GIAB_TRIO_COMMON"
+    )
 
     mo.callout(
         mo.md(
             f"`mendelian.tsv`: **{len(mendelian_records)} rows**  \n"
             f"Run: **{run_id}** · stratum: **{region_stratum}** · "
-            f"callers with trio VCFs: **{len(callers)}**"
+            f"callers in the table: **{len(callers)}**  \n"
+            f"Precomputed tables: `{parts_root}`"
         ),
         kind="success" if mendelian_records and callers else "warn",
     )
-    return callers, mendelian_records, region_stratum, regions_bed, run_id
+    return callers, mendelian_records, parts_root, run_id, sample_ids
 
 
 @app.cell
 def _(
-    Path,
-    annotate_sites_with_quality,
-    build_sites_from_calls,
+    ComparisonError,
     callers,
-    filter_calls_to_regions,
-    load_vcf_qualities,
-    region_stratum,
-    regions_bed,
-    run_id,
-    select_vcf_matching_regions_bed,
+    load_mendelian_table_set,
+    load_truth_variant_quality,
+    missing_mendelian_tables,
+    parts_root,
+    truth_variant_quality_path,
 ):
-    sample_ids = ("HG002", "HG003", "HG004")
-    if region_stratum == "GIAB_CONFIDENT_SELECTED_100":
-        truth_vcf_paths = {
-            _sample_id: Path("source")
-            / "reference_vcfs"
-            / f"{_sample_id}_GRCh38_1_22_v4.2.1_benchmark.selected_100.vcf.gz"
-            for _sample_id in sample_ids
-        }
-    else:
-        truth_vcf_paths = {
-            _sample_id: Path("source")
-            / "giav"
-            / f"{_sample_id}_GRCh38_1_22_v4.2.1_benchmark.trio_common_random_100.vcf.gz"
-            for _sample_id in sample_ids
-        }
-
-    def _sample_run_id(_sample_id):
-        return f"{_sample_id.lower()}_selected_100"
-
-    def _candidate_vcf_paths(_caller, _sample_id):
-        _run_paths = [
-            Path("results")
-            / run_id
-            / _caller
-            / _sample_id
-            / "normalized.vcf.gz",
-        ]
-        _selected_paths = [
-            Path("results")
-            / _sample_run_id(_sample_id)
-            / _caller
-            / _sample_id
-            / "normalized.vcf.gz",
-        ]
-        if _caller == "join_per_sample_no_dust_no_baq":
-            _run_paths = [
-                Path("results")
-                / run_id
-                / _caller
-                / _sample_id
-                / "normalized.vcf.gz",
-                Path("results")
-                / f"{run_id}_no_dust_no_baq"
-                / "join_per_sample"
-                / _sample_id
-                / "normalized.vcf.gz",
-            ]
-            _selected_paths = [
-                Path("results")
-                / f"{_sample_run_id(_sample_id)}_no_dust_no_baq"
-                / "join_per_sample"
-                / _sample_id
-                / "normalized.vcf.gz",
-            ]
-        if region_stratum == "GIAB_CONFIDENT_SELECTED_100":
-            return [*_selected_paths, *_run_paths]
-        return [*_run_paths, *_selected_paths]
-    quality_records_by_caller = {}
-    annotated_sites_by_caller = {}
-    missing_inputs = []
-    truth_sites = []
-    truth_quality_records = []
-    missing_inputs.extend(_path for _path in truth_vcf_paths.values() if not _path.exists())
-    if all(_path.exists() for _path in truth_vcf_paths.values()):
-        _truth_records_by_sample = {
-            _sample_id: filter_calls_to_regions(
-                load_vcf_qualities(_path, sample_id=_sample_id),
-                regions_bed,
-            )
-            for _sample_id, _path in truth_vcf_paths.items()
-        }
-        truth_quality_records = [
-            _record
-            for _sample_id in sample_ids
-            for _record in _truth_records_by_sample[_sample_id]
-        ]
-        truth_sites = build_sites_from_calls(
-            child_records=_truth_records_by_sample["HG002"],
-            father_records=_truth_records_by_sample["HG003"],
-            mother_records=_truth_records_by_sample["HG004"],
-        )
+    table_sets = {}
+    missing_tables = []
+    table_errors = {}
     for _caller in callers:
-        _vcf_paths = {
-            _sample_id: select_vcf_matching_regions_bed(
-                _candidate_vcf_paths(_caller, _sample_id),
-                regions_bed,
-            )
-            or _candidate_vcf_paths(_caller, _sample_id)[0]
-            for _sample_id in sample_ids
-        }
-        missing_inputs.extend(_path for _path in _vcf_paths.values() if not _path.exists())
-        if any(not _path.exists() for _path in _vcf_paths.values()):
+        _missing = missing_mendelian_tables(parts_root, _caller)
+        if _missing:
+            missing_tables.extend(_missing)
             continue
-        _records_by_sample = {
-            _sample_id: filter_calls_to_regions(
-                load_vcf_qualities(_path, sample_id=_sample_id),
-                regions_bed,
-            )
-            for _sample_id, _path in _vcf_paths.items()
-        }
-        quality_records_by_caller[_caller] = [
-            _record
-            for _sample_id in sample_ids
-            for _record in _records_by_sample[_sample_id]
-        ]
-        _sites = build_sites_from_calls(
-            child_records=_records_by_sample["HG002"],
-            father_records=_records_by_sample["HG003"],
-            mother_records=_records_by_sample["HG004"],
-        )
-        annotated_sites_by_caller[_caller] = annotate_sites_with_quality(
-            _sites,
-            child_records=_records_by_sample["HG002"],
-            father_records=_records_by_sample["HG003"],
-            mother_records=_records_by_sample["HG004"],
-        )
+        try:
+            table_sets[_caller] = load_mendelian_table_set(parts_root, _caller)
+        except ComparisonError as _exc:
+            table_errors[_caller] = str(_exc)
+    if not callers:
+        # No mendelian.tsv means no caller to look for tables of, and naming the
+        # whole set for a caller that is not there would be noise. Name the one
+        # thing that is definitely absent.
+        missing_tables.append(parts_root / "<caller>.qual_sweep.tsv")
+
+    try:
+        truth_quality_records = load_truth_variant_quality(parts_root)
+    except ComparisonError:
+        truth_quality_records = []
+        missing_tables.append(truth_variant_quality_path(parts_root))
+
+    panel_callers = [_caller for _caller in callers if _caller in table_sets]
+    quality_records_by_caller = {
+        _caller: _tables.variant_quality for _caller, _tables in table_sets.items()
+    }
     return (
-        annotated_sites_by_caller,
-        missing_inputs,
+        missing_tables,
+        panel_callers,
         quality_records_by_caller,
-        sample_ids,
+        table_errors,
+        table_sets,
         truth_quality_records,
-        truth_sites,
     )
 
 
 @app.cell
-def _(missing_inputs, mo):
-    mo.callout(
-        mo.md(
-            "Missing VCF inputs:\n"
-            + "\n".join(f"- `{path}`" for path in missing_inputs)
-        ),
-        kind="danger",
-    ) if missing_inputs else None
+def _(MENDELIAN_TABLE_COMMAND, missing_tables, mo, table_errors):
+    _blocks = []
+    if missing_tables:
+        _blocks.append(
+            mo.md(
+                "### Missing precomputed tables\n\n"
+                "This page reads tables the pipeline writes and does not open "
+                "the VCFs itself, so the panels below are shown only for the "
+                "callers whose tables are present. Missing:\n\n"
+                + "\n".join(f"- `{_path}`" for _path in missing_tables)
+                + "\n\nThey are produced by, once per caller and once more "
+                "with `--caller truth` over the three truth VCFs:\n\n"
+                f"```\n{MENDELIAN_TABLE_COMMAND}\n```"
+            )
+        )
+    if table_errors:
+        _blocks.append(
+            mo.md(
+                "### Tables that cannot be joined\n\n"
+                + "\n".join(
+                    f"- **{_caller}**: {_message}"
+                    for _caller, _message in sorted(table_errors.items())
+                )
+            )
+        )
+    mo.callout(mo.vstack(_blocks), kind="danger") if _blocks else None
     return
 
 
@@ -270,39 +245,75 @@ def _(mendelian_records, mo):
 
 
 @app.cell
-def _(CALLER_LABELS, callers, mo, quality_records_by_caller):
+def _(CALLER_LABELS, filter_selector, mo, panel_callers, table_sets):
     threshold_elements = {}
-    for _caller in callers:
-        _quals = [
-            _record.qual
-            for _record in quality_records_by_caller.get(_caller, [])
-            if _record.qual is not None
-        ]
-        _qual_max = max(_quals, default=0.0)
-        _step = 1.0 if _qual_max <= 100 else 10.0
-        threshold_elements[_caller] = mo.ui.number(
-            start=0.0,
-            stop=_qual_max,
-            step=_step,
-            value=0.0,
-            debounce=False,
+    callers_without_grid = []
+    for _caller in panel_callers:
+        _grid = table_sets[_caller].grid(filter_selector.value)
+        if not _grid:
+            callers_without_grid.append(_caller)
+            continue
+        # The grid is taken at ranks of the variants, so its points are not
+        # evenly spaced and a value between two of them is not a threshold
+        # anything was summarized at. A dropdown over the grid is the only
+        # control that cannot ask for a row no table has.
+        threshold_elements[_caller] = mo.ui.dropdown(
+            options={f"{_threshold}": _threshold for _threshold in _grid},
+            value=f"{_grid[0]}",
             label=f"{CALLER_LABELS.get(_caller, _caller)} minimum QUAL",
             full_width=True,
         )
     threshold_selector = mo.ui.dictionary(
         threshold_elements,
-        label="Caller-specific QUAL thresholds",
+        label="Caller-specific QUAL thresholds, from each table's own grid",
     )
-    threshold_selector
+    mo.vstack(
+        [
+            threshold_selector,
+            *(
+                [
+                    mo.md(
+                        "_No swept grid for `"
+                        + filter_selector.value
+                        + "` for: "
+                        + ", ".join(f"`{_name}`" for _name in callers_without_grid)
+                        + ". Their tables were written for other filter modes._"
+                    )
+                ]
+                if callers_without_grid
+                else []
+            ),
+        ]
+    )
     return (threshold_selector,)
 
 
 @app.cell
-def _(threshold_selector):
-    quality_thresholds = {
-        caller: float(value or 0.0)
-        for caller, value in threshold_selector.value.items()
-    }
+def _(
+    ComparisonError,
+    filter_selector,
+    mo,
+    panel_callers,
+    require_grid_threshold,
+    table_sets,
+    threshold_selector,
+):
+    quality_thresholds = {}
+    off_grid_thresholds = []
+    for _caller in panel_callers:
+        _grid = table_sets[_caller].grid(filter_selector.value)
+        if not _grid:
+            continue
+        _value = threshold_selector.value.get(_caller)
+        try:
+            quality_thresholds[_caller] = require_grid_threshold(_grid, float(_value))
+        except (ComparisonError, TypeError, ValueError) as _exc:
+            off_grid_thresholds.append(f"`{_caller}`: {_exc}")
+            quality_thresholds[_caller] = _grid[0]
+    mo.callout(
+        mo.md("\n".join(f"- {_message}" for _message in off_grid_thresholds)),
+        kind="danger",
+    ) if off_grid_thresholds else None
     return (quality_thresholds,)
 
 
@@ -311,9 +322,10 @@ def _(mo):
     mo.md("""
     ## QUAL distributions
 
-    Each caller has its own figure. SNP and INDEL are separate panels and the
-    three trio members are overlaid. The x-axis is clipped at the 99th
-    percentile for readability; thresholding always uses the original QUAL.
+    Each caller has its own figure, drawn from the per-variant quality table
+    the pipeline wrote for it. SNP and INDEL are separate panels and the three
+    trio members are overlaid. The x-axis is clipped at the 99th percentile for
+    readability; thresholding always uses the original QUAL.
     """)
     return
 
@@ -322,23 +334,23 @@ def _(mo):
 def _(
     CALLER_COLORS,
     CALLER_LABELS,
-    callers,
     figure_to_svg_bytes,
     filter_selector,
     mo,
+    panel_callers,
     plt,
     quality_records_by_caller,
     quality_thresholds,
     sample_ids,
+    select_variant_quality,
 ):
     _sample_colors = {"HG002": "#0072B2", "HG003": "#D55E00", "HG004": "#009E73"}
     _quality_panels = []
-    for _caller in callers:
-        _records = [
-            _record
-            for _record in quality_records_by_caller.get(_caller, [])
-            if filter_selector.value == "ALL" or _record.filter_value in {"PASS", "."}
-        ]
+    for _caller in panel_callers:
+        _records = select_variant_quality(
+            quality_records_by_caller.get(_caller, ()),
+            filter_mode=filter_selector.value,
+        )
         _figure, _axes = plt.subplots(1, 2, figsize=(12, 4.2), squeeze=False)
         for _axis, _variant_type in zip(_axes[0], ("SNP", "INDEL"), strict=True):
             _variant_quals = sorted(
@@ -401,7 +413,9 @@ def _(
                 ]
             )
         )
-    mo.vstack(_quality_panels) if _quality_panels else mo.md("_No QUAL data._")
+    mo.vstack(_quality_panels) if _quality_panels else mo.md(
+        "_No per-variant quality table read; see the missing-table list above._"
+    )
     return
 
 
@@ -411,10 +425,10 @@ def _(mo):
     ## GQ distributions
 
     Genotype-quality (`GQ`) distributions after the current `FILTER` mode and
-    caller-specific QUAL thresholds. As with QUAL, SNP and INDEL are separate
-    panels and the three trio members are overlaid. `GQ` is often capped at 99,
-    so these plots use counts on a log-scale y-axis and annotate the fraction
-    of values at the cap.
+    caller-specific QUAL thresholds, from the same per-variant quality tables.
+    As with QUAL, SNP and INDEL are separate panels and the three trio members
+    are overlaid. `GQ` is often capped at 99, so these plots use counts on a
+    log-scale y-axis and annotate the fraction of values at the cap.
     """)
     return
 
@@ -423,38 +437,34 @@ def _(mo):
 def _(
     CALLER_COLORS,
     CALLER_LABELS,
-    callers,
     figure_to_svg_bytes,
     filter_selector,
     mo,
+    panel_callers,
     plt,
     quality_records_by_caller,
     quality_thresholds,
     sample_ids,
+    select_variant_quality,
     truth_quality_records,
 ):
     _sample_colors = {"HG002": "#0072B2", "HG003": "#D55E00", "HG004": "#009E73"}
     _panels = []
     _records_by_panel = {"truth": truth_quality_records}
     _records_by_panel.update(quality_records_by_caller)
-    for _caller in ("truth", *callers):
-        _records = [
-            _record
-            for _record in _records_by_panel.get(_caller, [])
-            if filter_selector.value == "ALL" or _record.filter_value in {"PASS", "."}
-        ]
-        if _caller != "truth":
-            _min_qual = quality_thresholds.get(_caller, 0.0)
-            _records = [
-                _record
-                for _record in _records
-                if (
-                    _record.qual is None
-                    and _min_qual == 0.0
-                    or _record.qual is not None
-                    and _record.qual >= _min_qual
-                )
-            ]
+    _panel_names = [
+        _name
+        for _name in ("truth", *panel_callers)
+        if _records_by_panel.get(_name)
+    ]
+    for _caller in _panel_names:
+        _records = select_variant_quality(
+            _records_by_panel.get(_caller, ()),
+            filter_mode=filter_selector.value,
+            min_qual=(
+                None if _caller == "truth" else quality_thresholds.get(_caller, 0.0)
+            ),
+        )
         _gq_sources = {
             _record.gq_source
             for _record in _records
@@ -540,264 +550,105 @@ def _(
                 ]
             )
         )
-    mo.vstack(_panels) if _panels else mo.md("_No GQ data._")
+    mo.vstack(_panels) if _panels else mo.md(
+        "_No per-variant quality table read; see the missing-table list above._"
+    )
     return
 
 
 @app.cell
 def _(
-    annotated_sites_by_caller,
-    annotate_denovo_candidates_against_truth,
-    callers,
+    denovo_rows_at,
     filter_selector,
-    filter_sites_by_quality,
+    genotype_pattern_rows_at,
+    genotype_quality_rows,
+    gq_rows_at,
     mendelian_records,
+    panel_callers,
+    qual_filter_row,
     quality_records_by_caller,
     quality_thresholds,
-    run_id,
-    summarize_genotype_quality,
-    summarize_genotype_patterns,
-    summarize_sites,
-    summarize_sites_by_min_gq,
-    summarize_testability_against_truth,
+    select_variant_quality,
+    summary_records_at,
+    summary_rows,
+    table_sets,
+    testability_rows_at,
     truth_quality_records,
-    truth_sites,
 ):
-    filtered_sites_by_caller = {}
     denovo_review_rows = []
-    dynamic_records = []
-    gq_rows = []
-    genotype_quality_rows = []
     genotype_pattern_rows = []
+    genotype_quality_table_rows = []
+    gq_rows = []
     quality_filter_rows = []
+    selected_records = []
     testability_rows = []
-    _truth_sites_for_filter = [
-        _site
-        for _site in truth_sites
-        if filter_selector.value == "ALL" or _site.filter_value in {"PASS", "."}
-    ]
-    _truth_quality_records_for_filter = [
-        _record
-        for _record in truth_quality_records
-        if filter_selector.value == "ALL" or _record.filter_value in {"PASS", "."}
-    ]
-    genotype_quality_rows.extend(
-        {
-            "caller": "truth",
-            "min_qual": "reference",
-            **_row,
-        }
-        for _row in summarize_genotype_quality(_truth_quality_records_for_filter)
-    )
-    for _caller in callers:
-        _annotated_sites = [
-            _annotated
-            for _annotated in annotated_sites_by_caller.get(_caller, [])
-            if filter_selector.value == "ALL"
-            or _annotated.site.filter_value in {"PASS", "."}
-        ]
-        _unfiltered_sites = [_annotated.site for _annotated in _annotated_sites]
-        _filtered_sites = filter_sites_by_quality(
-            _annotated_sites,
-            min_qual=quality_thresholds.get(_caller, 0.0),
-        )
-        filtered_sites_by_caller[_caller] = _filtered_sites
-        _unfiltered_summary = next(
-            _record
-            for _record in summarize_sites(
-                _unfiltered_sites,
-                run_id=run_id,
-                caller=_caller,
-                region_stratum="GIAB_TRIO_COMMON",
-                filter_mode=filter_selector.value,
-                coverage=1.0,
-                replicate=1,
-            )
-            if _record.variant_type == "ALL"
-        )
-        _filtered_summary = next(
-            _record
-            for _record in summarize_sites(
-                _filtered_sites,
-                run_id=run_id,
-                caller=_caller,
-                region_stratum="GIAB_TRIO_COMMON",
-                filter_mode=filter_selector.value,
-                coverage=1.0,
-                replicate=1,
-            )
-            if _record.variant_type == "ALL"
-        )
-        quality_filter_rows.append(
-            {
-                "caller": _caller,
-                "min_qual": quality_thresholds.get(_caller, 0.0),
-                "sites_before_qual": _unfiltered_summary.total_sites,
-                "sites_after_qual": _filtered_summary.total_sites,
-                "sites_removed_by_qual": (
-                    _unfiltered_summary.total_sites - _filtered_summary.total_sites
-                ),
-                "testable_before_qual": _unfiltered_summary.testable_sites,
-                "testable_after_qual": _filtered_summary.testable_sites,
-                "testable_removed_by_qual": (
-                    _unfiltered_summary.testable_sites - _filtered_summary.testable_sites
-                ),
-                "violations_before_qual": _unfiltered_summary.mendelian_violation,
-                "violations_after_qual": _filtered_summary.mendelian_violation,
-                "violation_rate_before_qual": round(
-                    _unfiltered_summary.violation_rate,
-                    6,
-                ),
-                "violation_rate_after_qual": round(
-                    _filtered_summary.violation_rate,
-                    6,
-                ),
-            }
-        )
-        _quality_records = [
-            _record
-            for _record in quality_records_by_caller.get(_caller, [])
-            if (filter_selector.value == "ALL" or _record.filter_value in {"PASS", "."})
-            and (
-                _record.qual is None
-                and quality_thresholds.get(_caller, 0.0) == 0.0
-                or _record.qual is not None
-                and _record.qual >= quality_thresholds.get(_caller, 0.0)
-            )
-        ]
-        genotype_quality_rows.extend(
-            {
-                "caller": _caller,
-                "min_qual": quality_thresholds.get(_caller, 0.0),
-                **_row,
-            }
-            for _row in summarize_genotype_quality(_quality_records)
-        )
-        testability_rows.extend(
-            {
-                "caller": _caller,
-                "min_qual": quality_thresholds.get(_caller, 0.0),
-                **_row,
-                "truth_testable_retained_rate": round(
-                    float(_row["truth_testable_retained_rate"]),
-                    6,
-                ),
-            }
-            for _row in summarize_testability_against_truth(
-                caller_sites=_filtered_sites,
-                truth_sites=_truth_sites_for_filter,
-            )
-        )
-        denovo_review_rows.extend(
-            {
-                "caller": _caller,
-                "min_qual": quality_thresholds.get(_caller, 0.0),
-                **_row,
-            }
-            for _row in annotate_denovo_candidates_against_truth(
-                caller_sites=_filtered_sites,
-                truth_sites=_truth_sites_for_filter,
-            )
-        )
-        _template = next(
-            (
-                _record
-                for _record in mendelian_records
-                if _record.caller == _caller
-                and _record.filter_mode == filter_selector.value
-                and _record.variant_type == "ALL"
+
+    genotype_quality_table_rows.extend(
+        genotype_quality_rows(
+            select_variant_quality(
+                truth_quality_records, filter_mode=filter_selector.value
             ),
-            None,
+            caller="truth",
+            min_qual="reference",
         )
-        if _template is not None:
-            dynamic_records.extend(
-                summarize_sites(
-                    _filtered_sites,
-                    run_id=_template.run_id,
-                    caller=_caller,
-                    region_stratum=_template.region_stratum,
-                    filter_mode=filter_selector.value,
-                    coverage=_template.coverage,
-                    replicate=_template.replicate,
-                )
+    )
+    for _caller in panel_callers:
+        _tables = table_sets[_caller]
+        _selection = {
+            "filter_mode": filter_selector.value,
+            "min_qual": quality_thresholds.get(_caller),
+        }
+        if _selection["min_qual"] is None:
+            continue
+        _records = summary_records_at(_tables, **_selection)
+        selected_records.extend(_records)
+        _qual_filter = qual_filter_row(_tables, **_selection)
+        if _qual_filter is not None:
+            quality_filter_rows.append(_qual_filter)
+        gq_rows.extend(gq_rows_at(_tables, **_selection))
+        genotype_pattern_rows.extend(genotype_pattern_rows_at(_tables, **_selection))
+        testability_rows.extend(testability_rows_at(_tables, **_selection))
+        denovo_review_rows.extend(denovo_rows_at(_tables, **_selection))
+        genotype_quality_table_rows.extend(
+            genotype_quality_rows(
+                select_variant_quality(
+                    quality_records_by_caller.get(_caller, ()),
+                    **_selection,
+                ),
+                caller=_caller,
+                min_qual=_selection["min_qual"],
             )
-            gq_rows.extend(
-                {
-                    "caller": _record.caller,
-                    "min_qual": quality_thresholds.get(_caller, 0.0),
-                    "variant_type": _record.variant_type,
-                    "min_trio_gq": _record.min_trio_gq,
-                    "testable_sites": _record.testable_sites,
-                    "sites_with_complete_gq": _record.sites_with_complete_gq,
-                    "mendelian_violation": _record.mendelian_violation,
-                    "violation_rate": round(_record.violation_rate, 6),
-                }
-                for _record in summarize_sites_by_min_gq(
-                    _filtered_sites,
-                    run_id=_template.run_id,
-                    caller=_caller,
-                    region_stratum=_template.region_stratum,
-                    filter_mode=filter_selector.value,
-                    coverage=_template.coverage,
-                    replicate=_template.replicate,
-                )
-            )
-            genotype_pattern_rows.extend(
-                {
-                    "caller": _record.caller,
-                    "min_qual": quality_thresholds.get(_caller, 0.0),
-                    "variant_type": _record.variant_type,
-                    "child_gt": _record.child_gt,
-                    "father_gt": _record.father_gt,
-                    "mother_gt": _record.mother_gt,
-                    "is_testable": _record.is_testable,
-                    "is_violation": _record.is_violation,
-                    "violation_category": _record.violation_category,
-                    "site_count": _record.site_count,
-                }
-                for _record in summarize_genotype_patterns(
-                    _filtered_sites,
-                    run_id=_template.run_id,
-                    caller=_caller,
-                    region_stratum=_template.region_stratum,
-                    filter_mode=filter_selector.value,
-                    coverage=_template.coverage,
-                    replicate=_template.replicate,
-                )
-            )
+        )
+
     truth_records = [
         record
         for record in mendelian_records
         if record.caller == "truth" and record.filter_mode == filter_selector.value
     ]
-    selected_records = truth_records + dynamic_records
-    summary_rows = [
-        {
-            "caller": record.caller,
-            "min_qual": quality_thresholds.get(record.caller, 0.0)
-            if record.caller != "truth"
-            else "reference",
-            "variant_type": record.variant_type,
-            "total_sites": record.total_sites,
-            "testable_sites": record.testable_sites,
-            "skipped_missing_gt": record.skipped_missing_gt,
-            "mendelian_violation": record.mendelian_violation,
-            "violation_rate": round(record.violation_rate, 6),
-            "apparent_denovo": record.apparent_denovo,
-            "hom_alt_missing_parental_transmission": record.hom_alt_missing_parental_transmission,
-            "inherited_allele_combination_invalid": record.inherited_allele_combination_invalid,
-        }
-        for record in selected_records
+    all_records = truth_records + selected_records
+    summary_table_rows = [
+        *summary_rows(truth_records, min_qual="reference"),
+        *(
+            _row
+            for _caller in panel_callers
+            for _row in summary_rows(
+                [
+                    _record
+                    for _record in selected_records
+                    if _record.caller == _caller
+                ],
+                min_qual=quality_thresholds.get(_caller, 0.0),
+            )
+        ),
     ]
     return (
+        all_records,
         denovo_review_rows,
-        filtered_sites_by_caller,
         genotype_pattern_rows,
-        genotype_quality_rows,
+        genotype_quality_table_rows,
         gq_rows,
         quality_filter_rows,
-        selected_records,
-        summary_rows,
+        summary_table_rows,
         testability_rows,
     )
 
@@ -808,111 +659,150 @@ def _(mo, quality_filter_rows):
         [
             mo.md("## QUAL filter effect"),
             mo.md(
-                "These rows are recomputed from the normalized VCFs after the "
-                "current caller-specific minimum site QUAL thresholds. "
-                "`sites_removed_by_qual = 0` means the selected threshold did "
-                "not remove any trio allele sites for that caller."
+                "These rows are selected from the precomputed QUAL sweep, not "
+                "recomputed. `*_before_qual` is the sweep's first grid point, "
+                "which is the unfiltered callset: at a zero threshold every "
+                "trio member passes. `sites_removed_by_qual = 0` means the "
+                "selected threshold did not remove any trio allele sites."
             ),
-            mo.ui.table(quality_filter_rows),
+            mo.ui.table(quality_filter_rows)
+            if quality_filter_rows
+            else mo.md("_No sweep rows for the current selection._"),
         ]
     )
     return
 
 
 @app.cell
-def _(mo, summary_rows):
-    mo.vstack([mo.md("## Violation statistics"), mo.ui.table(summary_rows)])
+def _(mo, summary_table_rows):
+    mo.vstack(
+        [
+            mo.md("## Violation statistics"),
+            mo.md(
+                "`testable_sites` counts every site where all three trio "
+                "members have a genotype under the standard reading: a member "
+                "with no VCF row at the position is `0/0`."
+            ),
+            mo.ui.table(summary_table_rows)
+            if summary_table_rows
+            else mo.md("_No summary rows for the current selection._"),
+        ]
+    )
     return
 
 
 @app.cell
-def _(CALLER_LABELS, plt, selected_records):
+def _(CALLER_LABELS, all_records, mo, plt):
     _records = [
-        _record
-        for _record in selected_records
-        if _record.variant_type in {"SNP", "INDEL"}
+        _record for _record in all_records if _record.variant_type in {"SNP", "INDEL"}
     ]
-    _callers_in_plot = []
-    for _record in _records:
-        if _record.caller not in _callers_in_plot:
-            _callers_in_plot.append(_record.caller)
-    _figure, _axes = plt.subplots(1, 2, figsize=(12, 4.5))
-    for _axis, _metric, _ylabel in (
-        (_axes[0], "violation_rate", "Violation rate"),
-        (_axes[1], "testable_sites", "Testable sites"),
-    ):
-        _width = 0.36
-        _x_positions = range(len(_callers_in_plot))
-        for _offset, _variant_type in enumerate(("SNP", "INDEL")):
-            _values = []
-            for _caller in _callers_in_plot:
-                _record = next(
-                    (
-                        _item
-                        for _item in _records
-                        if _item.caller == _caller
-                        and _item.variant_type == _variant_type
-                    ),
-                    None,
+    # Truth comes from mendelian.tsv, which is not one of the guarded tables,
+    # so with no precomputed tables at all this cell would still have truth's
+    # rows and draw a chart of one bar. A chart comparing callers needs a
+    # caller in it.
+    if not any(_record.caller != "truth" for _record in _records):
+        _records = []
+    # A marimo cell's output is its last expression, and a statement inside an
+    # `if` is not one -- such a cell renders nothing at all. The figure is built
+    # into a name and chosen at the end, so the empty case shows why it is empty
+    # instead of showing bars at zero, which would read as "no violations".
+    _violation_figure = None
+    if _records:
+        _callers_in_plot = []
+        for _record in _records:
+            if _record.caller not in _callers_in_plot:
+                _callers_in_plot.append(_record.caller)
+        _figure, _axes = plt.subplots(1, 2, figsize=(12, 4.5))
+        for _axis, _metric, _ylabel in (
+            (_axes[0], "violation_rate", "Violation rate"),
+            (_axes[1], "testable_sites", "Testable sites"),
+        ):
+            _width = 0.36
+            _x_positions = range(len(_callers_in_plot))
+            for _offset, _variant_type in enumerate(("SNP", "INDEL")):
+                _values = []
+                for _caller in _callers_in_plot:
+                    _record = next(
+                        (
+                            _item
+                            for _item in _records
+                            if _item.caller == _caller
+                            and _item.variant_type == _variant_type
+                        ),
+                        None,
+                    )
+                    _values.append(0 if _record is None else getattr(_record, _metric))
+                _axis.bar(
+                    [_x + (_offset - 0.5) * _width for _x in _x_positions],
+                    _values,
+                    width=_width,
+                    label=_variant_type,
                 )
-                _values.append(0 if _record is None else getattr(_record, _metric))
-            _axis.bar(
-                [_x + (_offset - 0.5) * _width for _x in _x_positions],
-                _values,
-                width=_width,
-                label=_variant_type,
+            _axis.set_xticks(list(_x_positions))
+            _axis.set_xticklabels(
+                [CALLER_LABELS.get(_caller, _caller) for _caller in _callers_in_plot],
+                rotation=25,
+                ha="right",
             )
-        _axis.set_xticks(list(_x_positions))
+            _axis.set_ylabel(_ylabel)
+            _axis.grid(axis="y", alpha=0.25)
+            _axis.set_ylim(bottom=0)
+            _axis.legend()
+        _figure.tight_layout()
+        _violation_figure = _figure
+    _violation_figure if _violation_figure is not None else mo.md(
+        "_No violation-rate figure: the precomputed tables for this selection "
+        "were not read. An empty chart here would read as no violations, which "
+        "is not what is known._"
+    )
+    return
+
+
+@app.cell
+def _(CALLER_LABELS, all_records, mo, plt):
+    _records = [_record for _record in all_records if _record.variant_type == "ALL"]
+    # Same reason as above: truth alone is not a comparison.
+    if not any(_record.caller != "truth" for _record in _records):
+        _records = []
+    _category_figure = None
+    if _records:
+        _categories = [
+            "apparent_denovo",
+            "hom_alt_missing_parental_transmission",
+            "inherited_allele_combination_invalid",
+        ]
+        _labels = {
+            "apparent_denovo": "Apparent de novo",
+            "hom_alt_missing_parental_transmission": "Hom-alt missing parent",
+            "inherited_allele_combination_invalid": "Invalid inherited combo",
+        }
+        _figure, _axis = plt.subplots(figsize=(10, 4.5))
+        _bottom = [0] * len(_records)
+        for _category in _categories:
+            _values = [getattr(_record, _category) for _record in _records]
+            _axis.bar(
+                range(len(_records)),
+                _values,
+                bottom=_bottom,
+                label=_labels[_category],
+            )
+            _bottom = [_left + _right for _left, _right in zip(_bottom, _values)]
+        _axis.set_xticks(list(range(len(_records))))
         _axis.set_xticklabels(
-            [CALLER_LABELS.get(_caller, _caller) for _caller in _callers_in_plot],
+            [CALLER_LABELS.get(_record.caller, _record.caller) for _record in _records],
             rotation=25,
             ha="right",
         )
-        _axis.set_ylabel(_ylabel)
+        _axis.set_ylabel("Violation sites")
+        _axis.set_title("Violation categories, ALL variant types")
         _axis.grid(axis="y", alpha=0.25)
-        _axis.set_ylim(bottom=0)
         _axis.legend()
-    _figure.tight_layout()
-    _figure
-    return
-
-
-@app.cell
-def _(CALLER_LABELS, plt, selected_records):
-    _records = [_record for _record in selected_records if _record.variant_type == "ALL"]
-    _categories = [
-        "apparent_denovo",
-        "hom_alt_missing_parental_transmission",
-        "inherited_allele_combination_invalid",
-    ]
-    _labels = {
-        "apparent_denovo": "Apparent de novo",
-        "hom_alt_missing_parental_transmission": "Hom-alt missing parent",
-        "inherited_allele_combination_invalid": "Invalid inherited combo",
-    }
-    _figure, _axis = plt.subplots(figsize=(10, 4.5))
-    _bottom = [0] * len(_records)
-    for _category in _categories:
-        _values = [getattr(_record, _category) for _record in _records]
-        _axis.bar(
-            range(len(_records)),
-            _values,
-            bottom=_bottom,
-            label=_labels[_category],
-        )
-        _bottom = [_left + _right for _left, _right in zip(_bottom, _values)]
-    _axis.set_xticks(list(range(len(_records))))
-    _axis.set_xticklabels(
-        [CALLER_LABELS.get(_record.caller, _record.caller) for _record in _records],
-        rotation=25,
-        ha="right",
+        _figure.tight_layout()
+        _category_figure = _figure
+    _category_figure if _category_figure is not None else mo.md(
+        "_No violation-category figure: the precomputed tables for this "
+        "selection were not read._"
     )
-    _axis.set_ylabel("Violation sites")
-    _axis.set_title("Violation categories, ALL variant types")
-    _axis.grid(axis="y", alpha=0.25)
-    _axis.legend()
-    _figure.tight_layout()
-    _figure
     return
 
 
@@ -924,7 +814,7 @@ def _(denovo_review_rows, mo):
             _row["truth_support_status"],
             _row["caller"],
             _row["chrom"],
-            _row["pos"],
+            int(_row["pos"]),
             _row["ref"],
             _row["alt"],
         ),
@@ -933,14 +823,21 @@ def _(denovo_review_rows, mo):
         [
             mo.md("## De novo candidate review"),
             mo.md(
-                "Apparent de novo sites are annotated against exact GIAB truth "
-                "alleles for HG002/HG003/HG004. `truth_supported_denovo_candidate` "
-                "means the allele is present in HG002 truth and absent from both "
+                "One row per candidate, selected from the precomputed review "
+                "table by the `min_member_qual` each row carries — the highest "
+                "QUAL threshold at which the candidate still stands. Raising "
+                "the threshold can only mask a member back to `./.`, so the "
+                "candidate set shrinks and nothing has to be recomputed.\n\n"
+                "Candidates are annotated against exact GIAB truth alleles for "
+                "HG002/HG003/HG004. `truth_supported_denovo_candidate` means "
+                "the allele is present in HG002 truth and absent from both "
                 "parent truth genotypes; `parent_truth_has_allele` points to a "
-                "likely missed parental allele by the caller; `child_truth_lacks_allele` "
-                "is a likely child false positive."
+                "likely missed parental allele by the caller; "
+                "`child_truth_lacks_allele` is a likely child false positive."
             ),
-            mo.ui.table(_rows),
+            mo.ui.table(_rows)
+            if _rows
+            else mo.md("_No de novo candidates for the current selection._"),
         ]
     )
     return
@@ -966,16 +863,18 @@ def _(mo, testability_rows):
                 "are equal, all non-retained truth-testable sites are absent from "
                 "the caller rather than present with unusable trio genotypes."
             ),
-            mo.ui.table(_rows),
+            mo.ui.table(_rows)
+            if _rows
+            else mo.md("_No testability rows for the current selection._"),
         ]
     )
     return
 
 
 @app.cell
-def _(genotype_quality_rows, mo):
+def _(genotype_quality_table_rows, mo):
     _rows = sorted(
-        genotype_quality_rows,
+        genotype_quality_table_rows,
         key=lambda _row: (
             _row["caller"] != "truth",
             _row["caller"],
@@ -988,10 +887,21 @@ def _(genotype_quality_rows, mo):
         [
             mo.md("## Genotype quality statistics"),
             mo.md(
-                "GQ summaries are computed from genotypes retained by the current "
-                "`FILTER` mode and caller-specific QUAL thresholds."
+                "Summarized from the per-variant quality tables, over the "
+                "genotypes retained by the current `FILTER` mode and "
+                "caller-specific QUAL thresholds.\n\n"
+                "This family and the two distribution figures above are the "
+                "only things on this page that still scale with the callset "
+                "on every control move. They filter a table already in "
+                "memory, and parse nothing — but at about 970 ms and 420 ms "
+                "per million records per caller, a whole-genome run is "
+                "seconds per move. The swept families cost a lookup. If that "
+                "becomes the complaint, this is the family to precompute "
+                "next."
             ),
-            mo.ui.table(_rows),
+            mo.ui.table(_rows)
+            if _rows
+            else mo.md("_No per-variant quality table read._"),
         ]
     )
     return
@@ -1004,14 +914,10 @@ def _(CALLER_LABELS, gq_rows, mo, plt):
         for _row in gq_rows
         if _row["variant_type"] == "ALL" and _row["sites_with_complete_gq"] > 0
     ]
-    if not _rows:
-        mo.vstack(
-            [
-                mo.md("## Violation rate by minimum trio GQ"),
-                mo.md("_No complete trio GQ data available for the selected calls._"),
-            ]
-        )
-    else:
+    # Same reason as the figures above: an `if` branch is not a cell output, so
+    # this panel rendered nothing at all before, in either case.
+    _gq_body = mo.md("_No complete trio GQ data available for the selected calls._")
+    if _rows:
         _figure, _axis = plt.subplots(figsize=(10, 4.5))
         _callers = []
         for _row in _rows:
@@ -1035,13 +941,8 @@ def _(CALLER_LABELS, gq_rows, mo, plt):
         _axis.set_ylim(bottom=0)
         _axis.legend()
         _figure.tight_layout()
-        mo.vstack(
-            [
-                mo.md("## Violation rate by minimum trio GQ"),
-                _figure,
-                mo.ui.table(_rows),
-            ]
-        )
+        _gq_body = mo.vstack([_figure, mo.ui.table(_rows)])
+    mo.vstack([mo.md("## Violation rate by minimum trio GQ"), _gq_body])
     return
 
 
@@ -1064,37 +965,57 @@ def _(genotype_pattern_rows, mo):
                 "means the caller genotypes are Mendelian-compatible within the "
                 "trio; it does not mean they match the GIAB truth genotypes."
             ),
-            mo.ui.table(_rows),
+            mo.ui.table(_rows)
+            if _rows
+            else mo.md("_No genotype-pattern rows for the current selection._"),
         ]
     )
     return
 
 
 @app.cell
-def _(filtered_sites_by_caller, mo):
-    violation_rows = [
-        {
-            "caller": _caller,
-            "chrom": _site.chrom,
-            "pos": _site.pos,
-            "ref": _site.ref,
-            "alt": _site.alt,
-            "filter": _site.filter_value,
-            "variant_type": _site.variant_type,
-            "child_gt": _site.child_gt,
-            "father_gt": _site.father_gt,
-            "mother_gt": _site.mother_gt,
-            "child_gq": _site.child_gq,
-            "father_gq": _site.father_gq,
-            "mother_gq": _site.mother_gq,
-            "min_trio_gq": _site.min_trio_gq,
-            "violation_category": _site.violation_category,
-        }
-        for _caller, _sites in filtered_sites_by_caller.items()
-        for _site in _sites
-        if _site.is_violation
-    ]
-    mo.vstack([mo.md("## Violation sites"), mo.ui.table(violation_rows)])
+def _(load_violation_sites, mo, panel_callers, parts_root):
+    violation_rows = []
+    _violation_problems = []
+    for _caller in panel_callers:
+        _rows, _problem = load_violation_sites(parts_root, _caller)
+        violation_rows.extend(_rows)
+        if _problem is not None:
+            _violation_problems.append(_problem)
+    _violation_body = mo.md(
+        "_No `<caller>.violations.tsv` beside the swept tables; "
+        "add `--violations-output` to the run that writes them._"
+    )
+    if violation_rows:
+        _violation_body = mo.ui.table(violation_rows)
+    mo.vstack(
+        [
+            mo.md("## Violation sites"),
+            mo.md(
+                "The pipeline writes the violating sites once, unswept: at a "
+                "zero QUAL threshold and the `ALL` filter mode. **This table "
+                "does not follow the controls above**, because there is no "
+                "per-site table crossed with the QUAL grid and this page does "
+                "not recompute one from the VCFs. The swept per-site family "
+                "that does follow the QUAL control is the de novo review "
+                "above. Every row carries the `filter_mode` and `min_qual` it "
+                "was written at, so the downloaded file says so too."
+            ),
+            *(
+                [
+                    mo.callout(
+                        mo.md(
+                            "\n".join(f"- {_text}" for _text in _violation_problems)
+                        ),
+                        kind="warn",
+                    )
+                ]
+                if _violation_problems
+                else []
+            ),
+            _violation_body,
+        ]
+    )
     return (violation_rows,)
 
 
@@ -1103,19 +1024,19 @@ def _(
     denovo_review_rows,
     filter_selector,
     genotype_pattern_rows,
-    genotype_quality_rows,
+    genotype_quality_table_rows,
     gq_rows,
     mo,
     quality_filter_rows,
     rows_to_tsv_bytes,
-    summary_rows,
+    summary_table_rows,
     testability_rows,
     violation_rows,
 ):
     mo.hstack(
         [
             mo.download(
-                data=lambda: rows_to_tsv_bytes(summary_rows),
+                data=lambda: rows_to_tsv_bytes(summary_table_rows),
                 filename=f"mendelian_summary_{filter_selector.value}.tsv",
                 label="Download summary TSV",
             ),
@@ -1126,8 +1047,12 @@ def _(
             ),
             mo.download(
                 data=lambda: rows_to_tsv_bytes(violation_rows),
-                filename=f"mendelian_violations_{filter_selector.value}.tsv",
-                label="Download violations TSV",
+                # Not named for the controls: these rows are the unswept
+                # table, written at the ALL filter mode and no QUAL threshold,
+                # and naming the file after a selection it does not follow is
+                # how a reader ends up believing it did.
+                filename="mendelian_violations_unswept_ALL_minqual0.tsv",
+                label="Download violations TSV (unswept)",
             ),
             mo.download(
                 data=lambda: rows_to_tsv_bytes(denovo_review_rows),
@@ -1140,7 +1065,7 @@ def _(
                 label="Download GQ TSV",
             ),
             mo.download(
-                data=lambda: rows_to_tsv_bytes(genotype_quality_rows),
+                data=lambda: rows_to_tsv_bytes(genotype_quality_table_rows),
                 filename=f"mendelian_genotype_quality_{filter_selector.value}.tsv",
                 label="Download genotype quality TSV",
             ),
