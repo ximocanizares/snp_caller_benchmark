@@ -557,8 +557,10 @@ def test_quality_table_uses_analysis_bcf_caches(
         "giab-qual-histogram-v1"
     }
     assert {row["status"] for row in histogram_rows} == {"TP", "FP"}
+    # v2: the threshold column is a bounded grid of the observed QUALs, not
+    # every one of them.
     assert {row["schema_version"] for row in sweep_rows} == {
-        "giab-qual-threshold-sweep-v1"
+        "giab-qual-threshold-sweep-v2"
     }
     assert {row["threshold"] for row in sweep_rows} == {"10.0", "30.0"}
     assert {row["schema_version"] for row in overlap_rows} == {

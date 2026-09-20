@@ -10,7 +10,7 @@ from math import isfinite
 from pathlib import Path
 from typing import ClassVar, Iterable
 
-from snp_pipeline.errors import ComparisonError, NormalizationError
+from snp_pipeline.errors import ComparisonError, NormalizationError, PipelineError
 
 
 QUALITY_SCHEMA_VERSION = "giab-allele-quality-v2"
@@ -145,6 +145,59 @@ class GenotypeQualityRecord:
             raise ComparisonError("DP/depth must be non-negative.")
         if self.truth_total < 0:
             raise ComparisonError("truth_total cannot be negative.")
+
+
+DEFAULT_QUAL_SWEEP_POINTS = 200
+
+
+def qual_sweep_thresholds(
+    quals: Iterable[float],
+    *,
+    points: int = DEFAULT_QUAL_SWEEP_POINTS,
+    error: type[PipelineError] = ComparisonError,
+) -> tuple[float, ...]:
+    """A bounded grid of QUAL thresholds drawn from the observed distribution.
+
+    Sweeping every distinct observed QUAL makes the sweep grow with the
+    callset: a float QUAL gives almost every variant its own value, so
+    summarizing a million variants would take a million rows.
+
+    The grid is taken at evenly spaced ranks of the **variants**, not of the
+    set of distinct values. That distinction is the whole point. Ranking
+    distinct values spends the budget where the values are rather than where
+    the variants are, so a caller whose QUAL ties heavily -- DeepVariant
+    rounds to one decimal -- gets its sparse tail finely sampled while the
+    mode is stepped over entirely, leaving a large share of the callset
+    inside a single gap. Ranking variants puts a threshold wherever enough of
+    them accumulate.
+
+    Both ends are kept exact, because that is where a reader looks first, and
+    ties collapse, so a distribution concentrated on few values yields fewer
+    than ``points`` thresholds rather than repeating one.
+
+    ``error`` names the failure the caller's stage reports, so the same rule
+    can be enforced from the Mendelian comparison and from reporting without
+    either one borrowing the other's error class: a ``PipelineError`` carries
+    ``code``, ``stage`` and ``exit_code`` into structured output, and a
+    reporting failure that announced itself as a comparison failure would
+    misreport all three. This is the convention in this codebase for a shared
+    rule that crosses stage boundaries -- one guard, the stage injected --
+    rather than repeating the guard at each call site and letting the rule
+    drift.
+    """
+    if points < 2:
+        raise error(
+            f"A QUAL sweep needs at least two grid points, got {points}",
+        )
+    ordered = sorted(float(qual) for qual in quals)
+    if not ordered:
+        return ()
+    last_index = len(ordered) - 1
+    selected = {
+        ordered[round(index * last_index / (points - 1))] for index in range(points)
+    }
+    selected.update((ordered[0], ordered[-1]))
+    return tuple(sorted(selected))
 
 
 def parse_normalized_vcf(text: str) -> list[NormalizedVariant]:

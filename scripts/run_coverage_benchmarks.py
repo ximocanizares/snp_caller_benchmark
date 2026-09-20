@@ -80,7 +80,10 @@ TRUTH_VCFS = {
 }
 DEPENDENCY_MANIFEST_SCHEMA_VERSION = "giab-dependency-manifest-v1"
 QUAL_HISTOGRAM_SCHEMA_VERSION = "giab-qual-histogram-v1"
-QUAL_SWEEP_SCHEMA_VERSION = "giab-qual-threshold-sweep-v1"
+# v2: threshold is a bounded grid taken at ranks of the variants, where v1
+# carried every distinct observed QUAL. Same columns, different meaning, so a
+# v1 and a v2 table cannot be concatenated and counted.
+QUAL_SWEEP_SCHEMA_VERSION = "giab-qual-threshold-sweep-v2"
 CALLER_OVERLAP_SCHEMA_VERSION = "giab-caller-overlap-v1"
 GENOTYPE_QUALITY_SUMMARY_SCHEMA_VERSION = "giab-genotype-quality-summary-v1"
 QUAL_HISTOGRAM_FIELDNAMES = (
