@@ -1260,6 +1260,12 @@ def _write_trio_bcftools_stub(tmp_path: Path, *, caller_rows: str, truth_rows: s
     them into a tautology. The merge, the view and the query of one call share a
     temporary directory, so the merge can leave that trio's rows there for the
     query to read.
+
+    `view -f PASS,.` really drops the rows it says it drops. Without that, a
+    PASS sweep is byte identical to an ALL sweep and every consumer that looks
+    at `filter_mode` is tested against two copies of one thing. Each filter
+    mode gets its own temporary directory, so filtering the rows in place is
+    confined to the call that asked for it.
     """
     stub = tmp_path / "bcftools"
     stub.write_text(
@@ -1279,6 +1285,20 @@ def _write_trio_bcftools_stub(tmp_path: Path, *, caller_rows: str, truth_rows: s
         '    previous="$argument"\n'
         "  done\n"
         '  printf %s "$rows" > "$(dirname "$output")/rows.txt"\n'
+        'elif [ "$command" = "view" ]; then\n'
+        '  output=""\n'
+        '  keep_pass=0\n'
+        '  previous=""\n'
+        '  for argument in "$@"; do\n'
+        '    if [ "$previous" = "-o" ]; then output="$argument"; fi\n'
+        '    if [ "$previous" = "-f" ]; then keep_pass=1; fi\n'
+        '    previous="$argument"\n'
+        "  done\n"
+        '  if [ "$keep_pass" = "1" ]; then\n'
+        '    rows_file="$(dirname "$output")/rows.txt"\n'
+        '    awk -F\'\\t\' \'$5 == "PASS" || $5 == "."\' "$rows_file" > "$rows_file.pass"\n'
+        '    mv "$rows_file.pass" "$rows_file"\n'
+        "  fi\n"
         'elif [ "$command" = "query" ]; then\n'
         '  last=""\n'
         '  for argument in "$@"; do last="$argument"; done\n'
@@ -1380,11 +1400,20 @@ def _build_trio_fixture(tmp_path: Path) -> dict[str, object]:
 
 
 def _notebook_inputs(fixture: dict[str, object]):
-    """Rebuild what the dashboard cell held: annotated caller sites and truth sites.
+    """The annotated caller sites and truth sites every family is measured against.
 
-    Same three VCFs, same region BED, same annotation step -- this is the
-    notebook's own construction, so a family summarized from it is the reference
-    the precomputed table has to match.
+    Same three VCFs, same region BED, same annotation step, and then the
+    straightforward filter-then-summarize on top of it -- so a family
+    summarized from this is the reference the precomputed table has to match.
+
+    It is *not* the dashboard's old construction, and an earlier version of
+    this docstring said it was. The notebook built its sites with
+    ``build_sites_from_calls``, which left a trio member with no VCF row as
+    ``./.``; this uses ``load_sites_from_vcfs``, which is ``bcftools merge
+    -0`` and reads that member as ``0/0``. That disagreement is the whole
+    substance of the change these tests cover, so the text has to be right
+    about which side this is: it is the pipeline's side, and the notebook's
+    side no longer exists.
     """
     caller_vcfs = fixture["caller_vcfs"]
     truth_vcfs = fixture["truth_vcfs"]
@@ -2629,3 +2658,830 @@ def test_the_sidecar_carries_the_thresholds_not_only_a_digest_of_them(
         for first, second in zip(thresholds, thresholds[1:])
     }
     assert len(spacings) > 1
+# Appended to tests/test_mendelian_analysis.py by the rewiring change.
+
+
+# The Mendelian dashboard reads these tables instead of parsing VCFs. The tests
+# below drive the reading side over the same fixture the writing side uses, so
+# what the page would show is compared against the straightforward
+# filter-then-summarize implementation at every threshold of the grid, not
+# against the tables it came from.
+
+
+def _run_main_for_dashboard(tmp_path: Path, fixture: dict[str, object]) -> Path:
+    """Write one caller's full dashboard table set, in the layout the page reads."""
+    parts = tmp_path / "tables" / "mendelian_parts"
+    caller_vcfs = fixture["caller_vcfs"]
+    truth_vcfs = fixture["truth_vcfs"]
+    assert (
+        main(
+            [
+                "--child-vcf", str(caller_vcfs["HG002"]),
+                "--father-vcf", str(caller_vcfs["HG003"]),
+                "--mother-vcf", str(caller_vcfs["HG004"]),
+                "--truth-child-vcf", str(truth_vcfs["HG002"]),
+                "--truth-father-vcf", str(truth_vcfs["HG003"]),
+                "--truth-mother-vcf", str(truth_vcfs["HG004"]),
+                "--regions-bed", str(fixture["regions"]),
+                "--output", str(parts / "freebayes.tsv"),
+                "--violations-output", str(parts / "freebayes.violations.tsv"),
+                "--qual-sweep-output", str(parts / "freebayes.qual_sweep.tsv"),
+                "--gq-qual-sweep-output", str(parts / "freebayes.gq_qual_sweep.tsv"),
+                "--genotype-pattern-qual-sweep-output",
+                str(parts / "freebayes.genotype_pattern_qual_sweep.tsv"),
+                "--testability-qual-sweep-output",
+                str(parts / "freebayes.testability_qual_sweep.tsv"),
+                "--denovo-review-output", str(parts / "freebayes.denovo_review.tsv"),
+                "--variant-quality-output",
+                str(parts / "freebayes.variant_quality.parquet"),
+                "--qual-sweep-points", "6",
+                "--filter-mode", "ALL",
+                "--caller", "freebayes",
+                "--run-id", "run1",
+                "--coverage", "30",
+                "--bcftools", str(fixture["bcftools"]),
+            ]
+        )
+        == 0
+    )
+    return parts
+
+
+def test_the_dashboard_table_set_carries_the_grid_it_was_written_on(
+    tmp_path: Path,
+) -> None:
+    from snp_pipeline.reporting.mendelian_tables import load_mendelian_table_set
+
+    fixture = _build_trio_fixture(tmp_path)
+    parts = _run_main_for_dashboard(tmp_path, fixture)
+
+    tables = load_mendelian_table_set(parts, "freebayes")
+
+    assert tables.grid("ALL") == tuple(_FIXTURE_GRID)
+    assert tables.filter_modes() == ("ALL",)
+    # A mode nothing was swept at is empty, not the nearest thing to hand.
+    assert tables.grid("PASS") == ()
+
+
+def test_the_dashboard_rows_match_the_reference_at_every_grid_threshold(
+    tmp_path: Path,
+) -> None:
+    """The page must show what the pipeline computed, threshold for threshold.
+
+    A rewiring that renders but shows different numbers than the pipeline
+    computed is worse than the VCF parsing it replaces. The reference here is
+    not the tables -- that would be circular -- but ``_reference_tables``, the
+    filter-then-summarize implementation the notebook itself used to run.
+    """
+    from snp_pipeline.reporting.mendelian_tables import (
+        denovo_rows_at,
+        genotype_pattern_rows_at,
+        gq_rows_at,
+        load_mendelian_table_set,
+        summary_records_at,
+        testability_rows_at,
+    )
+
+    fixture = _build_trio_fixture(tmp_path)
+    parts = _run_main_for_dashboard(tmp_path, fixture)
+    annotated, truth_sites = _notebook_inputs(fixture)
+    tables = load_mendelian_table_set(parts, "freebayes")
+    grid = list(tables.grid("ALL"))
+    assert grid == _FIXTURE_GRID
+    reference = _reference_tables(annotated, truth_sites, grid)
+
+    testable_counts = set()
+    denovo_counts = set()
+    pattern_counts = set()
+    for threshold in grid:
+        expected = reference[threshold]
+        # Sorted by variant type on both sides: the tables are written in the
+        # canonical table order, the reference in the order it summarizes.
+        assert sorted(
+            summary_records_at(tables, filter_mode="ALL", min_qual=threshold),
+            key=lambda record: record.variant_type,
+        ) == sorted(expected["summary"], key=lambda record: record.variant_type), threshold
+        testable_counts.add(
+            next(
+                record.testable_sites
+                for record in expected["summary"]
+                if record.variant_type == "ALL"
+            )
+        )
+
+        gq_key = lambda row: (row["variant_type"], row["min_trio_gq"])  # noqa: E731
+        assert sorted(
+            gq_rows_at(tables, filter_mode="ALL", min_qual=threshold), key=gq_key
+        ) == sorted(
+            (
+                {
+                    "caller": record.caller,
+                    "min_qual": threshold,
+                    "variant_type": record.variant_type,
+                    "min_trio_gq": record.min_trio_gq,
+                    "testable_sites": record.testable_sites,
+                    "sites_with_complete_gq": record.sites_with_complete_gq,
+                    "mendelian_violation": record.mendelian_violation,
+                    "violation_rate": round(record.violation_rate, 6),
+                }
+                for record in expected["gq"]
+            ),
+            key=gq_key,
+        ), threshold
+
+        assert sorted(
+            (
+                row["variant_type"],
+                row["child_gt"],
+                row["father_gt"],
+                row["mother_gt"],
+                row["is_testable"],
+                row["is_violation"],
+                row["violation_category"],
+                row["site_count"],
+            )
+            for row in genotype_pattern_rows_at(
+                tables, filter_mode="ALL", min_qual=threshold
+            )
+        ) == sorted(
+            (
+                record.variant_type,
+                record.child_gt,
+                record.father_gt,
+                record.mother_gt,
+                record.is_testable,
+                record.is_violation,
+                record.violation_category,
+                record.site_count,
+            )
+            for record in expected["genotype_patterns"]
+        ), threshold
+
+        variant_key = lambda row: row["variant_type"]  # noqa: E731
+        assert sorted(
+            testability_rows_at(tables, filter_mode="ALL", min_qual=threshold),
+            key=variant_key,
+        ) == sorted(
+            (
+                {
+                    "caller": "freebayes",
+                    "min_qual": threshold,
+                    **{
+                        name: (
+                            round(float(value), 6)
+                            if name == "truth_testable_retained_rate"
+                            else value
+                        )
+                        for name, value in row.items()
+                    },
+                }
+                for row in expected["testability"]
+            ),
+            key=variant_key,
+        ), threshold
+
+        expected_denovo = sorted(
+            (
+                row["chrom"],
+                row["pos"],
+                row["ref"],
+                row["alt"],
+                row["truth_support_status"],
+            )
+            for row in annotate_denovo_candidates_against_truth(
+                caller_sites=filter_sites_by_quality(annotated, min_qual=threshold),
+                truth_sites=truth_sites,
+            )
+        )
+        assert sorted(
+            (
+                row["chrom"],
+                int(row["pos"]),
+                row["ref"],
+                row["alt"],
+                row["truth_support_status"],
+            )
+            for row in denovo_rows_at(tables, filter_mode="ALL", min_qual=threshold)
+        ) == expected_denovo, threshold
+        denovo_counts.add(len(expected_denovo))
+        pattern_counts.add(len(expected["genotype_patterns"]))
+
+    # Every comparison above holds trivially on empty rows, and every one of
+    # them holds on a control that does nothing if the grid never moves the
+    # numbers. Both are ruled out here rather than assumed.
+    assert len(testable_counts) > 1
+    assert len(denovo_counts) > 1 and max(denovo_counts) > 0
+    assert min(pattern_counts) > 0
+
+
+def test_the_qual_filter_effect_is_measured_against_the_unfiltered_baseline(
+    tmp_path: Path,
+) -> None:
+    from snp_pipeline.reporting.mendelian_tables import (
+        load_mendelian_table_set,
+        qual_filter_row,
+    )
+
+    fixture = _build_trio_fixture(tmp_path)
+    parts = _run_main_for_dashboard(tmp_path, fixture)
+    annotated, _truth_sites = _notebook_inputs(fixture)
+    tables = load_mendelian_table_set(parts, "freebayes")
+    grid = list(tables.grid("ALL"))
+
+    unfiltered = next(
+        record
+        for record in summarize_sites(
+            filter_sites_by_quality(annotated, min_qual=0.0), **_RUN_CONTEXT
+        )
+        if record.variant_type == "ALL"
+    )
+    at_zero = qual_filter_row(tables, filter_mode="ALL", min_qual=grid[0])
+    assert at_zero["sites_removed_by_qual"] == 0
+    assert at_zero["sites_before_qual"] == unfiltered.total_sites
+
+    highest = qual_filter_row(tables, filter_mode="ALL", min_qual=grid[-1])
+    assert highest["sites_before_qual"] == unfiltered.total_sites
+    assert highest["sites_removed_by_qual"] > 0
+
+
+def test_the_genotype_quality_rows_come_from_the_parquet_not_the_vcfs(
+    tmp_path: Path,
+) -> None:
+    """The per-variant table must carry every field the GQ summary reads.
+
+    This family is not swept, so the page summarizes the Parquet directly. If a
+    column were missing or mistyped the summary would differ from the one built
+    from the VCF records, which is what this compares against.
+    """
+    from snp_pipeline.reporting.mendelian_tables import (
+        genotype_quality_rows,
+        load_mendelian_table_set,
+        select_variant_quality,
+    )
+
+    fixture = _build_trio_fixture(tmp_path)
+    parts = _run_main_for_dashboard(tmp_path, fixture)
+    tables = load_mendelian_table_set(parts, "freebayes")
+
+    from_vcfs = [
+        record
+        for sample_id, path in fixture["caller_vcfs"].items()
+        for record in filter_calls_to_regions(
+            load_vcf_qualities(path, sample_id=sample_id), fixture["regions"]
+        )
+    ]
+    assert from_vcfs, "the fixture produced no quality records"
+    assert sorted(
+        tables.variant_quality, key=lambda record: (record.sample_id, record.pos)
+    ) == sorted(from_vcfs, key=lambda record: (record.sample_id, record.pos))
+
+    for threshold in (0.0, 55.0, 95.0):
+        assert genotype_quality_rows(
+            select_variant_quality(
+                tables.variant_quality, filter_mode="ALL", min_qual=threshold
+            ),
+            caller="freebayes",
+            min_qual=threshold,
+        ) == [
+            {"caller": "freebayes", "min_qual": threshold, **row}
+            for row in summarize_genotype_quality(
+                [
+                    record
+                    for record in from_vcfs
+                    if (record.qual is None and threshold == 0.0)
+                    or (record.qual is not None and record.qual >= threshold)
+                ]
+            )
+        ], threshold
+
+
+def test_a_missing_table_is_named_rather_than_worked_around(tmp_path: Path) -> None:
+    """Absent tables must produce a refusal that says which files, not a fallback.
+
+    Reopening the VCFs is exactly the behaviour being removed, and a table set
+    that quietly came up empty would render as a page with no violations.
+    """
+    from snp_pipeline.reporting.mendelian_tables import (
+        load_mendelian_table_set,
+        missing_mendelian_tables,
+    )
+
+    fixture = _build_trio_fixture(tmp_path)
+    parts = _run_main_for_dashboard(tmp_path, fixture)
+
+    assert missing_mendelian_tables(parts, "freebayes") == []
+    assert missing_mendelian_tables(parts, "gatk") == [
+        parts / "gatk.qual_sweep.tsv",
+        parts / "gatk.gq_qual_sweep.tsv",
+        parts / "gatk.genotype_pattern_qual_sweep.tsv",
+        parts / "gatk.testability_qual_sweep.tsv",
+        parts / "gatk.denovo_review.tsv",
+        parts / "gatk.variant_quality.parquet",
+    ]
+    with pytest.raises(ComparisonError) as excinfo:
+        load_mendelian_table_set(parts, "gatk")
+    assert excinfo.value.code == "MENDELIAN_DASHBOARD_TABLES_MISSING"
+    assert "gatk.qual_sweep.tsv" in str(excinfo.value)
+
+    # A table present without the sidecar that says which grid it was built on
+    # is a missing table: there is nothing to select from it with.
+    (parts / "freebayes.gq_qual_sweep.metadata.json").unlink()
+    assert missing_mendelian_tables(parts, "freebayes") == [
+        parts / "freebayes.gq_qual_sweep.metadata.json"
+    ]
+
+
+def test_two_tables_on_different_grids_are_refused_rather_than_joined(
+    tmp_path: Path,
+) -> None:
+    """Grids from different runs join on min_qual and mean nothing."""
+    import json as json_module
+
+    from snp_pipeline.reporting.mendelian_tables import load_mendelian_table_set
+
+    fixture = _build_trio_fixture(tmp_path)
+    parts = _run_main_for_dashboard(tmp_path, fixture)
+
+    sidecar = parts / "freebayes.gq_qual_sweep.metadata.json"
+    payload = json_module.loads(sidecar.read_text(encoding="utf-8"))
+    payload["qual_sweep_grid"]["fingerprint"] = "0" * 64
+    sidecar.write_text(json_module.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ComparisonError) as excinfo:
+        load_mendelian_table_set(parts, "freebayes")
+    assert excinfo.value.code == "MENDELIAN_DASHBOARD_GRID_MISMATCH"
+    assert "gq_qual_sweep" in str(excinfo.value)
+
+
+def test_a_threshold_off_the_grid_is_refused_rather_than_interpolated(
+    tmp_path: Path,
+) -> None:
+    """The grid is rank-based, so a value between two points was never computed."""
+    from snp_pipeline.reporting.mendelian_tables import (
+        load_mendelian_table_set,
+        require_grid_threshold,
+    )
+
+    fixture = _build_trio_fixture(tmp_path)
+    parts = _run_main_for_dashboard(tmp_path, fixture)
+    grid = load_mendelian_table_set(parts, "freebayes").grid("ALL")
+
+    assert require_grid_threshold(grid, grid[2]) == grid[2]
+    between = (grid[1] + grid[2]) / 2
+    assert between not in grid
+    with pytest.raises(ComparisonError) as excinfo:
+        require_grid_threshold(grid, between)
+    assert excinfo.value.code == "MENDELIAN_DASHBOARD_THRESHOLD_OFF_GRID"
+
+
+def test_the_truth_panel_reads_a_truth_run_of_the_same_pipeline(tmp_path: Path) -> None:
+    """The truth GQ panel is --caller truth over the three truth VCFs.
+
+    It needs no sweep: truth has no QUAL threshold of its own on this page, only
+    the per-variant records the GQ summary reads.
+    """
+    from snp_pipeline.reporting.mendelian_tables import (
+        load_truth_variant_quality,
+        truth_variant_quality_path,
+    )
+
+    fixture = _build_trio_fixture(tmp_path)
+    parts = _run_main_for_dashboard(tmp_path, fixture)
+
+    with pytest.raises(ComparisonError) as excinfo:
+        load_truth_variant_quality(parts)
+    assert excinfo.value.code == "MENDELIAN_DASHBOARD_TABLES_MISSING"
+    assert str(truth_variant_quality_path(parts)) in str(excinfo.value)
+
+    truth_vcfs = fixture["truth_vcfs"]
+    assert (
+        main(
+            [
+                "--child-vcf", str(truth_vcfs["HG002"]),
+                "--father-vcf", str(truth_vcfs["HG003"]),
+                "--mother-vcf", str(truth_vcfs["HG004"]),
+                "--regions-bed", str(fixture["regions"]),
+                "--output", str(parts / "truth.tsv"),
+                "--variant-quality-output", str(truth_variant_quality_path(parts)),
+                "--filter-mode", "ALL",
+                "--caller", "truth",
+                "--run-id", "run1",
+                "--coverage", "30",
+                "--bcftools", str(fixture["bcftools"]),
+            ]
+        )
+        == 0
+    )
+    records = load_truth_variant_quality(parts)
+    expected = [
+        record
+        for sample_id, path in truth_vcfs.items()
+        for record in filter_calls_to_regions(
+            load_vcf_qualities(path, sample_id=sample_id), fixture["regions"]
+        )
+    ]
+    assert expected
+    assert sorted(records, key=lambda record: (record.sample_id, record.pos)) == sorted(
+        expected, key=lambda record: (record.sample_id, record.pos)
+    )
+    # And it is the truth trio, not the caller's: the fixture's truth VCFs carry
+    # one site, the caller's carry eight.
+    assert {record.pos for record in records} == {10}
+# Appended to tests/test_mendelian_analysis.py: the FILTER-varied fixture.
+
+
+# A trio whose FILTER column actually varies, swept over both filter modes.
+#
+# _CALLER_CALLS is entirely PASS, which makes the FILTER rule a no-op over it:
+# `keeps_filter` could `return True` and every test built on that fixture would
+# still pass, although the rule decides what goes into the QUAL figures, the GQ
+# figures and the genotype-quality table. This one carries LowQual, q10, `.`
+# and PASS, members missing at some positions, records with no QUAL, a ./.
+# child and an INDEL, and is run without --filter-mode so the CLI sweeps ALL
+# and PASS and the two differ.
+_FILTERED_CALLS = {
+    # position: (ref, alt, filter, (child gt, qual, gq), (father ...), (mother ...))
+    10: ("A", "C", "PASS", ("0/1", 80.0, 50), ("0/1", 75.0, 40), ("0/0", 70.0, 30)),
+    20: ("A", "G", "LowQual", ("0/1", 60.0, 60), ("0/0", 55.0, 55), ("0/0", 50.0, 45)),
+    30: ("A", "T", "q10", ("1/1", 40.0, 35), ("0/1", 35.0, 25), ("0/0", 30.0, 15)),
+    40: ("AT", "A", ".", ("0/1", 20.0, 20), ("0/0", 15.0, 20), ("0/0", 10.0, 20)),
+    50: ("A", "C", "PASS", ("./.", 90.0, None), ("0/1", 65.0, 30), ("0/0", 60.0, 30)),
+    60: ("A", "GTT", "LowQual", ("0/1", 95.0, 70), ("0/1", 92.0, 70), ("0/1", 88.0, 70)),
+    # Both parents absent from their VCFs: merge -0 ref-fills them.
+    70: ("A", "C", "PASS", ("0/1", 55.0, 45), None, None),
+    # A record with no QUAL at all, under a non-PASS filter.
+    90: ("A", "C", "q10", ("0/1", None, 40), None, None),
+}
+_FILTERED_TRUTH_SITE_ROWS = (
+    "chr1\t10\tA\tC\tPASS\t0/1\t0/1\t0/0\t50\t50\t50\n"
+    "chr1\t20\tA\tG\tPASS\t0/1\t0/1\t0/0\t50\t50\t50\n"
+    "chr1\t40\tAT\tA\tPASS\t0/1\t0/0\t0/0\t50\t50\t50\n"
+    "chr1\t60\tA\tGTT\tPASS\t0/1\t0/1\t0/1\t50\t50\t50\n"
+    "chr1\t80\tA\tC\tPASS\t0/1\t0/0\t0/1\t50\t50\t50\n"
+)
+
+
+def _filtered_site_rows() -> str:
+    rows = []
+    for position, (ref, alt, filter_value, *members) in sorted(_FILTERED_CALLS.items()):
+        genotypes = [member[0] if member is not None else "0/0" for member in members]
+        gqs = [
+            "." if member is None or member[2] is None else str(member[2])
+            for member in members
+        ]
+        rows.append(
+            "\t".join(("chr1", str(position), ref, alt, filter_value, *genotypes, *gqs))
+            + "\n"
+        )
+    return "".join(rows)
+
+
+def _build_filter_varied_fixture(tmp_path: Path) -> dict[str, object]:
+    regions = tmp_path / "regions.bed"
+    regions.write_text("chr1\t0\t1000\n", encoding="ascii")
+    for index, (sample_id, name) in enumerate(
+        (("HG002", "child"), ("HG003", "father"), ("HG004", "mother"))
+    ):
+        rows = ""
+        for position, (ref, alt, filter_value, *members) in sorted(
+            _FILTERED_CALLS.items()
+        ):
+            member = members[index]
+            if member is None:
+                continue
+            genotype, qual, gq = member
+            gq_text = "." if gq is None else str(gq)
+            qual_text = "." if qual is None else f"{qual:.1f}"
+            rows += (
+                f"chr1\t{position}\t.\t{ref}\t{alt}\t{qual_text}\t{filter_value}\t.\t"
+                f"GT:GQ:DP\t{genotype}:{gq_text}:30\n"
+            )
+        _write_single_sample_vcf(tmp_path / f"{name}.vcf.gz", rows, sample_id)
+        _write_single_sample_vcf(
+            tmp_path / f"truth_{name}.vcf.gz",
+            "chr1\t10\t.\tA\tC\t50.0\tPASS\t.\tGT:GQ:DP\t0/1:50:30\n",
+            sample_id,
+        )
+    stub = _write_trio_bcftools_stub(
+        tmp_path,
+        caller_rows=_filtered_site_rows(),
+        truth_rows=_FILTERED_TRUTH_SITE_ROWS,
+    )
+    return {
+        "regions": regions,
+        "bcftools": stub,
+        "caller_vcfs": {
+            "HG002": tmp_path / "child.vcf.gz",
+            "HG003": tmp_path / "father.vcf.gz",
+            "HG004": tmp_path / "mother.vcf.gz",
+        },
+        "truth_vcfs": {
+            "HG002": tmp_path / "truth_child.vcf.gz",
+            "HG003": tmp_path / "truth_father.vcf.gz",
+            "HG004": tmp_path / "truth_mother.vcf.gz",
+        },
+    }
+
+
+def _run_main_two_filter_modes(
+    tmp_path: Path, fixture: dict[str, object], *, caller: str = "gatk"
+) -> Path:
+    """Both filter modes, from one FILTER-varied trio."""
+    parts = tmp_path / "tables" / "mendelian_parts"
+    caller_vcfs = fixture["caller_vcfs"]
+    truth_vcfs = fixture["truth_vcfs"]
+    assert (
+        main(
+            [
+                "--child-vcf", str(caller_vcfs["HG002"]),
+                "--father-vcf", str(caller_vcfs["HG003"]),
+                "--mother-vcf", str(caller_vcfs["HG004"]),
+                "--truth-child-vcf", str(truth_vcfs["HG002"]),
+                "--truth-father-vcf", str(truth_vcfs["HG003"]),
+                "--truth-mother-vcf", str(truth_vcfs["HG004"]),
+                "--regions-bed", str(fixture["regions"]),
+                "--output", str(parts / f"{caller}.tsv"),
+                "--violations-output", str(parts / f"{caller}.violations.tsv"),
+                "--qual-sweep-output", str(parts / f"{caller}.qual_sweep.tsv"),
+                "--gq-qual-sweep-output", str(parts / f"{caller}.gq_qual_sweep.tsv"),
+                "--genotype-pattern-qual-sweep-output",
+                str(parts / f"{caller}.genotype_pattern_qual_sweep.tsv"),
+                "--testability-qual-sweep-output",
+                str(parts / f"{caller}.testability_qual_sweep.tsv"),
+                "--denovo-review-output", str(parts / f"{caller}.denovo_review.tsv"),
+                "--variant-quality-output",
+                str(parts / f"{caller}.variant_quality.parquet"),
+                "--qual-sweep-points", "6",
+                "--caller", caller,
+                "--run-id", "run1",
+                "--coverage", "30",
+                "--bcftools", str(fixture["bcftools"]),
+            ]
+        )
+        == 0
+    )
+    return parts
+
+
+def test_the_filter_varied_fixture_is_not_degenerate(tmp_path: Path) -> None:
+    """Both halves of what this fixture exists to exercise, asserted up front.
+
+    The FILTER column must really vary, and the PASS view must really be a
+    different callset from the ALL view. If either stops being true, the tests
+    below go on passing while testing nothing they were written for.
+    """
+    from snp_pipeline.benchmark.mendelian import load_sites_from_vcfs
+
+    fixture = _build_filter_varied_fixture(tmp_path)
+    caller_vcfs = fixture["caller_vcfs"]
+
+    records = [
+        record
+        for sample_id, path in caller_vcfs.items()
+        for record in filter_calls_to_regions(
+            load_vcf_qualities(path, sample_id=sample_id), fixture["regions"]
+        )
+    ]
+    assert {record.filter_value for record in records} == {
+        "PASS",
+        "LowQual",
+        "q10",
+        ".",
+    }
+    assert any(record.qual is None for record in records)
+    assert {record.variant_type for record in records} == {"SNP", "INDEL"}
+
+    sites = {
+        filter_mode: load_sites_from_vcfs(
+            child_vcf=caller_vcfs["HG002"],
+            father_vcf=caller_vcfs["HG003"],
+            mother_vcf=caller_vcfs["HG004"],
+            regions_bed=fixture["regions"],
+            filter_mode=filter_mode,
+            bcftools=str(fixture["bcftools"]),
+        )
+        for filter_mode in ("ALL", "PASS")
+    }
+    assert len(sites["PASS"]) < len(sites["ALL"])
+    assert any(site.child_gt == "./." for site in sites["ALL"])
+
+
+def test_the_filter_rule_decides_which_records_a_panel_draws(tmp_path: Path) -> None:
+    """`keeps_filter` is what the figures and the GQ table are built on.
+
+    On an all-PASS trio it is a no-op and `return True` would pass every test
+    in this module. Here it is the difference between two record sets and two
+    different genotype-quality summaries.
+    """
+    from snp_pipeline.reporting.mendelian_tables import (
+        genotype_quality_rows,
+        keeps_filter,
+        load_mendelian_table_set,
+        select_variant_quality,
+    )
+
+    fixture = _build_filter_varied_fixture(tmp_path)
+    parts = _run_main_two_filter_modes(tmp_path, fixture)
+    records = load_mendelian_table_set(parts, "gatk").variant_quality
+
+    everything = select_variant_quality(records, filter_mode="ALL")
+    passing = select_variant_quality(records, filter_mode="PASS")
+    assert len(everything) == len(records)
+    assert 0 < len(passing) < len(everything)
+    assert {record.filter_value for record in passing} == {"PASS", "."}
+    assert not keeps_filter("LowQual", "PASS")
+    assert keeps_filter("LowQual", "ALL")
+
+    assert genotype_quality_rows(
+        passing, caller="gatk", min_qual=0.0
+    ) != genotype_quality_rows(everything, caller="gatk", min_qual=0.0)
+    # And the threshold still composes with the filter rather than replacing it.
+    assert len(
+        select_variant_quality(records, filter_mode="PASS", min_qual=60.0)
+    ) < len(passing)
+
+
+def test_the_swept_families_are_selected_per_filter_mode(tmp_path: Path) -> None:
+    """Two modes, two grids, two sets of rows -- and the page must not mix them."""
+    from snp_pipeline.reporting.mendelian_tables import (
+        denovo_rows_at,
+        genotype_pattern_rows_at,
+        gq_rows_at,
+        load_mendelian_table_set,
+        qual_filter_row,
+        summary_records_at,
+        testability_rows_at,
+    )
+
+    fixture = _build_filter_varied_fixture(tmp_path)
+    parts = _run_main_two_filter_modes(tmp_path, fixture)
+    tables = load_mendelian_table_set(parts, "gatk")
+
+    assert tables.filter_modes() == ("ALL", "PASS")
+    for filter_mode in ("ALL", "PASS"):
+        grid = tables.grid(filter_mode)
+        assert grid and grid[0] == 0.0
+
+    # The PASS callset is smaller, so its summary is a different row.
+    all_summary = summary_records_at(tables, filter_mode="ALL", min_qual=0.0)
+    pass_summary = summary_records_at(tables, filter_mode="PASS", min_qual=0.0)
+    assert all_summary and pass_summary
+    assert {record.total_sites for record in all_summary} != {
+        record.total_sites for record in pass_summary
+    }
+    assert qual_filter_row(tables, filter_mode="ALL", min_qual=0.0) != qual_filter_row(
+        tables, filter_mode="PASS", min_qual=0.0
+    )
+
+    # Every other family is selected the same way, and none of them may return
+    # a row belonging to the other mode.
+    for rows_at in (
+        gq_rows_at,
+        genotype_pattern_rows_at,
+        testability_rows_at,
+        denovo_rows_at,
+    ):
+        at_all = rows_at(tables, filter_mode="ALL", min_qual=0.0)
+        at_pass = rows_at(tables, filter_mode="PASS", min_qual=0.0)
+        assert at_all, rows_at
+        assert at_all != at_pass, rows_at
+
+
+def test_the_filter_varied_rows_match_the_reference_in_both_modes(
+    tmp_path: Path,
+) -> None:
+    """The threshold-for-threshold comparison again, with the FILTER rule live."""
+    from snp_pipeline.benchmark.mendelian import load_sites_from_vcfs
+    from snp_pipeline.reporting.mendelian_tables import (
+        gq_rows_at,
+        load_mendelian_table_set,
+        summary_records_at,
+    )
+
+    fixture = _build_filter_varied_fixture(tmp_path)
+    parts = _run_main_two_filter_modes(tmp_path, fixture)
+    tables = load_mendelian_table_set(parts, "gatk")
+    caller_vcfs = fixture["caller_vcfs"]
+    quality_by_sample = {
+        sample_id: filter_calls_to_regions(
+            load_vcf_qualities(path, sample_id=sample_id), fixture["regions"]
+        )
+        for sample_id, path in caller_vcfs.items()
+    }
+
+    for filter_mode in ("ALL", "PASS"):
+        annotated = annotate_sites_with_quality(
+            load_sites_from_vcfs(
+                child_vcf=caller_vcfs["HG002"],
+                father_vcf=caller_vcfs["HG003"],
+                mother_vcf=caller_vcfs["HG004"],
+                regions_bed=fixture["regions"],
+                filter_mode=filter_mode,
+                bcftools=str(fixture["bcftools"]),
+            ),
+            child_records=quality_by_sample["HG002"],
+            father_records=quality_by_sample["HG003"],
+            mother_records=quality_by_sample["HG004"],
+        )
+        context = {**_RUN_CONTEXT, "caller": "gatk", "filter_mode": filter_mode}
+        for threshold in tables.grid(filter_mode):
+            retained = filter_sites_by_quality(annotated, min_qual=threshold)
+            assert sorted(
+                summary_records_at(
+                    tables, filter_mode=filter_mode, min_qual=threshold
+                ),
+                key=lambda record: record.variant_type,
+            ) == sorted(
+                summarize_sites(retained, **context),
+                key=lambda record: record.variant_type,
+            ), (filter_mode, threshold)
+            gq_key = lambda row: (row["variant_type"], row["min_trio_gq"])  # noqa: E731
+            assert sorted(
+                gq_rows_at(tables, filter_mode=filter_mode, min_qual=threshold),
+                key=gq_key,
+            ) == sorted(
+                (
+                    {
+                        "caller": "gatk",
+                        "min_qual": threshold,
+                        "variant_type": record.variant_type,
+                        "min_trio_gq": record.min_trio_gq,
+                        "testable_sites": record.testable_sites,
+                        "sites_with_complete_gq": record.sites_with_complete_gq,
+                        "mendelian_violation": record.mendelian_violation,
+                        "violation_rate": round(record.violation_rate, 6),
+                    }
+                    for record in summarize_sites_by_min_gq(retained, **context)
+                ),
+                key=gq_key,
+            ), (filter_mode, threshold)
+
+
+def test_a_broken_optional_violations_table_does_not_take_the_page_with_it(
+    tmp_path: Path,
+) -> None:
+    """The violating-sites table is optional; the download buttons are not.
+
+    The violating-sites cell defines the rows every download button is built
+    from, so an exception there removed all eight of them along with the panel.
+    A malformed optional file gets a message, like every required one does.
+    """
+    from snp_pipeline.reporting.mendelian_tables import (
+        UNSWEPT_VIOLATION_FILTER_MODE,
+        UNSWEPT_VIOLATION_MIN_QUAL,
+        load_violation_sites,
+    )
+
+    fixture = _build_trio_fixture(tmp_path)
+    parts = _run_main_for_dashboard(tmp_path, fixture)
+
+    rows, problem = load_violation_sites(parts, "freebayes")
+    assert problem is None
+    assert rows
+    # The file has to say what it is: the panel's disclaimer does not travel
+    # with a download.
+    assert {row["filter_mode"] for row in rows} == {UNSWEPT_VIOLATION_FILTER_MODE}
+    assert {row["min_qual"] for row in rows} == {UNSWEPT_VIOLATION_MIN_QUAL}
+
+    # Absent is not a problem, just no rows.
+    assert load_violation_sites(parts, "deepvariant") == ([], None)
+
+    (parts / "freebayes.violations.tsv").write_text(
+        "not\ta\tviolations\ttable\n1\t2\t3\t4\n", encoding="utf-8"
+    )
+    rows, problem = load_violation_sites(parts, "freebayes")
+    assert rows == []
+    assert problem is not None and "freebayes.violations.tsv" in problem
+
+
+def test_a_grid_that_does_not_start_at_zero_is_refused(tmp_path: Path) -> None:
+    """The QUAL filter panel calls the first grid point the unfiltered callset.
+
+    That holds because at a zero threshold every trio member passes. It is a
+    property of the grid, not of the panel, so the table set checks it instead
+    of the panel assuming it.
+    """
+    import json as json_module
+
+    from snp_pipeline.errors import ComparisonError as _ComparisonError
+    from snp_pipeline.reporting.mendelian_tables import load_mendelian_table_set
+
+    fixture = _build_trio_fixture(tmp_path)
+    parts = _run_main_for_dashboard(tmp_path, fixture)
+
+    for name in (
+        "qual_sweep",
+        "gq_qual_sweep",
+        "genotype_pattern_qual_sweep",
+        "testability_qual_sweep",
+        "denovo_review",
+    ):
+        sidecar = parts / f"freebayes.{name}.metadata.json"
+        payload = json_module.loads(sidecar.read_text(encoding="utf-8"))
+        block = payload["qual_sweep_grid"]["by_filter_mode"]["ALL"]
+        block["thresholds"] = block["thresholds"][1:]
+        sidecar.write_text(json_module.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(_ComparisonError) as excinfo:
+        load_mendelian_table_set(parts, "freebayes")
+    assert excinfo.value.code == "MENDELIAN_DASHBOARD_GRID_BASELINE_NOT_ZERO"
