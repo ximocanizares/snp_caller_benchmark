@@ -9,14 +9,24 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from snp_pipeline import population_structure as population_structure_module
 from snp_pipeline.pop_comparison import build_pop_caller_comparison
-from snp_pipeline.population import fingerprint_sidecar_path, load_population_config
+from snp_pipeline.population import (
+    fingerprint_sidecar_path,
+    load_population_config,
+    write_dependency_fingerprint,
+)
 from snp_pipeline.population_structure import (
+    DISTANCE_FIELDNAMES,
     POP_DISTANCE_MATRIX_CORRELATION_SCHEMA_VERSION,
     POP_DISTANCE_METRICS_SCHEMA_VERSION,
     _DosageBuffer,
     _matrix_by_sample,
     _pairwise_distances,
+    _structure_fingerprint,
+    _structure_inputs,
+    _structure_paths,
+    _table_output_paths,
     build_population_structure,
 )
 from snp_pipeline.pop_reference_tables import build_pop_reference_tables
@@ -62,13 +72,13 @@ def test_build_population_structure_uses_union_allele_universe(tmp_path: Path) -
     assert truth_s1_s2["compared_allele_count"] == "3"
     assert truth_s1_s2["kosman_distance"] == "0.16666667"
     assert truth_s1_s2["genotype_discordance_distance"] == "0.33333333"
-    assert truth_s1_s2["allele_sharing_distance"] == "0.16666667"
+    assert "allele_sharing_distance" not in truth_s1_s2
 
     caller_s1_s2 = _distance_row(distance_rows, "freebayes", "S1", "S2")
     assert caller_s1_s2["compared_allele_count"] == "3"
     assert caller_s1_s2["kosman_distance"] == "0.33333333"
     assert caller_s1_s2["genotype_discordance_distance"] == "0.66666667"
-    assert caller_s1_s2["allele_sharing_distance"] == "0.33333333"
+    assert "allele_sharing_distance" not in caller_s1_s2
 
     manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
     assert manifest["allele_universe"] == "union"
@@ -315,7 +325,6 @@ EXPECTED_DISTANCE_COLUMNS = (
     "compared_allele_count",
     "kosman_distance",
     "genotype_discordance_distance",
-    "allele_sharing_distance",
 )
 # Worked out by hand from the fixture below, not merely recorded from a run.
 # Truth dosages are S1 (0, 1, 0, 2), S2 (1, 1, 0, 0), S3 (2, 0, 0, 1) over the
@@ -354,7 +363,6 @@ EXPECTED_DISTANCE_TABLE = (
                 compared,
                 kosman,
                 discordance,
-                kosman,
             )
         )
         + "\r\n"
@@ -416,6 +424,171 @@ def test_distance_metrics_ignore_a_sample_outside_the_cohort(tmp_path: Path) -> 
     )
 
     assert result.distance_table.read_bytes() == EXPECTED_DISTANCE_TABLE
+
+
+def test_distance_metrics_columns_are_the_published_set_in_the_published_order() -> None:
+    """The header is the contract, so pin it as a whole and not by absence alone.
+
+    allele_sharing_distance was dropped in v3; it was _format_float of the very
+    Kosman distance on the line above it, so every row carried the same number
+    twice. Asserting only that it is gone would leave the surviving columns
+    free to be reordered under a reader that indexes by position.
+    """
+    assert DISTANCE_FIELDNAMES == EXPECTED_DISTANCE_COLUMNS
+    assert "allele_sharing_distance" not in DISTANCE_FIELDNAMES
+
+
+def test_distance_metrics_schema_version_is_v3(tmp_path: Path) -> None:
+    """v3 is spelled out here rather than read off the constant.
+
+    A test that compares the rows against POP_DISTANCE_METRICS_SCHEMA_VERSION
+    passes whatever that constant says, which is exactly what a reader holding
+    a v2 file on disk cannot do.
+    """
+    assert POP_DISTANCE_METRICS_SCHEMA_VERSION == "ibs-distance-metrics-v3"
+
+    config_path = _write_population_config(tmp_path, sample_ids=("S1", "S2", "S3", "S4"))
+    config = load_population_config(config_path, project_root=tmp_path)
+    comparison_dir = tmp_path / "comparisons" / "freebayes"
+    _write_genotype_concordance(comparison_dir / "genotype_concordance.tsv")
+
+    result = build_population_structure(
+        config,
+        comparison_dirs=(comparison_dir,),
+        allele_universe="union",
+    )
+
+    rows = _read_tsv(result.distance_table)
+    assert rows
+    assert {row["schema_version"] for row in rows} == {"ibs-distance-metrics-v3"}
+    assert all("allele_sharing_distance" not in row for row in rows)
+
+
+_REUSE_FINGERPRINT_TABLE_VERSIONS = (
+    ("POP_DISTANCE_METRICS_SCHEMA_VERSION", "ibs-distance-metrics-v2"),
+    (
+        "POP_DISTANCE_MATRIX_CORRELATION_SCHEMA_VERSION",
+        "ibs-distance-matrix-correlation-v1",
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("constant", "stale_value"),
+    _REUSE_FINGERPRINT_TABLE_VERSIONS,
+    ids=[constant for constant, _stale in _REUSE_FINGERPRINT_TABLE_VERSIONS],
+)
+def test_a_table_schema_version_participates_in_the_reuse_fingerprint(
+    tmp_path: Path,
+    constant: str,
+    stale_value: str,
+) -> None:
+    """A table's own schema version must be able to invalidate a reuse sidecar.
+
+    Reuse is decided by the sidecar alone: the fingerprint hashes the inputs'
+    size and mtime but records the outputs as bare paths and never as bytes, so
+    a table whose columns changed under an unchanged set of inputs is reused
+    unless the version that changed them is hashed into the fingerprint.
+
+    What this pins is precisely that the constant's *value* reaches the hash:
+    the forward-looking property a v3-to-v4 bump will need, and the one a
+    fingerprint that hashed the version as a hard-coded string literal would
+    fail. It is deliberately not a reproduction of the sidecar a real v2
+    checkout wrote. That sidecar carries no schema-version key for the table at
+    all, so it hashes differently for a second reason on top of the value, and
+    pinning its hash directly is impossible because mtime_ns is in the payload.
+    Reconstructing its payload skeleton would cost a hand-maintained structure
+    that has to be updated on every change to the fingerprint schema, which
+    buys less than it costs. The v2 artifact this change actually has to
+    survive is the one the study holds, and it is covered separately.
+
+    Both tables are written by one stage and share one sidecar, so either
+    version invalidating it has to rewrite both. Clobbering the distance table
+    and asserting it comes back is how the rebuild is observed on disk for
+    either parameter, rather than being taken on trust from the return value.
+
+    The skip assertion is what keeps the rest honest: with its own fingerprint
+    in place the stage must still reuse, so "rebuilt" cannot be satisfied by
+    never reusing anything.
+    """
+    config_path = _write_population_config(tmp_path, sample_ids=("S1", "S2", "S3", "S4"))
+    config = load_population_config(config_path, project_root=tmp_path)
+    comparison_dir = tmp_path / "comparisons" / "freebayes"
+    _write_genotype_concordance(comparison_dir / "genotype_concordance.tsv")
+
+    first = build_population_structure(
+        config,
+        comparison_dirs=(comparison_dir,),
+        allele_universe="union",
+    )
+    assert first.skipped is False
+
+    reused = build_population_structure(
+        config,
+        comparison_dirs=(comparison_dir,),
+        allele_universe="union",
+    )
+    assert reused.skipped is True
+
+    inputs = tuple(_structure_inputs(config, comparison_dirs=(comparison_dir,)))
+    paths = _structure_paths(first.output_dir)
+    original = getattr(population_structure_module, constant)
+    assert original != stale_value
+    setattr(population_structure_module, constant, stale_value)
+    try:
+        stale = _structure_fingerprint(
+            config,
+            inputs=inputs,
+            output_paths=_table_output_paths(paths),
+            allele_universe="union",
+        )
+    finally:
+        setattr(population_structure_module, constant, original)
+
+    first.distance_table.write_bytes(_V2_DISTANCE_TABLE)
+    for output_path in _table_output_paths(paths):
+        write_dependency_fingerprint(
+            fingerprint_sidecar_path(output_path),
+            stale,
+            project_root=config.project_root,
+        )
+
+    rebuilt = build_population_structure(
+        config,
+        comparison_dirs=(comparison_dir,),
+        allele_universe="union",
+    )
+
+    assert rebuilt.skipped is False
+    assert rebuilt.distance_table.read_bytes() == EXPECTED_DISTANCE_TABLE
+
+
+# The v2 table these fixtures used to produce: the same rows, plus the
+# duplicated Kosman column, stamped with the version v3 replaced. Written over
+# a rebuilt table to show on disk that the stage did not reuse it.
+_V2_DISTANCE_TABLE = (
+    "\t".join((*EXPECTED_DISTANCE_COLUMNS, "allele_sharing_distance"))
+    + "\r\n"
+    + "".join(
+        "\t".join(
+            (
+                "ibs-distance-metrics-v2",
+                "freebayes",
+                source,
+                "union",
+                "SNP",
+                sample_a,
+                sample_b,
+                compared,
+                kosman,
+                discordance,
+                kosman,
+            )
+        )
+        + "\r\n"
+        for source, sample_a, sample_b, compared, kosman, discordance in EXPECTED_DISTANCE_ROWS
+    )
+).encode("utf-8")
 
 
 def _write_genotype_concordance(
@@ -516,7 +689,6 @@ def _legacy_pairwise_distances(
                     "compared_allele_count": str(compared),
                     "kosman_distance": _legacy_format_float(kosman_distance),
                     "genotype_discordance_distance": _legacy_format_ratio(different, compared),
-                    "allele_sharing_distance": _legacy_format_float(kosman_distance),
                 }
             )
     return rows

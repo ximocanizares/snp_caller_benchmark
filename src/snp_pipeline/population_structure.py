@@ -36,7 +36,14 @@ from snp_pipeline.project_config import results_root
 # lists a pcoa_coordinates table and no longer records an "ordination"
 # parameter. Same version, different table set, would defeat the string.
 POP_POPULATION_STRUCTURE_SCHEMA_VERSION = "ibs-population-structure-v2"
-POP_DISTANCE_METRICS_SCHEMA_VERSION = "ibs-distance-metrics-v2"
+# v3: allele_sharing_distance was dropped on 2026-09-20. Dosages are built one
+# per alternate allele and multiallelic sites arrive already split, so every
+# locus here is biallelic; for biallelic diploid genotypes allele-sharing
+# distance and Kosman distance agree in all nine genotype pairs. The column was
+# _format_float of the Kosman distance on the line above it and had no reader,
+# so it published the same number twice. A v2 row and a v3 row have different
+# columns, so the version is what lets a reader refuse to stack them.
+POP_DISTANCE_METRICS_SCHEMA_VERSION = "ibs-distance-metrics-v3"
 POP_DISTANCE_MATRIX_CORRELATION_SCHEMA_VERSION = "ibs-distance-matrix-correlation-v2"
 # Fallback when a run configuration does not name its own output root.
 # Resolved lazily: the results root is this machine's choice, and may be
@@ -57,7 +64,6 @@ DISTANCE_FIELDNAMES = (
     "compared_allele_count",
     "kosman_distance",
     "genotype_discordance_distance",
-    "allele_sharing_distance",
 )
 DISTANCE_CORRELATION_FIELDNAMES = (
     "schema_version",
@@ -410,7 +416,6 @@ def _pairwise_distances(
                     "compared_allele_count": str(compared),
                     "kosman_distance": _format_float(kosman_distance),
                     "genotype_discordance_distance": _format_ratio(different, compared),
-                    "allele_sharing_distance": _format_float(kosman_distance),
                 }
             )
     return rows
@@ -535,6 +540,16 @@ def _structure_fingerprint(
             "variant_scope": VARIANT_SCOPE,
             "callers": [structure_input.caller for structure_input in inputs],
             "distance": "kosman_distance",
+            # Each table's own schema version, not just the manifest's. The
+            # fingerprint records output paths and never output bytes, so a
+            # table whose columns changed under an unchanged set of inputs is
+            # reused unless the version that changed them is hashed here. Both
+            # tables are written by the same stage and share one sidecar, so
+            # both versions belong in it.
+            "distance_metrics_schema_version": POP_DISTANCE_METRICS_SCHEMA_VERSION,
+            "distance_matrix_correlation_schema_version": (
+                POP_DISTANCE_MATRIX_CORRELATION_SCHEMA_VERSION
+            ),
         },
         project_root=config.project_root,
     )
