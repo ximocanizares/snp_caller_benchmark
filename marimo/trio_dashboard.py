@@ -60,6 +60,7 @@ def _():
         plot_genotype_quality_zygosity_distributions,
         plot_quality_distributions,
         plot_quality_sweep,
+        qual_axis_linthresh,
         quality_sweep,
     )
     from snp_pipeline.reporting.qc import load_titv_rows, plot_titv
@@ -108,6 +109,7 @@ def _():
         quality_filtered_accuracy_records,
         plot_quality_distributions,
         plot_quality_sweep,
+        qual_axis_linthresh,
         plot_runtime_resources,
         plot_titv,
         quality_panel_points,
@@ -1684,6 +1686,7 @@ def _(
     figure_to_svg_bytes,
     mo,
     plot_quality_sweep,
+    qual_axis_linthresh,
     quality_sweep,
     selected_quality_records,
     variant_types,
@@ -1699,7 +1702,20 @@ def _(
             continue
         _sweep_rows = quality_sweep(_records)
         _best_rows = best_quality_thresholds(_sweep_rows)
-        _figure = plot_quality_sweep(_sweep_rows, variant_type=_variant_type)
+        _figure = plot_quality_sweep(
+            _sweep_rows,
+            variant_type=_variant_type,
+            linthresh=qual_axis_linthresh(
+                {
+                    _caller: [
+                        _record.qual
+                        for _record in _records
+                        if _record.caller == _caller
+                    ]
+                    for _caller in sorted({_record.caller for _record in _records})
+                }
+            ),
+        )
         _sweep_panels.append(
             mo.vstack(
                 [

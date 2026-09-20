@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import bisect
+import math
 from collections import defaultdict
+from collections.abc import Mapping
 from statistics import mean, median
 from typing import Iterable
 
@@ -88,6 +90,135 @@ def quality_sweep(
                 }
             )
     return sweep_rows
+
+
+QUAL_AXIS_LINEAR_BAND_DECADES = 0.5
+
+
+def qual_axis_linthresh(quals_by_caller: Mapping[str, Iterable[float]]) -> float:
+    """Where a shared QUAL axis stops being logarithmic, taken from the callers.
+
+    The four callers on one panel do not share a QUAL scale. Measured over the
+    171,882 rows of the study's ``quality.tsv``: DeepVariant reports 3.0 to
+    99.0, GATK 30.48 to 18,654, FreeBayes 0 to 13,592 and the per-sample join
+    0 to 9,990. On one linear axis DeepVariant's whole range is the first 0.5%
+    of it, which drew its 36,942 true positives as a single bar.
+
+    A plain logarithmic axis is not the fix either, and the reason is in the
+    data rather than in matplotlib: 727 rows carry QUAL exactly 0, which a log
+    axis cannot place at all, and the positive values span **eighteen**
+    decades, because FreeBayes writes a phred-underflow tail that reaches
+    8.7e-15. The lowest fourteen of those decades hold 1,599 rows between them,
+    0.9% of its positive QUALs; giving each a fourteenth of the axis would compress
+    the four decades that hold the other 99% into nothing. So the axis is
+    logarithmic above a threshold and linear below it, and this is where the
+    threshold comes from.
+
+    The threshold is the **coarsest grid any caller on the panel reports on**:
+    per caller, the smallest gap between two QUALs it actually wrote, and then
+    the largest of those, rounded down to a decade. Measured on the study's
+    table that is 0.1 -- DeepVariant's 651 distinct SNP QUALs step 3.0, 3.1,
+    3.2 and the join's 0.1, 0.2, 0.3, while GATK steps by 0.01 and FreeBayes
+    is effectively continuous, its smallest gap 2.4e-16 and floored at 1e-9 by
+    the rounding below. Below 0.1 no caller here can say anything, so the band
+    holds exactly what none of them can tell apart from zero, and the log
+    region starts at the first value that means something.
+
+    It was tempting to take the threshold from a share of the rows instead --
+    the last decade holding under 1% of the positive QUALs, which on the
+    pooled table is also 0.1. Do not: that number reads the bottom of the
+    sparse tail, where a run holds a handful of rows per decade, and over this
+    study's 57 SNP panels it chose six different thresholds from 0.0001 to 10,
+    rescaling the panel between runs of one condition and, at 10, swallowing
+    DeepVariant's whole low end. Counting grids instead of rows, the same 57
+    panels give 0.1 for 55 of them and 1.0 for the two at 300x, where
+    DeepVariant's QUAL is dense enough that its observed values step by one.
+
+    Zero is not moved anywhere by any of this. It is drawn at zero, at the end
+    of a band that is genuinely linear, which is why this is preferable to
+    clipping the zeros up to some small positive value and to dropping them.
+
+    A panel of nothing but continuous callers has no grid to read and gets the
+    finest gap any of them happened to write, which for FreeBayes alone would
+    be a very deep band. That is a real limit of this rule and not one worth
+    papering over with a constant: the study's panels always carry a caller
+    that rounds.
+    """
+    steps: list[float] = []
+    for quals in quals_by_caller.values():
+        distinct = sorted({float(qual) for qual in quals if qual > 0})
+        gaps = [
+            gap
+            for gap in (round(b - a, 9) for a, b in zip(distinct, distinct[1:]))
+            if gap > 0
+        ]
+        if gaps:
+            steps.append(min(gaps))
+    if not steps:
+        return 1.0
+    return 10.0 ** math.floor(math.log10(max(steps)))
+
+
+def _qual_axis_ticks(linthresh: float, upper: float) -> list[float]:
+    """Zero, then the decades, so a reader can read a value off the axis.
+
+    The ticks are set with their labels rather than left to matplotlib's
+    symmetric-log formatter, which writes powers in mathtext and labels the
+    subdivisions of a short range as well. A panel that spans less than two
+    decades -- a single caller's, usually -- would get two ticks that way, so
+    it is subdivided at 2 and 5 instead.
+    """
+    lowest = round(math.log10(linthresh))
+    highest = math.floor(math.log10(upper)) if upper > 0 else lowest
+    values = [10.0**exponent for exponent in range(lowest, highest + 1)]
+    if len(values) < 3:
+        values = [
+            10.0**exponent * step
+            for exponent in range(lowest, highest + 1)
+            for step in (1, 2, 5)
+        ]
+    inside = [value for value in values if linthresh <= value <= upper]
+    return [0.0, *(inside or [linthresh])]
+
+
+def _draw_qual_axis(axis, *, linthresh: float, upper: float, label: str) -> None:
+    """Put one QUAL axis on the symmetric-log scale, ticked and annotated.
+
+    The band below ``linthresh`` is shaded and named in the axis label, because
+    an axis whose scale changes partway along has to say so where the reader
+    reads it: a bar or a curve inside the shaded band is placed linearly, and
+    one outside it logarithmically.
+    """
+    axis.set_xscale(
+        "symlog",
+        linthresh=linthresh,
+        linscale=QUAL_AXIS_LINEAR_BAND_DECADES,
+    )
+    axis.set_xlim(0.0, upper)
+    ticks = _qual_axis_ticks(linthresh, upper)
+    axis.set_xticks(ticks, [f"{value:g}" for value in ticks])
+    axis.axvspan(0.0, linthresh, color="#ECECEC", linewidth=0, zorder=0)
+    axis.set_xlabel(f"{label} (log scale; 0 to {linthresh:g} linear)")
+
+
+def _qual_histogram_edges(linthresh: float, qual_max: float, bins: int) -> list[float]:
+    """One linear bin holding zero, then ``bins`` bins of equal width in log QUAL.
+
+    The bins have to follow the scale. Fifty bins of equal QUAL width drawn on
+    a logarithmic axis put the whole low end of every caller in the first of
+    them, which is the fault the axis was changed to fix, only moved from the
+    axis to the bars.
+
+    The first bin runs from 0 to ``linthresh``, so the 727 rows at QUAL exactly
+    0 are counted in a bin that starts where they are rather than dropped for
+    being unplaceable on a log scale.
+    """
+    if qual_max <= linthresh:
+        return [qual_max * index / bins for index in range(bins + 1)]
+    ratio = (qual_max / linthresh) ** (1.0 / bins)
+    edges = [0.0, *(linthresh * ratio**index for index in range(bins + 1))]
+    edges[-1] = qual_max
+    return edges
 
 
 def genotype_quality_sweep(
@@ -457,6 +588,23 @@ def plot_quality_distributions(
     density: bool = True,
     log_y: bool = False,
 ) -> Figure:
+    """TP and FP QUAL for each caller, on one axis the four of them can share.
+
+    The axis is symmetric-log above a threshold ``qual_axis_linthresh`` takes
+    from the values, and the bins follow it. On the study's SNP panel that
+    turns DeepVariant -- 36,942 true positives and 117 false ones, all between
+    QUAL 3 and 99 against an axis reaching 8,954 -- from one bar at the left
+    edge into a distribution with a mode and two tails.
+
+    ``density`` now means the share of the caller's calls in each bin, not
+    matplotlib's density per unit QUAL. Per unit QUAL is meaningless once the
+    bins are not equal in width: on the study's SNP panel the 0-to-0.1 bin is
+    seventeen thousand times narrower than the last one, so the 1,319
+    FreeBayes rows in it would be drawn eighteen times taller than that
+    caller's own mode. The bins above the threshold are equal in width in log
+    QUAL, so their shares are comparable with one another and, being shares,
+    between callers that made different numbers of calls.
+    """
     selected = [record for record in records if record.variant_type == variant_type]
     callers = [caller for caller in CALLER_ORDER if any(r.caller == caller for r in selected)]
     if not callers:
@@ -467,6 +615,16 @@ def plot_quality_distributions(
         qual_max = max(record.qual for record in selected)
     if qual_max <= 0:
         raise ReportingError("qual_max must be greater than zero.")
+    linthresh = min(
+        qual_axis_linthresh(
+            {
+                caller: [record.qual for record in selected if record.caller == caller]
+                for caller in callers
+            }
+        ),
+        qual_max,
+    )
+    edges = _qual_histogram_edges(linthresh, qual_max, bins)
 
     with plt.rc_context(
         {
@@ -497,21 +655,25 @@ def plot_quality_distributions(
                 for record in selected
                 if record.caller == caller and record.status == "FP"
             ]
-            histogram_options = {
-                "bins": bins,
-                "range": (0, qual_max),
-                "density": density,
-                "alpha": 0.55,
-            }
-            if tp:
-                axis.hist(tp, color="#009E73", label=f"TP ({len(tp)})", **histogram_options)
-            if fp:
-                axis.hist(fp, color="#D55E00", label=f"FP ({len(fp)})", **histogram_options)
+            for values, color, status in (
+                (tp, "#009E73", "TP"),
+                (fp, "#D55E00", "FP"),
+            ):
+                if not values:
+                    continue
+                axis.hist(
+                    values,
+                    bins=edges,
+                    weights=[1.0 / len(values)] * len(values) if density else None,
+                    color=color,
+                    label=f"{status} ({len(values)})",
+                    alpha=0.55,
+                )
             if log_y:
                 axis.set_yscale("log")
             axis.set_title(CALLER_LABELS[caller], color=CALLER_COLORS[caller])
-            axis.set_xlabel("QUAL")
-            axis.set_ylabel("Density" if density else "Count")
+            _draw_qual_axis(axis, linthresh=linthresh, upper=qual_max, label="QUAL")
+            axis.set_ylabel("Share of calls" if density else "Count")
             axis.grid(color="#D9D9D9", linewidth=0.6)
             axis.legend(frameon=False, fontsize=8)
 
@@ -904,10 +1066,20 @@ def _threshold_axis_limit(
 
     What this cannot fix is that the four QUAL scales are not comparable --
     DeepVariant caps at 99 where GATK reaches 18,004 on the same panel -- so
-    a caller with a short scale sits compressed at the left edge. It now does
-    so in every rendering instead of some, which is the honest version of the
-    same problem; a log axis or one panel per caller would be the fix, and is
-    a change to the figure rather than to its limits.
+    on a linear axis a caller with a short scale sits compressed at the left
+    edge. That is now fixed by the scale rather than here: the QUAL axis is
+    symmetric-log above ``qual_axis_linthresh``.
+
+    The two share the axis without contending for it, and that division is
+    deliberate, because contending for it is exactly how this axis was broken
+    before. This function alone says where the axis **ends**; the scale alone
+    says where a value **lands** between the ends. It is not consulted about
+    the scale and the scale does not adjust it. The one thing the scale needs
+    from it is that the far end lie outside the linear band, since an axis
+    ending inside that band has no logarithmic part left to draw on, so
+    ``plot_quality_sweep`` floors the limit at ten times the threshold -- a
+    floor that on the study's 114 panels never binds, the limits there running
+    from 316 to 18,810 against a threshold of 0.1 or 1.
     """
     limits: list[float] = []
     for points in curves.values():
@@ -930,7 +1102,20 @@ def plot_quality_sweep(
     sweep_rows: list[dict[str, object]],
     *,
     variant_type: str,
+    linthresh: float | None = None,
 ) -> Figure:
+    """Precision against recall, and F1 against the QUAL threshold it was cut at.
+
+    ``linthresh`` is where the threshold axis stops being logarithmic. Left
+    out, it is read off the swept thresholds, which is a reading of the grid
+    rather than of the callset: the grid keeps observed values, so the gap
+    between two of them is never finer than the caller's own and is often
+    coarser, and over the study's 57 SNP panels that reads 0.1 on 35 of them
+    and 1.0 on the rest. A caller holding the records they were swept from
+    should pass ``qual_axis_linthresh`` of those instead, which reads the same
+    band the distribution panel beside this one uses, and moves off 0.1 only
+    on the two 300x panels where DeepVariant's own values step by one.
+    """
     if not sweep_rows:
         raise ReportingError("At least one quality sweep row is required.")
     best_rows = best_quality_thresholds(sweep_rows)
@@ -988,14 +1173,18 @@ def plot_quality_sweep(
             ylim=(0, 1.015),
             title=f"{variant_type}: precision-recall by QUAL threshold",
         )
-        threshold_axis.set(
-            xlabel="QUAL threshold",
-            ylabel="F1",
-            ylim=(0, 1.015),
-            title=f"{variant_type}: F1 by QUAL threshold",
+        threshold_axis.set(ylabel="F1", ylim=(0, 1.015))
+        thresholds = [float(row["threshold"]) for row in sweep_rows]
+        band = linthresh if linthresh is not None else qual_axis_linthresh(
+            {
+                caller: [
+                    float(row["threshold"]) for row in sweep_rows if row["caller"] == caller
+                ]
+                for caller in CALLER_ORDER
+            }
         )
-        threshold_axis.set_xlim(
-            0,
+        upper = max(
+            band * 10,
             _threshold_axis_limit(
                 {
                     caller: [
@@ -1007,6 +1196,16 @@ def plot_quality_sweep(
                 }
             ),
         )
+        _draw_qual_axis(
+            threshold_axis,
+            linthresh=band,
+            upper=upper,
+            label="QUAL threshold",
+        )
+        title = f"{variant_type}: F1 by QUAL threshold"
+        if max(thresholds) > upper:
+            title += f"\n(sweep continues past the axis, to QUAL {max(thresholds):g})"
+        threshold_axis.set_title(title)
         for axis in (precision_recall_axis, threshold_axis):
             axis.grid(color="#D9D9D9", linewidth=0.6)
             axis.legend(frameon=False, fontsize=8)

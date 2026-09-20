@@ -13,6 +13,7 @@ from snp_pipeline.benchmark.quality import (
 )
 from snp_pipeline.errors import ReportingError
 from snp_pipeline.reporting.quality import (
+    _threshold_axis_limit,
     best_genotype_quality_thresholds,
     best_quality_thresholds,
     genotype_quality_sweep,
@@ -24,6 +25,7 @@ from snp_pipeline.reporting.quality import (
     plot_quality_by_coverage_status_boxplot,
     plot_quality_distributions,
     plot_quality_sweep,
+    qual_axis_linthresh,
     quality_sweep,
     summarize_fp_quality_by_coverage,
     summarize_quality_by_coverage_status,
@@ -652,3 +654,391 @@ def test_quality_sweeps_refuse_a_grid_too_small_to_be_a_curve() -> None:
         quality_sweep(records, points=1)
     with pytest.raises(ReportingError, match="at least two"):
         genotype_quality_sweep(gq_records, points=1)
+
+
+def four_caller_qual_callset(seed: int = 21) -> list[QualityRecord]:
+    """One panel's worth of calls from four callers whose QUAL scales differ.
+
+    Built to the shape measured over the 171,882 rows of the study's
+    ``quality.tsv`` rather than to a guess at one. What the panel has to cope
+    with is there in the per-decade counts of its positive QUALs::
+
+        1e-15..1e-02   1,599 rows   cumulative 0.934%
+        1e-01            485 rows   cumulative 1.218%
+        1e+00          1,411 rows   cumulative 2.042%
+        1e+01..1e+04 167,660 rows   cumulative  100%
+
+    Fourteen decades at the bottom hold under one row in a hundred -- FreeBayes
+    phred underflow, reaching 8.7e-15 -- and four decades at the top hold
+    98.8%. Separately, 727 rows carry QUAL exactly 0: five FreeBayes and 722,
+    1.7% of its callset, from the per-sample join.
+
+    So the four callers get their measured ranges and their measured grids:
+    DeepVariant 3.0 to 99.0 stepping by 0.1 and never zero, GATK 30.48 to
+    18,654 stepping by 0.01, FreeBayes 0 to 13,592 continuous and with the
+    underflow tail, the join 0 to 9,990 stepping by 0.1. The counts below 0.1
+    and below 1.0 keep the cumulative fractions measured there, 0.90% and
+    1.20%, so a rule that reads them is tested on the margin it really has.
+    """
+    generator = random.Random(seed)
+    records: list[QualityRecord] = []
+    position = 0
+
+    underflow = [
+        mantissa * 10.0**exponent
+        for mantissa, exponent in (
+            (8.7, -15), (4.1, -14), (2.2, -13), (6.0, -12), (1.4, -11),
+            (3.3, -10), (7.8, -9), (1.9, -8), (5.2, -7), (1.1, -6),
+            (4.6, -6), (2.4, -5), (8.0, -5), (1.3, -4), (5.5, -4),
+            (2.1, -3), (7.2, -3), (3.0, -2),
+        )
+    ]
+    quals_by_caller: dict[str, list[float]] = {
+        "deepvariant": (
+            [3.0, 4.5, 6.2, 8.8, 11.0]
+            + [
+                min(99.0, max(13.3, round(13.3 + generator.gammavariate(5.0, 9.0), 1)))
+                for _ in range(474)
+            ]
+            + [99.0]
+        ),
+        "gatk": (
+            [30.48, 33.1, 38.7]
+            + [
+                min(18_654.1, max(49.64, round(49.64 + generator.gammavariate(2.0, 300.0), 2)))
+                for _ in range(483)
+            ]
+            + [9_004.3, 13_880.0, 18_654.1]
+        ),
+        "freebayes": (
+            [0.0] * 5
+            + underflow
+            + [0.2, 0.4, 0.7]
+            + [
+                min(13_592.0, max(1.0, generator.gammavariate(2.0, 120.0)))
+                for _ in range(502)
+            ]
+            + [7_710.0, 13_592.0]
+        ),
+        "join_per_sample": (
+            [0.0] * 12
+            + [0.1, 0.3, 0.6]
+            + [
+                min(9_990.2, max(1.0, round(generator.gammavariate(2.0, 150.0), 1)))
+                for _ in range(503)
+            ]
+            + [6_240.5, 9_990.2]
+        ),
+    }
+    for caller, quals in quals_by_caller.items():
+        for index, qual in enumerate(quals):
+            position += 1
+            records.append(
+                make_record(
+                    "FP" if index % 7 == 0 else "TP",
+                    qual,
+                    caller=caller,
+                    pos=position,
+                    truth_total=700,
+                )
+            )
+    return records
+
+
+def quals_by_caller(records: list[QualityRecord]) -> dict[str, list[float]]:
+    callers = sorted({record.caller for record in records})
+    return {
+        caller: [record.qual for record in records if record.caller == caller]
+        for caller in callers
+    }
+
+
+def axis_fraction(axis, low: float, high: float) -> float:
+    """How much of the drawn axis width the span ``low``-``high`` occupies."""
+    left, right = axis.get_xlim()
+    span = abs(
+        axis.transData.transform((high, 0.0))[0] - axis.transData.transform((low, 0.0))[0]
+    )
+    width = abs(
+        axis.transData.transform((right, 0.0))[0] - axis.transData.transform((left, 0.0))[0]
+    )
+    return span / width
+
+
+def figure_wording(figure) -> list[str]:
+    """Every word the figure puts in front of a reader except the tick labels."""
+    written = [text.get_text() for text in figure.texts]
+    for axis in figure.axes:
+        written.extend([axis.get_title(), axis.get_xlabel(), axis.get_ylabel()])
+        written.extend(text.get_text() for text in axis.texts)
+        legend = axis.get_legend()
+        if legend is not None:
+            written.extend(text.get_text() for text in legend.get_texts())
+    return written
+
+
+def histogram_bars(axis) -> list:
+    """The bars a histogram drew, without the shading of the linear band."""
+    return [patch for container in axis.containers for patch in container.patches]
+
+
+def bar_at(axis, value: float) -> float:
+    """How much every series drew in the bin that contains ``value``."""
+    covering = [
+        patch
+        for patch in histogram_bars(axis)
+        if patch.get_x() <= value < patch.get_x() + patch.get_width()
+    ]
+    if not covering:
+        raise AssertionError(f"No bar covers QUAL {value} on this axis.")
+    return sum(patch.get_height() for patch in covering)
+
+
+
+def assert_every_call_is_drawn(axes: dict, records: list[QualityRecord]) -> None:
+    for caller, axis in axes.items():
+        drawn = sum(patch.get_height() for patch in histogram_bars(axis))
+        assert drawn == len([record for record in records if record.caller == caller])
+        zeros = len(
+            [record for record in records if record.caller == caller and record.qual == 0.0]
+        )
+        if zeros:
+            assert bar_at(axis, 0.0) >= zeros
+        assert axis.get_xlim()[0] <= 0.0
+
+
+def test_qual_distribution_draws_every_call_including_the_ones_at_qual_zero() -> None:
+    """A log QUAL axis may not cost the panel the calls a log cannot place.
+
+    727 of the study's 171,882 rows carry QUAL exactly 0 -- five from
+    FreeBayes and 722, 1.7% of its callset, from the per-sample join. Dropping
+    them would quietly move that caller's curve; they stay, in a bin whose
+    left edge is zero. Nor does an axis that ends below the largest QUAL lose
+    the calls above it: they are clipped into the last bin, which the panel
+    has always said in its title.
+    """
+    records = four_caller_qual_callset()
+    for qual_max in (20_000.0, 500.0):
+        figure = plot_quality_distributions(
+            records, variant_type="SNP", bins=40, qual_max=qual_max, density=False
+        )
+        axes = dict(zip(("freebayes", "gatk", "deepvariant", "join_per_sample"), figure.axes))
+        assert_every_call_is_drawn(axes, records)
+
+
+
+def test_qual_distribution_gives_the_short_scale_caller_a_readable_share() -> None:
+    """DeepVariant's 3-99 is 0.5% of a linear axis reaching 18,654, and a spike.
+
+    On the study's SNP panel its whole distribution -- 36,942 true positives
+    and 117 false ones -- fell in the first of fifty bins. The axis has to
+    spend width where the calls are, not where the largest number is.
+    """
+    records = four_caller_qual_callset()
+    qual_max = 20_000.0
+
+    figure = plot_quality_distributions(
+        records, variant_type="SNP", bins=40, qual_max=qual_max, density=False
+    )
+
+    axis = figure.axes[0]
+    linthresh = qual_axis_linthresh(quals_by_caller(records))
+    for caller in ("deepvariant", "gatk", "freebayes", "join_per_sample"):
+        quals = [
+            record.qual
+            for record in records
+            if record.caller == caller and record.qual >= linthresh
+        ]
+        assert axis_fraction(axis, min(quals), max(quals)) > 0.2
+    deepvariant = [record.qual for record in records if record.caller == "deepvariant"]
+    assert (max(deepvariant) - min(deepvariant)) / qual_max < 0.01
+
+
+def test_qual_sweep_threshold_axis_shows_all_four_curves_apart() -> None:
+    """The F1 panel had three of four callers folded onto its left edge."""
+    records = four_caller_qual_callset()
+    rows = quality_sweep(records)
+
+    figure = plot_quality_sweep(rows, variant_type="SNP")
+
+    threshold_axis = figure.axes[1]
+    lower, upper = threshold_axis.get_xlim()
+    linthresh = figure.axes[1].xaxis.get_transform().linthresh
+    assert lower == 0.0
+    for caller in ("deepvariant", "gatk", "freebayes", "join_per_sample"):
+        visible = [
+            float(row["threshold"])
+            for row in rows
+            if row["caller"] == caller and linthresh <= float(row["threshold"]) <= upper
+        ]
+        assert axis_fraction(threshold_axis, min(visible), max(visible)) > 0.2
+    deepvariant = [
+        float(row["threshold"]) for row in rows if row["caller"] == "deepvariant"
+    ]
+    assert max(deepvariant) <= upper
+    curves = [line.get_xdata() for line in threshold_axis.lines]
+    assert any(0.0 in list(values) for values in curves)
+
+
+def test_qual_sweep_precision_recall_axis_keeps_its_linear_scale() -> None:
+    """Only the QUAL axis changes scale; recall and precision are fractions."""
+    figure = plot_quality_sweep(quality_sweep(four_caller_qual_callset()), variant_type="SNP")
+
+    assert figure.axes[0].get_xscale() == "linear"
+    assert figure.axes[0].get_yscale() == "linear"
+    assert figure.axes[1].get_yscale() == "linear"
+
+
+def test_qual_axis_ticks_are_labelled_with_the_value_they_sit_at() -> None:
+    """A reader reads the value off the tick, so the tick has to say it."""
+    figure = plot_quality_sweep(quality_sweep(four_caller_qual_callset()), variant_type="SNP")
+    threshold_axis = figure.axes[1]
+    figure.canvas.draw()
+
+    lower, upper = threshold_axis.get_xlim()
+    labelled = {
+        text.get_text(): position
+        for position, text in zip(
+            threshold_axis.get_xticks(), threshold_axis.get_xticklabels(), strict=True
+        )
+        if text.get_text() and lower <= position <= upper
+    }
+    assert len(labelled) >= 4
+    for label, position in labelled.items():
+        assert float(label) == pytest.approx(position, rel=1e-9)
+    assert labelled["0"] == 0.0
+
+
+def test_qual_axis_says_where_it_stops_being_logarithmic() -> None:
+    """A scale that changes partway along has to admit it on the figure."""
+    records = four_caller_qual_callset()
+    sweep = plot_quality_sweep(quality_sweep(records), variant_type="SNP")
+    distribution = plot_quality_distributions(
+        records, variant_type="SNP", bins=40, qual_max=20_000.0, density=False
+    )
+
+    for figure in (sweep, distribution):
+        written = " ".join(figure_wording(figure))
+        assert "linear" in written
+        assert "0.1" in written
+
+
+def test_the_threshold_axis_limit_still_owns_the_far_end_of_the_axis() -> None:
+    """One mechanism sets the extent, the other the spacing -- not both, both.
+
+    The F1 panel was once rescaled by its optimum and clipped by its curves at
+    the same time, and drew a sweep running past QUAL 1300 on an axis ending
+    at 4.2. The log scale must not become a third claimant: it changes where
+    values land between the ends, and ``_threshold_axis_limit`` alone still
+    says where the right-hand end is.
+
+    What the end leaves out, the panel says out loud. The limit stops the axis
+    where the last caller still holds one call in a hundred, so a sweep that
+    runs on past it has curve beyond the right edge, and a reader who is not
+    told reads the edge as the end of the data.
+    """
+    rows = quality_sweep(four_caller_qual_callset())
+    expected = _threshold_axis_limit(
+        {
+            caller: [
+                (float(row["threshold"]), int(row["tp"]) + int(row["fp"]))
+                for row in rows
+                if row["caller"] == caller
+            ]
+            for caller in ("deepvariant", "gatk", "freebayes", "join_per_sample")
+        }
+    )
+
+    figure = plot_quality_sweep(rows, variant_type="SNP")
+    lower, upper = figure.axes[1].get_xlim()
+
+    assert upper == pytest.approx(expected)
+    assert lower == 0.0
+    assert upper > figure.axes[1].xaxis.get_transform().linthresh * 100
+    swept_to = max(float(row["threshold"]) for row in rows)
+    assert swept_to > upper
+    assert f"{swept_to:g}" in " ".join(figure_wording(figure))
+
+
+def test_the_gq_and_dp_axes_are_left_linear() -> None:
+    """GQ is bounded at 99 by construction and DP has a measured cap."""
+    statuses = ("concordant", "discordant", "caller_only")
+    gq_records = [
+        make_gq_record(statuses[index % 3], gq, pos=index + 1)
+        for index, gq in enumerate(realistic_gqs(400, seed=13))
+    ]
+
+    figures = (
+        plot_genotype_quality_distributions(gq_records, variant_type="SNP", bins=20),
+        plot_genotype_quality_zygosity_distributions(gq_records, variant_type="SNP", bins=20),
+        plot_genotype_depth_zygosity_distributions(gq_records, variant_type="SNP", bins=20),
+        plot_genotype_quality_sweep(genotype_quality_sweep(gq_records), variant_type="SNP"),
+    )
+
+    for figure in figures:
+        for axis in figure.axes:
+            assert axis.get_xscale() == "linear"
+
+
+def test_qual_axis_linthresh_is_the_coarsest_grid_the_callers_report_on() -> None:
+    """The linear band ends where the callers stop resolving QUAL.
+
+    Measured on the study's table: DeepVariant's SNP QUALs step 3.0, 3.1, 3.2
+    and the per-sample join's 0.1, 0.2, 0.3, while GATK steps by 0.01 and
+    FreeBayes by 1e-10. The coarsest of those grids is 0.1, so 0.1 is the
+    finest difference this panel can express and everything below it -- the
+    727 exact zeros and the 1,599 rows of FreeBayes underflow -- is what none
+    of the four can tell apart from zero.
+    """
+    records = four_caller_qual_callset()
+
+    linthresh = qual_axis_linthresh(quals_by_caller(records))
+
+    assert linthresh == 0.1
+    quals = [record.qual for record in records]
+    below = len([qual for qual in quals if 0 < qual < linthresh])
+    assert below == len([qual for qual in quals if 0 < qual < 0.1])
+    assert min(qual for qual in quals if qual >= linthresh) >= linthresh
+    assert qual_axis_linthresh({"gatk": [10.0, 20.0, 30.0]}) == 10.0
+    assert qual_axis_linthresh({"gatk": [0.0, 0.0]}) == 1.0
+
+
+def test_qual_axis_linthresh_does_not_move_with_how_many_calls_were_made() -> None:
+    """A band read off a share of the rows rescales the panel between runs.
+
+    The last decade holding under 1% of the positive QUALs is 0.1 on the
+    study's pooled table and looks like the same answer -- but it is read at
+    the bottom of a tail that holds a handful of rows per decade, so it moves
+    with the sample. Over the study's 57 SNP panels it took six values from
+    0.0001 to 10, and at 10 it swallowed DeepVariant's whole low end. Reading
+    the callers' grids instead, a tenth of the callset has to give the band a
+    tenth of the callset's answer.
+    """
+    records = four_caller_qual_callset()
+
+    whole = qual_axis_linthresh(quals_by_caller(records))
+    tenth = qual_axis_linthresh(quals_by_caller(records[::10]))
+    without_underflow = qual_axis_linthresh(
+        quals_by_caller([record for record in records if record.qual >= 0.1])
+    )
+
+    assert whole == tenth == without_underflow == 0.1
+
+
+def test_qual_sweep_takes_the_band_it_is_handed_over_the_one_in_its_grid() -> None:
+    """The grid is 200 ranked thresholds, not the calls, so it reads coarsely.
+
+    A caller that still holds the records can hand the sweep panel the same
+    band the distribution panel beside it drew, and on 22 of the study's 57
+    panels that is a different decade from the one the grid alone reads.
+    """
+    records = four_caller_qual_callset()
+    rows = quality_sweep(records)
+    band = qual_axis_linthresh(quals_by_caller(records))
+
+    figure = plot_quality_sweep(rows, variant_type="SNP", linthresh=band * 10)
+
+    threshold_axis = figure.axes[1]
+    assert threshold_axis.xaxis.get_transform().linthresh == band * 10
+    assert threshold_axis.get_xticks()[1] == band * 10
+    assert f"{band * 10:g} linear" in threshold_axis.get_xlabel()
