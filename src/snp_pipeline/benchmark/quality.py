@@ -200,6 +200,31 @@ def qual_sweep_thresholds(
     return tuple(sorted(selected))
 
 
+def anchored_qual_sweep_grid(
+    quals: Iterable[float],
+    *,
+    points: int = DEFAULT_QUAL_SWEEP_POINTS,
+    error: type[PipelineError] = ComparisonError,
+) -> tuple[float, ...]:
+    """The ranked thresholds with the unfiltered baseline in front of them.
+
+    Zero is prepended rather than assumed. The lowest observed QUAL is not the
+    same row as no threshold at all -- a record with ``QUAL=.`` passes only the
+    zero threshold -- and a reader comparing a sweep against anything needs the
+    unfiltered point to compare it to. Ties collapse, so a callset whose
+    minimum is already zero yields one row for it rather than two.
+
+    It lives beside ``qual_sweep_thresholds`` because both sweeps in this
+    codebase want the same grid, and the two lines that make it had been
+    written out twice, in modules that share nothing else.
+    """
+    return tuple(
+        sorted(
+            dict.fromkeys((0.0, *qual_sweep_thresholds(quals, points=points, error=error)))
+        )
+    )
+
+
 def parse_normalized_vcf(text: str) -> list[NormalizedVariant]:
     variants: list[NormalizedVariant] = []
     for line in text.splitlines():

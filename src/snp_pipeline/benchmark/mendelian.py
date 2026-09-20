@@ -22,8 +22,11 @@ import yaml
 from snp_pipeline.benchmark.accuracy import CALLER_ORDER, FILTER_MODES
 from snp_pipeline.benchmark.quality import (
     DEFAULT_QUAL_SWEEP_POINTS,
-    qual_sweep_thresholds,
+    anchored_qual_sweep_grid,
 )
+# Re-exported, not used here: the rule moved to quality and readers that had it
+# from this module keep working. New callers should take it from quality.
+from snp_pipeline.benchmark.quality import qual_sweep_thresholds as qual_sweep_thresholds
 from snp_pipeline.errors import ComparisonError, PipelineError
 
 
@@ -1394,7 +1397,7 @@ def qual_sweep_grid(
         for member in (site.child, site.father, site.mother)
         if member is not None and member.qual is not None
     ]
-    return tuple(sorted(dict.fromkeys((0.0, *qual_sweep_thresholds(observed, points=points)))))
+    return anchored_qual_sweep_grid(observed, points=points, error=ComparisonError)
 
 
 QUAL_SWEEP_GRID_SCHEMA_VERSION = "giab-trio-qual-sweep-grid-v1"

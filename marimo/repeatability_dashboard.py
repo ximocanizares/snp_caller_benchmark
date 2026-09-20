@@ -16,26 +16,42 @@ def _():
     from snp_pipeline.benchmark.repeatability import (
         REPEATABILITY_CALLERS,
         REPLICATES,
-        analyze_repeatability,
-        load_repeatability_runs,
+        dashboard_tables_command,
+        load_repeatability_dashboard_tables,
+        load_repeatability_variant_detail,
+        missing_dashboard_tables,
+        qual_histogram_series,
+        repeatability_variant_rows,
+        select_repeatability_pairs,
+        select_repeatability_summaries,
+        unstable_variant_rows,
     )
+    from snp_pipeline.errors import ComparisonError
     from snp_pipeline.reporting.accuracy import CALLER_COLORS, CALLER_LABELS
     from snp_pipeline.reporting.export import figure_to_svg_bytes, rows_to_tsv_bytes
 
     return (
         CALLER_COLORS,
         CALLER_LABELS,
+        ComparisonError,
         Path,
         REPEATABILITY_CALLERS,
         REPLICATES,
-        analyze_repeatability,
+        dashboard_tables_command,
         figure_to_svg_bytes,
         json,
-        load_repeatability_runs,
+        load_repeatability_dashboard_tables,
+        load_repeatability_variant_detail,
+        missing_dashboard_tables,
         mo,
         os,
         plt,
+        qual_histogram_series,
+        repeatability_variant_rows,
         rows_to_tsv_bytes,
+        select_repeatability_pairs,
+        select_repeatability_summaries,
+        unstable_variant_rows,
     )
 
 
@@ -45,9 +61,10 @@ def _(mo):
     # Caller repeatability
 
     Three independent caller executions reuse the exact same downsampled
-    alignment for each trio member. QUAL and VCF `FILTER` controls are applied
-    before recalculating allele-set Jaccard, genotype concordance, and variant
-    presence in 1/3, 2/3, or 3/3 replicates.
+    alignment for each trio member. The QUAL and VCF `FILTER` controls select
+    rows from precomputed tables: this page reads `<experiment>/tables/` and
+    opens no VCF, so the thresholds it offers are the grid those tables were
+    swept over.
     """)
     return
 
@@ -109,36 +126,78 @@ def _(Path, REPEATABILITY_CALLERS, experiment_selector, json):
 
 
 @app.cell
-def _(experiment_callers, experiment_dir, experiment_samples, load_repeatability_runs):
-    calls_by_group, missing_vcfs = load_repeatability_runs(
-        experiment_dir / "runs",
-        samples=experiment_samples,
-        callers=experiment_callers,
-    )
-    return calls_by_group, missing_vcfs
+def _(
+    ComparisonError,
+    experiment_dir,
+    load_repeatability_dashboard_tables,
+    missing_dashboard_tables,
+):
+    tables_dir = experiment_dir / "tables"
+    missing_tables = [str(_path) for _path in missing_dashboard_tables(tables_dir)]
+    tables_error = ""
+    tables = None
+    if not missing_tables:
+        try:
+            tables = load_repeatability_dashboard_tables(tables_dir)
+        except ComparisonError as _error:
+            # A set of tables written on two different grids, most likely. It
+            # is not something to work around here: the page says so and stops.
+            tables_error = str(_error)
+    return missing_tables, tables, tables_dir, tables_error
 
 
 @app.cell
-def _(calls_by_group, experiment_coverage, experiment_metadata, missing_vcfs, mo):
-    _completed_groups = len(calls_by_group)
-    _expected_groups = len(experiment_metadata.get("samples", [])) * len(
-        experiment_metadata.get("callers", [])
-    )
+def _(
+    dashboard_tables_command,
+    experiment_coverage,
+    experiment_dir,
+    experiment_metadata,
+    missing_tables,
+    mo,
+    tables,
+    tables_error,
+):
     _alignment_text = "  \n".join(
         f"{sample}: `{path}`"
         for sample, path in experiment_metadata.get(
             "shared_alignment_by_sample", {}
         ).items()
     )
-    mo.callout(
-        mo.md(
-            f"Coverage: **{experiment_coverage:g}x** · complete groups: "
-            f"**{_completed_groups}/{_expected_groups}** · missing VCFs: "
-            f"**{len(missing_vcfs)}**"
-            + (f"  \n{_alignment_text}" if _alignment_text else "")
-        ),
-        kind="success" if _completed_groups == _expected_groups else "warn",
-    )
+    if tables is None:
+        _reason = (
+            "  \n".join(f"- `{_path}`" for _path in missing_tables)
+            if missing_tables
+            else tables_error
+        )
+        _command = dashboard_tables_command(
+            experiment_dir, coverage=experiment_coverage
+        )
+        _callout = mo.callout(
+            mo.md(
+                "**No precomputed repeatability tables for this experiment.**  \n"
+                "Nothing below is drawn, because the numbers are not available "
+                "and this page does not derive them from the VCFs.  \n\n"
+                f"{_reason}  \n\n"
+                "Build them with:\n\n"
+                f"```bash\n{_command}\n```"
+            ),
+            kind="danger",
+        )
+    else:
+        _groups = {(record.sample_id, record.caller) for record in tables.summaries}
+        _expected = len(experiment_metadata.get("samples", [])) * len(
+            experiment_metadata.get("callers", [])
+        )
+        _callout = mo.callout(
+            mo.md(
+                f"Coverage: **{experiment_coverage:g}x** · groups in the tables: "
+                f"**{len(_groups)}/{_expected}** · swept summary rows: "
+                f"**{len(tables.summaries)}**"
+                + (f"  \n{_alignment_text}" if _alignment_text else "")
+            ),
+            kind="success" if len(_groups) == _expected else "warn",
+        )
+    _callout
     return
 
 
@@ -159,40 +218,45 @@ def _(experiment_samples, mo):
 
 
 @app.cell
-def _(CALLER_LABELS, calls_by_group, experiment_callers, mo, sample_selector):
-    _threshold_elements = {}
-    for _caller in experiment_callers:
-        _quals = [
-            _call.qual
-            for _calls in calls_by_group.get((sample_selector.value, _caller), {}).values()
-            for _call in _calls
-            if _call.qual is not None
-        ]
-        _maximum = max(_quals, default=0.0)
-        _step = 1.0 if _maximum <= 100 else 10.0
-        _threshold_elements[_caller] = mo.ui.number(
-            start=0.0,
-            stop=_maximum if _maximum > 0 else None,
-            step=_step,
-            value=0.0,
-            debounce=True,
-            label=f"{CALLER_LABELS.get(_caller, _caller)} minimum QUAL",
-            full_width=True,
+def _(CALLER_LABELS, experiment_callers, filter_selector, mo, tables):
+    if tables is None:
+        quality_selector = None
+        _view = mo.md("_QUAL thresholds need the precomputed tables._")
+    else:
+        _threshold_elements = {}
+        for _caller in experiment_callers:
+            # The control selects a grid point rather than any number: every
+            # row it can reach was written at one of these thresholds.
+            _grid = tables.thresholds(
+                filter_mode=filter_selector.value, caller=_caller
+            )
+            _threshold_elements[_caller] = mo.ui.slider(
+                steps=list(_grid),
+                value=_grid[0],
+                show_value=True,
+                debounce=True,
+                label=f"{CALLER_LABELS.get(_caller, _caller)} minimum QUAL",
+                full_width=True,
+            )
+        quality_selector = mo.ui.dictionary(
+            _threshold_elements,
+            label="Caller-specific QUAL thresholds",
         )
-    quality_selector = mo.ui.dictionary(
-        _threshold_elements,
-        label="Caller-specific QUAL thresholds",
-    )
-    quality_selector
+        _view = quality_selector
+    _view
     return (quality_selector,)
 
 
 @app.cell
 def _(quality_selector):
-    quality_thresholds = {
-        _caller: float(_value or 0.0)
-        for _caller, _value in quality_selector.value.items()
-    }
+    quality_thresholds = (
+        {}
+        if quality_selector is None
+        else {
+            _caller: float(_value or 0.0)
+            for _caller, _value in quality_selector.value.items()
+        }
+    )
     return (quality_thresholds,)
 
 
@@ -202,7 +266,9 @@ def _(mo):
     ## QUAL distributions
 
     One figure per caller, with SNP and INDEL separated and the three caller
-    replicates overlaid. The dashed line is the active threshold.
+    replicates overlaid. The dashed line is the active threshold. Bars come
+    from `repeatability_qual_histogram.tsv`; the top bin holds everything
+    above the 99th percentile.
     """)
     return
 
@@ -212,59 +278,45 @@ def _(
     CALLER_COLORS,
     CALLER_LABELS,
     REPLICATES,
-    calls_by_group,
     experiment_callers,
     figure_to_svg_bytes,
     filter_selector,
     mo,
     plt,
+    qual_histogram_series,
     quality_thresholds,
     sample_selector,
+    tables,
 ):
     _replicate_colors = {1: "#0072B2", 2: "#D55E00", 3: "#009E73"}
     _panels = []
-    for _caller in experiment_callers:
-        _calls_by_replicate = calls_by_group.get((sample_selector.value, _caller))
-        if not _calls_by_replicate:
+    for _caller in experiment_callers if tables is not None else ():
+        _series = {
+            _variant_type: qual_histogram_series(
+                tables.histogram,
+                sample_id=sample_selector.value,
+                caller=_caller,
+                filter_mode=filter_selector.value,
+                variant_type=_variant_type,
+            )
+            for _variant_type in ("SNP", "INDEL")
+        }
+        if not any(_edges for _edges, _densities, _totals in _series.values()):
             continue
         _figure, _axes = plt.subplots(1, 2, figsize=(12, 4.1), squeeze=False)
         for _axis, _variant_type in zip(_axes[0], ("SNP", "INDEL"), strict=True):
-            _all_quals = sorted(
-                _call.qual
-                for _calls in _calls_by_replicate.values()
-                for _call in _calls
-                if _call.variant_type == _variant_type
-                and _call.qual is not None
-                and (
-                    filter_selector.value == "ALL"
-                    or _call.filter_value in {"PASS", "."}
-                )
-            )
-            if _all_quals:
-                _clip_index = min(len(_all_quals) - 1, int(0.99 * len(_all_quals)))
-                _qual_max = max(1.0, _all_quals[_clip_index])
+            _edges, _densities, _totals = _series[_variant_type]
+            if _edges:
                 for _replicate in REPLICATES:
-                    _values = [
-                        min(_call.qual, _qual_max)
-                        for _call in _calls_by_replicate[_replicate]
-                        if _call.variant_type == _variant_type
-                        and _call.qual is not None
-                        and (
-                            filter_selector.value == "ALL"
-                            or _call.filter_value in {"PASS", "."}
-                        )
-                    ]
-                    if _values:
-                        _axis.hist(
-                            _values,
-                            bins=45,
-                            range=(0, _qual_max),
-                            density=True,
-                            histtype="step",
-                            linewidth=1.7,
-                            color=_replicate_colors[_replicate],
-                            label=f"replicate {_replicate} (n={len(_values)})",
-                        )
+                    if not _totals.get(_replicate):
+                        continue
+                    _axis.stairs(
+                        _densities[_replicate],
+                        _edges,
+                        linewidth=1.7,
+                        color=_replicate_colors[_replicate],
+                        label=f"replicate {_replicate} (n={_totals[_replicate]})",
+                    )
                 _axis.axvline(
                     quality_thresholds.get(_caller, 0.0),
                     color="#222222",
@@ -296,56 +348,105 @@ def _(
                 ]
             )
         )
-    mo.vstack(_panels) if _panels else mo.md("_No complete replicate groups yet._")
+    mo.vstack(_panels) if _panels else mo.md("_No QUAL histograms for this view._")
     return
 
 
 @app.cell
 def _(
-    analyze_repeatability,
-    calls_by_group,
+    ComparisonError,
     experiment_callers,
-    experiment_coverage,
     filter_selector,
     quality_thresholds,
     sample_selector,
+    select_repeatability_pairs,
+    select_repeatability_summaries,
+    tables,
 ):
+    # The aggregates, and nothing that touches the per-variant table. A cell
+    # that read both would hand a failure of the larger one to panels that
+    # never needed it.
     summaries = []
     pairs = []
-    variants = []
-    for _caller in experiment_callers:
-        _calls = calls_by_group.get((sample_selector.value, _caller))
-        if not _calls:
-            continue
-        _summaries, _pairs, _variants = analyze_repeatability(
-            _calls,
-            caller=_caller,
-            sample_id=sample_selector.value,
-            coverage=experiment_coverage,
-            filter_mode=filter_selector.value,
-            min_qual=quality_thresholds.get(_caller, 0.0),
-        )
-        summaries.extend(_summaries)
-        pairs.extend(_pairs)
-        variants.extend(_variants)
+    selection_error = ""
+    if tables is not None:
+        try:
+            summaries = select_repeatability_summaries(
+                tables.summaries,
+                sample_id=sample_selector.value,
+                callers=experiment_callers,
+                filter_mode=filter_selector.value,
+                min_qual_by_caller=quality_thresholds,
+            )
+            pairs = select_repeatability_pairs(
+                tables.pairs,
+                sample_id=sample_selector.value,
+                callers=experiment_callers,
+                filter_mode=filter_selector.value,
+                min_qual_by_caller=quality_thresholds,
+            )
+        except ComparisonError as _error:
+            # A caller the tables have no rows for, or a threshold off their
+            # grid. Both are refused rather than quietly shown short.
+            selection_error = str(_error)
+            summaries = []
+            pairs = []
     summary_rows = [_record.as_row() for _record in summaries]
     pair_rows = [_record.as_row() for _record in pairs]
-    variant_rows = [_record.as_row() for _record in variants]
-    unstable_rows = [
-        _row
-        for _row in variant_rows
-        if _row["presence_count"] < 3
-        or len(
-            {
-                _row["replicate_1_gt"],
-                _row["replicate_2_gt"],
-                _row["replicate_3_gt"],
-            }
-            - {""}
+    return pair_rows, pairs, selection_error, summaries, summary_rows
+
+
+@app.cell
+def _(mo, selection_error):
+    mo.callout(mo.md(selection_error), kind="danger") if selection_error else None
+    return
+
+
+@app.cell
+def _(
+    ComparisonError,
+    load_repeatability_variant_detail,
+    sample_selector,
+    tables,
+):
+    # The one table that grows with the callset, read for the selected sample
+    # only, and guarded on its own: a corrupt Parquet or a missing pyarrow
+    # costs the two panels below it and nothing above them.
+    variant_details = []
+    variant_detail_error = ""
+    if tables is not None:
+        try:
+            variant_details = load_repeatability_variant_detail(
+                tables.detail_path, sample_id=sample_selector.value
+            )
+        except ComparisonError as _error:
+            variant_detail_error = str(_error)
+    return variant_detail_error, variant_details
+
+
+@app.cell
+def _(
+    experiment_callers,
+    filter_selector,
+    quality_thresholds,
+    repeatability_variant_rows,
+    sample_selector,
+    unstable_variant_rows,
+    variant_details,
+):
+    variant_rows = (
+        repeatability_variant_rows(
+            variant_details,
+            sample_id=sample_selector.value,
+            callers=experiment_callers,
+            filter_mode=filter_selector.value,
+            min_qual_by_caller=quality_thresholds,
         )
-        > 1
-    ]
-    return pair_rows, pairs, summaries, summary_rows, unstable_rows, variant_rows
+        if variant_details
+        else []
+    )
+    unstable_rows = unstable_variant_rows(variant_rows)
+    return unstable_rows, variant_rows
 
 
 @app.cell
@@ -360,37 +461,39 @@ def _(mo, summary_rows):
 
 
 @app.cell
-def _(CALLER_LABELS, summaries, plt):
+def _(CALLER_LABELS, mo, plt, summaries):
     _records = [_record for _record in summaries if _record.variant_type != "ALL"]
-    _callers = []
-    for _record in _records:
-        if _record.caller not in _callers:
-            _callers.append(_record.caller)
-    _figure, _axes = plt.subplots(1, 2, figsize=(12, 4.5))
-    for _axis, _variant_type in zip(_axes, ("SNP", "INDEL"), strict=True):
-        _subset = [_record for _record in _records if _record.variant_type == _variant_type]
-        _x = range(len(_subset))
-        _bottom = [0] * len(_subset)
-        for _field, _label, _color in (
-            ("present_1_of_3", "1/3", "#D55E00"),
-            ("present_2_of_3", "2/3", "#E69F00"),
-            ("present_3_of_3", "3/3", "#009E73"),
-        ):
-            _values = [getattr(_record, _field) for _record in _subset]
-            _axis.bar(_x, _values, bottom=_bottom, label=_label, color=_color)
-            _bottom = [_left + _right for _left, _right in zip(_bottom, _values)]
-        _axis.set_title(_variant_type)
-        _axis.set_xticks(list(_x))
-        _axis.set_xticklabels(
-            [CALLER_LABELS.get(_record.caller, _record.caller) for _record in _subset],
-            rotation=25,
-            ha="right",
-        )
-        _axis.set_ylabel("Distinct normalized alleles")
-        _axis.grid(axis="y", alpha=0.2)
-        _axis.legend(title="Replicate presence")
-    _figure.tight_layout()
-    _figure
+    if not _records:
+        _presence_view = mo.md("_No replicate presence to plot._")
+    else:
+        _figure, _axes = plt.subplots(1, 2, figsize=(12, 4.5))
+        for _axis, _variant_type in zip(_axes, ("SNP", "INDEL"), strict=True):
+            _subset = [
+                _record for _record in _records if _record.variant_type == _variant_type
+            ]
+            _x = range(len(_subset))
+            _bottom = [0] * len(_subset)
+            for _field, _label, _color in (
+                ("present_1_of_3", "1/3", "#D55E00"),
+                ("present_2_of_3", "2/3", "#E69F00"),
+                ("present_3_of_3", "3/3", "#009E73"),
+            ):
+                _values = [getattr(_record, _field) for _record in _subset]
+                _axis.bar(_x, _values, bottom=_bottom, label=_label, color=_color)
+                _bottom = [_left + _right for _left, _right in zip(_bottom, _values)]
+            _axis.set_title(_variant_type)
+            _axis.set_xticks(list(_x))
+            _axis.set_xticklabels(
+                [CALLER_LABELS.get(_record.caller, _record.caller) for _record in _subset],
+                rotation=25,
+                ha="right",
+            )
+            _axis.set_ylabel("Distinct normalized alleles")
+            _axis.grid(axis="y", alpha=0.2)
+            _axis.legend(title="Replicate presence")
+        _figure.tight_layout()
+        _presence_view = _figure
+    _presence_view
     return
 
 
@@ -443,15 +546,19 @@ def _(CALLER_LABELS, REPLICATES, experiment_callers, mo, pairs, plt):
 
 
 @app.cell
-def _(mo, pair_rows, unstable_rows):
+def _(mo, pair_rows, unstable_rows, variant_detail_error):
+    if variant_detail_error:
+        _unstable_view = mo.callout(mo.md(variant_detail_error), kind="danger")
+    elif unstable_rows:
+        _unstable_view = mo.ui.table(unstable_rows)
+    else:
+        _unstable_view = mo.md("_No unstable alleles under the current filters._")
     mo.vstack(
         [
             mo.md("## Pairwise metrics"),
             mo.ui.table(pair_rows) if pair_rows else mo.md("_No pairwise results._"),
             mo.md("## Unstable alleles or genotypes"),
-            mo.ui.table(unstable_rows)
-            if unstable_rows
-            else mo.md("_No unstable alleles under the current filters._"),
+            _unstable_view,
         ]
     )
     return

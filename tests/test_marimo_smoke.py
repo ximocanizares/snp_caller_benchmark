@@ -1,9 +1,141 @@
 from __future__ import annotations
 
+import ast
+import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
+
+
+def session_cells(page: str) -> list[dict]:
+    """The exported page's own record of what each of its cells produced.
+
+    marimo 0.23.8 embeds this in ``__MARIMO_MOUNT_CONFIG__``. The mount config
+    around it is a JavaScript object literal -- it carries a trailing comma --
+    but the ``session`` value itself is strict JSON, so it is taken by
+    balancing braces from the key rather than by parsing what surrounds it.
+    """
+    marker = '"session":'
+    start = page.index(marker) + len(marker)
+    while page[start] in " \t\n\r":
+        start += 1
+    depth = 0
+    in_string = False
+    escaped = False
+    for position in range(start, len(page)):
+        character = page[position]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+            continue
+        if character == '"':
+            in_string = True
+        elif character == "{":
+            depth += 1
+        elif character == "}":
+            depth -= 1
+            if depth == 0:
+                return json.loads(page[start : position + 1])["cells"]
+    raise AssertionError("no session object in the exported page")
+
+
+def failed_cells(page: str) -> list[tuple[str, str]]:
+    """Every cell whose output is an error, as (cell id, the error).
+
+    The obvious check -- that the string ``marimo-error`` does not appear --
+    asserts nothing. It never appears in a static export at all: cell errors
+    live in the session JSON above. A page with seven of its eighteen cells
+    dead passed that assertion, and so did the same page with no tables to
+    read, which is how it went unnoticed.
+    """
+    failures = []
+    for cell in session_cells(page):
+        for output in cell.get("outputs") or []:
+            if isinstance(output, dict) and output.get("type") == "error":
+                failures.append((cell.get("id", "?"), json.dumps(output)[:500]))
+    return failures
+
+
+def cell_images(page: str) -> list[list[str]]:
+    """Per cell, the images it drew, in the order the page lays them out.
+
+    Figures arrive as base64 PNG, so nothing in them can be read back as text.
+    What they can do is be compared against each other -- across two renders
+    that differ in one caller's input, which is the only reference for a
+    picture that does not depend on this machine's matplotlib.
+    """
+    return [
+        re.findall(
+            r"data:image/png;base64,([A-Za-z0-9+/=]+)",
+            json.dumps([output.get("data") for output in cell.get("outputs") or []]),
+        )
+        for cell in session_cells(page)
+    ]
+
+
+# Everything the repeatability dashboard is allowed to take from the pipeline
+# module: constants, table loaders and row selectors. Anything that opens a VCF
+# or derives the tables is deliberately absent, and adding a name here should
+# take an argument about why the page is deriving something again.
+REPEATABILITY_DASHBOARD_IMPORTS = {
+    "REPEATABILITY_CALLERS",
+    "REPLICATES",
+    "dashboard_tables_command",
+    "load_repeatability_dashboard_tables",
+    "load_repeatability_variant_detail",
+    "missing_dashboard_tables",
+    "qual_histogram_series",
+    "repeatability_variant_rows",
+    "select_repeatability_pairs",
+    "select_repeatability_summaries",
+    "unstable_variant_rows",
+}
+
+
+def test_repeatability_dashboard_reads_tables_and_opens_no_vcf() -> None:
+    """The page reads canonical tables; it does not parse a VCF to fill itself.
+
+    Asserted against the notebook's own source, because the cost of the thing
+    this replaced was invisible in a rendered page: it looked identical, and
+    took minutes on every load.
+    """
+    module = "snp_pipeline.benchmark.repeatability"
+    notebook = Path(__file__).resolve().parents[1] / "marimo" / "repeatability_dashboard.py"
+    tree = ast.parse(notebook.read_text(encoding="utf-8"))
+
+    imported_names: set[str] = set()
+    module_bindings: set[str] = set()
+    plain: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            if node.module == module:
+                # alias.name, not `asname`: what is imported is the guarded
+                # fact. Recording the local name lets
+                # `import load_repeatability_runs as missing_dashboard_tables`
+                # satisfy an allowlist of the names it is not calling.
+                imported_names.update(alias.name for alias in node.names)
+            module_bindings.update(
+                alias.name
+                for alias in node.names
+                if f"{node.module}.{alias.name}" == module
+            )
+        if isinstance(node, ast.Import):
+            plain.update(alias.name for alias in node.names)
+
+    assert plain & {"gzip", "pysam"} == set()
+    # Binding the module walks past any allowlist of names, from either import
+    # form, so neither form may bind it.
+    assert module_bindings == set(), sorted(module_bindings)
+    assert module not in plain
+    # An allowlist, not a denylist: a name nobody thought to forbid is exactly
+    # how the derivation would come back.
+    assert imported_names == REPEATABILITY_DASHBOARD_IMPORTS
 
 
 def test_marimo_notebooks_export_html_without_project_results(tmp_path: Path) -> None:
@@ -55,6 +187,17 @@ def test_marimo_notebooks_export_html_without_project_results(tmp_path: Path) ->
             timeout=120,
         )
         assert output.exists()
+        rendered = output.read_text(encoding="utf-8")
+        if notebook.endswith("repeatability_dashboard.py"):
+            # The page with no tables has to say which ones and how to build
+            # them. An empty chart that renders cleanly is the failure here.
+            assert "No precomputed repeatability tables" in rendered
+            assert "build_repeatability_tables.py" in rendered
+            # And it has to do that without a cell failing. Asserting that the
+            # string "marimo-error" is absent asserts nothing: it never appears
+            # in a static export at all, so it passed just as happily with
+            # seven of eighteen cells dead.
+            assert failed_cells(rendered) == []
 # Appended to tests/test_marimo_smoke.py by the rewiring change.
 
 
@@ -105,8 +248,20 @@ def test_the_mendelian_dashboard_parses_no_vcfs() -> None:
 # Appended to tests/test_marimo_smoke.py: the rendered-page comparison.
 
 
-def _export_notebook(notebook: Path, results_root: Path, tmp_path: Path) -> str:
-    """Render one notebook against a results root and return the HTML."""
+def _export_notebook(
+    notebook: Path,
+    results_root: Path,
+    tmp_path: Path,
+    *,
+    extra_env: dict[str, str] | None = None,
+    label: str = "render",
+) -> str:
+    """Render one notebook against a results root and return the HTML.
+
+    ``label`` names the output file, so two renders of one notebook in one test
+    do not overwrite each other; ``extra_env`` carries the roots a page reads
+    from the environment rather than from the machine config.
+    """
     project_root = Path(__file__).resolve().parents[1]
     machine = tmp_path / "render_machine.yaml"
     machine.write_text(
@@ -114,7 +269,7 @@ def _export_notebook(notebook: Path, results_root: Path, tmp_path: Path) -> str:
         f"roots:\n  source: {tmp_path / 'src'}\n"
         f"  data: {tmp_path / 'data'}\n  results: {results_root}\n"
     )
-    output = tmp_path / f"{notebook.stem}.render.html"
+    output = tmp_path / f"{notebook.stem}.{label}.html"
     subprocess.run(
         [
             sys.executable,
@@ -135,6 +290,7 @@ def _export_notebook(notebook: Path, results_root: Path, tmp_path: Path) -> str:
             "PYTHONPATH": str(project_root / "src"),
             "GIAB_SAMPLE_ID": "HG002",
             "SNP_PIPELINE_CONFIG": str(machine),
+            **(extra_env or {}),
         },
         timeout=300,
     )
@@ -372,3 +528,187 @@ def test_the_mendelian_dashboard_reports_missing_tables_on_every_panel(
         "No per-variant quality table read",
     ):
         assert message in page, message
+# Appended to tests/test_marimo_smoke.py: the repeatability page's wiring.
+
+
+def _repeatability_experiment(tmp_path: Path, name: str, **fixture_kwargs) -> Path:
+    """A repeatability root with tables, ready for the page to read."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from test_repeatability_dashboard_tables import (  # noqa: PLC0415
+        FIXTURE_CALLERS,
+        FIXTURE_SAMPLES,
+        write_repeatability_fixture,
+    )
+
+    from snp_pipeline.benchmark.repeatability import main  # noqa: PLC0415
+
+    root = tmp_path / name
+    experiment_dir = root / "30x.seed42"
+    runs_dir = write_repeatability_fixture(experiment_dir, **fixture_kwargs)
+    assert (
+        main(
+            [
+                "--runs-dir",
+                str(runs_dir),
+                "--output-dir",
+                str(experiment_dir / "tables"),
+                "--qual-sweep-points",
+                "8",
+            ]
+        )
+        == 0
+    )
+    (experiment_dir / "experiment.json").write_text(
+        json.dumps(
+            {
+                "coverage": 30.0,
+                "seed": 42,
+                "samples": list(FIXTURE_SAMPLES),
+                "callers": list(FIXTURE_CALLERS),
+                "replicates": [1, 2, 3],
+                "shared_alignment_by_sample": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    return root
+
+
+def _repeatability_page(root: Path, tmp_path: Path, label: str) -> str:
+    return _export_notebook(
+        Path(__file__).resolve().parents[1] / "marimo" / "repeatability_dashboard.py",
+        tmp_path / "unused_results",
+        tmp_path,
+        extra_env={"GIAB_REPEATABILITY_ROOT": str(root)},
+        label=label,
+    )
+
+
+def test_the_repeatability_page_draws_each_caller_from_its_own_tables(
+    tmp_path: Path,
+) -> None:
+    """Panel *i* must show caller *i*, which no other test here can see.
+
+    Every module test drives the selectors directly, so a page that passed
+    ``experiment_callers[0]`` to all four figure panels -- drawing one caller's
+    data under four labels -- passes the whole suite. The figures are base64
+    PNG, so nothing in them reads back as text and there is no reference
+    rendering that does not depend on this machine's matplotlib.
+
+    The reference is the page itself, rendered twice. The two roots differ in
+    exactly one caller's replicate VCFs, so in a correctly wired page that
+    caller's panels change and the other three are byte for byte what they
+    were. A panel reading the wrong caller cannot do both: under that mutation
+    every panel draws the caller whose input did not move, and nothing changes
+    at all.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from snp_pipeline.benchmark.repeatability import (  # noqa: PLC0415
+        SUMMARY_SWEEP_TABLE,
+        load_repeatability_dashboard_tables,
+        select_repeatability_pairs,
+        select_repeatability_summaries,
+    )
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from test_repeatability_dashboard_tables import FIXTURE_CALLERS  # noqa: PLC0415
+
+    moved = "gatk"
+    assert moved in FIXTURE_CALLERS
+    baseline_root = _repeatability_experiment(tmp_path, "baseline")
+    moved_root = _repeatability_experiment(
+        tmp_path, "moved", seed_by_caller={moved: 99}
+    )
+    baseline = _repeatability_page(baseline_root, tmp_path, "baseline")
+    moved_page = _repeatability_page(moved_root, tmp_path, "moved")
+
+    assert failed_cells(baseline) == [], failed_cells(baseline)
+    assert failed_cells(moved_page) == [], failed_cells(moved_page)
+
+    # The two cells that draw one figure per caller, found by shape rather than
+    # by position so inserting a cell above them does not silently move them.
+    baseline_panels = [
+        images for images in cell_images(baseline) if len(images) == len(FIXTURE_CALLERS)
+    ]
+    moved_panels = [
+        images for images in cell_images(moved_page) if len(images) == len(FIXTURE_CALLERS)
+    ]
+    # The QUAL histograms and the pairwise heatmaps.
+    assert len(baseline_panels) == 2, [len(images) for images in cell_images(baseline)]
+    assert len(moved_panels) == 2
+
+    for panel_index, (before, after) in enumerate(
+        zip(baseline_panels, moved_panels, strict=True)
+    ):
+        # Four different callers, four different pictures. Were they equal,
+        # the comparison below would be measuring nothing.
+        assert len(set(before)) == len(FIXTURE_CALLERS), panel_index
+        for caller, was, now in zip(FIXTURE_CALLERS, before, after, strict=True):
+            if caller == moved:
+                assert was != now, (panel_index, caller)
+            else:
+                assert was == now, (panel_index, caller)
+
+    # And the tables a reader sees, per caller, against the module's rows.
+    tables = load_repeatability_dashboard_tables(
+        baseline_root / "30x.seed42" / "tables"
+    )
+    assert (tables.detail_path.parent / SUMMARY_SWEEP_TABLE).exists()
+    selection = {
+        "sample_id": "HG002",
+        "callers": FIXTURE_CALLERS,
+        "filter_mode": "PASS",
+        # The page opens on each caller's first grid point.
+        "min_qual_by_caller": {
+            caller: tables.thresholds(filter_mode="PASS", caller=caller)[0]
+            for caller in FIXTURE_CALLERS
+        },
+    }
+    rendered = _rendered_tables(baseline)
+    assert len(rendered) >= 2, len(rendered)
+    for expected_records, keys in (
+        (select_repeatability_summaries(tables.summaries, **selection), {"stable_fraction"}),
+        (select_repeatability_pairs(tables.pairs, **selection), {"jaccard", "replicate_a"}),
+    ):
+        shown = _rendered_table_with(rendered, keys)
+        expected = [record.as_row() for record in expected_records]
+        assert expected
+        # `mo.ui.table` embeds one page of rows, so the prefix is what arrives;
+        # comparing it still pins every rendered value, in order, per caller.
+        assert shown == expected[: len(shown)]
+        assert {row["caller"] for row in shown} == {
+            row["caller"] for row in expected[: len(shown)]
+        }
+
+
+def test_an_unreadable_variant_detail_table_costs_only_its_own_panel(
+    tmp_path: Path,
+) -> None:
+    """A bad per-variant table must not take down the panels that never read it.
+
+    It is the only table the page reads outside the guarded aggregate load, and
+    it is the largest, so it is the one most likely to be truncated or
+    half-written. Unguarded it raised ``ArrowInvalid`` through the cell, and the
+    summary and pairwise panels -- which read only the sweep TSVs -- disappeared
+    with it.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from snp_pipeline.benchmark.repeatability import VARIANT_DETAIL_TABLE  # noqa: PLC0415
+
+    root = _repeatability_experiment(tmp_path, "corrupt")
+    detail = root / "30x.seed42" / "tables" / VARIANT_DETAIL_TABLE
+    intact = _repeatability_page(root, tmp_path, "intact")
+    detail.write_bytes(b"PAR1 this is not a parquet file" + b"\0" * 64)
+
+    page = _repeatability_page(root, tmp_path, "corrupt")
+
+    assert failed_cells(page) == [], failed_cells(page)
+    assert "Could not read the repeatability variant detail table" in page
+    # Everything that does not read that table is untouched.
+    assert [images for images in cell_images(page) if images] == [
+        images for images in cell_images(intact) if images
+    ]
+    for keys in ({"stable_fraction"}, {"jaccard", "replicate_a"}):
+        assert _rendered_table_with(_rendered_tables(page), keys) == (
+            _rendered_table_with(_rendered_tables(intact), keys)
+        )
