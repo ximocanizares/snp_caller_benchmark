@@ -20,6 +20,10 @@ from typing import ClassVar, Iterable, Sequence
 import yaml
 
 from snp_pipeline.benchmark.accuracy import CALLER_ORDER, FILTER_MODES
+from snp_pipeline.benchmark.quality import (
+    DEFAULT_QUAL_SWEEP_POINTS,
+    qual_sweep_thresholds,
+)
 from snp_pipeline.errors import ComparisonError, PipelineError
 
 
@@ -1309,45 +1313,6 @@ def _mendelian_sort_key(
 
 
 MENDELIAN_QUAL_SWEEP_SCHEMA_VERSION = "giab-trio-mendelian-qual-sweep-v1"
-DEFAULT_QUAL_SWEEP_POINTS = 200
-
-
-def qual_sweep_thresholds(
-    quals: Iterable[float],
-    *,
-    points: int = DEFAULT_QUAL_SWEEP_POINTS,
-) -> tuple[float, ...]:
-    """A bounded grid of QUAL thresholds drawn from the observed distribution.
-
-    Sweeping every distinct observed QUAL makes the sweep grow with the callset:
-    a float QUAL gives almost every variant its own value, so summarizing a
-    million variants would take a million rows.
-
-    The grid is taken at evenly spaced ranks of the **variants**, not of the set
-    of distinct values. That distinction is the whole point. Ranking distinct
-    values spends the budget where the values are rather than where the variants
-    are, so a caller whose QUAL ties heavily -- DeepVariant rounds to one
-    decimal -- gets its sparse tail finely sampled while the mode is stepped
-    over entirely, leaving a large share of the callset inside a single gap.
-    Ranking variants puts a threshold wherever enough of them accumulate.
-
-    Both ends are kept exact, because that is where a reader looks first, and
-    ties collapse, so a distribution concentrated on few values yields fewer
-    than ``points`` thresholds rather than repeating one.
-    """
-    if points < 2:
-        raise ComparisonError(
-            f"A QUAL sweep needs at least two grid points, got {points}",
-        )
-    ordered = sorted(float(qual) for qual in quals)
-    if not ordered:
-        return ()
-    last_index = len(ordered) - 1
-    selected = {
-        ordered[round(index * last_index / (points - 1))] for index in range(points)
-    }
-    selected.update((ordered[0], ordered[-1]))
-    return tuple(sorted(selected))
 
 
 @dataclass(frozen=True)

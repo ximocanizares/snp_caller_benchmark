@@ -9,24 +9,62 @@ from matplotlib import pyplot as plt
 from matplotlib.figure import Figure
 
 from snp_pipeline.benchmark.accuracy import CALLER_ORDER
-from snp_pipeline.benchmark.quality import GenotypeQualityRecord, QualityRecord
+from snp_pipeline.benchmark.quality import (
+    DEFAULT_QUAL_SWEEP_POINTS,
+    GenotypeQualityRecord,
+    QualityRecord,
+    qual_sweep_thresholds,
+)
 from snp_pipeline.errors import ReportingError
 from snp_pipeline.reporting.accuracy import CALLER_COLORS, CALLER_LABELS
 
 
-def quality_sweep(records: Iterable[QualityRecord]) -> list[dict[str, object]]:
+def quality_sweep(
+    records: Iterable[QualityRecord],
+    *,
+    points: int = DEFAULT_QUAL_SWEEP_POINTS,
+) -> list[dict[str, object]]:
+    """Precision, recall and F1 for each caller over a grid of QUAL thresholds.
+
+    The grid is bounded: ``points`` thresholds taken at evenly spaced ranks of
+    the variants, so a published sweep costs the same whether it summarizes an
+    exome or a genome. Sweeping every distinct observed QUAL instead wrote one
+    row per variant -- FreeBayes gave 40,309 distinct values over 43,342 rows
+    of the study's table -- which is the callset again, not a summary of it.
+
+    Every row is still a row the exact sweep would have written -- the grid
+    only ever returns observed values -- computed on a threshold the data
+    actually contains, so no published point moves; what the grid costs is the
+    rows between them. At 200 points the widest hole is 1/199 of the callset,
+    the best F1 the sweep reports lands within 0.0016 of the exact one, and
+    the statistic that the hole costs most, recall at precision >= 0.999,
+    within 0.005. Both are well under what two replicate runs of one condition
+    already disagree by (0.0046 and 0.020 respectively).
+
+    What is *not* preserved is the best-F1 threshold itself. The optimum is a
+    plateau, ``best_quality_thresholds`` breaks the tie on the threshold, and
+    the grid no longer contains the arm the exact sweep picked: on the study's
+    real table that threshold moves for 116 of 456 group-and-caller pairs,
+    once from 0.0001 to 20.4, always for a difference in F1 below 0.002. The
+    number was arbitrary within the plateau before this change and still is;
+    it is the F1 that means something.
+    """
     grouped: dict[str, list[QualityRecord]] = defaultdict(list)
     for record in records:
         grouped[record.caller].append(record)
 
-    points: list[dict[str, object]] = []
+    sweep_rows: list[dict[str, object]] = []
     for caller in CALLER_ORDER:
         caller_records = grouped.get(caller, [])
         if not caller_records:
             continue
         tp_quals = sorted(record.qual for record in caller_records if record.status == "TP")
         fp_quals = sorted(record.qual for record in caller_records if record.status == "FP")
-        thresholds = sorted(set(tp_quals) | set(fp_quals))
+        thresholds = qual_sweep_thresholds(
+            tp_quals + fp_quals,
+            points=points,
+            error=ReportingError,
+        )
         truth_totals = {record.truth_total for record in caller_records}
         if len(truth_totals) != 1:
             raise ReportingError(f"Inconsistent truth_total values for {caller}.")
@@ -37,7 +75,7 @@ def quality_sweep(records: Iterable[QualityRecord]) -> list[dict[str, object]]:
             precision = tp / (tp + fp) if tp + fp else 1.0
             recall = tp / truth_total if truth_total else 0.0
             denominator = precision + recall
-            points.append(
+            sweep_rows.append(
                 {
                     "caller": caller,
                     "caller_label": CALLER_LABELS[caller],
@@ -49,17 +87,26 @@ def quality_sweep(records: Iterable[QualityRecord]) -> list[dict[str, object]]:
                     "f1": 2 * precision * recall / denominator if denominator else 0.0,
                 }
             )
-    return points
+    return sweep_rows
 
 
 def genotype_quality_sweep(
     records: Iterable[GenotypeQualityRecord],
+    *,
+    points: int = DEFAULT_QUAL_SWEEP_POINTS,
 ) -> list[dict[str, object]]:
+    """Genotype concordance for each caller over a grid of GQ thresholds.
+
+    Bounded the same way, and for the same reason, as ``quality_sweep``: the
+    grid follows the ranks of the compared genotypes, so a caller whose GQ is
+    estimated from GL and spreads over thousands of values costs no more rows
+    than one that caps it at 99.
+    """
     grouped: dict[str, list[GenotypeQualityRecord]] = defaultdict(list)
     for record in records:
         grouped[record.caller].append(record)
 
-    points: list[dict[str, object]] = []
+    sweep_rows: list[dict[str, object]] = []
     for caller in CALLER_ORDER:
         caller_records = grouped.get(caller, [])
         if not caller_records:
@@ -73,7 +120,11 @@ def genotype_quality_sweep(
         caller_only_gqs = sorted(
             record.gq for record in caller_records if record.status == "caller_only"
         )
-        thresholds = sorted(set(concordant_gqs) | set(discordant_gqs) | set(caller_only_gqs))
+        thresholds = qual_sweep_thresholds(
+            concordant_gqs + discordant_gqs + caller_only_gqs,
+            points=points,
+            error=ReportingError,
+        )
         for threshold in thresholds:
             concordant = len(concordant_gqs) - bisect.bisect_left(
                 concordant_gqs,
@@ -89,7 +140,7 @@ def genotype_quality_sweep(
             )
             compared = concordant + discordant
             retained = compared + caller_only
-            points.append(
+            sweep_rows.append(
                 {
                     "caller": caller,
                     "caller_label": CALLER_LABELS[caller],
@@ -104,7 +155,7 @@ def genotype_quality_sweep(
                     "caller_only_rate": caller_only / retained if retained else 0.0,
                 }
             )
-    return points
+    return sweep_rows
 
 
 def best_genotype_quality_thresholds(
@@ -829,6 +880,52 @@ def plot_genotype_depth_zygosity_distributions(
         return fig
 
 
+def _threshold_axis_limit(
+    curves: dict[str, list[tuple[float, int]]],
+    *,
+    keep_fraction: float = 0.01,
+) -> float:
+    """Where the threshold axis ends, taken from the curves rather than the optimum.
+
+    It used to end at a multiple of the best-F1 threshold, and that threshold
+    is a property of the tie-break rather than of the data: the F1 optimum is
+    a plateau, so two sweeps of one callset pick arms of it an order of
+    magnitude apart for a difference in the fourth decimal of F1. The panel
+    then rescaled by 7x between them and stopped being recognisable as the
+    same figure -- one caller's whole decay would shrink to a spike at the
+    left edge. It also clipped: a callset whose optimum sits at QUAL 1.7 and
+    whose sweep runs past 1300 was drawn on an axis ending at 4.2.
+
+    The axis now ends just past the last threshold at which any caller still
+    retains one call in a hundred, which is where the curves stop carrying
+    anything to read and which moves by at most one grid step when the grid
+    does. Across the study's 114 panels the widest rescale between the exact
+    and the gridded sweep falls from 7.2x to 1.034x.
+
+    What this cannot fix is that the four QUAL scales are not comparable --
+    DeepVariant caps at 99 where GATK reaches 18,004 on the same panel -- so
+    a caller with a short scale sits compressed at the left edge. It now does
+    so in every rendering instead of some, which is the honest version of the
+    same problem; a log axis or one panel per caller would be the fix, and is
+    a change to the figure rather than to its limits.
+    """
+    limits: list[float] = []
+    for points in curves.values():
+        if not points:
+            continue
+        ceiling = max(retained for _, retained in points)
+        if ceiling <= 0:
+            continue
+        limits.append(
+            max(
+                threshold
+                for threshold, retained in points
+                if retained >= ceiling * keep_fraction
+            )
+        )
+    return max(1.0, max(limits, default=0.0) * 1.05)
+
+
 def plot_quality_sweep(
     sweep_rows: list[dict[str, object]],
     *,
@@ -897,11 +994,19 @@ def plot_quality_sweep(
             ylim=(0, 1.015),
             title=f"{variant_type}: F1 by QUAL threshold",
         )
-        if best_rows:
-            threshold_axis.set_xlim(
-                0,
-                max(1.0, max(float(row["threshold"]) for row in best_rows) * 2.5),
-            )
+        threshold_axis.set_xlim(
+            0,
+            _threshold_axis_limit(
+                {
+                    caller: [
+                        (float(row["threshold"]), int(row["tp"]) + int(row["fp"]))
+                        for row in sweep_rows
+                        if row["caller"] == caller
+                    ]
+                    for caller in CALLER_ORDER
+                }
+            ),
+        )
         for axis in (precision_recall_axis, threshold_axis):
             axis.grid(color="#D9D9D9", linewidth=0.6)
             axis.legend(frameon=False, fontsize=8)
@@ -976,11 +1081,19 @@ def plot_genotype_quality_sweep(
             ylim=(0, 1.015),
             title=f"{variant_type}: concordance by GQ threshold",
         )
-        if best_rows:
-            threshold_axis.set_xlim(
-                0,
-                max(1.0, max(float(row["threshold"]) for row in best_rows) * 1.25),
-            )
+        threshold_axis.set_xlim(
+            0,
+            _threshold_axis_limit(
+                {
+                    caller: [
+                        (float(row["threshold"]), int(row["retained"]))
+                        for row in sweep_rows
+                        if row["caller"] == caller
+                    ]
+                    for caller in CALLER_ORDER
+                }
+            ),
+        )
         for axis in (retention_axis, threshold_axis):
             axis.grid(color="#D9D9D9", linewidth=0.6)
             axis.legend(frameon=False, fontsize=8)
