@@ -7,8 +7,11 @@ import pytest
 
 import snp_pipeline.benchmark.quality as quality_module
 from snp_pipeline.benchmark.quality import (
+    DP_HISTOGRAM_CAP,
+    GQ_HISTOGRAM_CAP,
     NormalizedVariant,
     classify_quality_records,
+    integer_histogram_bin,
     load_quality_tsv,
     parse_normalized_vcf,
     write_normalized_bcf,
@@ -127,3 +130,53 @@ def test_normalized_variant_rejects_invalid_quality(qual: float) -> None:
         match="QUAL must be finite and non-negative",
     ):
         NormalizedVariant("chr1", 10, "A", "C", qual)
+
+
+def test_integer_histogram_bin_resolves_every_value_below_the_cap() -> None:
+    assert [integer_histogram_bin(value, cap=99) for value in (0, 1, 42, 98, 99)] == [
+        (0, "0"),
+        (1, "1"),
+        (42, "42"),
+        (98, "98"),
+        (99, "99"),
+    ]
+
+
+def test_integer_histogram_bin_collects_everything_above_the_cap() -> None:
+    assert integer_histogram_bin(100, cap=99) == (100, "100+")
+    assert integer_histogram_bin(10_000, cap=99) == (100, "100+")
+    assert integer_histogram_bin(DP_HISTOGRAM_CAP, cap=DP_HISTOGRAM_CAP) == (500, "500")
+    assert integer_histogram_bin(DP_HISTOGRAM_CAP + 1, cap=DP_HISTOGRAM_CAP) == (
+        501,
+        "501+",
+    )
+
+
+def test_integer_histogram_bin_rejects_negative_values_and_caps() -> None:
+    with pytest.raises(ComparisonError, match="non-negative"):
+        integer_histogram_bin(-1, cap=99)
+    with pytest.raises(ComparisonError, match="non-negative"):
+        integer_histogram_bin(5, cap=-1)
+
+
+@pytest.mark.parametrize("value", [3.7, 42.0, None, "42", True])
+def test_integer_histogram_bin_rejects_values_that_are_not_integers(
+    value: object,
+) -> None:
+    """`bin_start` and `bin` are an integer and its decimal string.
+
+    A float would publish `3.7` in a column documented as integers and a
+    `"3.7"` label that no coarser view groups with anything; `True` would
+    publish `"True"`. Nothing reaches this with a non-integer today, because
+    `parse_gq` and `parse_depth` both return `int`, so the guard is here to
+    keep that true rather than to fix a table. `None` is included because it
+    used to raise a bare `TypeError` from the comparison below, which is not
+    an error this package raises.
+    """
+    with pytest.raises(ComparisonError, match="must be an integer"):
+        integer_histogram_bin(value, cap=99)  # type: ignore[arg-type]
+
+
+def test_genotype_quality_histogram_caps_are_the_documented_ones() -> None:
+    assert GQ_HISTOGRAM_CAP == 99
+    assert DP_HISTOGRAM_CAP == 500

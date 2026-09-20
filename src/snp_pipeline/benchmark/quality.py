@@ -147,6 +147,79 @@ class GenotypeQualityRecord:
             raise ComparisonError("truth_total cannot be negative.")
 
 
+# One bin per integer GQ, and one for anything above. The domain is the
+# field's own: VCF GQ is Phred-scaled and conventionally capped at 99, which
+# the GL and PL estimators in `benchmark.mendelian` also enforce, so 0..99
+# resolves every value the study has ever observed -- 217,442 genotypes over
+# seven coverages and four callers, 100 distinct values, none at or above 100.
+# The overflow bin is kept anyway because `parse_gq` does not cap a *native*
+# GQ, and a caller that emits 255 must land somewhere rather than be dropped.
+GQ_HISTOGRAM_CAP = 99
+# DP has no such ceiling, so the cap is a choice and it is measured, on the
+# study's own 300x arm and against the figure the numbers are drawn into.
+#
+# The depth view scales each panel by the 99th percentile of its own DP, so a
+# cap below that percentile puts the number the axis is built from inside the
+# overflow. Two details of that statistic decide the cap, and both are
+# properties of the view rather than of the data. It is a rank percentile, not
+# an interpolated one -- `_depths[min(len(_depths) - 1, int(0.99 *
+# len(_depths)))]` in `marimo/trio_dashboard.py` -- so it is always an observed
+# depth. And its panels pool the callers: the view loops over `variant_type`
+# alone and takes `sample_id` and `coverage` from its selectors, so the 300x
+# arm is six panels, three samples by two variant types, and not the
+# twenty-four a per-caller decomposition would suggest.
+#
+# Those six, by rank p99: HG002 418 for INDELs and 401 for SNPs, HG003 395 and
+# 400, HG004 472 and 446. A cap of 400 leaves four of the six with their axis
+# statistic inside the overflow, 450 leaves one, and 500 leaves none, the
+# widest being HG004's INDELs at 472.
+#
+# So 500: every panel's axis statistic resolved, with 5.9% to spare over the
+# widest; 398 occupied integer bins and the overflow, where the coarse 50+ bin
+# held 99.6% of the arm in a single bar and no bin now holds more than 0.685%;
+# and an overflow that is occupied rather than decorative -- 3 genotypes, the
+# deepest being 535. 550 or 600 would be exact on this data and would publish
+# an overflow that never fills, which says less, not more. The published mean
+# does not decide this and could not: holding everything above the cap at the
+# cap displaces the 300x mean DP by 0.61 at a cap of 400 and by 0.0064 at 500,
+# which is nothing at either. A deeper run would put HG004's INDEL panel back
+# in the overflow; what it would not do is lose the genotypes, which is the
+# point of the overflow.
+DP_HISTOGRAM_CAP = 500
+
+
+def integer_histogram_bin(
+    value: int,
+    *,
+    cap: int,
+    error: type[PipelineError] = ComparisonError,
+) -> tuple[int, str]:
+    """Bin an integer per value up to ``cap``, everything above into one bin.
+
+    Returns the bin's lower bound and its label, ``"37"`` below the cap and
+    ``"501+"`` above it. The overflow keeps the table bounded -- at most
+    ``cap + 2`` bins however large the callset -- without losing the values it
+    covers, which a truncated axis would.
+
+    Only integers are binned. The two values are published as ``bin_start``
+    and ``bin``, an integer and its decimal string, so a float would write
+    ``3.7`` into a column documented as integers and a ``"3.7"`` label that no
+    coarser view could group with anything. ``parse_gq`` and ``parse_depth``
+    both return integers, so nothing reaches this with a float today; it is
+    refused here rather than trusted to stay that way. A ``bool`` is refused
+    for the same reason, being an ``int`` whose label would read ``"True"``.
+    """
+    if cap < 0:
+        raise error(f"A histogram cap must be non-negative, got {cap}")
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise error(f"A histogram value must be an integer, got {value!r}")
+    if value < 0:
+        raise error(f"A histogram value must be non-negative, got {value}")
+    if value > cap:
+        return cap + 1, f"{cap + 1}+"
+    return value, str(value)
+
+
 DEFAULT_QUAL_SWEEP_POINTS = 200
 
 

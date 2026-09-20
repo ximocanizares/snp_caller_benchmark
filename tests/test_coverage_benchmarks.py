@@ -3,16 +3,23 @@ from __future__ import annotations
 import csv
 import gzip
 import importlib.util
+import itertools
 import json
 import os
+import random
 import sys
+from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
 from snp_pipeline.benchmark.accuracy import load_accuracy_tsv
-from snp_pipeline.benchmark.quality import NormalizedVariant, load_quality_tsv
+from snp_pipeline.benchmark.quality import (
+    NormalizedVariant,
+    QualityRecord,
+    load_quality_tsv,
+)
 
 
 def load_coverage_benchmarks_module():
@@ -549,6 +556,7 @@ def test_quality_table_uses_analysis_bcf_caches(
     sweep_path = output_path.parent / "qual_threshold_sweeps.tsv"
     overlap_path = output_path.parent / "caller_overlap.tsv"
     genotype_quality_path = output_path.parent / "genotype_quality_summary.tsv"
+    genotype_histogram_path = output_path.parent / "genotype_quality_histograms.tsv"
     histogram_rows = read_tsv_rows(histogram_path)
     sweep_rows = read_tsv_rows(sweep_path)
     overlap_rows = read_tsv_rows(overlap_path)
@@ -596,11 +604,22 @@ def test_quality_table_uses_analysis_bcf_caches(
             "5-9",
         )
     ]["mean_dp"] == "5.0"
+    genotype_histogram_rows = read_tsv_rows(genotype_histogram_path)
+    assert {row["schema_version"] for row in genotype_histogram_rows} == {
+        "giab-genotype-quality-histogram-v1"
+    }
+    # The same two genotypes the coarse table binned as 50-99/20-29 and
+    # 20-29/5-9, now at the value they actually carry.
+    assert {
+        (row["metric"], row["bin"], row["genotype_count"])
+        for row in genotype_histogram_rows
+    } == {("GQ", "61", "1"), ("GQ", "20", "1"), ("DP", "22", "1"), ("DP", "5", "1")}
     for materialized_path in (
         histogram_path,
         sweep_path,
         overlap_path,
         genotype_quality_path,
+        genotype_histogram_path,
     ):
         metadata = json.loads(
             coverage_benchmarks.dependency_manifest_path(materialized_path).read_text(
@@ -609,3 +628,474 @@ def test_quality_table_uses_analysis_bcf_caches(
         )
         assert str(output_path) in metadata["inputs"]
         assert str(materialized_path) in metadata["outputs"]
+
+
+_FIXTURE_CALLERS = ("deepvariant", "gatk", "freebayes", "join_per_sample")
+_FIXTURE_COVERAGES = (30.0, 300.0)
+# Three samples, because `sample_id` is one of the eight dimensions the
+# histogram's rows are keyed by and a one-sample fixture cannot tell a column
+# that carries it from a column that carries anything else. Their genotypes
+# differ -- the draws are seeded by sample -- so a row labelled with the wrong
+# sample is a row with the wrong counts in it, not a relabelling of the same
+# ones.
+_FIXTURE_SAMPLES = ("HG002", "HG003", "HG004")
+_FIXTURE_VARIANTS = 400
+# GQ and DP shapes per caller, close enough to what the study measures for the
+# fixture to exercise the bins the real tables fill: DeepVariant's GQ sits two
+# coarse bins below everyone else's, and FreeBayes has no native GQ. The DP
+# tail is deliberately heavier than the study's so the overflow bin is occupied
+# by construction and not by luck -- at 300x the real callers put 0.024% of
+# genotypes above the cap, which 1,600 fixture draws would rarely reach.
+_FIXTURE_GQ_SHAPES = {
+    "deepvariant": (38.0, 8.0, "native"),
+    "gatk": (88.0, 14.0, "native"),
+    "freebayes": (75.0, 30.0, "estimated_from_GL"),
+    "join_per_sample": (70.0, 25.0, "native"),
+}
+
+
+def _fixture_rng(sample_id: str, caller: str, coverage: float) -> random.Random:
+    return random.Random(f"{sample_id}|{caller}|{coverage}")
+
+
+def _fixture_genotype(
+    caller: str,
+    coverage: float,
+    rng: random.Random,
+) -> tuple[int, str, int]:
+    mean_gq, spread_gq, gq_source = _FIXTURE_GQ_SHAPES[caller]
+    gq = max(0, min(99, int(rng.gauss(mean_gq, spread_gq))))
+    depth = max(1, int(rng.gauss(coverage * 0.87, coverage * 0.22)))
+    if rng.random() < 0.02:
+        depth *= 2
+    return gq, gq_source, depth
+
+
+def write_genotype_quality_fixture(
+    *,
+    samples: tuple[str, ...] = _FIXTURE_SAMPLES,
+    callers: tuple[str, ...] = _FIXTURE_CALLERS,
+    coverages: tuple[float, ...] = _FIXTURE_COVERAGES,
+    variants: int = _FIXTURE_VARIANTS,
+) -> list[QualityRecord]:
+    """Truth and caller VCFs whose GQ/DP shapes differ by caller and coverage.
+
+    Returns the matching allele-level quality records, which is what the
+    genotype tables are keyed against.
+    """
+    records: list[QualityRecord] = []
+    for sample_id in samples:
+        truth_lines = []
+        for index in range(variants):
+            chrom, pos, ref, alt = _fixture_allele(index)
+            if index % 5 == 4:
+                continue
+            truth_lines.append(
+                f"{chrom}\t{pos}\t.\t{ref}\t{alt}\t50\tPASS\t.\tGT:GQ:DP\t0/1:99:40"
+            )
+        write_text_file(
+            coverage_benchmarks.TRUTH_VCFS[sample_id],
+            "##fileformat=VCFv4.2\n"
+            f"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample_id}\n"
+            + "\n".join(truth_lines)
+            + "\n",
+        )
+
+        for coverage in coverages:
+            seed = coverage_benchmarks.FULL_COVERAGE_SEED
+            for caller in callers:
+                rng = _fixture_rng(sample_id, caller, coverage)
+                query_lines = []
+                for index in range(variants):
+                    chrom, pos, ref, alt = _fixture_allele(index)
+                    gq, gq_source, depth = _fixture_genotype(caller, coverage, rng)
+                    genotype = "1/1" if index % 7 == 0 else "0/1"
+                    if gq_source == "native":
+                        format_keys = "GT:GQ:DP"
+                        sample_values = f"{genotype}:{gq}:{depth}"
+                    else:
+                        likelihood = -gq / 10.0
+                        format_keys = "GT:GL:DP"
+                        sample_values = f"{genotype}:{likelihood:.4f},0,-30:{depth}"
+                    query_lines.append(
+                        f"{chrom}\t{pos}\t.\t{ref}\t{alt}\t40\tPASS\t.\t"
+                        f"{format_keys}\t{sample_values}"
+                    )
+                    records.append(
+                        QualityRecord(
+                            run_id=coverage_benchmarks.run_id(sample_id, coverage, seed),
+                            caller=caller,
+                            sample_id=sample_id,
+                            coverage=coverage,
+                            variant_type="SNP" if len(ref) == len(alt) == 1 else "INDEL",
+                            status="FP" if index % 5 == 4 else "TP",
+                            qual=40.0,
+                            truth_total=variants,
+                            chrom=chrom,
+                            pos=pos,
+                            ref=ref,
+                            alt=alt,
+                        )
+                    )
+                write_text_file(
+                    coverage_benchmarks.query_vcf(sample_id, caller, coverage, seed),
+                    "##fileformat=VCFv4.2\n"
+                    "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t"
+                    f"{sample_id}\n"
+                    + "\n".join(query_lines)
+                    + "\n",
+                )
+    return records
+
+
+def _fixture_allele(index: int) -> tuple[str, int, str, str]:
+    if index % 6 == 5:
+        return "chr1", 10 * (index + 1), "AT", "A"
+    return "chr1", 10 * (index + 1), "A", "C"
+
+
+def _histogram_counts(
+    rows: list[dict[str, object]],
+    *,
+    metric: str,
+    caller: str | None = None,
+    coverage: float | None = None,
+) -> dict[int, int]:
+    counts: dict[int, int] = defaultdict(int)
+    for row in rows:
+        if row["metric"] != metric:
+            continue
+        if caller is not None and row["caller"] != caller:
+            continue
+        if coverage is not None and row["coverage"] != coverage:
+            continue
+        counts[int(row["bin_start"])] += int(row["genotype_count"])
+    return dict(counts)
+
+
+# The eight dimensions a histogram row is keyed by. Named once, because a
+# test that spells a subset of them is a test that pins a subset of them, and
+# three of the eight went unpinned that way.
+_HISTOGRAM_GROUP_DIMENSIONS = (
+    "run_id",
+    "sample_id",
+    "coverage",
+    "caller",
+    "variant_type",
+    "genotype_status",
+    "zygosity",
+    "gq_source",
+)
+
+
+def _group_key(row: dict[str, object]) -> tuple[object, ...]:
+    return tuple(row[dimension] for dimension in _HISTOGRAM_GROUP_DIMENSIONS)
+
+
+def test_genotype_quality_histogram_fixture_is_not_degenerate(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """The fixture must discriminate, or every assertion below is free.
+
+    This project has shipped tables that were empty, and stubs that answered
+    every question with the same number; both made their tests pass. So the
+    fixture's own spread is asserted here: the callers must not share a GQ
+    distribution, the coverages must not share a DP distribution, and the
+    high-coverage arm must actually reach past the cap.
+    """
+    monkeypatch.chdir(tmp_path)
+    records = write_genotype_quality_fixture()
+    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records)
+    rows = coverage_benchmarks.genotype_quality_histogram_rows(genotypes)
+
+    gq_by_caller = {
+        caller: _histogram_counts(rows, metric="GQ", caller=caller)
+        for caller in _FIXTURE_CALLERS
+    }
+    assert all(gq_by_caller.values())
+    medians = {caller: _median_bin(counts) for caller, counts in gq_by_caller.items()}
+    assert len(set(medians.values())) == len(_FIXTURE_CALLERS), medians
+    assert medians["deepvariant"] < medians["gatk"]
+    # A tenth, not a fifth. Per-integer total variation is biased upward at
+    # small counts, and the closest pair here -- FreeBayes and
+    # join_per_sample, which the study also measures within 1.3 points of each
+    # other in GQ 50-99 -- reads 0.157 over this fixture's 2,400 draws per
+    # caller against 0.1089 between the shapes they are drawn from. A floor of
+    # 0.2 held on 800 draws and not on 2,400, so it was a property of the draw
+    # and not of the shapes it was read as a property of.
+    for left, right in itertools.combinations(_FIXTURE_CALLERS, 2):
+        assert _total_variation(gq_by_caller[left], gq_by_caller[right]) > 0.1, (
+            left,
+            right,
+        )
+
+    dp_by_coverage = {
+        coverage: _histogram_counts(rows, metric="DP", coverage=coverage)
+        for coverage in _FIXTURE_COVERAGES
+    }
+    assert all(dp_by_coverage.values())
+    assert _total_variation(dp_by_coverage[30.0], dp_by_coverage[300.0]) > 0.95
+    assert _median_bin(dp_by_coverage[300.0]) > 5 * _median_bin(dp_by_coverage[30.0])
+
+    overflow = coverage_benchmarks.DP_HISTOGRAM_CAP + 1
+    assert dp_by_coverage[300.0].get(overflow, 0) > 0
+    assert overflow not in dp_by_coverage[30.0]
+
+
+def _median_bin(counts: dict[int, int]) -> int:
+    ordered = sorted(counts)
+    half = sum(counts.values()) / 2
+    seen = 0
+    for value in ordered:
+        seen += counts[value]
+        if seen >= half:
+            return value
+    raise AssertionError("An empty histogram has no median.")
+
+
+def _total_variation(left: dict[int, int], right: dict[int, int]) -> float:
+    left_total = sum(left.values())
+    right_total = sum(right.values())
+    keys = set(left) | set(right)
+    return 0.5 * sum(
+        abs(left.get(key, 0) / left_total - right.get(key, 0) / right_total)
+        for key in keys
+    )
+
+
+def test_genotype_quality_histogram_bins_every_integer(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    records = write_genotype_quality_fixture()
+    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records)
+    rows = coverage_benchmarks.genotype_quality_histogram_rows(genotypes)
+
+    for row in rows:
+        bin_start = int(row["bin_start"])
+        cap = (
+            coverage_benchmarks.GQ_HISTOGRAM_CAP
+            if row["metric"] == "GQ"
+            else coverage_benchmarks.DP_HISTOGRAM_CAP
+        )
+        assert 0 <= bin_start <= cap + 1
+        assert row["bin"] == (f"{cap + 1}+" if bin_start > cap else str(bin_start))
+
+    # 300x DP is one bar under the coarse table's 50+ bin. Per integer it is
+    # not: the fixture's high-coverage arm occupies far more than one.
+    dp_300x = _histogram_counts(rows, metric="DP", coverage=300.0)
+    assert len(dp_300x) > 100
+    assert max(dp_300x.values()) / sum(dp_300x.values()) < 0.05
+
+
+def test_genotype_quality_histogram_counts_each_genotype_once(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Per-bin counts, not cumulative ones, and no overlapping rollup rows."""
+    monkeypatch.chdir(tmp_path)
+    records = write_genotype_quality_fixture()
+    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records)
+    rows = coverage_benchmarks.genotype_quality_histogram_rows(genotypes)
+
+    expected_gq = sum(1 for genotype in genotypes if genotype.gq is not None)
+    expected_dp = sum(1 for genotype in genotypes if genotype.depth is not None)
+    assert expected_gq > 0 and expected_dp > 0
+    assert sum(_histogram_counts(rows, metric="GQ").values()) == expected_gq
+    assert sum(_histogram_counts(rows, metric="DP").values()) == expected_dp
+    assert "ALL" not in {row["variant_type"] for row in rows}
+    assert "ALL" not in {row["genotype_status"] for row in rows}
+
+
+def test_genotype_quality_histogram_keeps_gq_and_dp_apart(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    sample_id = "HG002"
+    coverage = 30.0
+    seed = coverage_benchmarks.FULL_COVERAGE_SEED
+    write_text_file(
+        coverage_benchmarks.TRUTH_VCFS[sample_id],
+        "##fileformat=VCFv4.2\n"
+        f"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample_id}\n"
+        "chr1\t10\t.\tA\tC\t50\tPASS\t.\tGT:GQ:DP\t0/1:99:40\n",
+    )
+    write_text_file(
+        coverage_benchmarks.query_vcf(sample_id, "gatk", coverage, seed),
+        "##fileformat=VCFv4.2\n"
+        f"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample_id}\n"
+        "chr1\t10\t.\tA\tC\t40\tPASS\t.\tGT:GQ:DP\t0/1:7:61\n",
+    )
+    records = [
+        QualityRecord(
+            run_id=coverage_benchmarks.run_id(sample_id, coverage, seed),
+            caller="gatk",
+            sample_id=sample_id,
+            coverage=coverage,
+            variant_type="SNP",
+            status="TP",
+            qual=40.0,
+            truth_total=1,
+            chrom="chr1",
+            pos=10,
+            ref="A",
+            alt="C",
+        )
+    ]
+    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records)
+    rows = coverage_benchmarks.genotype_quality_histogram_rows(genotypes)
+
+    assert _histogram_counts(rows, metric="GQ") == {7: 1}
+    assert _histogram_counts(rows, metric="DP") == {61: 1}
+
+
+@pytest.mark.parametrize(
+    ("gq", "depth", "expected_gq_bin", "expected_dp_bin"),
+    [
+        (98, 499, "98", "499"),
+        (99, 500, "99", "500"),
+        (100, 501, "100+", "501+"),
+        (255, 4096, "100+", "501+"),
+    ],
+)
+def test_genotype_quality_histogram_overflows_above_the_cap(
+    tmp_path: Path,
+    monkeypatch,
+    gq: int,
+    depth: int,
+    expected_gq_bin: str,
+    expected_dp_bin: str,
+) -> None:
+    """The boundary is where it is documented, and nothing above it is lost."""
+    monkeypatch.chdir(tmp_path)
+    sample_id = "HG002"
+    coverage = 300.0
+    seed = coverage_benchmarks.FULL_COVERAGE_SEED
+    write_text_file(
+        coverage_benchmarks.TRUTH_VCFS[sample_id],
+        "##fileformat=VCFv4.2\n"
+        f"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample_id}\n"
+        "chr1\t10\t.\tA\tC\t50\tPASS\t.\tGT:GQ:DP\t0/1:99:400\n",
+    )
+    write_text_file(
+        coverage_benchmarks.query_vcf(sample_id, "gatk", coverage, seed),
+        "##fileformat=VCFv4.2\n"
+        f"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample_id}\n"
+        f"chr1\t10\t.\tA\tC\t40\tPASS\t.\tGT:GQ:DP\t0/1:{gq}:{depth}\n",
+    )
+    records = [
+        QualityRecord(
+            run_id=coverage_benchmarks.run_id(sample_id, coverage, seed),
+            caller="gatk",
+            sample_id=sample_id,
+            coverage=coverage,
+            variant_type="SNP",
+            status="TP",
+            qual=40.0,
+            truth_total=1,
+            chrom="chr1",
+            pos=10,
+            ref="A",
+            alt="C",
+        )
+    ]
+    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records)
+    rows = coverage_benchmarks.genotype_quality_histogram_rows(genotypes)
+
+    by_metric = {row["metric"]: row for row in rows}
+    assert by_metric["GQ"]["bin"] == expected_gq_bin
+    assert by_metric["DP"]["bin"] == expected_dp_bin
+    assert int(by_metric["GQ"]["genotype_count"]) == 1
+    assert int(by_metric["DP"]["genotype_count"]) == 1
+
+
+def test_genotype_quality_histogram_reproduces_the_coarse_marginals(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Summing the fine bins gives the coarse table's marginals, per group.
+
+    That is the claim that justifies not bumping the coarse table's schema:
+    the fine table adds resolution without contradicting what is published
+    beside it.
+
+    Per group, and that is the whole strength of it. Compared globally the
+    two tables agree under any permutation of the rows that preserves the
+    totals, so a histogram that dropped a key dimension and merged the counts
+    it separated would still balance. Keyed by the full group, a merged row
+    lands under a key the summary does not have and a summary row goes
+    unmatched, which is what a reader of the depth panel -- columns split by
+    zygosity, colour by status -- would have been shown as fact.
+    """
+    monkeypatch.chdir(tmp_path)
+    records = write_genotype_quality_fixture()
+    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records)
+    histogram_rows = coverage_benchmarks.genotype_quality_histogram_rows(genotypes)
+    summary_rows = coverage_benchmarks.genotype_quality_summary_rows(genotypes)
+
+    coarse_gq: dict[tuple[object, ...], int] = defaultdict(int)
+    coarse_dp: dict[tuple[object, ...], int] = defaultdict(int)
+    for row in summary_rows:
+        if row["gq_bin"] == "ALL" or row["dp_bin"] == "ALL":
+            continue
+        count = int(row["genotype_count"])
+        # A genotype with no GQ contributes no GQ row to the histogram, so it
+        # is not part of the marginal being reproduced here; the summary
+        # publishes that mass under its own `missing` bin.
+        if row["gq_bin"] != "missing":
+            coarse_gq[(*_group_key(row), str(row["gq_bin"]))] += count
+        if row["dp_bin"] != "missing":
+            coarse_dp[(*_group_key(row), str(row["dp_bin"]))] += count
+
+    rebuilt_gq: dict[tuple[object, ...], int] = defaultdict(int)
+    rebuilt_dp: dict[tuple[object, ...], int] = defaultdict(int)
+    for row in histogram_rows:
+        bin_start = int(row["bin_start"])
+        count = int(row["genotype_count"])
+        if row["metric"] == "GQ":
+            key = (*_group_key(row), coverage_benchmarks._gq_bin(bin_start))
+            rebuilt_gq[key] += count
+        else:
+            key = (*_group_key(row), coverage_benchmarks._dp_bin(bin_start))
+            rebuilt_dp[key] += count
+
+    # The comparison is only worth making if the fixture puts more than one
+    # group on each side of it, and more than one value in each dimension the
+    # group is keyed by.
+    assert len({key[:-1] for key in coarse_gq}) > 1
+    for position, dimension in enumerate(_HISTOGRAM_GROUP_DIMENSIONS):
+        assert len({key[position] for key in coarse_gq}) > 1, dimension
+
+    assert dict(rebuilt_gq) == dict(coarse_gq)
+    assert dict(rebuilt_dp) == dict(coarse_dp)
+
+
+def test_genotype_quality_histogram_labels_each_row_with_its_own_sample(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """`sample_id` is published, and it is pinned by itself for that reason.
+
+    Collapsing it merges nothing: `run_id` is `coverage_<sample>_<label>_seed<n>`,
+    so it already separates the samples and every count stays where it was.
+    What moves is only the label, which no assertion about counts can see and
+    which is the column a reader filters the published table by. So the
+    values themselves are asserted, against the genotypes that went in and
+    against the `run_id` each row carries.
+    """
+    monkeypatch.chdir(tmp_path)
+    records = write_genotype_quality_fixture()
+    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records)
+    rows = coverage_benchmarks.genotype_quality_histogram_rows(genotypes)
+
+    published = {genotype.sample_id for genotype in genotypes}
+    assert len(published) > 1
+    assert {row["sample_id"] for row in rows} == published
+
+    sample_by_run_id = {genotype.run_id: genotype.sample_id for genotype in genotypes}
+    assert len(sample_by_run_id) > len(published)
+    for row in rows:
+        assert row["sample_id"] == sample_by_run_id[str(row["run_id"])]

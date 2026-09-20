@@ -33,9 +33,12 @@ from snp_pipeline.benchmark.mendelian import (
     parse_diploid_gt,
 )
 from snp_pipeline.benchmark.quality import (
+    DP_HISTOGRAM_CAP,
+    GQ_HISTOGRAM_CAP,
     NormalizedVariant,
     QualityRecord,
     classify_quality_records,
+    integer_histogram_bin,
     load_normalized_bcf,
     load_quality_tsv,
     normalized_bcf_index_path,
@@ -150,6 +153,22 @@ GENOTYPE_QUALITY_SUMMARY_FIELDNAMES = (
     "gq_missing_count",
     "mean_gq",
     "mean_dp",
+)
+GENOTYPE_QUALITY_HISTOGRAM_SCHEMA_VERSION = "giab-genotype-quality-histogram-v1"
+GENOTYPE_QUALITY_HISTOGRAM_FIELDNAMES = (
+    "schema_version",
+    "run_id",
+    "sample_id",
+    "coverage",
+    "caller",
+    "variant_type",
+    "genotype_status",
+    "zygosity",
+    "gq_source",
+    "metric",
+    "bin",
+    "bin_start",
+    "genotype_count",
 )
 RUN_SUMMARY_SCHEMA_VERSION = "giab-coverage-benchmark-run-summary-v1"
 RUN_HISTORY_FIELDNAMES = (
@@ -1421,9 +1440,31 @@ def _genotype_quality_summary_keys(
     )
 
 
-def build_genotype_quality_summary_rows(
+@dataclass(frozen=True)
+class ClassifiedGenotype:
+    """One caller genotype, with the truth comparison already made."""
+
+    run_id: str
+    sample_id: str
+    coverage: float
+    caller: str
+    variant_type: str
+    genotype_status: str
+    zygosity: str
+    gq_source: str
+    gq: int | None
+    depth: int | None
+
+
+def classify_genotypes(
     records: Iterable[QualityRecord],
-) -> tuple[list[dict[str, object]], tuple[Path, ...]]:
+) -> tuple[list[ClassifiedGenotype], tuple[Path, ...]]:
+    """Read the caller and truth VCFs once and compare their genotypes.
+
+    Both published genotype tables are built from the result, so the VCF walk
+    -- the expensive part -- happens once per run of the materializer rather
+    than once per table.
+    """
     records = list(records)
     status_by_key = {
         (
@@ -1446,10 +1487,7 @@ def build_genotype_quality_summary_rows(
     truth_cache: dict[str, dict[tuple[str, int, str, str], VariantQuality]] = {}
     query_cache: dict[tuple[str, str, float, int], list[VariantQuality]] = {}
     input_paths: set[Path] = set()
-    stats: dict[
-        tuple[str, str, float, str, str, str, str, str, str, str],
-        dict[str, object],
-    ] = {}
+    genotypes: list[ClassifiedGenotype] = []
 
     for run_id_value, caller, sample_id, coverage in run_keys:
         seed = _seed_from_run_id(run_id_value)
@@ -1483,58 +1521,89 @@ def build_genotype_quality_summary_rows(
             )
             if allele_status is None:
                 continue
-            genotype_status = _genotype_status(
-                allele_status,
-                variant.genotype,
-                truth_cache[sample_id].get(variant.key),
+            genotypes.append(
+                ClassifiedGenotype(
+                    run_id=run_id_value,
+                    sample_id=sample_id,
+                    coverage=coverage,
+                    caller=caller,
+                    variant_type=variant.variant_type,
+                    genotype_status=_genotype_status(
+                        allele_status,
+                        variant.genotype,
+                        truth_cache[sample_id].get(variant.key),
+                    ),
+                    zygosity=_genotype_zygosity(variant.genotype),
+                    gq_source=variant.gq_source if variant.gq is not None else "missing",
+                    gq=variant.gq,
+                    depth=variant.depth,
+                )
             )
-            zygosity = _genotype_zygosity(variant.genotype)
-            gq_source = variant.gq_source if variant.gq is not None else "missing"
-            for key in _genotype_quality_summary_keys(
-                run_id_value=run_id_value,
-                sample_id=sample_id,
-                coverage=coverage,
-                caller=caller,
-                variant_type=variant.variant_type,
-                genotype_status=genotype_status,
-                zygosity=zygosity,
-                gq_source=gq_source,
-                gq_bin=_gq_bin(variant.gq),
-                dp_bin=_dp_bin(variant.depth),
-            ):
-                row_stats = stats.setdefault(
-                    key,
-                    {
-                        "genotype_count": 0,
-                        "gq_values": [],
-                        "dp_values": [],
-                        "gq_native_count": 0,
-                        "gq_estimated_from_gl_count": 0,
-                        "gq_estimated_from_pl_count": 0,
-                        "gq_missing_count": 0,
-                    },
-                )
-                row_stats["genotype_count"] = int(row_stats["genotype_count"]) + 1
-                if variant.gq is not None:
-                    gq_values = row_stats["gq_values"]
-                    assert isinstance(gq_values, list)
-                    gq_values.append(variant.gq)
-                if variant.depth is not None:
-                    dp_values = row_stats["dp_values"]
-                    assert isinstance(dp_values, list)
-                    dp_values.append(variant.depth)
-                row_stats["gq_native_count"] = int(row_stats["gq_native_count"]) + int(
-                    gq_source == "native"
-                )
-                row_stats["gq_estimated_from_gl_count"] = int(
-                    row_stats["gq_estimated_from_gl_count"]
-                ) + int(gq_source == "estimated_from_GL")
-                row_stats["gq_estimated_from_pl_count"] = int(
-                    row_stats["gq_estimated_from_pl_count"]
-                ) + int(gq_source == "estimated_from_PL")
-                row_stats["gq_missing_count"] = int(row_stats["gq_missing_count"]) + int(
-                    gq_source == "missing"
-                )
+    return genotypes, tuple(sorted(input_paths))
+
+
+def genotype_quality_summary_rows(
+    genotypes: Iterable[ClassifiedGenotype],
+) -> list[dict[str, object]]:
+    """Per-group counts and means, cross-classified by coarse GQ and DP bins.
+
+    The coarse bins are what this table is for: they cross GQ against DP in one
+    cell, which the per-value histogram beside it cannot do without publishing
+    the whole joint distribution. Read one bin at a time, they are too wide --
+    three of the four callers put two thirds of their genotypes in 50-99 and
+    the 300x arm puts 99.6% in 50+ -- which is what
+    `genotype_quality_histogram_rows` answers.
+    """
+    stats: dict[
+        tuple[str, str, float, str, str, str, str, str, str, str],
+        dict[str, object],
+    ] = {}
+    for genotype in genotypes:
+        for key in _genotype_quality_summary_keys(
+            run_id_value=genotype.run_id,
+            sample_id=genotype.sample_id,
+            coverage=genotype.coverage,
+            caller=genotype.caller,
+            variant_type=genotype.variant_type,
+            genotype_status=genotype.genotype_status,
+            zygosity=genotype.zygosity,
+            gq_source=genotype.gq_source,
+            gq_bin=_gq_bin(genotype.gq),
+            dp_bin=_dp_bin(genotype.depth),
+        ):
+            row_stats = stats.setdefault(
+                key,
+                {
+                    "genotype_count": 0,
+                    "gq_values": [],
+                    "dp_values": [],
+                    "gq_native_count": 0,
+                    "gq_estimated_from_gl_count": 0,
+                    "gq_estimated_from_pl_count": 0,
+                    "gq_missing_count": 0,
+                },
+            )
+            row_stats["genotype_count"] = int(row_stats["genotype_count"]) + 1
+            if genotype.gq is not None:
+                gq_values = row_stats["gq_values"]
+                assert isinstance(gq_values, list)
+                gq_values.append(genotype.gq)
+            if genotype.depth is not None:
+                dp_values = row_stats["dp_values"]
+                assert isinstance(dp_values, list)
+                dp_values.append(genotype.depth)
+            row_stats["gq_native_count"] = int(row_stats["gq_native_count"]) + int(
+                genotype.gq_source == "native"
+            )
+            row_stats["gq_estimated_from_gl_count"] = int(
+                row_stats["gq_estimated_from_gl_count"]
+            ) + int(genotype.gq_source == "estimated_from_GL")
+            row_stats["gq_estimated_from_pl_count"] = int(
+                row_stats["gq_estimated_from_pl_count"]
+            ) + int(genotype.gq_source == "estimated_from_PL")
+            row_stats["gq_missing_count"] = int(row_stats["gq_missing_count"]) + int(
+                genotype.gq_source == "missing"
+            )
 
     rows: list[dict[str, object]] = []
     for (
@@ -1577,7 +1646,97 @@ def build_genotype_quality_summary_rows(
                 "mean_dp": _mean_or_empty(dp_values),
             }
         )
-    return rows, tuple(sorted(input_paths))
+    return rows
+
+
+def genotype_quality_histogram_rows(
+    genotypes: Iterable[ClassifiedGenotype],
+) -> list[dict[str, object]]:
+    """One row per group, metric and observed integer value.
+
+    GQ resolves per value over its own domain, 0..99 plus an overflow; DP
+    resolves per value up to `DP_HISTOGRAM_CAP` and then overflows, which keeps
+    the table bounded by the grid rather than by the callset -- at most
+    `GQ_HISTOGRAM_CAP + DP_HISTOGRAM_CAP + 4` rows per group however many
+    genotypes a group holds.
+
+    DP rows are keyed by `gq_source` as well, which reads as redundant on a
+    metric that has nothing to do with GQ and is not. `trio_dashboard.py`
+    builds a `GenotypeQualityRecord` only when the variant's GQ is present, so
+    its depth view is drawn over the genotypes that have a GQ, and a genotype
+    with a DP and no GQ belongs in this table but not in that figure.
+    `gq_source` is `missing` for exactly those genotypes, so a DP view rewired
+    onto these rows reproduces the dashboard's record set by filtering
+    `gq_source != "missing"`. Without the key in the row it could not be made
+    to match, and the rewired view would quietly draw a different population
+    than the one it replaced.
+
+    Every row is a disjoint cell. There are deliberately no `ALL` rollups, as
+    the summary table has: with one bin per value the coarser views are exact
+    sums over these rows, and rollup rows in the same file would let a reader
+    who did not filter them count each genotype several times. Genotypes whose
+    GQ or DP is absent contribute no row for that metric, so a group's counts
+    sum to its observed count, not to its genotype count; the missing mass is
+    published in `genotype_quality_summary.tsv`.
+    """
+    counts: dict[tuple[str, str, float, str, str, str, str, str, str, int, str], int] = (
+        defaultdict(int)
+    )
+    for genotype in genotypes:
+        measurements = (
+            ("GQ", genotype.gq, GQ_HISTOGRAM_CAP),
+            ("DP", genotype.depth, DP_HISTOGRAM_CAP),
+        )
+        for metric, value, cap in measurements:
+            if value is None:
+                continue
+            bin_start, bin_label = integer_histogram_bin(value, cap=cap)
+            counts[
+                (
+                    genotype.run_id,
+                    genotype.sample_id,
+                    genotype.coverage,
+                    genotype.caller,
+                    genotype.variant_type,
+                    genotype.genotype_status,
+                    genotype.zygosity,
+                    genotype.gq_source,
+                    metric,
+                    bin_start,
+                    bin_label,
+                )
+            ] += 1
+
+    return [
+        {
+            "schema_version": GENOTYPE_QUALITY_HISTOGRAM_SCHEMA_VERSION,
+            "run_id": run_id_value,
+            "sample_id": sample_id,
+            "coverage": coverage,
+            "caller": caller,
+            "variant_type": variant_type,
+            "genotype_status": genotype_status,
+            "zygosity": zygosity,
+            "gq_source": gq_source,
+            "metric": metric,
+            "bin": bin_label,
+            "bin_start": bin_start,
+            "genotype_count": count,
+        }
+        for (
+            run_id_value,
+            sample_id,
+            coverage,
+            caller,
+            variant_type,
+            genotype_status,
+            zygosity,
+            gq_source,
+            metric,
+            bin_start,
+            bin_label,
+        ), count in sorted(counts.items())
+    ]
 
 
 def write_dashboard_materialized_quality_tables(
@@ -1586,7 +1745,7 @@ def write_dashboard_materialized_quality_tables(
     quality_table_path: Path,
     tables_dir: Path,
 ) -> None:
-    genotype_quality_rows, genotype_quality_inputs = build_genotype_quality_summary_rows(records)
+    genotypes, genotype_quality_inputs = classify_genotypes(records)
     outputs = {
         "qual_histograms": (
             tables_dir / "qual_histograms.tsv",
@@ -1608,8 +1767,14 @@ def write_dashboard_materialized_quality_tables(
         ),
         "genotype_quality_summary": (
             tables_dir / "genotype_quality_summary.tsv",
-            genotype_quality_rows,
+            genotype_quality_summary_rows(genotypes),
             GENOTYPE_QUALITY_SUMMARY_FIELDNAMES,
+            genotype_quality_inputs,
+        ),
+        "genotype_quality_histograms": (
+            tables_dir / "genotype_quality_histograms.tsv",
+            genotype_quality_histogram_rows(genotypes),
+            GENOTYPE_QUALITY_HISTOGRAM_FIELDNAMES,
             genotype_quality_inputs,
         ),
     }
