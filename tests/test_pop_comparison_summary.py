@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from snp_pipeline.errors import InputValidationError
 from snp_pipeline.pop_comparison import build_pop_caller_comparison
 from snp_pipeline.pop_comparison_summary import (
     POP_ALLELE_CONCORDANCE_SUMMARY_SCHEMA_VERSION,
@@ -16,8 +17,74 @@ from snp_pipeline.pop_comparison_summary import (
     POP_SAMPLE_CONCORDANCE_SUMMARY_SCHEMA_VERSION,
     build_pop_comparison_summary,
 )
+from snp_pipeline import pop_comparison_summary as pop_comparison_summary_module
+from snp_pipeline.pop_comparison_summary import ComparisonInput, _summary_fingerprint
 from snp_pipeline.population import fingerprint_sidecar_path, load_population_config
 from snp_pipeline.pop_reference_tables import build_pop_reference_tables
+
+
+# Every row schema version the summary stage stamps into a table it
+# fingerprints. One fingerprint guards all six, so each of the six must reach it
+# or a bump leaves the previous version's columns on disk under the new name.
+_TABLE_SCHEMA_VERSION_CONSTANTS = (
+    "POP_ALLELE_CONCORDANCE_SUMMARY_SCHEMA_VERSION",
+    "POP_GENOTYPE_CONCORDANCE_SUMMARY_SCHEMA_VERSION",
+    "POP_ALLELE_FREQUENCY_SUMMARY_SCHEMA_VERSION",
+    "POP_SAMPLE_CONCORDANCE_SUMMARY_SCHEMA_VERSION",
+    "POP_QUALITY_FILTER_SUMMARY_SCHEMA_VERSION",
+    "POP_GENOTYPE_QUALITY_SUMMARY_SCHEMA_VERSION",
+)
+
+
+@pytest.mark.parametrize("constant", _TABLE_SCHEMA_VERSION_CONSTANTS)
+def test_bumping_a_table_schema_version_changes_the_summary_fingerprint(
+    tmp_path: Path,
+    constant: str,
+) -> None:
+    """Each summary table's own version must be able to invalidate the sidecar.
+
+    Monkeypatching the constant rather than asserting against a literal is what
+    pins the value reaching the hash: a fingerprint that spelled the version out
+    as a string would pass an assertion on today's value and still ignore the
+    next bump.
+    """
+    config_path = _write_population_config(tmp_path)
+    comparison_dir = tmp_path / "comparisons" / "freebayes"
+    comparison_dir.mkdir(parents=True)
+    tables = {
+        name: comparison_dir / f"{name}.tsv"
+        for name in ("allele_concordance", "genotype_concordance", "allele_frequency")
+    }
+    manifest_path = comparison_dir / "comparison_manifest.json"
+    manifest_path.write_text("{}\n", encoding="utf-8")
+    for path in tables.values():
+        path.write_text("schema_version\n", encoding="utf-8")
+    config = load_population_config(config_path, project_root=tmp_path)
+    inputs = (
+        ComparisonInput(
+            caller="freebayes",
+            comparison_dir=comparison_dir,
+            manifest_path=manifest_path,
+            **tables,
+        ),
+    )
+
+    def build() -> str:
+        return _summary_fingerprint(
+            config,
+            inputs=inputs,
+            output_paths=(tmp_path / "allele_concordance_summary.tsv",),
+        ).fingerprint
+
+    before = build()
+    original = getattr(pop_comparison_summary_module, constant)
+    setattr(pop_comparison_summary_module, constant, f"{original}-bumped")
+    try:
+        after = build()
+    finally:
+        setattr(pop_comparison_summary_module, constant, original)
+
+    assert after != before
 
 
 def test_build_pop_comparison_summary_writes_dashboard_ready_tables(tmp_path: Path) -> None:
@@ -474,3 +541,96 @@ def test_running_mean_is_exact_for_the_classic_repeating_decimal() -> None:
         stats.observe_dp(0.1)
 
     assert stats.dp_total == 1.0
+
+
+@pytest.mark.parametrize(
+    "table",
+    ("allele_concordance", "genotype_concordance", "allele_frequency"),
+)
+def test_summary_refuses_a_comparison_table_at_an_unreadable_schema_version(
+    tmp_path: Path,
+    table: str,
+) -> None:
+    """A table this reader does not understand is refused, not half-read.
+
+    The fingerprint fix closes one route to a stale table. This is the backstop
+    for every other route -- a hand-edited file, a directory copied from an
+    older run, a manifest pointing somewhere unexpected. Refusing loudly beats
+    the alternative on the evidence: v1 of allele_concordance has no
+    caller_qual column, and the quality summary bins every row by
+    ``row.get("caller_qual", "")``, so a v1 table read as v2 produces a
+    plausible-looking table of the wrong thing.
+    """
+    comparison, config = _build_one_comparison(tmp_path)
+    path = comparison.output_dir / f"{table}.tsv"
+    _restamp_schema_version(path, "ibs-some-future-version-v9")
+
+    with pytest.raises(InputValidationError) as exc_info:
+        build_pop_comparison_summary(config, comparison_dirs=(comparison.output_dir,))
+
+    assert exc_info.value.code == "IBS_TABLE_SCHEMA_VERSION_UNSUPPORTED"
+    assert exc_info.value.context["table"] == table
+    assert exc_info.value.context["schema_version"] == "ibs-some-future-version-v9"
+    assert str(path) == exc_info.value.context["path"]
+
+
+def test_summary_reads_an_older_version_once_it_is_listed_as_readable(
+    tmp_path: Path,
+) -> None:
+    """The accepted set is a tuple so an older readable version can join it.
+
+    Each tuple holds one entry today because no older version of these tables
+    has been shown to be readable. The mechanism is what matters: listing one
+    makes it readable again without reviving the silent path.
+    """
+    comparison, config = _build_one_comparison(tmp_path)
+    older = "ibs-allele-concordance-v1-for-test"
+    _restamp_schema_version(comparison.output_dir / "allele_concordance.tsv", older)
+
+    with pytest.raises(InputValidationError):
+        build_pop_comparison_summary(config, comparison_dirs=(comparison.output_dir,))
+
+    pop_comparison_summary_module.READABLE_POP_ALLELE_CONCORDANCE_SCHEMA_VERSIONS = (
+        *pop_comparison_summary_module.READABLE_POP_ALLELE_CONCORDANCE_SCHEMA_VERSIONS,
+        older,
+    )
+    try:
+        result = build_pop_comparison_summary(
+            config,
+            comparison_dirs=(comparison.output_dir,),
+            force=True,
+        )
+    finally:
+        pop_comparison_summary_module.READABLE_POP_ALLELE_CONCORDANCE_SCHEMA_VERSIONS = (
+            pop_comparison_summary_module.READABLE_POP_ALLELE_CONCORDANCE_SCHEMA_VERSIONS[:-1]
+        )
+
+    assert result.allele_summary_row_count > 0
+
+
+def _restamp_schema_version(path: Path, schema_version: str) -> None:
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    rewritten = [lines[0]]
+    for line in lines[1:]:
+        fields = line.split("\t")
+        fields[0] = schema_version
+        rewritten.append("\t".join(fields))
+    path.write_text("".join(rewritten), encoding="utf-8")
+
+
+def _build_one_comparison(tmp_path: Path):
+    config_path = _write_population_config(tmp_path)
+    reference_vcf = tmp_path / "truth_reference_cohort.normalized.vcf"
+    freebayes_vcf = tmp_path / "freebayes.normalized.vcf"
+    _write_reference_vcf(reference_vcf)
+    _write_freebayes_vcf(freebayes_vcf)
+    config = load_population_config(config_path, project_root=tmp_path)
+    reference = build_pop_reference_tables(config, reference_vcf=reference_vcf)
+    comparison = build_pop_caller_comparison(
+        config,
+        caller="freebayes",
+        caller_vcf=freebayes_vcf,
+        reference_alleles=reference.allele_table,
+        reference_genotypes=reference.genotype_table,
+    )
+    return comparison, config

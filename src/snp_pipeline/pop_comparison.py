@@ -21,6 +21,7 @@ from snp_pipeline.population import (
     load_population_config,
     should_reuse_fingerprinted_outputs,
     validate_pop_autosomal_contig,
+    validate_pop_table_schema_version,
     validate_canonical_pop_caller_label,
     write_dependency_fingerprint,
     write_fingerprinted_json_artifact,
@@ -45,6 +46,22 @@ POP_ALLELE_CONCORDANCE_SCHEMA_VERSION = "ibs-allele-concordance-v2"
 POP_GENOTYPE_CONCORDANCE_SCHEMA_VERSION = "ibs-genotype-concordance-v3"
 POP_ALLELE_FREQUENCY_SCHEMA_VERSION = "ibs-allele-frequency-v1"
 POP_COMPARISON_PARQUET_SCHEMA_VERSION = "ibs-comparison-parquet-v1"
+# What a reader of these tables accepts, following the tuple
+# READABLE_DEPENDENCY_FINGERPRINT_SCHEMA_VERSIONS establishes for the
+# fingerprint sidecar. Only the three tables this package reads back have one;
+# caller_alleles.tsv and caller_genotypes.tsv are published for the dashboards
+# and are read by nothing here, and a tuple no reader consults would be a claim
+# nothing checks.
+#
+# Each holds one entry because no older version has been shown to be readable,
+# not because only one ever can be. v1 of allele_concordance has no caller_qual
+# column and the summary builder bins every row by it, so a v1 table read as v2
+# yields a quality table that looks right and is not. An older version belongs
+# here once someone has checked that every column its readers touch is
+# unchanged -- which is the check the version string exists to make possible.
+READABLE_POP_ALLELE_CONCORDANCE_SCHEMA_VERSIONS = (POP_ALLELE_CONCORDANCE_SCHEMA_VERSION,)
+READABLE_POP_GENOTYPE_CONCORDANCE_SCHEMA_VERSIONS = (POP_GENOTYPE_CONCORDANCE_SCHEMA_VERSION,)
+READABLE_POP_ALLELE_FREQUENCY_SCHEMA_VERSIONS = (POP_ALLELE_FREQUENCY_SCHEMA_VERSION,)
 # Fallback when a run configuration does not name its own output root.
 # Resolved lazily: the results root is this machine's choice, and may be
 # a scratch disk that has nothing to do with the checkout.
@@ -1172,6 +1189,20 @@ def _comparison_fingerprint(
             "comparison_table_partitioning": COMPARISON_TABLE_PARTITIONING,
             "caller": caller,
             "sample_order": [sample.sample_id for sample in config.samples],
+            # Each table's own row schema version, not just the manifest's.
+            # "schema_version" above versions comparison_manifest.json, which is
+            # rewritten on every run including a skipped one, so no stale copy
+            # of it can survive; these five version the rows of files a skipped
+            # run hands back untouched. The fingerprint records output paths and
+            # never output bytes, so a table whose columns changed under an
+            # unchanged set of inputs is reused unless the version that changed
+            # them is hashed here. One stage writes all five and they share one
+            # sidecar, so any one of them invalidating it rebuilds all five.
+            "caller_alleles_schema_version": POP_CALLER_ALLELES_SCHEMA_VERSION,
+            "caller_genotypes_schema_version": POP_CALLER_GENOTYPES_SCHEMA_VERSION,
+            "allele_concordance_schema_version": POP_ALLELE_CONCORDANCE_SCHEMA_VERSION,
+            "genotype_concordance_schema_version": POP_GENOTYPE_CONCORDANCE_SCHEMA_VERSION,
+            "allele_frequency_schema_version": POP_ALLELE_FREQUENCY_SCHEMA_VERSION,
         },
         project_root=config.project_root,
     )
@@ -1341,12 +1372,24 @@ def _summary_from_tables(allele_concordance: Path, genotype_concordance: Path) -
     shared = reference_only = query_only = 0
     with allele_concordance.open(encoding="utf-8", newline="") as handle:
         for row in csv.DictReader(handle, delimiter="\t"):
+            validate_pop_table_schema_version(
+                row.get("schema_version"),
+                path=allele_concordance,
+                table="allele_concordance",
+                readable=READABLE_POP_ALLELE_CONCORDANCE_SCHEMA_VERSIONS,
+            )
             shared += int(row["allele_status"] == "shared")
             reference_only += int(row["allele_status"] == "reference_only")
             query_only += int(row["allele_status"] == "query_only")
     concordant = discordant = compared = 0
     with genotype_concordance.open(encoding="utf-8", newline="") as handle:
         for row in csv.DictReader(handle, delimiter="\t"):
+            validate_pop_table_schema_version(
+                row.get("schema_version"),
+                path=genotype_concordance,
+                table="genotype_concordance",
+                readable=READABLE_POP_GENOTYPE_CONCORDANCE_SCHEMA_VERSIONS,
+            )
             concordant += int(row["genotype_status"] == "concordant")
             discordant += int(row["genotype_status"] == "discordant")
             compared += int(row["genotype_status"] in {"concordant", "discordant"})

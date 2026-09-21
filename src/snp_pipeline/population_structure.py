@@ -12,6 +12,9 @@ from typing import Any, Iterable
 
 import numpy as np
 
+from snp_pipeline.pop_comparison import (
+    READABLE_POP_GENOTYPE_CONCORDANCE_SCHEMA_VERSIONS,
+)
 from snp_pipeline.population import (
     PopDependencyFingerprint,
     PopulationConfig,
@@ -20,6 +23,7 @@ from snp_pipeline.population import (
     load_population_config,
     should_reuse_fingerprinted_outputs,
     validate_pop_autosomal_contig,
+    validate_pop_table_schema_version,
     write_dependency_fingerprint,
     write_fingerprinted_json_artifact,
 )
@@ -237,6 +241,12 @@ def _source_matrices(
     caller = _DosageBuffer(len(sample_ids))
     with comparison.genotype_concordance.open(encoding="utf-8", newline="") as handle:
         for row in csv.DictReader(handle, delimiter="\t"):
+            validate_pop_table_schema_version(
+                row.get("schema_version"),
+                path=comparison.genotype_concordance,
+                table="genotype_concordance",
+                readable=READABLE_POP_GENOTYPE_CONCORDANCE_SCHEMA_VERSIONS,
+            )
             validate_pop_autosomal_contig(
                 row.get("chrom", ""),
                 context={

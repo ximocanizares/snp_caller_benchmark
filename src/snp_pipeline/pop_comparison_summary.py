@@ -10,6 +10,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterable
 
+from snp_pipeline.pop_comparison import (
+    READABLE_POP_ALLELE_CONCORDANCE_SCHEMA_VERSIONS,
+    READABLE_POP_ALLELE_FREQUENCY_SCHEMA_VERSIONS,
+    READABLE_POP_GENOTYPE_CONCORDANCE_SCHEMA_VERSIONS,
+)
 from snp_pipeline.population import (
     PopDependencyFingerprint,
     PopulationConfig,
@@ -18,6 +23,7 @@ from snp_pipeline.population import (
     load_population_config,
     should_reuse_fingerprinted_outputs,
     validate_pop_autosomal_contig,
+    validate_pop_table_schema_version,
     write_dependency_fingerprint,
     write_fingerprinted_json_artifact,
 )
@@ -400,10 +406,11 @@ def _write_summary_tables(inputs: tuple[ComparisonInput, ...], *, paths: dict[st
     for comparison in inputs:
         with comparison.allele_concordance.open(encoding="utf-8", newline="") as handle:
             for row in csv.DictReader(handle, delimiter="\t"):
-                _validate_autosomal_table_row(
+                _validate_comparison_table_row(
                     row,
                     path=comparison.allele_concordance,
                     table_name="allele_concordance",
+                    readable=READABLE_POP_ALLELE_CONCORDANCE_SCHEMA_VERSIONS,
                 )
                 allele_bins[row["allele_id"]] = (row["variant_type"], row["truth_af_bin"])
                 for key in _summary_keys(comparison.caller, row["variant_type"], row["truth_af_bin"]):
@@ -427,10 +434,11 @@ def _write_summary_tables(inputs: tuple[ComparisonInput, ...], *, paths: dict[st
                     _add_quality_row(stats, row)
         with comparison.allele_frequency.open(encoding="utf-8", newline="") as handle:
             for row in csv.DictReader(handle, delimiter="\t"):
-                _validate_autosomal_table_row(
+                _validate_comparison_table_row(
                     row,
                     path=comparison.allele_frequency,
                     table_name="allele_frequency",
+                    readable=READABLE_POP_ALLELE_FREQUENCY_SCHEMA_VERSIONS,
                 )
                 for key in _summary_keys(comparison.caller, row["variant_type"], row["truth_af_bin"]):
                     stats = af_stats.setdefault(
@@ -440,10 +448,11 @@ def _write_summary_tables(inputs: tuple[ComparisonInput, ...], *, paths: dict[st
                     _add_af_row(stats, row)
         with comparison.genotype_concordance.open(encoding="utf-8", newline="") as handle:
             for row in csv.DictReader(handle, delimiter="\t"):
-                _validate_autosomal_table_row(
+                _validate_comparison_table_row(
                     row,
                     path=comparison.genotype_concordance,
                     table_name="genotype_concordance",
+                    readable=READABLE_POP_GENOTYPE_CONCORDANCE_SCHEMA_VERSIONS,
                 )
                 variant_type, truth_af_bin = allele_bins[row["allele_id"]]
                 for key in _summary_keys(comparison.caller, variant_type, truth_af_bin):
@@ -532,12 +541,24 @@ def _write_summary_tables(inputs: tuple[ComparisonInput, ...], *, paths: dict[st
         tmp_genotype_quality.replace(paths["genotype_quality_summary"])
 
 
-def _validate_autosomal_table_row(
+def _validate_comparison_table_row(
     row: dict[str, str],
     *,
     path: Path,
     table_name: str,
+    readable: tuple[str, ...],
 ) -> None:
+    """Check what a row has to satisfy before any of its values are believed.
+
+    The schema version goes first: which columns a row has is what decides
+    whether its chrom is the contig this reader thinks it is.
+    """
+    validate_pop_table_schema_version(
+        row.get("schema_version"),
+        path=path,
+        table=table_name,
+        readable=readable,
+    )
     validate_pop_autosomal_contig(
         row.get("chrom", ""),
         context={
@@ -1071,6 +1092,33 @@ def _summary_fingerprint(
         parameters={
             "schema_version": POP_COMPARISON_SUMMARY_SCHEMA_VERSION,
             "callers": [comparison.caller for comparison in inputs],
+            # Each table's own row schema version, not just the manifest's.
+            # "schema_version" above versions summary_manifest.json, which is
+            # rewritten on every run including a skipped one; these six version
+            # the rows of files a skipped run hands back untouched. The
+            # fingerprint records output paths and never output bytes, so a
+            # table whose columns changed under an unchanged set of inputs is
+            # reused unless the version that changed them is hashed here. One
+            # stage writes all six and they share one sidecar, so any one of
+            # them invalidating it rebuilds all six.
+            "allele_concordance_summary_schema_version": (
+                POP_ALLELE_CONCORDANCE_SUMMARY_SCHEMA_VERSION
+            ),
+            "genotype_concordance_summary_schema_version": (
+                POP_GENOTYPE_CONCORDANCE_SUMMARY_SCHEMA_VERSION
+            ),
+            "allele_frequency_summary_schema_version": (
+                POP_ALLELE_FREQUENCY_SUMMARY_SCHEMA_VERSION
+            ),
+            "sample_concordance_summary_schema_version": (
+                POP_SAMPLE_CONCORDANCE_SUMMARY_SCHEMA_VERSION
+            ),
+            "quality_filter_summary_schema_version": (
+                POP_QUALITY_FILTER_SUMMARY_SCHEMA_VERSION
+            ),
+            "genotype_quality_summary_schema_version": (
+                POP_GENOTYPE_QUALITY_SUMMARY_SCHEMA_VERSION
+            ),
         },
         project_root=config.project_root,
     )

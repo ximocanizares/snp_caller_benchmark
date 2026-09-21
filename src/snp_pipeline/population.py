@@ -146,6 +146,45 @@ def validate_pop_autosomal_contig(
     )
 
 
+def validate_pop_table_schema_version(
+    schema_version: object,
+    *,
+    path: Path,
+    table: str,
+    readable: tuple[str, ...],
+) -> None:
+    """Refuse a derived IBS table whose row schema version a reader cannot read.
+
+    ``readable`` is a tuple, following
+    ``READABLE_DEPENDENCY_FINGERPRINT_SCHEMA_VERSIONS``: an older version that a
+    reader has been shown to still understand can be listed and stays readable,
+    while an unknown one stops the run instead of being half-read. Half-read is
+    the failure worth naming: these tables are TSV read through ``DictReader``,
+    so a column that moved is not a ``KeyError`` -- it is a missing value taken
+    for absent, or a column of the same name meaning something else.
+
+    The reuse fingerprint is the first line of defence and covers the route
+    this project actually hit. This covers the rest: a hand-edited file, a
+    directory copied in from an older run, a manifest pointing at one.
+    """
+    if schema_version in readable:
+        return
+    raise InputValidationError(
+        f"Unreadable IBS {table} schema version: {schema_version!r}. "
+        f"This reader accepts {', '.join(readable)}. "
+        f"Rebuild the stage that writes {path.name} -- with --force if its "
+        "reuse fingerprint still matches -- or point the run at a table "
+        "written at a version listed above.",
+        code="IBS_TABLE_SCHEMA_VERSION_UNSUPPORTED",
+        context={
+            "table": table,
+            "path": str(path),
+            "schema_version": schema_version,
+            "readable_schema_versions": list(readable),
+        },
+    )
+
+
 @dataclass(frozen=True)
 class TruthGenotypeStateReport:
     checked_vcf_count: int

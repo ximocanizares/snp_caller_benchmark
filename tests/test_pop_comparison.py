@@ -6,15 +6,71 @@ from pathlib import Path
 
 import pytest
 
+from snp_pipeline import pop_comparison as pop_comparison_module
 from snp_pipeline.errors import InputValidationError
 from snp_pipeline.pop_comparison import (
     POP_ALLELE_CONCORDANCE_SCHEMA_VERSION,
     POP_CALLER_ALLELES_SCHEMA_VERSION,
     POP_GENOTYPE_CONCORDANCE_SCHEMA_VERSION,
+    _comparison_fingerprint,
     build_pop_caller_comparison,
 )
 from snp_pipeline.population import fingerprint_sidecar_path, load_population_config
 from snp_pipeline.pop_reference_tables import build_pop_reference_tables
+
+
+# Every row schema version the comparison stage stamps into a table it
+# fingerprints. Bumping any one of them has to change the hash, or the stage
+# skips and the previous version's columns survive under the new name.
+_TABLE_SCHEMA_VERSION_CONSTANTS = (
+    "POP_CALLER_ALLELES_SCHEMA_VERSION",
+    "POP_CALLER_GENOTYPES_SCHEMA_VERSION",
+    "POP_ALLELE_CONCORDANCE_SCHEMA_VERSION",
+    "POP_GENOTYPE_CONCORDANCE_SCHEMA_VERSION",
+    "POP_ALLELE_FREQUENCY_SCHEMA_VERSION",
+)
+
+
+@pytest.mark.parametrize("constant", _TABLE_SCHEMA_VERSION_CONSTANTS)
+def test_bumping_a_table_schema_version_changes_the_comparison_fingerprint(
+    tmp_path: Path,
+    constant: str,
+) -> None:
+    """One fingerprint guards five tables, so each of the five must reach it.
+
+    The hash records the outputs as bare paths and never as bytes, so nothing
+    about a table's columns is in it unless the version naming those columns is.
+    Monkeypatching the constant rather than asserting against a literal is what
+    pins the value reaching the hash, which is the property the next bump needs.
+    """
+    config_path = _write_population_config(tmp_path)
+    caller_vcf = tmp_path / "freebayes.normalized.vcf"
+    _write_caller_vcf(caller_vcf)
+    reference_alleles = tmp_path / "truth_reference_alleles.tsv"
+    reference_genotypes = tmp_path / "truth_reference_genotypes.tsv"
+    for path in (reference_alleles, reference_genotypes):
+        path.write_text("schema_version\n", encoding="utf-8")
+    config = load_population_config(config_path, project_root=tmp_path)
+
+    def build() -> str:
+        return _comparison_fingerprint(
+            config,
+            caller="freebayes",
+            caller_vcf=caller_vcf,
+            reference_alleles=reference_alleles,
+            reference_genotypes=reference_genotypes,
+            output_paths=(tmp_path / "caller_alleles.tsv",),
+        ).fingerprint
+
+    before = build()
+    original = getattr(pop_comparison_module, constant)
+    setattr(pop_comparison_module, constant, f"{original}-bumped")
+    try:
+        after = build()
+    finally:
+        setattr(pop_comparison_module, constant, original)
+
+    assert after != before
 
 
 def test_build_pop_caller_comparison_writes_caller_and_concordance_tables(
@@ -341,3 +397,53 @@ def _write_two_chrom_caller_vcf(path: Path) -> None:
         "chr2\t4\t.\tA\tG\t50\tPASS\t.\tGT\t0/1\t0/0\n",
         encoding="utf-8",
     )
+
+
+@pytest.mark.parametrize("table", ("allele_concordance", "genotype_concordance"))
+def test_reuse_path_refuses_a_table_at_an_unreadable_schema_version(
+    tmp_path: Path,
+    table: str,
+) -> None:
+    """A skipped run summarises the tables it hands back, so it must read them.
+
+    The outputs enter the fingerprint as paths and never as bytes, so editing a
+    table after it was written leaves the reuse decision untouched: the stage
+    still skips, and the manifest it rewrites on the way out would describe the
+    edited file with the current constants. Refusing to read it is what keeps
+    that manifest from stating something the file contradicts.
+    """
+    config_path = _write_population_config(tmp_path)
+    reference_vcf = tmp_path / "truth_reference_cohort.normalized.vcf"
+    caller_vcf = tmp_path / "freebayes.normalized.vcf"
+    _write_reference_vcf(reference_vcf)
+    _write_caller_vcf(caller_vcf)
+    config = load_population_config(config_path, project_root=tmp_path)
+    reference = build_pop_reference_tables(config, reference_vcf=reference_vcf)
+
+    def build():
+        return build_pop_caller_comparison(
+            config,
+            caller="freebayes",
+            caller_vcf=caller_vcf,
+            reference_alleles=reference.allele_table,
+            reference_genotypes=reference.genotype_table,
+        )
+
+    first = build()
+    assert first.skipped is False
+    path = first.output_dir / f"{table}.tsv"
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    path.write_text(
+        lines[0]
+        + "".join(
+            "\t".join(("ibs-some-future-version-v9", *line.split("\t")[1:]))
+            for line in lines[1:]
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(InputValidationError) as exc_info:
+        build()
+
+    assert exc_info.value.code == "IBS_TABLE_SCHEMA_VERSION_UNSUPPORTED"
+    assert exc_info.value.context["table"] == table

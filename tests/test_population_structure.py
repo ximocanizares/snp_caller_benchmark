@@ -10,7 +10,11 @@ import numpy as np
 import pytest
 
 from snp_pipeline import population_structure as population_structure_module
-from snp_pipeline.pop_comparison import build_pop_caller_comparison
+from snp_pipeline.errors import InputValidationError
+from snp_pipeline.pop_comparison import (
+    POP_GENOTYPE_CONCORDANCE_SCHEMA_VERSION,
+    build_pop_caller_comparison,
+)
 from snp_pipeline.population import (
     fingerprint_sidecar_path,
     load_population_config,
@@ -595,9 +599,18 @@ def _write_genotype_concordance(
     path: Path,
     *,
     extra_rows: tuple[tuple[str, ...], ...] = (),
+    schema_version: str = POP_GENOTYPE_CONCORDANCE_SCHEMA_VERSION,
 ) -> None:
+    """Write the columns this stage reads, stamped as a real table would be.
+
+    Only the columns the dosage reader touches, plus the schema_version every
+    row of the real table carries: the reader now refuses a version it does not
+    understand, and a fixture without one would be testing a file the pipeline
+    never produces.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     header = (
+        "schema_version",
         "allele_id",
         "chrom",
         "variant_type",
@@ -633,7 +646,7 @@ def _write_genotype_concordance(
         ("chr1:5:AT:A", "chr1", "INDEL", "S4", "shared", "2", "2"),
     ]
     lines = ["\t".join(header)]
-    lines.extend("\t".join(row) for row in (*rows, *extra_rows))
+    lines.extend("\t".join((schema_version, *row)) for row in (*rows, *extra_rows))
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -1002,3 +1015,33 @@ def test_dosage_matrix_is_a_two_dimensional_float_array() -> None:
     assert matrix.flags["C_CONTIGUOUS"]
     assert matrix[0].flags["C_CONTIGUOUS"]
     assert matrix[1].flags["C_CONTIGUOUS"]
+
+
+def test_population_structure_refuses_genotype_concordance_it_cannot_read(
+    tmp_path: Path,
+) -> None:
+    """The dosage reader refuses a version it does not understand.
+
+    It takes allele_status and the two dosage columns off every row, so a table
+    whose columns moved would not fail on a missing key -- it would build
+    distances out of whatever landed in those positions. The fingerprint fix
+    closes one route to such a table; this refuses it whichever route it came by.
+    """
+    config_path = _write_population_config(tmp_path, sample_ids=("S1", "S2", "S3", "S4"))
+    config = load_population_config(config_path, project_root=tmp_path)
+    comparison_dir = tmp_path / "comparisons" / "freebayes"
+    _write_genotype_concordance(
+        comparison_dir / "genotype_concordance.tsv",
+        schema_version="ibs-genotype-concordance-v9",
+    )
+
+    with pytest.raises(InputValidationError) as exc_info:
+        build_population_structure(
+            config,
+            comparison_dirs=(comparison_dir,),
+            allele_universe="union",
+        )
+
+    assert exc_info.value.code == "IBS_TABLE_SCHEMA_VERSION_UNSUPPORTED"
+    assert exc_info.value.context["table"] == "genotype_concordance"
+    assert exc_info.value.context["schema_version"] == "ibs-genotype-concordance-v9"
