@@ -61,7 +61,7 @@ def _():
         plot_quality_distributions,
         plot_quality_sweep,
         qual_axis_linthresh,
-        quality_sweep,
+        quality_sweep_by_run,
     )
     from snp_pipeline.reporting.qc import load_titv_rows, plot_titv
 
@@ -113,7 +113,7 @@ def _():
         plot_runtime_resources,
         plot_titv,
         quality_panel_points,
-        quality_sweep,
+        quality_sweep_by_run,
         report_callers,
         rows_to_tsv_bytes,
         select_histogram_rows,
@@ -1687,7 +1687,7 @@ def _(
     mo,
     plot_quality_sweep,
     qual_axis_linthresh,
-    quality_sweep,
+    quality_sweep_by_run,
     selected_quality_records,
     variant_types,
 ):
@@ -1700,7 +1700,11 @@ def _(
         ]
         if not _records:
             continue
-        _sweep_rows = quality_sweep(_records)
+        # One sweep per run: the study's arms below 300x carry three seeds, and
+        # a sweep pooling them divides three runs' true positives by one run's
+        # truth total, which reported recall 3.0 and F1 1.5. Drawn as three
+        # curves, the replicate spread the study measures stays visible.
+        _sweep_rows = quality_sweep_by_run(_records)
         _best_rows = best_quality_thresholds(_sweep_rows)
         _figure = plot_quality_sweep(
             _sweep_rows,

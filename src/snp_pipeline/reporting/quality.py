@@ -20,6 +20,19 @@ from snp_pipeline.benchmark.quality import (
 from snp_pipeline.errors import ReportingError
 from snp_pipeline.reporting.accuracy import CALLER_COLORS, CALLER_LABELS
 
+# How a sweep curve is drawn when the panel carries one run per caller, which
+# is matplotlib's own default weight: a 300x arm has a single seed and its four
+# curves are measurements, not replicates, so they are drawn as such.
+SWEEP_CURVE_LINEWIDTH = 1.5
+SWEEP_CURVE_ALPHA = 1.0
+# And when it carries several. Three curves of one colour that cross and run
+# together need to stay countable where they separate and stay readable where
+# they overlap, which is what the lighter weight and the transparency buy: two
+# curves on top of each other darken, so the band between the replicates reads
+# as spread rather than as one thick line.
+SWEEP_REPLICATE_LINEWIDTH = 1.1
+SWEEP_REPLICATE_ALPHA = 0.8
+
 
 def quality_sweep(
     records: Iterable[QualityRecord],
@@ -50,7 +63,27 @@ def quality_sweep(
     once from 0.0001 to 20.4, always for a difference in F1 below 0.002. The
     number was arbitrary within the plateau before this change and still is;
     it is the F1 that means something.
+
+    The arithmetic here holds **within one run and no further**, so records
+    spanning more than one are refused rather than swept. Precision survives
+    pooling because both of its terms count calls; recall does not, because
+    ``truth_total`` counts truth variants. The guard below on ``truth_total``
+    was written to catch records of different *samples* landing in one bag and
+    does not fire on replicates of one arm, which legitimately share a truth
+    set -- three seeds of one condition gave recall 3.0 and F1 1.5.
     """
+    records = list(records)
+    run_ids = {record.run_id for record in records}
+    if len(run_ids) > 1:
+        raise ReportingError(
+            "quality_sweep is only valid within one run, and was given "
+            f"{len(run_ids)}: {', '.join(sorted(run_ids))}. Its recall "
+            "denominator is truth_total, which counts one run's truth "
+            "variants and not its calls, so pooling runs multiplies recall by "
+            "the number of them and reports an F1 above one. Sweep each run "
+            "and keep the replicates apart -- quality_sweep_by_run does that."
+        )
+
     grouped: dict[str, list[QualityRecord]] = defaultdict(list)
     for record in records:
         grouped[record.caller].append(record)
@@ -89,6 +122,35 @@ def quality_sweep(
                     "f1": 2 * precision * recall / denominator if denominator else 0.0,
                 }
             )
+    return sweep_rows
+
+
+def quality_sweep_by_run(
+    records: Iterable[QualityRecord],
+    *,
+    points: int = DEFAULT_QUAL_SWEEP_POINTS,
+) -> list[dict[str, object]]:
+    """One sweep per run, stamped with the run it was swept from.
+
+    The study runs three seeds of every arm from 5x to 50x, and those three
+    are not one experiment with three times the calls: each carries its own
+    truth set, so each gets its own sweep and its own curve. Pooling them was
+    what put an F1 of 1.5 on the dashboard, and sweeping per run removes that
+    by construction rather than by correcting a denominator -- inside one row
+    the numerator and the denominator now count the same experiment again.
+
+    The rows are the rows ``quality_sweep`` writes with ``run_id`` added, in
+    run order and then in caller order, so the panel drawn from them keeps a
+    stable series order between renders.
+    """
+    grouped: dict[str, list[QualityRecord]] = defaultdict(list)
+    for record in records:
+        grouped[record.run_id].append(record)
+
+    sweep_rows: list[dict[str, object]] = []
+    for run_id in sorted(grouped):
+        for row in quality_sweep(grouped[run_id], points=points):
+            sweep_rows.append({"run_id": run_id, **row})
     return sweep_rows
 
 
@@ -310,16 +372,31 @@ def best_genotype_quality_thresholds(
 
 
 def best_quality_thresholds(sweep_rows: Iterable[dict[str, object]]) -> list[dict[str, object]]:
-    grouped: dict[str, list[dict[str, object]]] = defaultdict(list)
+    """The best-F1 row of each caller, once per run the sweep covers.
+
+    One row per curve. The alternative was one row per caller, summarising the
+    replicates, and neither way of doing that is a row: taking the best of the
+    three reports the luckiest seed as if it were the caller's accuracy, and
+    averaging them writes a threshold no run picked beside a TP count no run
+    produced. The replicate spread is what the panel beside this table exists
+    to show, so the table shows the same three optima the figure marks, and a
+    reader can read the spread of both F1 and the threshold off it.
+
+    Rows without a ``run_id`` -- what plain ``quality_sweep`` returns -- group
+    as one run, so a single-run sweep still gets one row per caller.
+    """
+    grouped: dict[tuple[str, str], list[dict[str, object]]] = defaultdict(list)
     for row in sweep_rows:
-        grouped[str(row["caller"])].append(row)
+        grouped[(str(row["caller"]), str(row.get("run_id", "")))].append(row)
+    run_ids = sorted({run_id for _caller, run_id in grouped})
     return [
         max(
-            grouped[caller],
+            grouped[(caller, run_id)],
             key=lambda row: (float(row["f1"]), -float(row["threshold"])),
         )
         for caller in CALLER_ORDER
-        if grouped.get(caller)
+        for run_id in run_ids
+        if grouped.get((caller, run_id))
     ]
 
 
@@ -1080,6 +1157,18 @@ def _threshold_axis_limit(
     ``plot_quality_sweep`` floors the limit at ten times the threshold -- a
     floor that on the study's 114 panels never binds, the limits there running
     from 316 to 18,810 against a threshold of 0.1 or 1.
+
+    It is now handed one entry per *curve* rather than one per caller, since a
+    three-seed arm draws a caller three times. Each replicate's ceiling is
+    then read from that replicate, and the axis ends past the widest of them.
+    That is the right end for a panel that draws all three: on HG003 50x INDEL
+    the three seeds' own limits are 2,914, 2,940 and 3,198, so an axis cut to
+    the narrowest would clip the seed that sweeps furthest. On the five study
+    arms measured the limit came out identical to the old per-caller keying --
+    3,198.33, 3,151.11, 738.21, 17,256.9 and 18,813.9 -- so no published panel
+    rescales because of this; what changes is which curve the number belongs
+    to, and that it is now a property of one experiment rather than of three
+    pooled together.
     """
     limits: list[float] = []
     for points in curves.values():
@@ -1115,10 +1204,34 @@ def plot_quality_sweep(
     should pass ``qual_axis_linthresh`` of those instead, which reads the same
     band the distribution panel beside this one uses, and moves off 0.1 only
     on the two 300x panels where DeepVariant's own values step by one.
+
+    Rows carrying a ``run_id`` are drawn as one curve per run and per caller:
+    the study runs three seeds of every arm below 300x, and those are four
+    entities measured three times rather than twelve entities. So **colour
+    carries the caller** and nothing else -- twelve categorical hues stop
+    being separable under colour-vision deficiency well before the twelfth,
+    and the caller colours are stable across every figure in this study -- and
+    the three curves of one caller share it, which is what makes the band
+    between them read as the replicate spread. The legend names the four
+    callers, not the twelve curves.
+
+    The replicate curves are drawn lighter and thinner than a single run's, so
+    that they stay countable where they separate and darken where they
+    overlap. A 300x arm has one seed, draws four curves and keeps the full
+    weight, so it reads as a panel of four measurements rather than as a panel
+    whose replicates went missing.
+
+    ``linthresh`` is still read from the callers pooled over their runs, which
+    is deliberate: the band is a property of the grid a caller writes QUAL on,
+    and that grid is the caller's, not the seed's.
     """
     if not sweep_rows:
         raise ReportingError("At least one quality sweep row is required.")
     best_rows = best_quality_thresholds(sweep_rows)
+    run_ids = sorted({str(row.get("run_id", "")) for row in sweep_rows})
+    replicated = len(run_ids) > 1
+    linewidth = SWEEP_REPLICATE_LINEWIDTH if replicated else SWEEP_CURVE_LINEWIDTH
+    alpha = SWEEP_REPLICATE_ALPHA if replicated else SWEEP_CURVE_ALPHA
 
     with plt.rc_context(
         {
@@ -1135,36 +1248,63 @@ def plot_quality_sweep(
             1, 2, figsize=(11.5, 4.5)
         )
         for caller in CALLER_ORDER:
-            caller_rows = [row for row in sweep_rows if row["caller"] == caller]
-            if not caller_rows:
+            if not any(row["caller"] == caller for row in sweep_rows):
                 continue
             color = CALLER_COLORS[caller]
-            precision_recall_axis.plot(
-                [float(row["recall"]) for row in caller_rows],
-                [float(row["precision"]) for row in caller_rows],
-                color=color,
-                label=CALLER_LABELS[caller],
-            )
-            threshold_axis.plot(
-                [float(row["threshold"]) for row in caller_rows],
-                [float(row["f1"]) for row in caller_rows],
-                color=color,
-                label=CALLER_LABELS[caller],
-            )
-            best = next(row for row in best_rows if row["caller"] == caller)
-            precision_recall_axis.scatter(
-                [float(best["recall"])],
-                [float(best["precision"])],
-                color=color,
-                edgecolor="white",
-                zorder=3,
-            )
-            threshold_axis.axvline(
-                float(best["threshold"]),
-                color=color,
-                linestyle=":",
-                alpha=0.7,
-            )
+            drawn = False
+            for run_id in run_ids:
+                caller_rows = [
+                    row
+                    for row in sweep_rows
+                    if row["caller"] == caller and str(row.get("run_id", "")) == run_id
+                ]
+                if not caller_rows:
+                    continue
+                series = f"{caller}|{run_id}"
+                # One legend entry per caller, not one per run: the three
+                # replicates of a caller are one series measured three times.
+                label = CALLER_LABELS[caller] if not drawn else "_nolegend_"
+                drawn = True
+                precision_recall_axis.plot(
+                    [float(row["recall"]) for row in caller_rows],
+                    [float(row["precision"]) for row in caller_rows],
+                    color=color,
+                    linewidth=linewidth,
+                    alpha=alpha,
+                    label=label,
+                    gid=series,
+                )
+                threshold_axis.plot(
+                    [float(row["threshold"]) for row in caller_rows],
+                    [float(row["f1"]) for row in caller_rows],
+                    color=color,
+                    linewidth=linewidth,
+                    alpha=alpha,
+                    label=label,
+                    gid=series,
+                )
+                best = next(
+                    row
+                    for row in best_rows
+                    if row["caller"] == caller and str(row.get("run_id", "")) == run_id
+                )
+                precision_recall_axis.scatter(
+                    [float(best["recall"])],
+                    [float(best["precision"])],
+                    color=color,
+                    edgecolor="white",
+                    alpha=alpha,
+                    zorder=3,
+                    gid=f"best|{series}",
+                )
+                threshold_axis.axvline(
+                    float(best["threshold"]),
+                    color=color,
+                    linestyle=":",
+                    linewidth=linewidth,
+                    alpha=alpha * 0.7,
+                    gid=f"best|{series}",
+                )
 
         precision_recall_axis.set(
             xlabel="Recall",
@@ -1187,12 +1327,14 @@ def plot_quality_sweep(
             band * 10,
             _threshold_axis_limit(
                 {
-                    caller: [
+                    f"{caller}|{run_id}": [
                         (float(row["threshold"]), int(row["tp"]) + int(row["fp"]))
                         for row in sweep_rows
                         if row["caller"] == caller
+                        and str(row.get("run_id", "")) == run_id
                     ]
                     for caller in CALLER_ORDER
+                    for run_id in run_ids
                 }
             ),
         )

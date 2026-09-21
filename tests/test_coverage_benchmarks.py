@@ -1099,3 +1099,45 @@ def test_genotype_quality_histogram_labels_each_row_with_its_own_sample(
     assert len(sample_by_run_id) > len(published)
     for row in rows:
         assert row["sample_id"] == sample_by_run_id[str(row["run_id"])]
+
+
+def test_published_qual_sweep_table_stays_per_run_and_bounded_by_one() -> None:
+    """The table builder groups by run, so the sweep it publishes is per-run.
+
+    The dashboard's live panel used to call ``quality_sweep`` on every seed of
+    an arm at once, which triples the numerator of a recall whose denominator
+    counts one run's truth variants. This asserts the published table never
+    took that path: a caller that is perfect in each of three replicates gets
+    F1 exactly one, three times over, and no row anywhere exceeds it.
+    """
+    runs = ("coverage_hg003_50x_seed42", "coverage_hg003_50x_seed43", "coverage_hg003_50x_seed44")
+    truth_total = 20
+    records = [
+        QualityRecord(
+            run_id=run_id,
+            caller="gatk",
+            sample_id="HG003",
+            coverage=50.0,
+            variant_type="INDEL",
+            status="TP",
+            qual=10.0 + index,
+            truth_total=truth_total,
+            chrom="chr1",
+            pos=index + 1,
+            ref="A",
+            alt="AC",
+        )
+        for run_id in runs
+        for index in range(truth_total)
+    ]
+
+    rows = coverage_benchmarks.build_qual_sweep_rows(records)
+
+    assert {str(row["run_id"]) for row in rows} == set(runs)
+    for row in rows:
+        assert float(row["f1"]) <= 1.0
+        assert float(row["recall"]) <= 1.0
+        assert float(row["precision"]) <= 1.0
+    assert sorted(
+        float(row["f1"]) for row in rows if float(row["threshold"]) <= 10.0
+    ) == [1.0, 1.0, 1.0]

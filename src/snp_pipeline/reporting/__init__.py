@@ -45,6 +45,7 @@ from snp_pipeline.reporting.quality import (
     plot_quality_distributions,
     plot_quality_sweep,
     quality_sweep,
+    quality_sweep_by_run,
 )
 from snp_pipeline.reporting.qc import load_titv_rows, plot_titv
 from snp_pipeline.reporting.performance import load_runtime_rows, plot_runtime_resources
@@ -84,6 +85,7 @@ __all__ = [
     "plot_titv",
     "plot_runtime_resources",
     "quality_sweep",
+    "quality_sweep_by_run",
     "normalize_figure_style_metadata",
     "rows_sha256",
     "rows_to_tsv_bytes",

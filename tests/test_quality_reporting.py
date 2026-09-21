@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import bisect
 import random
+from collections import defaultdict
 
 import pytest
+from matplotlib.colors import to_hex
 
-from snp_pipeline.benchmark.accuracy import AccuracyRecord
+from snp_pipeline.benchmark.accuracy import CALLER_ORDER, AccuracyRecord
 from snp_pipeline.benchmark.quality import (
     DEFAULT_QUAL_SWEEP_POINTS,
     GenotypeQualityRecord,
@@ -13,6 +15,10 @@ from snp_pipeline.benchmark.quality import (
 )
 from snp_pipeline.errors import ReportingError
 from snp_pipeline.reporting.quality import (
+    SWEEP_CURVE_ALPHA,
+    SWEEP_CURVE_LINEWIDTH,
+    SWEEP_REPLICATE_ALPHA,
+    SWEEP_REPLICATE_LINEWIDTH,
     _threshold_axis_limit,
     best_genotype_quality_thresholds,
     best_quality_thresholds,
@@ -27,10 +33,13 @@ from snp_pipeline.reporting.quality import (
     plot_quality_sweep,
     qual_axis_linthresh,
     quality_sweep,
+    quality_sweep_by_run,
     summarize_fp_quality_by_coverage,
     summarize_quality_by_coverage_status,
 )
 from snp_pipeline.reporting.accuracy import (
+    CALLER_COLORS,
+    CALLER_LABELS,
     plot_caller_overlap_upset,
     quality_filtered_accuracy_records,
     summarize_caller_overlap,
@@ -1042,3 +1051,236 @@ def test_qual_sweep_takes_the_band_it_is_handed_over_the_one_in_its_grid() -> No
     assert threshold_axis.xaxis.get_transform().linthresh == band * 10
     assert threshold_axis.get_xticks()[1] == band * 10
     assert f"{band * 10:g} linear" in threshold_axis.get_xlabel()
+
+
+SWEEP_RUNS = (
+    "coverage_hg003_50x_seed42",
+    "coverage_hg003_50x_seed43",
+    "coverage_hg003_50x_seed44",
+)
+SWEEP_CALLERS = ("freebayes", "gatk", "deepvariant", "join_per_sample")
+
+
+def make_replicated_records(
+    *,
+    runs: tuple[str, ...] = SWEEP_RUNS,
+    callers: tuple[str, ...] = SWEEP_CALLERS,
+    truth_total: int = 30,
+) -> list[QualityRecord]:
+    """Three runs of one arm, four callers, one of them perfect in each replicate.
+
+    Shaped like the study's three-seed arms, which is the shape that broke the
+    sweep: ``truth_total`` counts truth variants rather than calls, so pooling
+    the replicates of a caller that recovers the whole truth set every time
+    triples the numerator of recall and leaves its denominator at one run's
+    truth set. That is the arm that reported recall 3.0 and F1 1.5.
+    """
+    records: list[QualityRecord] = []
+    for run_index, run_id in enumerate(runs):
+        for caller_index, caller in enumerate(callers):
+            if caller == "gatk":
+                true_positives, false_positives = truth_total, 0
+            else:
+                true_positives = truth_total - 3 - caller_index - run_index
+                false_positives = 2 + caller_index
+            for index in range(true_positives):
+                records.append(
+                    make_record(
+                        "TP",
+                        10.0 + index + run_index * 0.5,
+                        caller=caller,
+                        run_id=run_id,
+                        truth_total=truth_total,
+                        pos=index + 1,
+                    )
+                )
+            for index in range(false_positives):
+                records.append(
+                    make_record(
+                        "FP",
+                        1.0 + index + run_index * 0.5,
+                        caller=caller,
+                        run_id=run_id,
+                        truth_total=truth_total,
+                        pos=1000 + index,
+                    )
+                )
+    return records
+
+
+def test_quality_sweep_refuses_records_from_more_than_one_run() -> None:
+    with pytest.raises(ReportingError) as excinfo:
+        quality_sweep(make_replicated_records())
+
+    message = str(excinfo.value)
+    assert "run" in message
+    assert "recall" in message
+
+
+def test_quality_sweep_accepts_one_run_of_the_same_records() -> None:
+    records = [
+        record
+        for record in make_replicated_records()
+        if record.run_id == SWEEP_RUNS[0]
+    ]
+
+    assert quality_sweep(records) == [
+        {key: value for key, value in row.items() if key != "run_id"}
+        for row in quality_sweep_by_run(records)
+    ]
+
+
+def test_no_quality_sweep_row_or_curve_can_report_f1_above_one() -> None:
+    """The statistic is bounded by one, so nothing downstream may exceed it.
+
+    Asserted over the rows, over the table beside the figure and over the
+    coordinates of every curve the figure actually draws, rather than over the
+    grouping alone: a regression that pooled the replicates again somewhere
+    else would still have to put the impossible number on one of these.
+    """
+    records = make_replicated_records()
+    sweep_rows = quality_sweep_by_run(records)
+    figure = plot_quality_sweep(sweep_rows, variant_type="INDEL")
+    precision_recall_axis, threshold_axis = figure.axes
+
+    assert sweep_rows
+    for row in (*sweep_rows, *best_quality_thresholds(sweep_rows)):
+        assert 0.0 <= float(row["precision"]) <= 1.0
+        assert 0.0 <= float(row["recall"]) <= 1.0
+        assert 0.0 <= float(row["f1"]) <= 1.0
+    for line in threshold_axis.lines:
+        assert all(value <= 1.0 for value in line.get_ydata())
+    for line in precision_recall_axis.lines:
+        assert all(value <= 1.0 for value in line.get_xdata())
+        assert all(value <= 1.0 for value in line.get_ydata())
+    perfect = [row for row in sweep_rows if row["caller"] == "gatk"]
+    assert perfect
+    assert max(float(row["f1"]) for row in perfect) == 1.0
+
+
+def test_quality_sweep_by_run_keeps_the_replicates_apart() -> None:
+    records = make_replicated_records()
+
+    sweep_rows = quality_sweep_by_run(records)
+
+    assert {str(row["run_id"]) for row in sweep_rows} == set(SWEEP_RUNS)
+    for run_id in SWEEP_RUNS:
+        run_records = [record for record in records if record.run_id == run_id]
+        assert [
+            {key: value for key, value in row.items() if key != "run_id"}
+            for row in sweep_rows
+            if row["run_id"] == run_id
+        ] == quality_sweep(run_records)
+
+
+def test_quality_sweep_panel_draws_one_curve_per_run_and_caller() -> None:
+    figure = plot_quality_sweep(
+        quality_sweep_by_run(make_replicated_records()),
+        variant_type="INDEL",
+    )
+    precision_recall_axis, threshold_axis = figure.axes
+
+    expected = {
+        f"{caller}|{run_id}" for caller in SWEEP_CALLERS for run_id in SWEEP_RUNS
+    }
+    for axis in (precision_recall_axis, threshold_axis):
+        curves = [line for line in axis.lines if line.get_gid() in expected]
+        assert {line.get_gid() for line in curves} == expected
+        assert len(curves) == len(SWEEP_CALLERS) * len(SWEEP_RUNS)
+
+
+def test_quality_sweep_curves_carry_the_caller_colour_not_a_colour_per_run() -> None:
+    figure = plot_quality_sweep(
+        quality_sweep_by_run(make_replicated_records()),
+        variant_type="INDEL",
+    )
+
+    drawn: dict[str, set[str]] = defaultdict(set)
+    for axis in figure.axes:
+        for line in axis.lines:
+            gid = line.get_gid()
+            if gid is None or "|" not in gid:
+                continue
+            # Covers the best-threshold markers as well as the curves.
+            drawn[gid.removeprefix("best|").split("|", 1)[0]].add(
+                to_hex(line.get_color())
+            )
+    assert set(drawn) == set(SWEEP_CALLERS)
+    for caller, colours in drawn.items():
+        assert colours == {to_hex(CALLER_COLORS[caller])}
+
+
+def test_quality_sweep_legend_names_the_callers_not_the_runs() -> None:
+    figure = plot_quality_sweep(
+        quality_sweep_by_run(make_replicated_records()),
+        variant_type="INDEL",
+    )
+
+    expected = [
+        CALLER_LABELS[caller] for caller in CALLER_ORDER if caller in SWEEP_CALLERS
+    ]
+    for axis in figure.axes:
+        assert [text.get_text() for text in axis.get_legend().get_texts()] == expected
+
+
+def test_quality_sweep_panel_draws_a_single_run_at_full_weight() -> None:
+    """A 300x arm has one seed, so its four curves are not replicate curves."""
+    records = make_replicated_records(runs=(SWEEP_RUNS[0],))
+
+    figure = plot_quality_sweep(quality_sweep_by_run(records), variant_type="INDEL")
+
+    curves = [
+        line
+        for line in figure.axes[0].lines
+        if line.get_gid() and "|" in line.get_gid()
+    ]
+    assert len(curves) == len(SWEEP_CALLERS)
+    assert {line.get_linewidth() for line in curves} == {SWEEP_CURVE_LINEWIDTH}
+    assert {line.get_alpha() for line in curves} == {SWEEP_CURVE_ALPHA}
+
+
+def test_quality_sweep_replicate_curves_are_drawn_lighter_than_a_single_run() -> None:
+    figure = plot_quality_sweep(
+        quality_sweep_by_run(make_replicated_records()),
+        variant_type="INDEL",
+    )
+
+    curves = [
+        line
+        for line in figure.axes[0].lines
+        if line.get_gid() and "|" in line.get_gid()
+    ]
+    assert {line.get_linewidth() for line in curves} == {SWEEP_REPLICATE_LINEWIDTH}
+    assert {line.get_alpha() for line in curves} == {SWEEP_REPLICATE_ALPHA}
+    assert SWEEP_REPLICATE_LINEWIDTH < SWEEP_CURVE_LINEWIDTH
+    assert SWEEP_REPLICATE_ALPHA < SWEEP_CURVE_ALPHA
+
+
+def test_best_quality_thresholds_reports_every_replicate_of_every_caller() -> None:
+    """One row per curve, because the table has to answer for what is drawn."""
+    sweep_rows = quality_sweep_by_run(make_replicated_records())
+
+    best = best_quality_thresholds(sweep_rows)
+
+    assert [(str(row["caller"]), str(row["run_id"])) for row in best] == [
+        (caller, run_id)
+        for caller in CALLER_ORDER
+        if caller in SWEEP_CALLERS
+        for run_id in SWEEP_RUNS
+    ]
+    for row in best:
+        run_rows = [
+            other
+            for other in sweep_rows
+            if other["caller"] == row["caller"] and other["run_id"] == row["run_id"]
+        ]
+        assert float(row["f1"]) == max(float(other["f1"]) for other in run_rows)
+
+
+def test_threshold_axis_limit_takes_the_widest_of_the_replicate_curves() -> None:
+    narrow = [(1.0, 100), (10.0, 100), (100.0, 0)]
+    wide = [(1.0, 100), (10.0, 100), (100.0, 100)]
+
+    assert _threshold_axis_limit({"gatk|a": narrow, "gatk|b": wide}) == (
+        _threshold_axis_limit({"gatk|b": wide})
+    )
