@@ -754,6 +754,73 @@ def four_caller_qual_callset(seed: int = 21) -> list[QualityRecord]:
     return records
 
 
+GRID_CALLERS = (("deepvariant", 1), ("join_per_sample", 1), ("gatk", 2))
+
+
+def records_on_a_known_grid(
+    caller: str,
+    *,
+    decimals: int,
+    count: int,
+    seed: int,
+    first_pos: int = 1,
+    low: float = 5.0,
+    high: float = 2_000.0,
+) -> list[QualityRecord]:
+    """``count`` calls from one caller whose QUAL grid is known by construction.
+
+    Every QUAL is a whole multiple of ``10 ** -decimals`` written with a
+    non-zero last digit, so each record on its own says what the caller
+    resolves: 20.9 tells a reader it writes tenths where 20.0 would not have.
+    Nothing here is study data -- the values are drawn from a seeded generator
+    over a plain range -- but the shape is the study's, where DeepVariant and
+    the per-sample join write tenths and GATK hundredths.
+    """
+    generator = random.Random(seed)
+    grid = 10.0**-decimals
+    records: list[QualityRecord] = []
+    for index in range(count):
+        steps = generator.randrange(round(low / grid), round(high / grid))
+        if steps % 10 == 0:
+            steps += generator.randrange(1, 10)
+        records.append(
+            make_record(
+                "FP" if index % 7 == 0 else "TP",
+                round(steps * grid, decimals),
+                caller=caller,
+                pos=first_pos + index,
+                truth_total=count,
+            )
+        )
+    return records
+
+
+def known_grid_callset(count: int = 400, seed: int = 5) -> list[QualityRecord]:
+    """Three callers on known grids, the coarsest of the three being tenths."""
+    records: list[QualityRecord] = []
+    for index, (caller, decimals) in enumerate(GRID_CALLERS):
+        records.extend(
+            records_on_a_known_grid(
+                caller,
+                decimals=decimals,
+                count=count,
+                seed=seed + index,
+                first_pos=1 + index * count,
+            )
+        )
+    return records
+
+
+def thin_to(records: list[QualityRecord], *, kept: int, offset: int) -> list[QualityRecord]:
+    """``kept`` records per caller, spread across that caller's range."""
+    thinned: list[QualityRecord] = []
+    for caller, _ in GRID_CALLERS:
+        own = [record for record in records if record.caller == caller]
+        stride = max(1, len(own) // kept)
+        thinned.extend(own[offset::stride][:kept])
+    return thinned
+
+
 def quals_by_caller(records: list[QualityRecord]) -> dict[str, list[float]]:
     callers = sorted({record.caller for record in records})
     return {
@@ -1008,8 +1075,110 @@ def test_qual_axis_linthresh_is_the_coarsest_grid_the_callers_report_on() -> Non
     below = len([qual for qual in quals if 0 < qual < linthresh])
     assert below == len([qual for qual in quals if 0 < qual < 0.1])
     assert min(qual for qual in quals if qual >= linthresh) >= linthresh
-    assert qual_axis_linthresh({"gatk": [10.0, 20.0, 30.0]}) == 10.0
-    assert qual_axis_linthresh({"gatk": [0.0, 0.0]}) == 1.0
+
+
+def test_qual_axis_linthresh_does_not_move_when_it_is_given_less_data() -> None:
+    """The band is a property of the callers' grids, not of a panel's size.
+
+    The smallest gap a caller left between two QUALs is one estimator of the
+    grid it writes on, and it is biased upward: two of its values only land
+    adjacent on the grid once there are enough of them. Measured on the
+    study's table, GATK writes 8,522 distinct QUALs whose smallest gap is
+    0.01; one seed's HG003 50x INDEL selection holds 84 of them and the
+    smallest gap there is 1.0, a hundredfold overestimate. Because the band is
+    the **largest** grid across the callers, that one under-sampled caller set
+    the whole panel's band: over the 42 panels a reader can select, the band
+    came out 0.1 on 38 of them and 1.0 on four, and the three seeds of HG003
+    50x INDEL gave 1.0, 0.1 and 0.1 -- replicate curves of one arm drawn
+    against different axes.
+
+    So the band has to survive being read from a handful of records, which is
+    what this asserts and what the pooled 10x decimation below cannot: that
+    one keeps hundreds of records per caller, which is exactly enough to hide
+    this. Here every QUAL states its caller's grid on its own, so one record
+    per caller is enough and the band does not move.
+    """
+    records = known_grid_callset()
+    whole = qual_axis_linthresh(quals_by_caller(records))
+
+    assert whole == 0.1
+    for kept in (1, 2, 3, 5, 20):
+        for offset in range(kept):
+            thinned = thin_to(records, kept=kept, offset=offset)
+            assert len(thinned) == kept * len(GRID_CALLERS)
+            assert qual_axis_linthresh(quals_by_caller(thinned)) == whole
+
+    # And the thinned callsets really are thin enough to have moved a rule
+    # that reads gaps: three records per caller leave gaps of hundreds of
+    # QUAL units between them, four orders of magnitude off these grids.
+    sparse = quals_by_caller(thin_to(records, kept=3, offset=0))
+    for quals in sparse.values():
+        distinct = sorted(set(quals))
+        assert min(b - a for a, b in zip(distinct, distinct[1:])) > 1.0
+
+
+def test_qual_axis_linthresh_reads_the_precision_a_caller_writes() -> None:
+    """A QUAL says what its caller resolves without a neighbour to be measured against.
+
+    30.48 is a hundredth of a QUAL unit whatever it sits next to, so the grid
+    can be read off one record. That is the whole difference from reading the
+    smallest gap, which needs two records adjacent on the grid and silently
+    reports a coarser grid until it gets them.
+    """
+    assert qual_axis_linthresh({"gatk": [30.48]}) == 0.01
+    assert qual_axis_linthresh({"gatk": [30.48, 1_200.75, 9_004.31]}) == 0.01
+    assert qual_axis_linthresh({"deepvariant": [20.9, 55.4, 99.0]}) == 0.1
+    # The coarsest grid across the callers, as before.
+    assert qual_axis_linthresh({"gatk": [30.48], "deepvariant": [20.9]}) == 0.1
+    # A caller that only ever writes whole numbers resolves ones, and nothing
+    # coarser: three QUALs ten apart are not evidence of a grid of ten, and
+    # the old rule read exactly that out of them.
+    assert qual_axis_linthresh({"gatk": [10.0, 20.0, 30.0]}) == 1.0
+    # Zeros carry no grid. They are what the linear band exists to hold, and
+    # the caller beside them still says where the band ends.
+    assert qual_axis_linthresh({"freebayes": [0.0, 0.0, 12.75]}) == 0.01
+
+
+def test_qual_axis_linthresh_refuses_a_callset_with_no_positive_qual() -> None:
+    """Nothing to read a grid from is not the same as a grid of one.
+
+    The default this used to return was a guess, and a band wrong by a
+    hundredfold is not obviously better than an error: it silently rescales
+    the axis a reader is comparing panels on. A callset whose every QUAL is
+    zero has no logarithmic part to draw at all, so it is refused and says so.
+    """
+    with pytest.raises(ReportingError, match="above zero"):
+        qual_axis_linthresh({"gatk": [0.0, 0.0]})
+    with pytest.raises(ReportingError, match="above zero"):
+        qual_axis_linthresh({"gatk": [], "freebayes": []})
+    with pytest.raises(ReportingError, match="above zero"):
+        qual_axis_linthresh({})
+
+
+def test_qual_distribution_takes_the_band_it_is_handed() -> None:
+    """The panel's band is decided by its caller, so the panel has to accept one.
+
+    A reader selecting one sample, one coverage and one variant type is
+    selecting a slice of the callers' records, not a different set of callers,
+    so the band belongs to the whole table rather than to the slice. The
+    dashboard reads it once from every record it loaded and hands the same
+    number to this panel and to the sweep panel beside it.
+    """
+    records = four_caller_qual_callset()
+    band = qual_axis_linthresh(quals_by_caller(records))
+
+    figure = plot_quality_distributions(
+        records,
+        variant_type="SNP",
+        bins=40,
+        qual_max=20_000.0,
+        linthresh=band * 10,
+    )
+
+    assert band == 0.1
+    for axis in figure.axes:
+        assert axis.xaxis.get_transform().linthresh == band * 10
+        assert f"{band * 10:g} linear" in axis.get_xlabel()
 
 
 def test_qual_axis_linthresh_does_not_move_with_how_many_calls_were_made() -> None:

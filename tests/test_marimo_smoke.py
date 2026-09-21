@@ -747,3 +747,65 @@ def test_the_trio_dashboard_parses_no_vcfs() -> None:
         assert f"import {module}" not in source, module
     # And it reads the table it replaced them with.
     assert "genotype_quality_tables" in source
+
+
+def test_the_trio_dashboard_reads_one_qual_band_for_every_panel() -> None:
+    """The QUAL axis band is read once, from the whole table, not per panel.
+
+    The band is the coarsest grid any caller writes QUAL on, and that grid
+    belongs to the caller rather than to the sample, the coverage, the variant
+    type or the seed. Read from whatever the reader had selected, it came out
+    0.1 on 38 of the 42 panels and 1.0 on four, and it moved between the three
+    replicate curves of one arm -- the same caller's calls drawn against
+    different axes on different panels.
+
+    So the cell that computes it is handed ``quality_records`` and not
+    ``selected_quality_records``, and no panel reads a band of its own. That
+    is what this pins: the wiring is a one-line change to undo and would undo
+    silently, since every panel still renders.
+    """
+    tree = ast.parse(
+        (Path(__file__).resolve().parents[1] / "marimo" / "trio_dashboard.py").read_text(
+            encoding="utf-8"
+        )
+    )
+    cells = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]
+
+    band_cells = [
+        cell
+        for cell in cells
+        if any(
+            isinstance(target, ast.Name) and target.id == "qual_axis_band"
+            for statement in cell.body
+            if isinstance(statement, ast.Assign)
+            for target in statement.targets
+        )
+    ]
+    assert len(band_cells) == 1, band_cells
+    parameters = {argument.arg for argument in band_cells[0].args.args}
+    assert "quality_records" in parameters
+    assert "selected_quality_records" not in parameters
+
+    readers = [
+        cell
+        for cell in cells
+        if "qual_axis_linthresh" in {argument.arg for argument in cell.args.args}
+    ]
+    assert readers == band_cells, [cell.lineno for cell in readers]
+
+    for drawn in ("plot_quality_distributions", "plot_quality_sweep"):
+        calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == drawn
+        ]
+        assert calls, drawn
+        for call in calls:
+            handed = next(
+                (keyword.value for keyword in call.keywords if keyword.arg == "linthresh"),
+                None,
+            )
+            assert isinstance(handed, ast.Name), drawn
+            assert handed.id == "qual_axis_band", drawn

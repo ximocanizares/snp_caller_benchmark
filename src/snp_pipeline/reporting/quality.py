@@ -157,6 +157,21 @@ def quality_sweep_by_run(
 QUAL_AXIS_LINEAR_BAND_DECADES = 0.5
 
 
+def _qual_grid_decade(qual: float) -> int:
+    """The exponent of the coarsest power of ten ``qual`` is a whole multiple of.
+
+    20.9 is a multiple of 0.1 and of nothing coarser, so it returns -1; 30.48
+    returns -2 and 99.0 returns 0. This is read off the shortest decimal that
+    round-trips the float, which is what ``repr`` gives and which is never
+    longer than the text the caller wrote -- so the estimate never claims
+    finer precision than the caller actually reported, and it survives the
+    trip through ``quality.tsv`` and back into a float unchanged.
+    """
+    mantissa, _, exponent = repr(float(qual)).partition("e")
+    _, _, fraction = mantissa.partition(".")
+    return (int(exponent) if exponent else 0) - len(fraction.rstrip("0"))
+
+
 def qual_axis_linthresh(quals_by_caller: Mapping[str, Iterable[float]]) -> float:
     """Where a shared QUAL axis stops being logarithmic, taken from the callers.
 
@@ -177,14 +192,13 @@ def qual_axis_linthresh(quals_by_caller: Mapping[str, Iterable[float]]) -> float
     threshold comes from.
 
     The threshold is the **coarsest grid any caller on the panel reports on**:
-    per caller, the smallest gap between two QUALs it actually wrote, and then
-    the largest of those, rounded down to a decade. Measured on the study's
-    table that is 0.1 -- DeepVariant's 651 distinct SNP QUALs step 3.0, 3.1,
-    3.2 and the join's 0.1, 0.2, 0.3, while GATK steps by 0.01 and FreeBayes
-    is effectively continuous, its smallest gap 2.4e-16 and floored at 1e-9 by
-    the rounding below. Below 0.1 no caller here can say anything, so the band
-    holds exactly what none of them can tell apart from zero, and the log
-    region starts at the first value that means something.
+    per caller, the finest decimal place it writes QUAL to, and then the
+    largest of those. Measured on the study's table that is 0.1 -- DeepVariant
+    and the per-sample join write tenths, GATK hundredths, and FreeBayes runs
+    to twenty decimals and is effectively continuous. Below 0.1 no caller here
+    can say anything, so the band holds exactly what none of them can tell
+    apart from zero, and the log region starts at the first value that means
+    something.
 
     It was tempting to take the threshold from a share of the rows instead --
     the last decade holding under 1% of the positive QUALs, which on the
@@ -192,33 +206,68 @@ def qual_axis_linthresh(quals_by_caller: Mapping[str, Iterable[float]]) -> float
     sparse tail, where a run holds a handful of rows per decade, and over this
     study's 57 SNP panels it chose six different thresholds from 0.0001 to 10,
     rescaling the panel between runs of one condition and, at 10, swallowing
-    DeepVariant's whole low end. Counting grids instead of rows, the same 57
-    panels give 0.1 for 55 of them and 1.0 for the two at 300x, where
-    DeepVariant's QUAL is dense enough that its observed values step by one.
+    DeepVariant's whole low end.
+
+    The grid was first read as the **smallest gap** a caller left between two
+    of its QUALs, and that is the same instability wearing a different hat.
+    That estimator is biased upward at small n: it needs two values that fall
+    adjacent on the grid, and until it gets them it reports something coarser.
+    GATK writes 8,522 distinct QUALs over the whole table whose smallest gap
+    is 0.01, but one seed's HG003 50x INDEL selection holds 84 of them and the
+    smallest gap there is 1.0 -- off by a hundredfold. Since the band is the
+    largest grid across the callers, one under-sampled caller set the whole
+    panel's band: over the 42 panels a reader can select it read 0.1 on 38 and
+    1.0 on four, and the three seeds of HG003 50x INDEL read 1.0, 0.1 and 0.1,
+    so replicate curves of one arm were drawn against different axes.
+
+    Reading the decimal place instead needs **one** record, not two adjacent
+    ones: a caller that writes 30.48 has said it resolves hundredths whatever
+    that value sits next to. Over the same 42 panels this reads 0.1 on all
+    42, and over the 114 (panel, seed) subsets 0.1 on all 114. Drawing 20
+    random QUALs of each study caller reproduces that caller's whole-table
+    grid every time, where the smallest gap over the same draws ranged over
+    four orders of magnitude. A gap-distribution estimator was measured too --
+    the floating-point GCD of the gaps -- and it is worse than either: float
+    noise drove it to 1e-12 on half the panels and 0.01 on the rest.
+
+    Note the ceiling this carries: no caller is credited with a grid coarser
+    than 1, because a QUAL written without decimals is evidence of resolving
+    ones and not evidence of resolving tens. Three QUALs ten apart used to
+    read as a grid of ten and no longer do.
 
     Zero is not moved anywhere by any of this. It is drawn at zero, at the end
     of a band that is genuinely linear, which is why this is preferable to
     clipping the zeros up to some small positive value and to dropping them.
 
-    A panel of nothing but continuous callers has no grid to read and gets the
-    finest gap any of them happened to write, which for FreeBayes alone would
-    be a very deep band. That is a real limit of this rule and not one worth
-    papering over with a constant: the study's panels always carry a caller
-    that rounds.
+    A panel of nothing but continuous callers still has no grid to read and
+    gets a very deep band -- FreeBayes alone reads 1e-20 over the study's
+    table. That is a real limit of this rule and not one worth papering over
+    with a constant, and it is no longer reachable from the dashboard, which
+    reads the band once from every record it loaded rather than from the
+    callers a reader left selected. The band is a property of the callers'
+    grids; which slice of their records a panel draws does not change it, and
+    a panel that rescaled when a caller was deselected would stop being
+    comparable with the panel beside it.
+
+    A callset with no positive QUAL at all is refused rather than defaulted.
+    It used to return 1.0, and that is a guess about an axis a reader compares
+    panels on -- there is no logarithmic part to draw in the first place.
     """
-    steps: list[float] = []
+    decades: list[int] = []
     for quals in quals_by_caller.values():
-        distinct = sorted({float(qual) for qual in quals if qual > 0})
-        gaps = [
-            gap
-            for gap in (round(b - a, 9) for a, b in zip(distinct, distinct[1:]))
-            if gap > 0
-        ]
-        if gaps:
-            steps.append(min(gaps))
-    if not steps:
-        return 1.0
-    return 10.0 ** math.floor(math.log10(max(steps)))
+        # Zero carries no grid -- it is what the band exists to hold -- and a
+        # non-finite QUAL is a broken row rather than a coarse one, so neither
+        # is allowed to speak for its caller.
+        positive = [qual for qual in quals if qual > 0 and math.isfinite(qual)]
+        if positive:
+            decades.append(min(_qual_grid_decade(qual) for qual in positive))
+    if not decades:
+        raise ReportingError(
+            "No caller wrote a QUAL above zero, so there is no grid to read the "
+            "linear band of the QUAL axis from. A symmetric-log axis needs at "
+            "least one positive QUAL to put a logarithmic region on."
+        )
+    return 10.0 ** max(decades)
 
 
 def _qual_axis_ticks(linthresh: float, upper: float) -> list[float]:
@@ -664,11 +713,16 @@ def plot_quality_distributions(
     qual_max: float | None = None,
     density: bool = True,
     log_y: bool = False,
+    linthresh: float | None = None,
 ) -> Figure:
     """TP and FP QUAL for each caller, on one axis the four of them can share.
 
-    The axis is symmetric-log above a threshold ``qual_axis_linthresh`` takes
-    from the values, and the bins follow it. On the study's SNP panel that
+    The axis is symmetric-log above ``linthresh``, and the bins follow it. Left
+    out, the threshold is read from the records this panel draws, which is the
+    right answer only when they are all the records there are: the band is a
+    property of the callers' QUAL grids, so a caller that holds the whole table
+    should read ``qual_axis_linthresh`` of it once and hand the same number to
+    every panel and to the sweep panel beside it. On the study's SNP panel that
     turns DeepVariant -- 36,942 true positives and 117 false ones, all between
     QUAL 3 and 99 against an axis reaching 8,954 -- from one bar at the left
     edge into a distribution with a mode and two tails.
@@ -692,8 +746,10 @@ def plot_quality_distributions(
         qual_max = max(record.qual for record in selected)
     if qual_max <= 0:
         raise ReportingError("qual_max must be greater than zero.")
-    linthresh = min(
-        qual_axis_linthresh(
+    band = min(
+        linthresh
+        if linthresh is not None
+        else qual_axis_linthresh(
             {
                 caller: [record.qual for record in selected if record.caller == caller]
                 for caller in callers
@@ -701,7 +757,7 @@ def plot_quality_distributions(
         ),
         qual_max,
     )
-    edges = _qual_histogram_edges(linthresh, qual_max, bins)
+    edges = _qual_histogram_edges(band, qual_max, bins)
 
     with plt.rc_context(
         {
@@ -749,7 +805,7 @@ def plot_quality_distributions(
             if log_y:
                 axis.set_yscale("log")
             axis.set_title(CALLER_LABELS[caller], color=CALLER_COLORS[caller])
-            _draw_qual_axis(axis, linthresh=linthresh, upper=qual_max, label="QUAL")
+            _draw_qual_axis(axis, linthresh=band, upper=qual_max, label="QUAL")
             axis.set_ylabel("Share of calls" if density else "Count")
             axis.grid(color="#D9D9D9", linewidth=0.6)
             axis.legend(frameon=False, fontsize=8)
@@ -1196,14 +1252,12 @@ def plot_quality_sweep(
     """Precision against recall, and F1 against the QUAL threshold it was cut at.
 
     ``linthresh`` is where the threshold axis stops being logarithmic. Left
-    out, it is read off the swept thresholds, which is a reading of the grid
-    rather than of the callset: the grid keeps observed values, so the gap
-    between two of them is never finer than the caller's own and is often
-    coarser, and over the study's 57 SNP panels that reads 0.1 on 35 of them
-    and 1.0 on the rest. A caller holding the records they were swept from
-    should pass ``qual_axis_linthresh`` of those instead, which reads the same
-    band the distribution panel beside this one uses, and moves off 0.1 only
-    on the two 300x panels where DeepVariant's own values step by one.
+    out, it is read off the swept thresholds, which is a reading of 200 ranked
+    values rather than of the callset that produced them. A caller holding the
+    records they were swept from should pass ``qual_axis_linthresh`` of the
+    whole table it loaded instead, which is the same band the distribution
+    panel beside this one is handed, so the two panels and every other
+    selection a reader can make are drawn against one axis.
 
     Rows carrying a ``run_id`` are drawn as one curve per run and per caller:
     the study runs three seeds of every arm below 300x, and those are four
@@ -1221,9 +1275,12 @@ def plot_quality_sweep(
     weight, so it reads as a panel of four measurements rather than as a panel
     whose replicates went missing.
 
-    ``linthresh`` is still read from the callers pooled over their runs, which
-    is deliberate: the band is a property of the grid a caller writes QUAL on,
-    and that grid is the caller's, not the seed's.
+    ``linthresh`` is not read from the runs at all, which is deliberate: the
+    band is a property of the grid a caller writes QUAL on, and that grid is
+    the caller's -- not the seed's, not the coverage's and not the variant
+    type's. Read per seed it moved: the three seeds of HG003 50x INDEL gave
+    1.0, 0.1 and 0.1, so three replicate curves of one arm would have been
+    drawn against two different axes.
     """
     if not sweep_rows:
         raise ReportingError("At least one quality sweep row is required.")

@@ -346,6 +346,32 @@ def _(
 
 
 @app.cell
+def _(qual_axis_linthresh, quality_records):
+    # Where the QUAL axis stops being logarithmic, read once from every record
+    # the page loaded rather than from the panel a reader happens to have
+    # selected. The band is the coarsest grid any caller writes QUAL on, and
+    # that grid belongs to the caller: reading it per panel gave 0.1 on 38 of
+    # the 42 panels and 1.0 on four, and per seed it moved between the three
+    # replicate curves of one arm, so the same caller's data was drawn against
+    # different axes on different panels.
+    qual_axis_band = (
+        qual_axis_linthresh(
+            {
+                _caller: [
+                    _record.qual
+                    for _record in quality_records
+                    if _record.caller == _caller
+                ]
+                for _caller in sorted({_record.caller for _record in quality_records})
+            }
+        )
+        if quality_records
+        else None
+    )
+    return (qual_axis_band,)
+
+
+@app.cell
 def _(quality_records, selected_records):
     _run_ids = {record.run_id for record in selected_records}
     _sample_ids = {record.sample_id for record in selected_records}
@@ -1375,6 +1401,7 @@ def _(
     figure_to_svg_bytes,
     mo,
     plot_quality_distributions,
+    qual_axis_band,
     selected_quality_records,
     variant_types,
 ):
@@ -1395,6 +1422,7 @@ def _(
             bins=50,
             qual_max=max(1.0, _qual_max),
             density=True,
+            linthresh=qual_axis_band,
         )
         _quality_panels.append(
             mo.vstack(
@@ -1686,7 +1714,7 @@ def _(
     figure_to_svg_bytes,
     mo,
     plot_quality_sweep,
-    qual_axis_linthresh,
+    qual_axis_band,
     quality_sweep_by_run,
     selected_quality_records,
     variant_types,
@@ -1709,16 +1737,7 @@ def _(
         _figure = plot_quality_sweep(
             _sweep_rows,
             variant_type=_variant_type,
-            linthresh=qual_axis_linthresh(
-                {
-                    _caller: [
-                        _record.qual
-                        for _record in _records
-                        if _record.caller == _caller
-                    ]
-                    for _caller in sorted({_record.caller for _record in _records})
-                }
-            ),
+            linthresh=qual_axis_band,
         )
         _sweep_panels.append(
             mo.vstack(
