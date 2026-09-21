@@ -43,6 +43,37 @@ POP_ALLELE_FREQUENCY_SUMMARY_SCHEMA_VERSION = "ibs-allele-frequency-summary-v1"
 POP_SAMPLE_CONCORDANCE_SUMMARY_SCHEMA_VERSION = "ibs-sample-concordance-summary-v1"
 POP_QUALITY_FILTER_SUMMARY_SCHEMA_VERSION = "ibs-quality-filter-summary-v1"
 POP_GENOTYPE_QUALITY_SUMMARY_SCHEMA_VERSION = "ibs-genotype-quality-summary-v2"
+# What a reader of these six published summaries accepts, following the tuples
+# pop_comparison.py keeps for the three tables this package reads back.
+#
+# They were deliberately absent until now. Nothing in this package reads these
+# six: their only reader is marimo/population_dashboard.py, which showed each
+# one's schema_version in its provenance panel and compared it with nothing, and
+# a readable-version tuple no reader consults is a claim nothing checks. The
+# dashboard consults them, through reporting/pop_dashboard_tables.py.
+#
+# Each holds one entry because no older version has been shown to still read,
+# not because only one ever can. An older version belongs here once someone has
+# compared every column its readers touch and said which -- the check the
+# version string exists to make possible.
+READABLE_POP_ALLELE_CONCORDANCE_SUMMARY_SCHEMA_VERSIONS = (
+    POP_ALLELE_CONCORDANCE_SUMMARY_SCHEMA_VERSION,
+)
+READABLE_POP_GENOTYPE_CONCORDANCE_SUMMARY_SCHEMA_VERSIONS = (
+    POP_GENOTYPE_CONCORDANCE_SUMMARY_SCHEMA_VERSION,
+)
+READABLE_POP_ALLELE_FREQUENCY_SUMMARY_SCHEMA_VERSIONS = (
+    POP_ALLELE_FREQUENCY_SUMMARY_SCHEMA_VERSION,
+)
+READABLE_POP_SAMPLE_CONCORDANCE_SUMMARY_SCHEMA_VERSIONS = (
+    POP_SAMPLE_CONCORDANCE_SUMMARY_SCHEMA_VERSION,
+)
+READABLE_POP_QUALITY_FILTER_SUMMARY_SCHEMA_VERSIONS = (
+    POP_QUALITY_FILTER_SUMMARY_SCHEMA_VERSION,
+)
+READABLE_POP_GENOTYPE_QUALITY_SUMMARY_SCHEMA_VERSIONS = (
+    POP_GENOTYPE_QUALITY_SUMMARY_SCHEMA_VERSION,
+)
 # Fallback when a run configuration does not name its own output root.
 # Resolved lazily: the results root is this machine's choice, and may be
 # a scratch disk that has nothing to do with the checkout.

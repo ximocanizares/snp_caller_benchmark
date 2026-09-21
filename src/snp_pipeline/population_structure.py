@@ -49,6 +49,22 @@ POP_POPULATION_STRUCTURE_SCHEMA_VERSION = "ibs-population-structure-v2"
 # columns, so the version is what lets a reader refuse to stack them.
 POP_DISTANCE_METRICS_SCHEMA_VERSION = "ibs-distance-metrics-v3"
 POP_DISTANCE_MATRIX_CORRELATION_SCHEMA_VERSION = "ibs-distance-matrix-correlation-v2"
+# What a reader of these two accepts. Their only reader is the population
+# dashboard, through reporting/pop_dashboard_tables.py; nothing in this package
+# reads either table back.
+#
+# One entry each. ibs-distance-metrics-v2 is not listed although its columns are
+# a superset of v3's -- v3 only dropped allele_sharing_distance, which was
+# _format_float of the Kosman distance on the line above it and had no reader,
+# and no arithmetic moved. Listing it would be a claim about a table written by
+# a checkout nobody has looked at, on the strength of one commit message; a
+# reader that refuses a version it was not written for and says so is the
+# smaller claim. Adding it is one line, and reporting/pop_dashboard_tables.py is
+# tested for the property that adding it is what lets the page read the table.
+READABLE_POP_DISTANCE_METRICS_SCHEMA_VERSIONS = (POP_DISTANCE_METRICS_SCHEMA_VERSION,)
+READABLE_POP_DISTANCE_MATRIX_CORRELATION_SCHEMA_VERSIONS = (
+    POP_DISTANCE_MATRIX_CORRELATION_SCHEMA_VERSION,
+)
 # Fallback when a run configuration does not name its own output root.
 # Resolved lazily: the results root is this machine's choice, and may be
 # a scratch disk that has nothing to do with the checkout.

@@ -17,7 +17,24 @@ def _():
     import marimo as mo
     from matplotlib import pyplot as plt
 
-    return csv, defaultdict, io, json, mean, mo, os, Path, plt
+    from snp_pipeline.reporting.pop_dashboard_tables import (
+        load_pop_dashboard_tables,
+        pop_dashboard_schema_problems,
+    )
+
+    return (
+        csv,
+        defaultdict,
+        io,
+        json,
+        load_pop_dashboard_tables,
+        mean,
+        mo,
+        os,
+        Path,
+        plt,
+        pop_dashboard_schema_problems,
+    )
 
 
 @app.cell
@@ -179,6 +196,7 @@ def _(csv, io, json, Path):
 @app.cell
 def _(
     comparison_tables_root,
+    load_pop_dashboard_tables,
     pop_root,
     os,
     read_json,
@@ -209,24 +227,6 @@ def _(
             _runtime_row["caller"] = _runtime_caller
             _runtime_row["caller_dir"] = path.name
             runtime_rows.append(_runtime_row)
-    comparison_summary_rows = read_tsv(
-        comparison_tables_root / "allele_concordance_summary.tsv"
-    ) or read_tsv(pop_root / "summaries" / "allele_concordance_summary.tsv")
-    genotype_summary_rows = read_tsv(
-        comparison_tables_root / "genotype_concordance_summary.tsv"
-    ) or read_tsv(pop_root / "summaries" / "genotype_concordance_summary.tsv")
-    sample_summary_rows = read_tsv(
-        comparison_tables_root / "sample_concordance_summary.tsv"
-    ) or read_tsv(pop_root / "summaries" / "sample_concordance_summary.tsv")
-    af_summary_rows = read_tsv(
-        comparison_tables_root / "allele_frequency_summary.tsv"
-    ) or read_tsv(pop_root / "summaries" / "allele_frequency_summary.tsv")
-    quality_summary_rows = read_tsv(
-        comparison_tables_root / "quality_filter_summary.tsv"
-    ) or read_tsv(pop_root / "summaries" / "quality_filter_summary.tsv")
-    genotype_quality_summary_rows = read_tsv(
-        comparison_tables_root / "genotype_quality_summary.tsv"
-    ) or read_tsv(pop_root / "summaries" / "genotype_quality_summary.tsv")
     af_scatter_max_rows = int(os.environ.get("IBS_DASHBOARD_AF_SCATTER_MAX_ROWS", "2000"))
     distance_max_rows = int(os.environ.get("IBS_DASHBOARD_DISTANCE_MAX_ROWS", "250000"))
     distance_correlation_max_rows = int(
@@ -253,14 +253,29 @@ def _(
     population_structure_dir = population_structure_root / population_structure_universe
     if not population_structure_dir.exists():
         population_structure_dir = population_structure_root
-    distance_rows = read_tsv_limited(
-        population_structure_dir / "distance_metrics.tsv",
-        max_rows=distance_max_rows,
+    # The eight published tables this page shows a schema_version for are read
+    # through one guarded call. Each carries its own version in every row, and
+    # the reader refuses a version whose columns these panels were not written
+    # for -- rather than binning by a column that moved and drawing a plausible
+    # panel of the wrong thing. A refusal costs that table its rows and nothing
+    # else, and the cell below names which and why.
+    dashboard_tables = load_pop_dashboard_tables(
+        comparison_tables_root=comparison_tables_root,
+        summaries_root=pop_root / "summaries",
+        population_structure_dir=population_structure_dir,
+        max_rows={
+            "distance": distance_max_rows,
+            "distance_correlation": distance_correlation_max_rows,
+        },
     )
-    distance_correlation_rows = read_tsv_limited(
-        population_structure_dir / "distance_matrix_correlation.tsv",
-        max_rows=distance_correlation_max_rows,
-    )
+    comparison_summary_rows = dashboard_tables["comparison_summary"].rows
+    genotype_summary_rows = dashboard_tables["genotype_summary"].rows
+    sample_summary_rows = dashboard_tables["sample_summary"].rows
+    af_summary_rows = dashboard_tables["af_summary"].rows
+    quality_summary_rows = dashboard_tables["quality_summary"].rows
+    genotype_quality_summary_rows = dashboard_tables["genotype_quality_summary"].rows
+    distance_rows = dashboard_tables["distance"].rows
+    distance_correlation_rows = dashboard_tables["distance_correlation"].rows
     return (
         af_summary_rows,
         af_detail_rows,
@@ -270,6 +285,7 @@ def _(
         caller_manifests,
         comparison_summary_rows,
         dashboard_load_limits,
+        dashboard_tables,
         distance_correlation_rows,
         distance_rows,
         genotype_quality_summary_rows,
@@ -279,6 +295,30 @@ def _(
         runtime_rows,
         sample_summary_rows,
     )
+
+
+@app.cell
+def _(dashboard_tables, mo, pop_dashboard_schema_problems):
+    _refused = pop_dashboard_schema_problems(dashboard_tables.values())
+    # The last *expression* of a cell is its output, so this is a conditional
+    # expression rather than an if statement. An output that sits inside an
+    # `if` renders nothing at all, which is exactly how a page ends up missing
+    # the warning it was given.
+    #
+    # And it is a callout rather than a raise: a marimo cell that raises takes
+    # its downstream cells with it, so one stale table would blank the page.
+    # The panels reading a refused table get empty rows and draw their own "no
+    # rows" state; this says which tables, and why, in the validator's words.
+    mo.callout(
+        mo.md(
+            "### Tables this page refuses to read\n\n"
+            "Every panel drawn from one of these shows no numbers. The rest of "
+            "the page is unaffected.\n\n"
+            + "\n".join(f"- {_read.problem}" for _read in _refused)
+        ),
+        kind="danger",
+    ) if _refused else None
+    return
 
 
 @app.cell
@@ -3052,41 +3092,29 @@ def _(defaultdict, distance_rows, mo, plt, scatter_caller_color, short_label, to
 def _(
     af_detail_rows,
     af_scatter_max_rows,
-    af_summary_rows,
     bundle_manifest,
     caller_dirs,
     caller_manifests,
-    comparison_summary_rows,
     comparison_tables_root,
     dashboard_load_limits,
-    distance_rows,
-    distance_correlation_rows,
+    dashboard_tables,
     fig_distance_corr,
     figure_to_svg_bytes,
     fmt_bytes,
-    genotype_quality_summary_rows,
-    genotype_summary_rows,
     pop_root,
     metadata_to_json_bytes,
     mo,
     os,
     output_rows,
     population_structure_dir,
-    quality_summary_rows,
     read_json,
     rows_to_tsv_bytes,
     runtime_summary_rows,
-    sample_summary_rows,
     short_label,
 ):
     _audit_count_max_bytes = int(
         os.environ.get("IBS_DASHBOARD_AUDIT_COUNT_MAX_BYTES", str(200 * 1024**2))
     )
-
-    def _schema_version(rows):
-        if not rows:
-            return ""
-        return str(rows[0].get("schema_version", ""))
 
     def _artifact_size(path):
         if not path.exists():
@@ -3149,6 +3177,26 @@ def _(
             "notes": _notes,
         }
 
+    def _table_row(key, *, section, figure, table, path, notes=""):
+        """One audited table, with what the reader made of its version.
+
+        The version is the one on disk, reported even when it was refused --
+        a blank column would hide the very thing the refusal is about. Row
+        counts are left to the file when a table was refused, because the rows
+        the page holds for it are none and saying "0" would read as an empty
+        table rather than an unread one.
+        """
+        _read = dashboard_tables[key]
+        return _source_row(
+            section=section,
+            figure=figure,
+            table=table,
+            path=path,
+            rows="" if _read.problem else len(_read.rows),
+            schema_version=_read.schema_version,
+            notes="; ".join(value for value in (notes, _read.problem) if value),
+        )
+
     _comparison_root = comparison_tables_root.parent / "comparisons"
     if not _comparison_root.exists():
         _comparison_root = pop_root / "comparisons"
@@ -3163,73 +3211,65 @@ def _(
             artifact_format="Directory",
             notes="One row per active caller manifest.",
         ),
-        _source_row(
+        _table_row(
+            "comparison_summary",
             section="Concordance",
             figure="Allele concordance summary",
             table="allele_concordance_summary.tsv",
             path=comparison_tables_root / "allele_concordance_summary.tsv",
-            rows=len(comparison_summary_rows),
-            schema_version=_schema_version(comparison_summary_rows),
         ),
-        _source_row(
+        _table_row(
+            "genotype_summary",
             section="Genotypes",
             figure="Genotype concordance and missingness",
             table="genotype_concordance_summary.tsv",
             path=comparison_tables_root / "genotype_concordance_summary.tsv",
-            rows=len(genotype_summary_rows),
-            schema_version=_schema_version(genotype_summary_rows),
         ),
-        _source_row(
+        _table_row(
+            "sample_summary",
             section="Per-sample",
             figure="Per-sample metrics",
             table="sample_concordance_summary.tsv",
             path=comparison_tables_root / "sample_concordance_summary.tsv",
-            rows=len(sample_summary_rows),
-            schema_version=_schema_version(sample_summary_rows),
         ),
-        _source_row(
+        _table_row(
+            "af_summary",
             section="Allele frequency",
             figure="AF metrics by caller/type/bin",
             table="allele_frequency_summary.tsv",
             path=comparison_tables_root / "allele_frequency_summary.tsv",
-            rows=len(af_summary_rows),
-            schema_version=_schema_version(af_summary_rows),
         ),
-        _source_row(
+        _table_row(
+            "quality_summary",
             section="Quality/filtering",
             figure="PASS/FILTER, QUAL and threshold sweeps",
             table="quality_filter_summary.tsv",
             path=comparison_tables_root / "quality_filter_summary.tsv",
-            rows=len(quality_summary_rows),
-            schema_version=_schema_version(quality_summary_rows),
         ),
-        _source_row(
+        _table_row(
+            "genotype_quality_summary",
             section="Quality/filtering",
             figure="Genotype quality source and GQ/DP sweeps",
             table="genotype_quality_summary.tsv",
             path=comparison_tables_root / "genotype_quality_summary.tsv",
-            rows=len(genotype_quality_summary_rows),
-            schema_version=_schema_version(genotype_quality_summary_rows),
         ),
-        _source_row(
+        _table_row(
+            "distance",
             section="Population structure",
             figure="Kosman distance distributions and matrices",
             table="distance_metrics.tsv",
             path=population_structure_dir / "distance_metrics.tsv",
-            rows=len(distance_rows),
-            schema_version=_schema_version(distance_rows),
             notes=(
                 "Dashboard load capped at "
                 f"{dashboard_load_limits['population_structure/distance_metrics.tsv']} rows."
             ),
         ),
-        _source_row(
+        _table_row(
+            "distance_correlation",
             section="Population structure",
             figure="Distance matrix correlations",
             table="distance_matrix_correlation.tsv",
             path=population_structure_dir / "distance_matrix_correlation.tsv",
-            rows=len(distance_correlation_rows),
-            schema_version=_schema_version(distance_correlation_rows),
             notes=(
                 "Dashboard load capped at "
                 f"{dashboard_load_limits['population_structure/distance_matrix_correlation.tsv']} rows."

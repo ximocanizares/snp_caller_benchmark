@@ -809,3 +809,81 @@ def test_the_trio_dashboard_reads_one_qual_band_for_every_panel() -> None:
             )
             assert isinstance(handed, ast.Name), drawn
             assert handed.id == "qual_axis_band", drawn
+
+
+# Appended to tests/test_marimo_smoke.py: the IBS page's schema-version refusal.
+
+
+def _population_page(root: Path, tmp_path: Path, label: str) -> str:
+    return _export_notebook(
+        Path(__file__).resolve().parents[1] / "marimo" / "population_dashboard.py",
+        tmp_path / "unused_results",
+        tmp_path,
+        extra_env={"IBS_DASHBOARD_ROOT": str(root)},
+        label=label,
+    )
+
+
+def test_a_stale_ibs_table_costs_its_own_panel_and_says_why(tmp_path: Path) -> None:
+    """The page refuses the table, names it, and keeps everything else.
+
+    The eight published tables this page reads are the only ones in the project
+    with no reader inside the package, and the page showed each one's
+    schema_version beside numbers it never checked that version against. A
+    stale table does not raise here: allele_concordance gained caller_qual from
+    v1 to v2 and the quality summary bins every row by
+    ``row.get("caller_qual", "")``, so an unchecked stale table renders a
+    plausible panel of the wrong thing.
+
+    Raising instead would be no better, because in marimo a cell that raises
+    takes its downstream cells with it -- one stale table for the whole page.
+    So the refusal has to cost exactly its own panel, which is what the two
+    renders here compare.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from test_pop_dashboard_tables import (  # noqa: PLC0415
+        RETIRED_DISTANCE_METRICS_SCHEMA_VERSION,
+        write_pop_dashboard_fixture,
+    )
+
+    intact_root = write_pop_dashboard_fixture(tmp_path / "intact_ibs")
+    stale_root = write_pop_dashboard_fixture(
+        tmp_path / "stale_ibs",
+        distance_metrics_schema_version=RETIRED_DISTANCE_METRICS_SCHEMA_VERSION,
+    )
+
+    intact = _population_page(intact_root, tmp_path, "intact")
+    stale = _population_page(stale_root, tmp_path, "stale")
+
+    assert failed_cells(stale) == [], failed_cells(stale)
+    assert "Tables this page refuses to read" not in intact
+    assert "Tables this page refuses to read" in stale
+    # The refusal is the validator's own wording: the table, the version found,
+    # the version accepted, and the file to rebuild.
+    for fragment in (
+        "Unreadable IBS distance_metrics schema version",
+        RETIRED_DISTANCE_METRICS_SCHEMA_VERSION,
+        "This reader accepts ibs-distance-metrics-v3",
+        "Rebuild the stage that writes distance_metrics.tsv",
+    ):
+        assert fragment in stale, fragment
+
+    # Exactly one figure changes: the one drawn from that table.
+    intact_images = [images for images in cell_images(intact) if images]
+    stale_images = [images for images in cell_images(stale) if images]
+    assert len(intact_images) == len(stale_images)
+    differing = [
+        index
+        for index, (before, after) in enumerate(zip(intact_images, stale_images, strict=True))
+        if before != after
+    ]
+    assert len(differing) == 1, differing
+
+    # And the audit panel reports what is on disk rather than a blank column.
+    audited = _rendered_table_with(
+        _rendered_tables(stale), {"table", "schema_version", "notes"}
+    )
+    distance_audit = [row for row in audited if row["table"] == "distance_metrics.tsv"]
+    assert len(distance_audit) == 1
+    assert distance_audit[0]["schema_version"] == RETIRED_DISTANCE_METRICS_SCHEMA_VERSION
+    assert "Unreadable IBS distance_metrics schema version" in distance_audit[0]["notes"]
