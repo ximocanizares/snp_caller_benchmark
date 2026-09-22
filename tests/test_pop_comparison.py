@@ -16,7 +16,10 @@ from snp_pipeline.pop_comparison import (
     build_pop_caller_comparison,
 )
 from snp_pipeline.population import fingerprint_sidecar_path, load_population_config
-from snp_pipeline.pop_reference_tables import build_pop_reference_tables
+from snp_pipeline.pop_reference_tables import (
+    STAR_ALLELE_VARIANT_TYPE,
+    build_pop_reference_tables,
+)
 
 
 # Every row schema version the comparison stage stamps into a table it
@@ -447,3 +450,61 @@ def test_reuse_path_refuses_a_table_at_an_unreadable_schema_version(
 
     assert exc_info.value.code == "IBS_TABLE_SCHEMA_VERSION_UNSUPPORTED"
     assert exc_info.value.context["table"] == table
+
+
+def test_build_pop_caller_comparison_keeps_star_alleles_out_of_the_tables(
+    tmp_path: Path,
+) -> None:
+    """The caller tables read the same records, so they need the same guard.
+
+    A star allele counted here would reach allele_concordance as query_only and
+    the genotype tables as a real dosage, and from there the structure tables,
+    which keep every row whose variant_type is SNP.
+    """
+    config_path = _write_population_config(tmp_path)
+    reference_vcf = tmp_path / "truth_reference_cohort.normalized.vcf"
+    caller_vcf = tmp_path / "freebayes.normalized.vcf"
+    _write_reference_vcf(reference_vcf)
+    caller_vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##contig=<ID=chr1,length=100>\n"
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n"
+        "chr1\t1\t.\tA\tC,*\t50\tPASS\t.\tGT\t0/1\t1/1\n"
+        "chr1\t3\t.\tAT\t*,A\t50\tPASS\t.\tGT\t1|2\t2/2\n",
+        encoding="utf-8",
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+    reference = build_pop_reference_tables(config, reference_vcf=reference_vcf)
+
+    result = build_pop_caller_comparison(
+        config,
+        caller="freebayes",
+        caller_vcf=caller_vcf,
+        reference_alleles=reference.allele_table,
+        reference_genotypes=reference.genotype_table,
+    )
+
+    caller_alleles = _read_tsv(result.caller_allele_table)
+    assert [row["allele_id"] for row in caller_alleles] == ["chr1:1:A:C", "chr1:3:AT:A"]
+    assert "*" not in {row["alt"] for row in caller_alleles}
+    # chr1:3 carries the star at index 1 and the deletion at index 2, so S1 is
+    # heterozygous for it and S2 homozygous: reading it as index 1 would give 1
+    # and 0 instead.
+    deletion = next(row for row in caller_alleles if row["allele_id"] == "chr1:3:AT:A")
+    assert deletion["variant_type"] == "INDEL"
+    assert deletion["ac"] == "3"
+    assert deletion["an"] == "4"
+
+    # Nothing downstream sees a star either: allele_concordance carries only
+    # the two real alleles and the reference-only ones it always did.
+    allele_concordance = _read_tsv(result.allele_concordance_table)
+    assert "*" not in {row["alt"] for row in allele_concordance}
+    assert {row["allele_id"] for row in allele_concordance} == {
+        "chr1:1:A:C",
+        "chr1:2:A:G",
+        "chr1:3:AT:A",
+    }
+    genotype_concordance = _read_tsv(result.genotype_concordance_table)
+    assert "*" not in {row["alt"] for row in genotype_concordance}
+    assert STAR_ALLELE_VARIANT_TYPE not in {row["variant_type"] for row in genotype_concordance}

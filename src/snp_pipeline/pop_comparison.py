@@ -35,6 +35,7 @@ from snp_pipeline.pop_reference_tables import (
     _project_path,
     _runtime_path,
     _write_header_only_table,
+    STAR_ALLELE_VARIANT_TYPE,
     classify_variant_type,
 )
 
@@ -519,6 +520,11 @@ def _write_caller_tables(
                 )
                 for alt_index, alt in enumerate(record.alts, start=1):
                     variant_type = classify_variant_type(record.ref, alt)
+                    if variant_type == STAR_ALLELE_VARIANT_TYPE:
+                        # See the reference tables: the star allele stands for
+                        # an allele that is not there, and the alt indices the
+                        # genotypes use are the ones enumerate is producing.
+                        continue
                     allele_id = _allele_id(record.chrom, record.pos, record.ref, alt)
                     genotype_rows, allele_summary = _caller_rows_for_allele(
                         record,

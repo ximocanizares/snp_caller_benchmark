@@ -192,6 +192,16 @@ class TruthGenotypeStateReport:
     observed_states: tuple[str, ...]
 
 
+# What overlapping atoms become when a complex variant is decomposed. bcftools
+# writes the star allele there by default; `.` asks for the missing genotype
+# instead. The star has no counterpart in the 1000 Genomes reference, so every
+# one of them would be scored as an allele the caller alone reported -- the
+# representation artefact atomizing is meant to remove, in a new shape. The
+# tables refuse to classify a star as a SNP whatever this says, but they should
+# not have to.
+POP_ATOM_OVERLAPS = "."
+
+
 @dataclass(frozen=True)
 class CanonicalVcfNormalizationResult:
     raw_vcf: Path
@@ -216,6 +226,8 @@ class CanonicalVcfNormalizationResult:
             "filter": "PASS,.",
             "split_multiallelics": True,
             "left_aligned": True,
+            "atomized": True,
+            "atom_overlaps": POP_ATOM_OVERLAPS,
         }
 
 
@@ -243,6 +255,8 @@ class PopAnalysisBcfCacheResult:
             "filter": "PASS,.",
             "split_multiallelics": True,
             "left_aligned": True,
+            "atomized": True,
+            "atom_overlaps": POP_ATOM_OVERLAPS,
         }
 
 
@@ -633,8 +647,17 @@ def write_canonical_normalized_vcf(
     """Write the project-canonical normalized VCF for IBS caller outputs.
 
     The canonical representation is restricted to the configured BED, keeps
-    PASS/unfiltered records, splits multiallelic records, left-aligns alleles
-    against the configured reference, and writes a bgzipped VCF plus TBI index.
+    PASS/unfiltered records, decomposes complex variants into single-base
+    atoms, splits multiallelic records, left-aligns alleles against the
+    configured reference, and writes a bgzipped VCF plus TBI index.
+
+    Atomizing and splitting are two passes, in that order, and the order is the
+    point. A haplotype caller writes several complex ALTs on one record, and
+    those ALTs share atoms: splitting first atomizes each ALT on its own and
+    emits the shared atom once per ALT, so one allele becomes several rows
+    carrying a fraction of its count each. Atomizing first merges the shared
+    atoms into one allele on the record, and the split that follows gives it
+    the one row and the whole count.
     """
     normalized_vcf = output_vcf or raw_vcf.with_name("normalized.vcf.gz")
     normalized_index = Path(f"{normalized_vcf}.tbi")
@@ -673,6 +696,8 @@ def write_canonical_normalized_vcf(
             "filter": "PASS,.",
             "split_multiallelics": True,
             "left_aligned": True,
+            "atomized": True,
+            "atom_overlaps": POP_ATOM_OVERLAPS,
             "output_type": "vcf.gz",
         },
         project_root=config.project_root,
@@ -710,6 +735,7 @@ def write_canonical_normalized_vcf(
     with tempfile.TemporaryDirectory(prefix=".ibs-normalized-vcf-", dir=output_path.parent) as tmp:
         tmp_dir = Path(tmp)
         filtered_bcf = tmp_dir / "filtered.bcf"
+        atomized_bcf = tmp_dir / "atomized.bcf"
         temp_vcf = tmp_dir / normalized_vcf.name
         temp_index = Path(f"{temp_vcf}.tbi")
         view_cmd = [
@@ -724,7 +750,20 @@ def write_canonical_normalized_vcf(
             str(filtered_bcf),
             str(raw_path),
         ]
-        norm_cmd = [
+        atomize_cmd = [
+            bcftools,
+            "norm",
+            "-f",
+            str(config.reference_fasta),
+            "-a",
+            "--atom-overlaps",
+            POP_ATOM_OVERLAPS,
+            "-Ou",
+            "-o",
+            str(atomized_bcf),
+            str(filtered_bcf),
+        ]
+        split_cmd = [
             bcftools,
             "norm",
             "-f",
@@ -734,11 +773,16 @@ def write_canonical_normalized_vcf(
             "-Oz",
             "-o",
             str(temp_vcf),
-            str(filtered_bcf),
+            str(atomized_bcf),
         ]
         index_cmd = [bcftools, "index", "--force", "--tbi", str(temp_vcf)]
-        executed_commands = (tuple(view_cmd), tuple(norm_cmd), tuple(index_cmd))
-        for command in (view_cmd, norm_cmd, index_cmd):
+        executed_commands = (
+            tuple(view_cmd),
+            tuple(atomize_cmd),
+            tuple(split_cmd),
+            tuple(index_cmd),
+        )
+        for command in (view_cmd, atomize_cmd, split_cmd, index_cmd):
             _run_normalization_command(command)
         shutil.move(str(temp_vcf), output_path)
         shutil.move(str(temp_index), output_index_path)
@@ -768,7 +812,12 @@ def write_pop_analysis_bcf_cache(
     dry_run: bool = False,
     force: bool = False,
 ) -> PopAnalysisBcfCacheResult:
-    """Write an indexed analysis BCF cache with the IBS canonical policy."""
+    """Write an indexed analysis BCF cache with the IBS canonical policy.
+
+    The same two normalization passes in the same order as the canonical VCF:
+    this cache is read as if it were that VCF, so a difference between them is
+    a difference between the structure tables and the comparison tables.
+    """
     output_index = Path(f"{output_bcf}.csi")
     commands = _analysis_bcf_cache_commands(
         config=config,
@@ -806,6 +855,8 @@ def write_pop_analysis_bcf_cache(
             "filter": "PASS,.",
             "split_multiallelics": True,
             "left_aligned": True,
+            "atomized": True,
+            "atom_overlaps": POP_ATOM_OVERLAPS,
             "output_type": "bcf",
             "index_type": "csi",
         },
@@ -844,6 +895,7 @@ def write_pop_analysis_bcf_cache(
     with tempfile.TemporaryDirectory(prefix=".ibs-analysis-bcf-", dir=output_path.parent) as tmp:
         tmp_dir = Path(tmp)
         filtered_bcf = tmp_dir / "filtered.bcf"
+        atomized_bcf = tmp_dir / "atomized.bcf"
         temp_bcf = tmp_dir / output_bcf.name
         view_cmd = [
             bcftools,
@@ -857,7 +909,20 @@ def write_pop_analysis_bcf_cache(
             str(filtered_bcf),
             str(input_path),
         ]
-        norm_cmd = [
+        atomize_cmd = [
+            bcftools,
+            "norm",
+            "-f",
+            str(config.reference_fasta),
+            "-a",
+            "--atom-overlaps",
+            POP_ATOM_OVERLAPS,
+            "-Ou",
+            "-o",
+            str(atomized_bcf),
+            str(filtered_bcf),
+        ]
+        split_cmd = [
             bcftools,
             "norm",
             "-f",
@@ -867,10 +932,10 @@ def write_pop_analysis_bcf_cache(
             "-Ob",
             "-o",
             str(temp_bcf),
-            str(filtered_bcf),
+            str(atomized_bcf),
         ]
-        executed_commands = (tuple(view_cmd), tuple(norm_cmd))
-        for command in (view_cmd, norm_cmd):
+        executed_commands = (tuple(view_cmd), tuple(atomize_cmd), tuple(split_cmd))
+        for command in (view_cmd, atomize_cmd, split_cmd):
             _run_normalization_command(command)
         shutil.move(str(temp_bcf), output_path)
     index_cmd = [bcftools, "index", "--force", str(output_path)]
@@ -2034,6 +2099,7 @@ def _normalization_commands(
 ) -> tuple[tuple[str, ...], ...]:
     output_path = _runtime_path(config.project_root, output_vcf)
     filtered_bcf = output_path.parent / ".normalization.filtered.bcf"
+    atomized_bcf = output_path.parent / ".normalization.atomized.bcf"
     return (
         (
             bcftools,
@@ -2052,12 +2118,25 @@ def _normalization_commands(
             "norm",
             "-f",
             str(config.reference_fasta),
+            "-a",
+            "--atom-overlaps",
+            POP_ATOM_OVERLAPS,
+            "-Ou",
+            "-o",
+            str(atomized_bcf),
+            str(filtered_bcf),
+        ),
+        (
+            bcftools,
+            "norm",
+            "-f",
+            str(config.reference_fasta),
             "-m",
             "-any",
             "-Oz",
             "-o",
             str(output_path),
-            str(filtered_bcf),
+            str(atomized_bcf),
         ),
         (bcftools, "index", "--force", "--tbi", str(output_path)),
     )
@@ -2072,6 +2151,7 @@ def _analysis_bcf_cache_commands(
 ) -> tuple[tuple[str, ...], ...]:
     output_path = _runtime_path(config.project_root, output_bcf)
     filtered_bcf = output_path.parent / ".analysis-cache.filtered.bcf"
+    atomized_bcf = output_path.parent / ".analysis-cache.atomized.bcf"
     return (
         (
             bcftools,
@@ -2090,12 +2170,25 @@ def _analysis_bcf_cache_commands(
             "norm",
             "-f",
             str(config.reference_fasta),
+            "-a",
+            "--atom-overlaps",
+            POP_ATOM_OVERLAPS,
+            "-Ou",
+            "-o",
+            str(atomized_bcf),
+            str(filtered_bcf),
+        ),
+        (
+            bcftools,
+            "norm",
+            "-f",
+            str(config.reference_fasta),
             "-m",
             "-any",
             "-Ob",
             "-o",
             str(output_path),
-            str(filtered_bcf),
+            str(atomized_bcf),
         ),
         (bcftools, "index", "--force", str(output_path)),
     )

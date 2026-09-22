@@ -12,7 +12,9 @@ from snp_pipeline.pop_reference_tables import (
     POP_REFERENCE_ALLELES_SCHEMA_VERSION,
     POP_REFERENCE_GENOTYPES_SCHEMA_VERSION,
     POP_REFERENCE_TABLES_SCHEMA_VERSION,
+    STAR_ALLELE_VARIANT_TYPE,
     build_pop_reference_tables,
+    classify_variant_type,
 )
 
 
@@ -207,3 +209,67 @@ def _write_reference_vcf(
             handle.write(text)
     else:
         path.write_text(text, encoding="utf-8")
+
+
+def test_classify_variant_type_does_not_call_the_star_allele_a_snp() -> None:
+    """`*` is one character, and one character against one character was a SNP.
+
+    Atomization is what puts star alleles within reach: a variant whose atoms
+    are covered by a deletion has no allele to report at those positions. The
+    star stands for the absence of an allele, so classifying it by its length
+    would count the absence as a call.
+    """
+    assert classify_variant_type("A", "*") != "SNP"
+    assert classify_variant_type("A", "*") == STAR_ALLELE_VARIANT_TYPE
+    # The ordinary rules are untouched.
+    assert classify_variant_type("A", "C") == "SNP"
+    assert classify_variant_type("AT", "A") == "INDEL"
+    assert classify_variant_type("AT", "GC") == "MNP"
+
+
+def test_build_pop_reference_tables_keeps_star_alleles_out_of_the_tables(
+    tmp_path: Path,
+) -> None:
+    """A star allele has no counterpart in the reference, so it can only be noise.
+
+    Every star would land in query_only and be counted as a call the caller
+    never made -- the same kind of representation artefact atomization is meant
+    to remove. Dropping the allele must not disturb the alt indices the
+    genotypes are written against, which is why the fixture puts a real allele
+    after the star.
+    """
+    config_path = _write_population_config(tmp_path)
+    reference_vcf = tmp_path / "truth_reference_cohort.normalized.vcf"
+    reference_vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##contig=<ID=chr1,length=100>\n"
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n"
+        "chr1\t1\t.\tA\tC,*\t50\tPASS\t.\tGT\t0/1\t1/1\n"
+        "chr1\t2\t.\tA\t*,G\t50\tPASS\t.\tGT\t1|2\t2/2\n",
+        encoding="utf-8",
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+
+    result = build_pop_reference_tables(config, reference_vcf=reference_vcf)
+
+    allele_rows = _read_tsv(result.allele_table)
+    assert [row["allele_id"] for row in allele_rows] == ["chr1:1:A:C", "chr1:2:A:G"]
+    assert "*" not in {row["alt"] for row in allele_rows}
+    assert {row["variant_type"] for row in allele_rows} == {"SNP"}
+    assert result.allele_row_count == 2
+
+    # chr1:2 carries the star at index 1 and G at index 2. S1 is 1|2 and S2 is
+    # 2/2, so G has a dosage of 1 and 2: reading G as index 1 instead would give
+    # 1 and 0.
+    second = next(row for row in allele_rows if row["allele_id"] == "chr1:2:A:G")
+    assert second["ac"] == "3"
+    assert second["an"] == "4"
+    genotype_rows = _read_tsv(result.genotype_table)
+    assert "*" not in {row["alt"] for row in genotype_rows}
+    dosages = {
+        row["sample_id"]: row["dosage"]
+        for row in genotype_rows
+        if row["allele_id"] == "chr1:2:A:G"
+    }
+    assert dosages == {"S1": "1", "S2": "2"}

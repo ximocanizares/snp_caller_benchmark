@@ -61,7 +61,16 @@ def test_synthetic_normalization_uses_canonical_bcftools_policy(tmp_path: Path) 
         "PASS,.",
         "-Ou",
     ]
-    assert calls[1][:6] == [
+    # Atomize, then split: see write_canonical_normalized_vcf on why the order
+    # is the policy and not an implementation detail.
+    assert calls[1][:5] == [
+        "bcftools",
+        "norm",
+        "-f",
+        str(config.reference_fasta),
+        "-a",
+    ]
+    assert calls[2][:6] == [
         "bcftools",
         "norm",
         "-f",
@@ -69,7 +78,7 @@ def test_synthetic_normalization_uses_canonical_bcftools_policy(tmp_path: Path) 
         "-m",
         "-any",
     ]
-    assert calls[2][:4] == ["bcftools", "index", "--force", "--tbi"]
+    assert calls[3][:4] == ["bcftools", "index", "--force", "--tbi"]
 
 
 def test_synthetic_exact_allele_matching_and_af_metrics(tmp_path: Path) -> None:

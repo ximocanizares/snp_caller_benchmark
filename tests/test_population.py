@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -424,8 +425,11 @@ def test_write_canonical_normalized_vcf_uses_common_bcftools_policy(tmp_path: Pa
     assert result.output_vcf == output_vcf
     assert result.skipped is False
     assert calls[0][:7] == ["bcftools", "view", "-R", str(config.regions_bed), "-f", "PASS,.", "-Ou"]
-    assert calls[1][:6] == ["bcftools", "norm", "-f", str(config.reference_fasta), "-m", "-any"]
-    assert calls[2][:4] == ["bcftools", "index", "--force", "--tbi"]
+    # Atomize, then split: see write_canonical_normalized_vcf on why the order
+    # is the policy and not an implementation detail.
+    assert calls[1][:5] == ["bcftools", "norm", "-f", str(config.reference_fasta), "-a"]
+    assert calls[2][:6] == ["bcftools", "norm", "-f", str(config.reference_fasta), "-m", "-any"]
+    assert calls[3][:4] == ["bcftools", "index", "--force", "--tbi"]
 
 
 def test_run_command_with_resource_telemetry_writes_jsonl(tmp_path: Path) -> None:
@@ -797,6 +801,7 @@ def test_write_pop_analysis_bcf_cache_is_fingerprinted_and_reusable(tmp_path: Pa
     assert [command[:2] for command in calls] == [
         ["bcftools", "view"],
         ["bcftools", "norm"],
+        ["bcftools", "norm"],
         ["bcftools", "index"],
     ]
 
@@ -986,3 +991,221 @@ def test_a_loaded_fingerprint_does_not_carry_its_runtime_into_the_next_sidecar(
     rewritten = load_dependency_fingerprint(sidecar, project_root=tmp_path)
     assert rewritten is not None
     assert rewritten.runtime_seconds is None
+
+
+# A 60 bp contig, one FASTA line. The records below index into it: GTAAT at
+# 30..34 (a block substitution, two SNVs four bases apart), ATGCA at 39..43 and
+# GCATG at 45..49. The last two are what make bcftools reach for the star
+# allele, because atomizing them produces a deletion that covers the position
+# of another atom.
+_ATOMIZE_CONTIG = "GCTAAAGACAATTACATAACATACACGTCGTAATCCCCATGCATGCATGAGTGTGAATCG"
+
+
+def _write_atomization_config(tmp_path: Path) -> Path:
+    """A population config over a real FASTA, so bcftools can be run for real."""
+    reference = tmp_path / "ref.fa"
+    reference.write_text(f">chrT\n{_ATOMIZE_CONTIG}\n", encoding="ascii")
+    fai = tmp_path / "ref.fa.fai"
+    fai.write_text(
+        f"chrT\t{len(_ATOMIZE_CONTIG)}\t6\t{len(_ATOMIZE_CONTIG)}\t{len(_ATOMIZE_CONTIG) + 1}\n",
+        encoding="ascii",
+    )
+    bed = tmp_path / "regions.bed"
+    bed.write_text(f"chrT\t0\t{len(_ATOMIZE_CONTIG)}\n", encoding="ascii")
+    bam = tmp_path / "sample.bam"
+    bai = tmp_path / "sample.bam.bai"
+    truth = tmp_path / "sample.vcf"
+    tbi = tmp_path / "sample.vcf.tbi"
+    for path in (bam, bai, truth, tbi):
+        path.write_text("fixture\n", encoding="ascii")
+    samples = tmp_path / "samples.tsv"
+    samples.write_text(
+        "sample_id\tpopulation\tsex\tbam\tbam_index\ttruth_vcf\ttruth_vcf_index\n"
+        f"S1\tIBS\t\t{bam}\t{bai}\t{truth}\t{tbi}\n"
+        f"S2\tIBS\t\t{bam}\t{bai}\t{truth}\t{tbi}\n",
+        encoding="utf-8",
+    )
+    config = tmp_path / "ibs.yaml"
+    config.write_text(
+        "benchmark:\n"
+        "  id: test_ibs\n"
+        "reference:\n"
+        f"  fasta: {reference}\n"
+        f"  fai: {fai}\n"
+        "regions:\n"
+        f"  bed: {bed}\n"
+        "inputs:\n"
+        f"  sample_table: {samples}\n",
+        encoding="utf-8",
+    )
+    return config
+
+
+def _write_indexed_raw_vcf(path: Path, rows: str) -> None:
+    """Write rows as a bgzipped, indexed VCF, which `bcftools view -R` needs."""
+    plain = path.with_suffix(".plain.vcf")
+    plain.parent.mkdir(parents=True, exist_ok=True)
+    plain.write_text(
+        "##fileformat=VCFv4.2\n"
+        f"##contig=<ID=chrT,length={len(_ATOMIZE_CONTIG)}>\n"
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n" + rows,
+        encoding="ascii",
+    )
+    subprocess.run(
+        ["bcftools", "view", "-Oz", "-o", str(path), str(plain)],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["bcftools", "index", "--force", "--tbi", str(path)],
+        check=True,
+        capture_output=True,
+    )
+
+
+def _read_normalized_records(path: Path) -> list[tuple[int, str, str, tuple[str, ...]]]:
+    """(pos, ref, alt, genotypes) for every ALT of every record, one ALT a row."""
+    records: list[tuple[int, str, str, tuple[str, ...]]] = []
+    with gzip.open(path, "rt", encoding="utf-8") as handle:
+        for line in handle:
+            if line.startswith("#"):
+                continue
+            fields = line.rstrip("\n").split("\t")
+            for alt in fields[4].split(","):
+                records.append((int(fields[1]), fields[3], alt, tuple(fields[9:])))
+    return records
+
+
+_ATOMIZATION_FIXTURE_ROWS = (
+    "chrT\t30\t.\tGTAAT\tTTAAA\t500\tPASS\t.\tGT\t0/1\t1/1\n"
+    "chrT\t39\t.\tATGCA\tAGA\t500\tPASS\t.\tGT\t0|1\t1/1\n"
+    "chrT\t45\t.\tGCATG\tTCATC,G\t500\tPASS\t.\tGT\t1|2\t0/1\n"
+)
+
+
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
+def test_canonical_normalization_breaks_block_substitutions_into_single_snvs(
+    tmp_path: Path,
+) -> None:
+    """FreeBayes writes nearby substitutions as one record; nothing else does.
+
+    The IBS comparison matches alleles exactly, so a block that the 1000 Genomes
+    reference carries as two SNPs cannot match anything, and the caller is
+    scored down for a representation choice rather than for a wrong call. The
+    canonical form therefore has to decompose it, which is a property of the
+    records that come out and not of the flags that went in.
+    """
+    config_path = _write_atomization_config(tmp_path)
+    config = load_population_config(config_path, project_root=tmp_path)
+    raw_vcf = tmp_path / "callers" / "freebayes" / "raw.vcf.gz"
+    _write_indexed_raw_vcf(raw_vcf, _ATOMIZATION_FIXTURE_ROWS)
+
+    result = write_canonical_normalized_vcf(config, raw_vcf=raw_vcf)
+
+    records = _read_normalized_records(result.output_vcf)
+    alleles = {(pos, ref, alt) for pos, ref, alt, _ in records}
+    # GTAAT -> TTAAA is G>T at 30 and T>A at 34 with three identical bases
+    # between them.
+    assert (30, "G", "T") in alleles
+    assert (34, "T", "A") in alleles
+    assert (30, "GTAAT", "TTAAA") not in alleles
+    # GCATG -> TCATC is the same shape four bases wide.
+    assert (45, "G", "T") in alleles
+    assert (49, "G", "C") in alleles
+    # No same-length-but-longer-than-one allele survives anywhere: that is the
+    # shape classify_variant_type calls an MNP.
+    assert [
+        (pos, ref, alt) for pos, ref, alt, _ in records if len(ref) == len(alt) > 1
+    ] == []
+    # Both atoms of a block carry the genotypes the block carried, which is what
+    # makes one allele in the dosage matrix become the two the other callers
+    # contribute.
+    block_genotypes = {genotypes for pos, _, _, genotypes in records if pos in (30, 34)}
+    assert block_genotypes == {("0/1", "1/1")}
+
+
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
+def test_canonical_normalization_emits_no_star_allele(tmp_path: Path) -> None:
+    """Atomization invents star alleles unless it is told not to.
+
+    An atom covered by a deletion on another haplotype has no allele to report,
+    and bcftools writes `*` there by default. `*` is one character long, so
+    classify_variant_type would call it a SNP and every table would count it as
+    a call the caller never made -- and the 1000 Genomes reference has no star
+    allele to match it against, so all of them would land in query_only. The
+    canonical form asks for the missing genotype instead, which the tables
+    already model.
+    """
+    config_path = _write_atomization_config(tmp_path)
+    config = load_population_config(config_path, project_root=tmp_path)
+    raw_vcf = tmp_path / "callers" / "freebayes" / "raw.vcf.gz"
+    _write_indexed_raw_vcf(raw_vcf, _ATOMIZATION_FIXTURE_ROWS)
+
+    result = write_canonical_normalized_vcf(config, raw_vcf=raw_vcf)
+
+    records = _read_normalized_records(result.output_vcf)
+    assert records, "the fixture must produce records for the assertion to mean anything"
+    assert [(pos, ref, alt) for pos, ref, alt, _ in records if alt == "*"] == []
+
+
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
+def test_analysis_bcf_cache_applies_the_same_canonical_policy(tmp_path: Path) -> None:
+    """The cache is read as if it were the normalized VCF, so it must match it.
+
+    Two stages normalize with what is meant to be one policy. A block left whole
+    in the cache would make the structure tables disagree with the comparison
+    tables about how many alleles a sample carries.
+    """
+    config_path = _write_atomization_config(tmp_path)
+    config = load_population_config(config_path, project_root=tmp_path)
+    raw_vcf = tmp_path / "callers" / "freebayes" / "normalized.vcf.gz"
+    _write_indexed_raw_vcf(raw_vcf, _ATOMIZATION_FIXTURE_ROWS)
+    output_bcf = tmp_path / "cache" / "analysis.bcf"
+
+    result = write_pop_analysis_bcf_cache(config, input_vcf=raw_vcf, output_bcf=output_bcf)
+
+    dumped = subprocess.run(
+        ["bcftools", "query", "-f", "%POS\t%REF\t%ALT\n", str(result.output_bcf)],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    parsed = [line.split("\t") for line in dumped]
+    alleles = {(int(pos), ref, alt) for pos, ref, alts in parsed for alt in alts.split(",")}
+    assert (30, "G", "T") in alleles
+    assert (34, "T", "A") in alleles
+    assert [entry for entry in alleles if len(entry[1]) == len(entry[2]) > 1] == []
+    assert [entry for entry in alleles if entry[2] == "*"] == []
+
+
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
+def test_canonical_normalization_writes_a_shared_atom_once_with_its_whole_count(
+    tmp_path: Path,
+) -> None:
+    """A haplotype caller's ALTs overlap, and their atoms are shared.
+
+    FreeBayes writes one record per haplotype block, so several ALTs of the same
+    record can contain the same substitution. Splitting that record before
+    decomposing it atomizes each ALT alone, and the shared substitution comes
+    out once per ALT: one allele becomes several rows, each carrying only the
+    samples that had that ALT, and the tables key rows by chrom:pos:ref:alt.
+    Decomposing before splitting merges them back into one allele.
+    """
+    config_path = _write_atomization_config(tmp_path)
+    config = load_population_config(config_path, project_root=tmp_path)
+    raw_vcf = tmp_path / "callers" / "freebayes" / "raw.vcf.gz"
+    # Three ALTs of one record, all of which begin G>T at position 30. Sample 1
+    # carries the first, sample 2 the third; nobody carries the second.
+    _write_indexed_raw_vcf(
+        raw_vcf,
+        "chrT\t30\t.\tGTAAT\tTTAAA,TTAAT,TTTAT\t500\tPASS\t.\tGT\t0/1\t0/3\n",
+    )
+
+    result = write_canonical_normalized_vcf(config, raw_vcf=raw_vcf)
+
+    records = _read_normalized_records(result.output_vcf)
+    shared = [entry for entry in records if (entry[0], entry[1], entry[2]) == (30, "G", "T")]
+    assert len(shared) == 1, f"the shared atom was written {len(shared)} times: {records}"
+    # And it carries both carriers, not one row per source ALT with one each.
+    assert shared[0][3] == ("0/1", "0/1")

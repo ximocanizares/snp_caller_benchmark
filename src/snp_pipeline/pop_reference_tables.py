@@ -26,6 +26,12 @@ from snp_pipeline.population import (
 )
 
 
+# The VCF star allele: "the allele is missing here because a deletion on
+# another haplotype covers this position". Atomizing complex variants is what
+# brings it within reach of these tables, and it is one character long, so the
+# length rules below would otherwise call it a SNP.
+STAR_ALLELE = "*"
+STAR_ALLELE_VARIANT_TYPE = "OVERLAPPING_DELETION"
 POP_REFERENCE_TABLES_SCHEMA_VERSION = "ibs-reference-tables-v1"
 POP_REFERENCE_ALLELES_SCHEMA_VERSION = "ibs-reference-alleles-v1"
 POP_REFERENCE_GENOTYPES_SCHEMA_VERSION = "ibs-reference-genotypes-v1"
@@ -263,6 +269,14 @@ def _write_reference_tables(
                 )
                 for alt_index, alt in enumerate(record.alts, start=1):
                     variant_type = classify_variant_type(record.ref, alt)
+                    if variant_type == STAR_ALLELE_VARIANT_TYPE:
+                        # Not a call, so not a row. The 1000 Genomes reference
+                        # has no star allele for one to match, so every one of
+                        # these would be counted as an allele nobody called.
+                        # Skipping inside the loop keeps enumerate walking the
+                        # original ALT list, which is what the genotype indices
+                        # are written against.
+                        continue
                     allele_id = _allele_id(record.chrom, record.pos, record.ref, alt)
                     genotype_rows, allele_summary = _genotype_rows_for_allele(
                         record,
@@ -283,6 +297,10 @@ def _write_reference_tables(
 
 
 def classify_variant_type(ref: str, alt: str) -> str:
+    if alt == STAR_ALLELE:
+        # Ahead of the length rules on purpose: `*` is one character, so
+        # falling through would classify the absence of an allele as a SNP.
+        return STAR_ALLELE_VARIANT_TYPE
     if len(ref) == 1 and len(alt) == 1:
         return "SNP"
     if len(ref) != len(alt):
