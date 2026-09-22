@@ -1208,32 +1208,41 @@ def _(
             str(row["reason"]),
         ),
     )
-    if _rows:
-        mo.vstack(
-            [
-                mo.md(
-                    "### False-negative SNP inspection\n"
-                    "`absent_from_caller` rows come from the optional "
-                    "`false_negative_snps.tsv` table. `filtered_by_snp_qual` "
-                    "rows are true-positive SNPs that become FN only after the "
-                    "active SNP QUAL threshold."
-                ),
-                mo.ui.table(_rows),
-                mo.download(
-                    data=lambda rows=_rows: rows_to_tsv_bytes(rows),
-                    filename="false_negative_snps_selected.tsv",
-                    mimetype="text/tab-separated-values",
-                    label="Download selected FN SNPs TSV",
-                ),
-            ]
-        )
-    else:
-        mo.md(
-            "### False-negative SNP inspection\n"
-            "_No false-negative SNP list for this selection. Generate the optional "
-            "table with `uv run python scripts/build_false_negative_snps.py` if "
-            "you are working with a small calibration dataset._"
-        )
+    # One expression, because a cell renders its last expression and nothing
+    # else: with the `if` that used to be here, this whole panel -- heading,
+    # table, download button and the "no list for this selection" note -- was
+    # evaluated and thrown away, and the page has never shown any of it.
+    mo.vstack(
+        [
+            mo.md(
+                "### False-negative SNP inspection\n"
+                "`absent_from_caller` rows come from the optional "
+                "`false_negative_snps.tsv` table. `filtered_by_snp_qual` "
+                "rows are true-positive SNPs that become FN only after the "
+                "active SNP QUAL threshold."
+            ),
+            *(
+                [
+                    mo.ui.table(_rows),
+                    mo.download(
+                        data=lambda rows=_rows: rows_to_tsv_bytes(rows),
+                        filename="false_negative_snps_selected.tsv",
+                        mimetype="text/tab-separated-values",
+                        label="Download selected FN SNPs TSV",
+                    ),
+                ]
+                if _rows
+                else [
+                    mo.md(
+                        "_No false-negative SNP list for this selection. Generate "
+                        "the optional table with "
+                        "`uv run python scripts/build_false_negative_snps.py` if "
+                        "you are working with a small calibration dataset._"
+                    )
+                ]
+            ),
+        ]
+    )
     return
 
 

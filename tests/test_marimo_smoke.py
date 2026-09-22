@@ -887,3 +887,86 @@ def test_a_stale_ibs_table_costs_its_own_panel_and_says_why(tmp_path: Path) -> N
     assert len(distance_audit) == 1
     assert distance_audit[0]["schema_version"] == RETIRED_DISTANCE_METRICS_SCHEMA_VERSION
     assert "Unreadable IBS distance_metrics schema version" in distance_audit[0]["notes"]
+# Appended to tests/test_marimo_smoke.py: what an empty panel says about itself.
+
+
+def _population_page_text(page: str) -> str:
+    """The words a reader sees, with the markup taken off.
+
+    marimo nests the page inside a JSON session blob, so a string a reader sees
+    is `\\u003c`-escaped and entity-escaped two or three times depending on what
+    carried it. Undoing that to a fixed point, and then dropping the tags, is
+    what lets an assertion be about the sentence rather than about a particular
+    depth of escaping -- and it matters for the tags too: ``mo.md`` turns a
+    backticked filename into ``<code>``, so asserting on the source string with
+    its backticks silently never matches.
+    """
+    import html as html_module
+    import re as re_module
+
+    chunks = []
+    for cell in session_cells(page):
+        for output in cell.get("outputs") or []:
+            data = output.get("data") if isinstance(output, dict) else None
+            if isinstance(data, dict):
+                chunks.append(data.get("text/html") or "")
+    text = "".join(chunks)
+    previous = None
+    while previous != text:
+        previous = text
+        text = html_module.unescape(text)
+        text = re_module.sub(
+            r"\\u([0-9a-fA-F]{4})", lambda match: chr(int(match.group(1), 16)), text
+        )
+    return re_module.sub(r"<[^>]*>", "", text)
+
+
+def test_an_empty_population_panel_says_whether_the_table_is_missing_or_refused(
+    tmp_path: Path,
+) -> None:
+    """The two ways a panel ends up with no rows have to read differently.
+
+    Since the dashboard started checking schema versions, a refusal returns
+    empty rows on purpose -- so that one stale table costs the page its panels
+    and not its whole render. That made every panel's "no such file" wording
+    wrong exactly half the time, and wrong precisely when someone is reading it
+    to find out why a panel is empty.
+
+    Both cases are built here rather than asserted against whichever tables
+    this machine has: `allele_concordance_summary.tsv` is written at a version
+    no reader accepts, and `allele_frequency_summary.tsv` is simply not
+    written.
+    """
+    results_root = tmp_path / "results"
+    tables = results_root / "ibs_population_benchmark" / "tables"
+    tables.mkdir(parents=True)
+    # Only `schema_version` matters: the reader refuses the file on the first
+    # row and never reaches the other columns.
+    (tables / "allele_concordance_summary.tsv").write_text(
+        "schema_version\tcaller\tvariant_type\ttruth_af_bin\n"
+        "ibs-allele-concordance-summary-v0-unreadable\tfreebayes\tSNP\tALL\n",
+        encoding="utf-8",
+    )
+
+    page = _export_notebook(
+        Path(__file__).resolve().parents[1] / "marimo" / "population_dashboard.py",
+        results_root,
+        tmp_path,
+        extra_env={
+            "IBS_DASHBOARD_ROOT": str(results_root / "ibs_population_benchmark")
+        },
+        label="empty_panels",
+    )
+    assert failed_cells(page) == []
+    text = _population_page_text(page)
+
+    # The refused table: named, with the version found and the versions a
+    # reader accepts, in the validator's words rather than a second wording.
+    assert "This panel is empty because the table it reads was refused" in text
+    assert "ibs-allele-concordance-summary-v0-unreadable" in text
+
+    # The absent one: still told to go and build it, which is still true.
+    # Without the backticks: `mo.md` has turned them into `<code>` by now.
+    assert "No allele_frequency_summary.tsv found under" in text
+    # ...and not told that about the table that is sitting right there.
+    assert "No allele_concordance_summary.tsv found under" not in text

@@ -322,6 +322,41 @@ def _(dashboard_tables, mo, pop_dashboard_schema_problems):
 
 
 @app.cell
+def _(dashboard_tables, mo):
+    def empty_panel_note(missing_message, *table_keys):
+        """Why a panel has no rows: the table is absent, or it was refused.
+
+        A refused table reads as zero rows on purpose, so that one stale file
+        costs the page its panels and not its whole render. The cost is that
+        "no such file" -- which is all these panels used to say -- is now a
+        guess, and wrong exactly when someone is trying to find out why a
+        panel is empty. ``table_keys`` names the tables a panel is drawn from
+        so the panel can tell the reader which of the two happened, in the
+        validator's own words.
+
+        Panels not fed by a checked table pass no keys and keep saying what
+        they always said, which is still true for them.
+        """
+        _problems = [
+            dashboard_tables[_key].problem
+            for _key in table_keys
+            if _key in dashboard_tables and dashboard_tables[_key].problem is not None
+        ]
+        if _problems:
+            return mo.callout(
+                mo.md(
+                    "This panel is empty because the table it reads was refused, "
+                    "not because it is missing:\n\n"
+                    + "\n".join(f"- {_problem}" for _problem in _problems)
+                ),
+                kind="danger",
+            )
+        return mo.callout(mo.md(missing_message), kind="warn")
+
+    return (empty_panel_note,)
+
+
+@app.cell
 def _(
     bundle_manifest,
     caller_manifests,
@@ -697,14 +732,17 @@ def _(caller_manifests, defaultdict, fmt_seconds, mean, runtime_rows, short_labe
 
 @app.cell
 def _(mo, runtime_summary_rows):
-    mo.md("## Runtime and Resources")
-    mo.ui.table(runtime_summary_rows, page_size=12)
+    mo.vstack(
+        [
+            mo.md("## Runtime and Resources"),
+            mo.ui.table(runtime_summary_rows, page_size=12),
+        ]
+    )
     return
 
 
 @app.cell
 def _(caller_color, mo, plt, runtime_summary_rows):
-    mo.md("### Runtime by Caller")
     _rows = runtime_summary_rows
     fig_runtime, ax_runtime = plt.subplots(figsize=(11, 4.8))
     if _rows:
@@ -722,13 +760,17 @@ def _(caller_color, mo, plt, runtime_summary_rows):
         ax_runtime.text(0.5, 0.5, "No runtime rows", ha="center", va="center")
         ax_runtime.set_axis_off()
     fig_runtime.tight_layout()
-    fig_runtime
+    mo.vstack(
+        [
+            mo.md("### Runtime by Caller"),
+            fig_runtime,
+        ]
+    )
     return
 
 
 @app.cell
 def _(caller_color, mo, plt, runtime_summary_rows):
-    mo.md("### CPU and Memory by Caller")
     _mo_rows = runtime_summary_rows
     fig_resources, axes_resources = plt.subplots(2, 2, figsize=(14, 8.2))
     axes_resources = axes_resources.flatten()
@@ -785,13 +827,17 @@ def _(caller_color, mo, plt, runtime_summary_rows):
             axis.text(0.5, 0.5, "No CPU/RSS telemetry rows", ha="center", va="center")
             axis.set_axis_off()
     fig_resources.tight_layout(rect=(0, 0.04, 1, 1))
-    fig_resources
+    mo.vstack(
+        [
+            mo.md("### CPU and Memory by Caller"),
+            fig_resources,
+        ]
+    )
     return
 
 
 @app.cell
 def _(mo, plt, runtime_status_rows):
-    mo.md("### Stage Status")
     mo_status_rows = [row for row in runtime_status_rows if row["stage_count"] > 0]
     fig_status, ax_status = plt.subplots(figsize=(11, 4.8))
     if mo_status_rows:
@@ -833,51 +879,70 @@ def _(mo, plt, runtime_status_rows):
         ax_status.text(0.5, 0.5, "No stage status rows", ha="center", va="center")
         ax_status.set_axis_off()
     fig_status.tight_layout()
-    fig_status
+    mo.vstack(
+        [
+            mo.md("### Stage Status"),
+            fig_status,
+        ]
+    )
     return
 
 
 @app.cell
-def _(fmt_seconds, mo, slowest_stage_rows):
-    mo.md("### Slowest Executed Stages")
-    if slowest_stage_rows:
-        mo.ui.table(
-            [
-                {
-                    "caller": row["caller"],
-                    "stage": row["stage_label"],
-                    "runtime": fmt_seconds(row["runtime_seconds"]),
-                    "peak_rss_mb": row["peak_rss_mb"] or "",
-                    "mean_cpu_percent": row["mean_cpu_percent"] or "",
-                    "max_cpu_percent": row["max_cpu_percent"] or "",
-                    "output": row["output_path"],
-                }
-                for row in slowest_stage_rows
-            ],
-            page_size=12,
-        )
-    else:
-        mo.callout(mo.md("No executed runtime rows with positive timing."), kind="warn")
+def _(empty_panel_note, fmt_seconds, mo, slowest_stage_rows):
+    mo.vstack(
+        [
+            mo.md("### Slowest Executed Stages"),
+            mo.ui.table(
+                [
+                    {
+                        "caller": row["caller"],
+                        "stage": row["stage_label"],
+                        "runtime": fmt_seconds(row["runtime_seconds"]),
+                        "peak_rss_mb": row["peak_rss_mb"] or "",
+                        "mean_cpu_percent": row["mean_cpu_percent"] or "",
+                        "max_cpu_percent": row["max_cpu_percent"] or "",
+                        "output": row["output_path"],
+                    }
+                    for row in slowest_stage_rows
+                ],
+                page_size=12,
+            )
+            if slowest_stage_rows
+            else empty_panel_note("No executed runtime rows with positive timing."),
+        ]
+    )
     return
 
 
 @app.cell
-def _(mo, runtime_resource_rows):
-    mo.md("### Stage-Level CPU and Memory")
-    if runtime_resource_rows:
-        mo.ui.table(runtime_resource_rows, page_size=20)
-    else:
-        mo.callout(mo.md("No stage-level resource rows available."), kind="warn")
+def _(empty_panel_note, mo, runtime_resource_rows):
+    mo.vstack(
+        [
+            mo.md("### Stage-Level CPU and Memory"),
+            mo.ui.table(runtime_resource_rows, page_size=20)
+            if runtime_resource_rows
+            else empty_panel_note("No stage-level resource rows available."),
+        ]
+    )
     return
 
 
 @app.cell
 def _(failed_stage_rows, mo):
-    mo.md("### Failed Stages")
-    if failed_stage_rows:
-        mo.ui.table(failed_stage_rows, page_size=20)
-    else:
-        mo.callout(mo.md("No failed stages recorded in the loaded runtime tables."), kind="success")
+    mo.vstack(
+        [
+            mo.md("### Failed Stages"),
+            mo.ui.table(failed_stage_rows, page_size=20)
+            if failed_stage_rows
+            # Not `empty_panel_note`: no failed stages is the good outcome, and
+            # this is the one empty panel on the page that is not a warning.
+            else mo.callout(
+                mo.md("No failed stages recorded in the loaded runtime tables."),
+                kind="success",
+            ),
+        ]
+    )
     return
 
 
@@ -946,12 +1011,17 @@ def _(
 
 
 @app.cell
-def _(mo, output_size_rows):
-    mo.md("### Output Sizes")
-    if output_size_rows:
-        mo.ui.table(output_size_rows, page_size=20)
-    else:
-        mo.callout(mo.md("No existing output paths found in manifests or runtime tables."), kind="warn")
+def _(empty_panel_note, mo, output_size_rows):
+    mo.vstack(
+        [
+            mo.md("### Output Sizes"),
+            mo.ui.table(output_size_rows, page_size=20)
+            if output_size_rows
+            else empty_panel_note(
+                "No existing output paths found in manifests or runtime tables."
+            ),
+        ]
+    )
     return
 
 
@@ -978,15 +1048,18 @@ def _(caller_color, output_size_rows, plt):
 
 
 @app.cell
-def _(comparison_summary_rows, mo):
-    mo.md("## Allele Concordance")
-    if comparison_summary_rows:
-        mo.ui.table(comparison_summary_rows, page_size=15)
-    else:
-        mo.callout(
-            mo.md("No `allele_concordance_summary.tsv` found under `tables/` or `summaries/`."),
-            kind="warn",
-        )
+def _(comparison_summary_rows, empty_panel_note, mo):
+    mo.vstack(
+        [
+            mo.md("## Allele Concordance"),
+            mo.ui.table(comparison_summary_rows, page_size=15)
+            if comparison_summary_rows
+            else empty_panel_note(
+                "No `allele_concordance_summary.tsv` found under `tables/` or `summaries/`.",
+                "comparison_summary",
+            ),
+        ]
+    )
     return
 
 
@@ -1085,14 +1158,6 @@ def _(comparison_summary_rows, short_label, to_float):
 
 @app.cell
 def _(allele_plot_rows, fmt_count, mo, plt, variant_type_order):
-    mo.md("""
-    ### Caller Output vs 1000 Genomes IBS Truth
-
-    Cohort-level exact-allele comparison after canonical normalization. Shared
-    alleles are present in both truth and caller output; reference-only alleles
-    are FN-like; query-only alleles are FP-like against the 1000 Genomes IBS
-    reference callset.
-    """)
     fig_fpfn, axes_fpfn = plt.subplots(
         1,
         len(variant_type_order),
@@ -1162,27 +1227,44 @@ def _(allele_plot_rows, fmt_count, mo, plt, variant_type_order):
         axes_fpfn[0].text(0.5, 0.5, "No allele concordance summary", ha="center", va="center")
         axes_fpfn[0].set_axis_off()
     fig_fpfn.subplots_adjust(left=0.19, right=0.98, bottom=0.2, wspace=0.32)
-    fig_fpfn
+    mo.vstack(
+        [
+            mo.md("""
+            ### Caller Output vs 1000 Genomes IBS Truth
+
+            Cohort-level exact-allele comparison after canonical normalization. Shared
+            alleles are present in both truth and caller output; reference-only alleles
+            are FN-like; query-only alleles are FP-like against the 1000 Genomes IBS
+            reference callset.
+            """),
+            fig_fpfn,
+        ]
+    )
     return
 
 
 @app.cell
-def _(concordance_detail_rows, mo):
-    mo.md("### Allele Concordance by AF Bin and Variant Type")
-    if concordance_detail_rows:
-        mo.ui.table(
-            [
-                {
-                    key: value
-                    for key, value in row.items()
-                    if not key.startswith("_")
-                }
-                for row in concordance_detail_rows
-            ],
-            page_size=20,
-        )
-    else:
-        mo.callout(mo.md("No AF-bin concordance rows available."), kind="warn")
+def _(concordance_detail_rows, empty_panel_note, mo):
+    mo.vstack(
+        [
+            mo.md("### Allele Concordance by AF Bin and Variant Type"),
+            mo.ui.table(
+                [
+                    {
+                        key: value
+                        for key, value in row.items()
+                        if not key.startswith("_")
+                    }
+                    for row in concordance_detail_rows
+                ],
+                page_size=20,
+            )
+            if concordance_detail_rows
+            else empty_panel_note(
+                "No AF-bin concordance rows available.", "comparison_summary"
+            ),
+        ]
+    )
     return
 
 
@@ -1198,7 +1280,6 @@ def _(
     short_label,
     variant_type_order,
 ):
-    mo.md("### Recall Across Truth AF Bins")
     fig_afbin_recall, axes_afbin_recall = plt.subplots(
         1,
         len(variant_type_order),
@@ -1260,13 +1341,17 @@ def _(
         )
         axes_afbin_recall[0].set_axis_off()
     fig_afbin_recall.subplots_adjust(left=0.08, right=0.98, bottom=0.28, wspace=0.18)
-    fig_afbin_recall
+    mo.vstack(
+        [
+            mo.md("### Recall Across Truth AF Bins"),
+            fig_afbin_recall,
+        ]
+    )
     return
 
 
 @app.cell
 def _(caller_order, comparison_summary_rows, mo, plt, short_label, to_float, variant_type_order):
-    mo.md("### Reference-only Alleles by Variant Type")
     _summary_by_caller_type = {
         (row.get("caller", ""), row.get("variant_type", "")): row
         for row in comparison_summary_rows
@@ -1308,13 +1393,17 @@ def _(caller_order, comparison_summary_rows, mo, plt, short_label, to_float, var
         ax_fn_type.text(0.5, 0.5, "No variant-type summary rows", ha="center", va="center")
         ax_fn_type.set_axis_off()
     fig_fn_type.tight_layout()
-    fig_fn_type
+    mo.vstack(
+        [
+            mo.md("### Reference-only Alleles by Variant Type"),
+            fig_fn_type,
+        ]
+    )
     return
 
 
 @app.cell
 def _(caller_order, comparison_summary_rows, mo, plt, short_label, to_float, variant_type_order):
-    mo.md("### Query-only Alleles by Variant Type")
     _query_only_by_caller_type = {
         (row.get("caller", ""), row.get("variant_type", "")): row
         for row in comparison_summary_rows
@@ -1361,13 +1450,17 @@ def _(caller_order, comparison_summary_rows, mo, plt, short_label, to_float, var
         ax_query_type.text(0.5, 0.5, "No query-only summary rows", ha="center", va="center")
         ax_query_type.set_axis_off()
     fig_query_type.tight_layout()
-    fig_query_type
+    mo.vstack(
+        [
+            mo.md("### Query-only Alleles by Variant Type"),
+            fig_query_type,
+        ]
+    )
     return
 
 
 @app.cell
 def _(allele_plot_rows, mo, plt, variant_type_order):
-    mo.md("### Reference recall and query-only burden")
     fig_rates, axes_rates = plt.subplots(1, len(variant_type_order), figsize=(15, 5), sharey=True)
     if len(variant_type_order) == 1:
         axes_rates = [axes_rates]
@@ -1409,7 +1502,12 @@ def _(allele_plot_rows, mo, plt, variant_type_order):
         axes_rates[0].text(0.5, 0.5, "No allele concordance summary", ha="center", va="center")
         axes_rates[0].set_axis_off()
     fig_rates.subplots_adjust(left=0.08, right=0.98, bottom=0.28, wspace=0.18)
-    fig_rates
+    mo.vstack(
+        [
+            mo.md("### Reference recall and query-only burden"),
+            fig_rates,
+        ]
+    )
     return
 
 
@@ -1479,41 +1577,43 @@ def _(defaultdict, genotype_summary_rows, short_label, to_float):
 
 
 @app.cell
-def _(fmt_count, genotype_plot_rows, mo):
-    mo.md("## Genotype Concordance and Missingness")
-    if genotype_plot_rows:
-        mo.ui.table(
-            [
-                {
-                    "caller": row["caller"],
-                    "variant_type": row["variant_type"],
-                    "genotype_concordance": round(row["genotype_concordance"], 6),
-                    "compared_genotypes": fmt_count(row["genotype_compared_count"]),
-                    "discordant": fmt_count(row["genotype_discordant_count"]),
-                    "query_missing": fmt_count(row["query_missing_count"]),
-                    "truth_missing_query_called": fmt_count(
-                        row["truth_missing_query_called_count"]
-                    ),
-                    "query_allele_absent": fmt_count(row["query_allele_absent_count"]),
-                    "reference_allele_absent": fmt_count(
-                        row["reference_allele_absent_count"]
-                    ),
-                }
-                for row in genotype_plot_rows
-            ],
-            page_size=10,
-        )
-    else:
-        mo.callout(
-            mo.md("No `genotype_concordance_summary.tsv` rows available."),
-            kind="warn",
-        )
+def _(empty_panel_note, fmt_count, genotype_plot_rows, mo):
+    mo.vstack(
+        [
+            mo.md("## Genotype Concordance and Missingness"),
+            mo.ui.table(
+                [
+                    {
+                        "caller": row["caller"],
+                        "variant_type": row["variant_type"],
+                        "genotype_concordance": round(row["genotype_concordance"], 6),
+                        "compared_genotypes": fmt_count(row["genotype_compared_count"]),
+                        "discordant": fmt_count(row["genotype_discordant_count"]),
+                        "query_missing": fmt_count(row["query_missing_count"]),
+                        "truth_missing_query_called": fmt_count(
+                            row["truth_missing_query_called_count"]
+                        ),
+                        "query_allele_absent": fmt_count(row["query_allele_absent_count"]),
+                        "reference_allele_absent": fmt_count(
+                            row["reference_allele_absent_count"]
+                        ),
+                    }
+                    for row in genotype_plot_rows
+                ],
+                page_size=10,
+            )
+            if genotype_plot_rows
+            else empty_panel_note(
+                "No `genotype_concordance_summary.tsv` rows available.",
+                "genotype_summary",
+            ),
+        ]
+    )
     return
 
 
 @app.cell
 def _(genotype_plot_rows, mo, plt, variant_type_order):
-    mo.md("### Genotype Concordance")
     fig_gt_concordance, axes_gt_concordance = plt.subplots(
         1,
         len(variant_type_order),
@@ -1556,13 +1656,17 @@ def _(genotype_plot_rows, mo, plt, variant_type_order):
         axes_gt_concordance[0].text(0.5, 0.5, "No genotype summary", ha="center", va="center")
         axes_gt_concordance[0].set_axis_off()
     fig_gt_concordance.subplots_adjust(left=0.19, right=0.98, bottom=0.18, wspace=0.22)
-    fig_gt_concordance
+    mo.vstack(
+        [
+            mo.md("### Genotype Concordance"),
+            fig_gt_concordance,
+        ]
+    )
     return
 
 
 @app.cell
 def _(fmt_count, genotype_plot_rows, mo, plt, variant_type_order):
-    mo.md("### Genotype Discordance and Missingness Burden")
     fig_gt_burden, axes_gt_burden = plt.subplots(
         1,
         len(variant_type_order),
@@ -1626,7 +1730,12 @@ def _(fmt_count, genotype_plot_rows, mo, plt, variant_type_order):
         axes_gt_burden[0].text(0.5, 0.5, "No genotype summary", ha="center", va="center")
         axes_gt_burden[0].set_axis_off()
     fig_gt_burden.subplots_adjust(left=0.19, right=0.98, bottom=0.24, wspace=0.3)
-    fig_gt_burden
+    mo.vstack(
+        [
+            mo.md("### Genotype Discordance and Missingness Burden"),
+            fig_gt_burden,
+        ]
+    )
     return
 
 
@@ -1663,37 +1772,39 @@ def _(sample_summary_rows, short_label, to_float):
 
 
 @app.cell
-def _(fmt_count, mo, sample_metric_rows):
-    mo.md("## Per-sample Metrics")
-    if sample_metric_rows:
-        mo.ui.table(
-            [
-                {
-                    "caller": row["caller"],
-                    "sample_id": row["sample_id"],
-                    "variant_type": row["variant_type"],
-                    "genotype_concordance": round(row["genotype_concordance"], 6),
-                    "discordance_rate": round(row["genotype_discordance_rate"], 6),
-                    "caller_missing_rate": round(row["caller_missing_rate"], 6),
-                    "compared_genotypes": fmt_count(row["genotype_compared_count"]),
-                    "query_missing": fmt_count(row["query_missing_count"]),
-                    "truth_missing_query_called": fmt_count(
-                        row["truth_missing_query_called_count"]
-                    ),
-                    "query_allele_absent": fmt_count(row["query_allele_absent_count"]),
-                    "reference_allele_absent": fmt_count(
-                        row["reference_allele_absent_count"]
-                    ),
-                }
-                for row in sample_metric_rows
-            ],
-            page_size=25,
-        )
-    else:
-        mo.callout(
-            mo.md("No `sample_concordance_summary.tsv` rows available."),
-            kind="warn",
-        )
+def _(empty_panel_note, fmt_count, mo, sample_metric_rows):
+    mo.vstack(
+        [
+            mo.md("## Per-sample Metrics"),
+            mo.ui.table(
+                [
+                    {
+                        "caller": row["caller"],
+                        "sample_id": row["sample_id"],
+                        "variant_type": row["variant_type"],
+                        "genotype_concordance": round(row["genotype_concordance"], 6),
+                        "discordance_rate": round(row["genotype_discordance_rate"], 6),
+                        "caller_missing_rate": round(row["caller_missing_rate"], 6),
+                        "compared_genotypes": fmt_count(row["genotype_compared_count"]),
+                        "query_missing": fmt_count(row["query_missing_count"]),
+                        "truth_missing_query_called": fmt_count(
+                            row["truth_missing_query_called_count"]
+                        ),
+                        "query_allele_absent": fmt_count(row["query_allele_absent_count"]),
+                        "reference_allele_absent": fmt_count(
+                            row["reference_allele_absent_count"]
+                        ),
+                    }
+                    for row in sample_metric_rows
+                ],
+                page_size=25,
+            )
+            if sample_metric_rows
+            else empty_panel_note(
+                "No `sample_concordance_summary.tsv` rows available.", "sample_summary"
+            ),
+        ]
+    )
     return
 
 
@@ -1776,65 +1887,80 @@ def _(plt):
 
 @app.cell
 def _(mo, plot_sample_metric_heatmap, sample_metric_rows, sample_order, variant_type_order):
-    mo.md("### Per-sample Genotype Concordance")
-    plot_sample_metric_heatmap(
-        rows=sample_metric_rows,
-        sample_order=sample_order,
-        variant_type_order=variant_type_order,
-        metric="genotype_concordance",
-        title="Genotype concordance by sample and caller",
-        colorbar_label="Concordance",
-        cmap="viridis",
-        vmin=0.97,
-        vmax=1.0,
+    mo.vstack(
+        [
+            mo.md("### Per-sample Genotype Concordance"),
+            plot_sample_metric_heatmap(
+                rows=sample_metric_rows,
+                sample_order=sample_order,
+                variant_type_order=variant_type_order,
+                metric="genotype_concordance",
+                title="Genotype concordance by sample and caller",
+                colorbar_label="Concordance",
+                cmap="viridis",
+                vmin=0.97,
+                vmax=1.0,
+            ),
+        ]
     )
     return
 
 
 @app.cell
 def _(mo, plot_sample_metric_heatmap, sample_metric_rows, sample_order, variant_type_order):
-    mo.md("### Per-sample Genotype Discordance")
-    plot_sample_metric_heatmap(
-        rows=sample_metric_rows,
-        sample_order=sample_order,
-        variant_type_order=variant_type_order,
-        metric="genotype_discordance_rate",
-        title="Genotype discordance rate by sample and caller",
-        colorbar_label="Discordant / compared genotypes",
-        cmap="magma",
-        vmin=0.0,
-        vmax=0.03,
+    mo.vstack(
+        [
+            mo.md("### Per-sample Genotype Discordance"),
+            plot_sample_metric_heatmap(
+                rows=sample_metric_rows,
+                sample_order=sample_order,
+                variant_type_order=variant_type_order,
+                metric="genotype_discordance_rate",
+                title="Genotype discordance rate by sample and caller",
+                colorbar_label="Discordant / compared genotypes",
+                cmap="magma",
+                vmin=0.0,
+                vmax=0.03,
+            ),
+        ]
     )
     return
 
 
 @app.cell
 def _(mo, plot_sample_metric_heatmap, sample_metric_rows, sample_order, variant_type_order):
-    mo.md("### Per-sample Caller Missingness")
-    plot_sample_metric_heatmap(
-        rows=sample_metric_rows,
-        sample_order=sample_order,
-        variant_type_order=variant_type_order,
-        metric="caller_missing_rate",
-        title="Caller missingness by sample and caller",
-        colorbar_label="Missing caller genotypes / genotype rows",
-        cmap="inferno",
-        vmin=0.0,
-        vmax=0.03,
+    mo.vstack(
+        [
+            mo.md("### Per-sample Caller Missingness"),
+            plot_sample_metric_heatmap(
+                rows=sample_metric_rows,
+                sample_order=sample_order,
+                variant_type_order=variant_type_order,
+                metric="caller_missing_rate",
+                title="Caller missingness by sample and caller",
+                colorbar_label="Missing caller genotypes / genotype rows",
+                cmap="inferno",
+                vmin=0.0,
+                vmax=0.03,
+            ),
+        ]
     )
     return
 
 
 @app.cell
-def _(af_summary_rows, mo):
-    mo.md("## Allele Frequency")
-    if af_summary_rows:
-        mo.ui.table(af_summary_rows, page_size=15)
-    else:
-        mo.callout(
-            mo.md("No `allele_frequency_summary.tsv` found under `tables/` or `summaries/`."),
-            kind="warn",
-        )
+def _(af_summary_rows, empty_panel_note, mo):
+    mo.vstack(
+        [
+            mo.md("## Allele Frequency"),
+            mo.ui.table(af_summary_rows, page_size=15)
+            if af_summary_rows
+            else empty_panel_note(
+                "No `allele_frequency_summary.tsv` found under `tables/` or `summaries/`.",
+                "af_summary",
+            ),
+        ]
+    )
     return
 
 
@@ -1862,36 +1988,40 @@ def _(af_summary_rows, short_label, to_float):
 
 
 @app.cell
-def _(af_overall_rows, fmt_count, mo):
-    mo.md("### Advanced AF Summary")
-    if af_overall_rows:
-        mo.ui.table(
-            [
-                {
-                    "caller": row["caller"],
-                    "variant_type": row["variant_type"],
-                    "alleles": fmt_count(row["allele_count"]),
-                    "compared_af": fmt_count(row["compared_af_count"]),
-                    "mean_signed_error": round(row["mean_signed_af_error"], 6),
-                    "mae": round(row["mae"], 6),
-                    "rmse": round(row["rmse"], 6),
-                    "pearson": round(row["pearson_af_correlation"], 6),
-                    "spearman": round(row["spearman_af_correlation"], 6),
-                    "slope": round(row["slope"], 6),
-                    "intercept": round(row["intercept"], 6),
-                }
-                for row in af_overall_rows
-            ],
-            page_size=10,
-        )
-    else:
-        mo.callout(mo.md("No all-caller AF summary rows available."), kind="warn")
+def _(af_overall_rows, empty_panel_note, fmt_count, mo):
+    mo.vstack(
+        [
+            mo.md("### Advanced AF Summary"),
+            mo.ui.table(
+                [
+                    {
+                        "caller": row["caller"],
+                        "variant_type": row["variant_type"],
+                        "alleles": fmt_count(row["allele_count"]),
+                        "compared_af": fmt_count(row["compared_af_count"]),
+                        "mean_signed_error": round(row["mean_signed_af_error"], 6),
+                        "mae": round(row["mae"], 6),
+                        "rmse": round(row["rmse"], 6),
+                        "pearson": round(row["pearson_af_correlation"], 6),
+                        "spearman": round(row["spearman_af_correlation"], 6),
+                        "slope": round(row["slope"], 6),
+                        "intercept": round(row["intercept"], 6),
+                    }
+                    for row in af_overall_rows
+                ],
+                page_size=10,
+            )
+            if af_overall_rows
+            else empty_panel_note(
+                "No all-caller AF summary rows available.", "af_summary"
+            ),
+        ]
+    )
     return
 
 
 @app.cell
 def _(af_overall_rows, mo, plt, variant_type_order):
-    mo.md("### AF Error")
     fig_af, axes_af = plt.subplots(1, len(variant_type_order), figsize=(15, 5), sharey=True)
     if len(variant_type_order) == 1:
         axes_af = [axes_af]
@@ -1940,13 +2070,17 @@ def _(af_overall_rows, mo, plt, variant_type_order):
         axes_af[0].text(0.5, 0.5, "No AF summary", ha="center", va="center")
         axes_af[0].set_axis_off()
     fig_af.subplots_adjust(left=0.08, right=0.98, bottom=0.3, wspace=0.18)
-    fig_af
+    mo.vstack(
+        [
+            mo.md("### AF Error"),
+            fig_af,
+        ]
+    )
     return
 
 
 @app.cell
 def _(af_overall_rows, mo, plt, variant_type_order):
-    mo.md("### AF Correlation")
     fig_af_corr, axes_af_corr = plt.subplots(
         1,
         len(variant_type_order),
@@ -1998,13 +2132,17 @@ def _(af_overall_rows, mo, plt, variant_type_order):
         axes_af_corr[0].text(0.5, 0.5, "No AF summary", ha="center", va="center")
         axes_af_corr[0].set_axis_off()
     fig_af_corr.subplots_adjust(left=0.08, right=0.98, bottom=0.28, wspace=0.18)
-    fig_af_corr
+    mo.vstack(
+        [
+            mo.md("### AF Correlation"),
+            fig_af_corr,
+        ]
+    )
     return
 
 
 @app.cell
 def _(af_overall_rows, mo, plt, variant_type_order):
-    mo.md("### AF Calibration")
     fig_af_cal, axes_af_cal = plt.subplots(
         len(variant_type_order),
         2,
@@ -2036,13 +2174,17 @@ def _(af_overall_rows, mo, plt, variant_type_order):
         axes_af_cal[0][0].set_axis_off()
         axes_af_cal[0][1].set_axis_off()
     fig_af_cal.subplots_adjust(left=0.08, right=0.98, bottom=0.12, hspace=0.55, wspace=0.18)
-    fig_af_cal
+    mo.vstack(
+        [
+            mo.md("### AF Calibration"),
+            fig_af_cal,
+        ]
+    )
     return
 
 
 @app.cell
 def _(af_bin_labels, af_bin_order, af_summary_rows, caller_color, caller_order, mo, plt, short_label, to_float, variant_type_order):
-    mo.md("### AF RMSE by Bin and Variant Type")
     fig_af_bins, axes_af_bins = plt.subplots(1, len(variant_type_order), figsize=(15, 5), sharey=True)
     if len(variant_type_order) == 1:
         axes_af_bins = [axes_af_bins]
@@ -2094,7 +2236,12 @@ def _(af_bin_labels, af_bin_order, af_summary_rows, caller_color, caller_order, 
         axes_af_bins[0].text(0.5, 0.5, "No AF-bin summary rows", ha="center", va="center")
         axes_af_bins[0].set_axis_off()
     fig_af_bins.subplots_adjust(left=0.08, right=0.98, bottom=0.28, wspace=0.18)
-    fig_af_bins
+    mo.vstack(
+        [
+            mo.md("### AF RMSE by Bin and Variant Type"),
+            fig_af_bins,
+        ]
+    )
     return
 
 
@@ -2109,7 +2256,6 @@ def _(
     to_float,
     variant_type_order,
 ):
-    mo.md("### Truth AF vs Caller AF Scatter")
     fig_af_scatter, axes_af_scatter = plt.subplots(
         1,
         len(variant_type_order),
@@ -2168,12 +2314,17 @@ def _(
         axes_af_scatter[0].text(0.5, 0.5, "No allele_frequency.tsv rows", ha="center", va="center")
         axes_af_scatter[0].set_axis_off()
     fig_af_scatter.subplots_adjust(left=0.08, right=0.98, bottom=0.24, top=0.88, wspace=0.14)
-    fig_af_scatter
+    mo.vstack(
+        [
+            mo.md("### Truth AF vs Caller AF Scatter"),
+            fig_af_scatter,
+        ]
+    )
     return
 
 
 @app.cell
-def _(genotype_quality_summary_rows, mo, quality_summary_rows):
+def _(empty_panel_note, genotype_quality_summary_rows, mo, quality_summary_rows):
     _quality_header = mo.vstack(
         [
             mo.md("## Quality and Filtering"),
@@ -2187,40 +2338,33 @@ def _(genotype_quality_summary_rows, mo, quality_summary_rows):
             ),
         ]
     )
-    if quality_summary_rows or genotype_quality_summary_rows:
-        mo.vstack(
-            [
-                _quality_header,
-                mo.hstack(
-                    [
-                        mo.callout(
-                            mo.md(f"`quality_filter_summary.tsv`: **{len(quality_summary_rows)} rows**"),
-                            kind="success" if quality_summary_rows else "warn",
-                        ),
-                        mo.callout(
-                            mo.md(
-                                f"`genotype_quality_summary.tsv`: **{len(genotype_quality_summary_rows)} rows**"
-                            ),
-                            kind="success" if genotype_quality_summary_rows else "warn",
-                        ),
-                    ],
-                    justify="start",
-                ),
-            ]
-        )
-    else:
-        mo.vstack(
-            [
-                _quality_header,
-                mo.callout(
-                    mo.md(
-                        "No quality/filter summaries found. Regenerate caller comparisons and "
-                        "`build_pop_comparison_summary.py` to populate QUAL/GQ/DP panels."
+    mo.vstack(
+        [
+            _quality_header,
+            mo.hstack(
+                [
+                    mo.callout(
+                        mo.md(f"`quality_filter_summary.tsv`: **{len(quality_summary_rows)} rows**"),
+                        kind="success" if quality_summary_rows else "warn",
                     ),
-                    kind="warn",
-                ),
-            ]
-        )
+                    mo.callout(
+                        mo.md(
+                            f"`genotype_quality_summary.tsv`: **{len(genotype_quality_summary_rows)} rows**"
+                        ),
+                        kind="success" if genotype_quality_summary_rows else "warn",
+                    ),
+                ],
+                justify="start",
+            )
+            if quality_summary_rows or genotype_quality_summary_rows
+            else empty_panel_note(
+                "No quality/filter summaries found. Regenerate caller comparisons and "
+                "`build_pop_comparison_summary.py` to populate QUAL/GQ/DP panels.",
+                "quality_summary",
+                "genotype_quality_summary",
+            ),
+        ]
+    )
     return
 
 
@@ -2261,25 +2405,28 @@ def _(quality_summary_rows, short_label, to_float):
 
 
 @app.cell
-def _(fmt_count, mo, quality_overall_rows):
-    mo.md("### VCF FILTER Category Summary")
-    if quality_overall_rows:
-        mo.ui.table(
-            [
-                {
-                    "caller": row["caller"],
-                    "variant_type": row["variant_type"],
-                    "filter_category": row["filter_category"],
-                    "alleles": fmt_count(row["allele_count"]),
-                    "qual_observed": fmt_count(row["qual_observed_count"]),
-                    "mean_qual": round(row["mean_qual"], 3),
-                }
-                for row in quality_overall_rows
-            ],
-            page_size=20,
-        )
-    else:
-        mo.callout(mo.md("No FILTER summary rows available."), kind="warn")
+def _(empty_panel_note, fmt_count, mo, quality_overall_rows):
+    mo.vstack(
+        [
+            mo.md("### VCF FILTER Category Summary"),
+            mo.ui.table(
+                [
+                    {
+                        "caller": row["caller"],
+                        "variant_type": row["variant_type"],
+                        "filter_category": row["filter_category"],
+                        "alleles": fmt_count(row["allele_count"]),
+                        "qual_observed": fmt_count(row["qual_observed_count"]),
+                        "mean_qual": round(row["mean_qual"], 3),
+                    }
+                    for row in quality_overall_rows
+                ],
+                page_size=20,
+            )
+            if quality_overall_rows
+            else empty_panel_note("No FILTER summary rows available.", "quality_summary"),
+        ]
+    )
     return
 
 
@@ -2294,7 +2441,6 @@ def _(
     to_float,
     variant_type_order,
 ):
-    mo.md("### PASS vs Filtered Alleles")
     fig_filter, axes_filter = plt.subplots(1, len(variant_type_order), figsize=(16, 5.5), sharex=False)
     if len(variant_type_order) == 1:
         axes_filter = [axes_filter]
@@ -2340,13 +2486,17 @@ def _(
         axes_filter[0].text(0.5, 0.5, "No FILTER rows", ha="center", va="center")
         axes_filter[0].set_axis_off()
     fig_filter.subplots_adjust(left=0.19, right=0.98, bottom=0.22, wspace=0.28)
-    fig_filter
+    mo.vstack(
+        [
+            mo.md("### PASS vs Filtered Alleles"),
+            fig_filter,
+        ]
+    )
     return
 
 
 @app.cell
 def _(caller_order, mo, plt, qual_bin_rows, short_label, variant_type_order):
-    mo.md("### QUAL Distribution by Caller")
     _qual_bin_order = ("missing", "0", "1-9", "10-19", "20-29", "30-49", "50-99", "100+")
     fig_qual, axes_qual = plt.subplots(1, len(variant_type_order), figsize=(16, 5.6), sharey=True)
     if len(variant_type_order) == 1:
@@ -2391,7 +2541,12 @@ def _(caller_order, mo, plt, qual_bin_rows, short_label, variant_type_order):
         axes_qual[0].text(0.5, 0.5, "No QUAL-bin rows", ha="center", va="center")
         axes_qual[0].set_axis_off()
     fig_qual.subplots_adjust(left=0.08, right=0.98, bottom=0.3, wspace=0.18)
-    fig_qual
+    mo.vstack(
+        [
+            mo.md("### QUAL Distribution by Caller"),
+            fig_qual,
+        ]
+    )
     return
 
 
@@ -2437,28 +2592,33 @@ def _(genotype_quality_summary_rows, short_label, to_float):
 
 
 @app.cell
-def _(fmt_count, genotype_gq_source_rows, mo):
-    mo.md("### Genotype Quality Source")
-    if genotype_gq_source_rows:
-        mo.ui.table(
-            [
-                {
-                    "caller": row["caller"],
-                    "variant_type": row["variant_type"],
-                    "genotype_rows": fmt_count(row["genotype_row_count"]),
-                    "gq_observed": fmt_count(row["gq_observed_count"]),
-                    "native_gq": fmt_count(row["gq_native_count"]),
-                    "estimated_from_gl": fmt_count(row["gq_estimated_from_gl_count"]),
-                    "estimated_from_pl": fmt_count(row["gq_estimated_from_pl_count"]),
-                    "missing_gq": fmt_count(row["gq_missing_count"]),
-                    "mean_gq": round(row["mean_gq"], 3),
-                }
-                for row in genotype_gq_source_rows
-            ],
-            page_size=20,
-        )
-    else:
-        mo.callout(mo.md("No GQ source summary rows available."), kind="warn")
+def _(empty_panel_note, fmt_count, genotype_gq_source_rows, mo):
+    mo.vstack(
+        [
+            mo.md("### Genotype Quality Source"),
+            mo.ui.table(
+                [
+                    {
+                        "caller": row["caller"],
+                        "variant_type": row["variant_type"],
+                        "genotype_rows": fmt_count(row["genotype_row_count"]),
+                        "gq_observed": fmt_count(row["gq_observed_count"]),
+                        "native_gq": fmt_count(row["gq_native_count"]),
+                        "estimated_from_gl": fmt_count(row["gq_estimated_from_gl_count"]),
+                        "estimated_from_pl": fmt_count(row["gq_estimated_from_pl_count"]),
+                        "missing_gq": fmt_count(row["gq_missing_count"]),
+                        "mean_gq": round(row["mean_gq"], 3),
+                    }
+                    for row in genotype_gq_source_rows
+                ],
+                page_size=20,
+            )
+            if genotype_gq_source_rows
+            else empty_panel_note(
+                "No GQ source summary rows available.", "genotype_quality_summary"
+            ),
+        ]
+    )
     return
 
 
@@ -2494,7 +2654,6 @@ def _(caller_order, genotype_gq_rows, genotype_gq_source_rows, mo, plt, short_la
             "when native FORMAT/GQ is absent; compare with native GQ cautiously."
         )
 
-    mo.md("### Genotype Concordance by Native/Estimated GQ Bin")
     _gq_bin_order = ("missing", "0", "1-9", "10-19", "20-29", "30-49", "50+")
     fig_gq, axes_gq = plt.subplots(1, len(variant_type_order), figsize=(16, 5.6), sharey=True)
     if len(variant_type_order) == 1:
@@ -2555,7 +2714,12 @@ def _(caller_order, genotype_gq_rows, genotype_gq_source_rows, mo, plt, short_la
         axes_gq[0].text(0.5, 0.5, "No GQ-bin rows", ha="center", va="center")
         axes_gq[0].set_axis_off()
     fig_gq.subplots_adjust(left=0.08, right=0.98, bottom=0.36, wspace=0.18)
-    fig_gq
+    mo.vstack(
+        [
+            mo.md("### Genotype Concordance by Native/Estimated GQ Bin"),
+            fig_gq,
+        ]
+    )
     return
 
 
@@ -2716,15 +2880,6 @@ def _(genotype_quality_summary_rows, short_label, to_float):
 
 @app.cell
 def _(fmt_count, genotype_threshold_rows, mo, quality_threshold_rows):
-    mo.md("### Approximate QUAL/GQ/DP Threshold Sweeps")
-    mo.callout(
-        mo.md(
-            "Sweeps are computed from pre-binned summary tables, so thresholds are "
-            "discrete and approximate. `any` includes missing quality/depth bins; "
-            "numeric thresholds exclude missing values."
-        ),
-        kind="info",
-    )
     _quality_preview = [
         {
             "metric": "QUAL",
@@ -2751,13 +2906,25 @@ def _(fmt_count, genotype_threshold_rows, mo, quality_threshold_rows):
         }
         for row in genotype_threshold_rows
     ]
-    mo.ui.table([*_quality_preview, *_genotype_preview], page_size=30)
+    mo.vstack(
+        [
+            mo.md("### Approximate QUAL/GQ/DP Threshold Sweeps"),
+            mo.callout(
+                mo.md(
+                    "Sweeps are computed from pre-binned summary tables, so thresholds are "
+                    "discrete and approximate. `any` includes missing quality/depth bins; "
+                    "numeric thresholds exclude missing values."
+                ),
+                kind="info",
+            ),
+            mo.ui.table([*_quality_preview, *_genotype_preview], page_size=30),
+        ]
+    )
     return
 
 
 @app.cell
 def _(caller_order, mo, plt, quality_threshold_rows, short_label, variant_type_order):
-    mo.md("### QUAL Threshold Sweep")
     _threshold_order = ("any", ">=0", ">=1", ">=10", ">=20", ">=30", ">=50", ">=100")
     fig_qual_sweep, axes_qual_sweep = plt.subplots(
         1,
@@ -2808,13 +2975,17 @@ def _(caller_order, mo, plt, quality_threshold_rows, short_label, variant_type_o
         axes_qual_sweep[0].text(0.5, 0.5, "No QUAL threshold rows", ha="center", va="center")
         axes_qual_sweep[0].set_axis_off()
     fig_qual_sweep.subplots_adjust(left=0.08, right=0.98, bottom=0.28, wspace=0.18)
-    fig_qual_sweep
+    mo.vstack(
+        [
+            mo.md("### QUAL Threshold Sweep"),
+            fig_qual_sweep,
+        ]
+    )
     return
 
 
 @app.cell
 def _(caller_order, genotype_threshold_rows, mo, plt, short_label, variant_type_order):
-    mo.md("### GQ and DP Threshold Sweeps")
     _threshold_order_by_metric = {
         "GQ": ("any", ">=0", ">=1", ">=10", ">=20", ">=30", ">=50"),
         "DP": ("any", ">=0", ">=1", ">=5", ">=10", ">=20", ">=30", ">=50"),
@@ -2880,30 +3051,41 @@ def _(caller_order, genotype_threshold_rows, mo, plt, short_label, variant_type_
         axes_gt_sweep[0][0].text(0.5, 0.5, "No GQ/DP threshold rows", ha="center", va="center")
         axes_gt_sweep[0][0].set_axis_off()
     fig_gt_sweep.subplots_adjust(left=0.08, right=0.98, bottom=0.18, hspace=0.5, wspace=0.18)
-    fig_gt_sweep
+    mo.vstack(
+        [
+            mo.md("### GQ and DP Threshold Sweeps"),
+            fig_gt_sweep,
+        ]
+    )
     return
 
 
 @app.cell
-def _(distance_correlation_rows, mo):
-    mo.md("## Distance Matrix Correlation")
-    mo.callout(
-        mo.md("Population-structure distances are currently **SNP-only** and use **Kosman distance**."),
-        kind="info",
+def _(distance_correlation_rows, empty_panel_note, mo):
+    mo.vstack(
+        [
+            mo.md("## Distance Matrix Correlation"),
+            mo.callout(
+                mo.md(
+                    "Population-structure distances are currently **SNP-only** and use "
+                    "**Kosman distance**."
+                ),
+                kind="info",
+            ),
+            mo.ui.table(distance_correlation_rows, page_size=15)
+            if distance_correlation_rows
+            else empty_panel_note(
+                "No `distance_matrix_correlation.tsv` found under "
+                "`population_structure/<universe>/`.",
+                "distance_correlation",
+            ),
+        ]
     )
-    if distance_correlation_rows:
-        mo.ui.table(distance_correlation_rows, page_size=15)
-    else:
-        mo.callout(
-            mo.md("No `distance_matrix_correlation.tsv` found under `population_structure/<universe>/`."),
-            kind="warn",
-        )
     return
 
 
 @app.cell
 def _(distance_correlation_rows, mo, plt, short_label, to_float):
-    mo.md("### SNP-only Kosman Matrix Correlation by Caller")
     _metrics = ("kosman_distance",)
     fig_distance_corr, axes_distance_corr = plt.subplots(1, len(_metrics), figsize=(10, 5), sharey=True)
     if len(_metrics) == 1:
@@ -2950,13 +3132,17 @@ def _(distance_correlation_rows, mo, plt, short_label, to_float):
         axes_distance_corr[0].text(0.5, 0.5, "No matrix correlation rows", ha="center", va="center")
         axes_distance_corr[0].set_axis_off()
     fig_distance_corr.subplots_adjust(left=0.08, right=0.98, bottom=0.3, wspace=0.18)
-    fig_distance_corr
+    mo.vstack(
+        [
+            mo.md("### SNP-only Kosman Matrix Correlation by Caller"),
+            fig_distance_corr,
+        ]
+    )
     return (fig_distance_corr,)
 
 
 @app.cell
 def _(distance_correlation_rows, mo, plt, short_label, to_float):
-    mo.md("### SNP-only Kosman Matrix Error by Caller")
     _metrics = ("kosman_distance",)
     fig_distance_error, axes_distance_error = plt.subplots(1, len(_metrics), figsize=(10, 5), sharey=False)
     if len(_metrics) == 1:
@@ -2994,13 +3180,26 @@ def _(distance_correlation_rows, mo, plt, short_label, to_float):
         axes_distance_error[0].text(0.5, 0.5, "No matrix error rows", ha="center", va="center")
         axes_distance_error[0].set_axis_off()
     fig_distance_error.subplots_adjust(left=0.08, right=0.98, bottom=0.3, wspace=0.18)
-    fig_distance_error
+    mo.vstack(
+        [
+            mo.md("### SNP-only Kosman Matrix Error by Caller"),
+            fig_distance_error,
+        ]
+    )
     return
 
 
 @app.cell
-def _(defaultdict, distance_rows, mo, plt, scatter_caller_color, short_label, to_float):
-    mo.md("### SNP-only Kosman Truth vs Caller Pairwise Distances")
+def _(
+    defaultdict,
+    distance_rows,
+    empty_panel_note,
+    mo,
+    plt,
+    scatter_caller_color,
+    short_label,
+    to_float,
+):
     _metrics = ("kosman_distance",)
     fig_distance_scatter, axes_distance_scatter = plt.subplots(
         1,
@@ -3084,7 +3283,27 @@ def _(defaultdict, distance_rows, mo, plt, scatter_caller_color, short_label, to
         axes_distance_scatter[0].text(0.5, 0.5, "No distance rows", ha="center", va="center")
         axes_distance_scatter[0].set_axis_off()
     fig_distance_scatter.subplots_adjust(left=0.08, right=0.98, bottom=0.24, wspace=0.18)
-    fig_distance_scatter
+    # The figure draws its own "No distance rows" when there is nothing to
+    # plot, but it cannot say why, and a refused `distance_metrics.tsv` looks
+    # from here exactly like one that was never built. The note goes beside the
+    # figure rather than inside it: what the panel draws is unchanged.
+    mo.vstack(
+        [
+            mo.md("### SNP-only Kosman Truth vs Caller Pairwise Distances"),
+            fig_distance_scatter,
+            *(
+                []
+                if distance_rows
+                else [
+                    empty_panel_note(
+                        "No `distance_metrics.tsv` found under "
+                        "`population_structure/<universe>/`.",
+                        "distance",
+                    )
+                ]
+            ),
+        ]
+    )
     return
 
 
