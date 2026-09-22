@@ -35,6 +35,18 @@ DEFAULT_OUTPUT_ROOT = Path("results/ibs_population_benchmark/truth")
 
 @dataclass(frozen=True)
 class PopReferenceMergeResult:
+    """What the reference merge did, described in the paths it leaves behind.
+
+    ``command`` and ``index_command`` both name the callset's final path, on
+    every return path and whether or not this run did the work. The run merges
+    and indexes inside a temporary directory and moves the result into place,
+    but that directory is the atomic write and not the provenance: its name is
+    new every run, it is gone by the time anyone reads the manifest, and
+    recording it would make two identical runs write different manifests. The
+    final paths are what the fingerprint hashes, so these two fields say the
+    same thing the reuse decision says.
+    """
+
     output_vcf: Path
     output_index: Path
     runtime_seconds: float | None
@@ -196,7 +208,7 @@ def _write_reference_raw_vcf(
 ) -> PopReferenceMergeResult:
     output_index = Path(f"{output_vcf}.tbi")
     command = _merge_command(config, output_vcf=output_vcf, bcftools=bcftools)
-    index_command = (bcftools, "index", "--force", "--tbi", str(_runtime_path(config.project_root, output_vcf)))
+    index_command = _index_command(config, output_vcf=output_vcf, bcftools=bcftools)
     fingerprint = build_pop_derived_artifact_fingerprint(
         artifact_type="ibs_reference_raw_vcf",
         command=(*command, "&&", *index_command),
@@ -252,7 +264,7 @@ def _write_reference_raw_vcf(
         temp_vcf = tmp_dir / output_vcf.name
         temp_index = Path(f"{temp_vcf}.tbi")
         merge_cmd = list(_merge_command(config, output_vcf=temp_vcf, bcftools=bcftools))
-        executed_index_cmd = [bcftools, "index", "--force", "--tbi", str(temp_vcf)]
+        executed_index_cmd = list(_index_command(config, output_vcf=temp_vcf, bcftools=bcftools))
         _run_checked(merge_cmd, code="IBS_REFERENCE_MERGE_FAILED")
         _run_checked(executed_index_cmd, code="IBS_REFERENCE_INDEX_FAILED")
         temp_vcf.replace(runtime_output)
@@ -288,6 +300,30 @@ def _merge_command(
         "-o",
         str(_runtime_path(config.project_root, output_vcf)),
         *[str(sample.truth_vcf) for sample in config.samples],
+    )
+
+
+def _index_command(
+    config: PopulationConfig,
+    *,
+    output_vcf: Path,
+    bcftools: str,
+) -> tuple[str, ...]:
+    """The index pass of the reference merge, written once and bound to a path late.
+
+    The same shape as _merge_command, and for the same reason: the fingerprint
+    hashes this command against the callset's final path, while the run hands
+    it the temporary file it is about to move into place. Spelling the flags
+    twice is how a fingerprint comes to describe an index the pipeline never
+    built -- swapping --tbi for --csi in the plan alone moves the recorded
+    digest and runs exactly as before.
+    """
+    return (
+        bcftools,
+        "index",
+        "--force",
+        "--tbi",
+        str(_runtime_path(config.project_root, output_vcf)),
     )
 
 

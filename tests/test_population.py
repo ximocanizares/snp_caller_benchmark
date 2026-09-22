@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from conftest import rebound_to_plan, recording_scratch_directories
 
 from snp_pipeline.errors import InputValidationError
 from snp_pipeline.population import (
@@ -456,36 +457,6 @@ def _written_path(command: list[str] | tuple[str, ...]) -> str:
     return parts[-1]
 
 
-def _rebound_to_plan(
-    executed: list[list[str]],
-    planned: tuple[tuple[str, ...], ...],
-) -> tuple[tuple[str, ...], ...]:
-    """Rewrite the scratch paths in ``executed`` as the paths ``planned`` names.
-
-    The plan and the run disagree about where the intermediates live, and on
-    purpose: the plan names stable stand-ins so the reuse fingerprint does not
-    move with the temp directory, while the run names the temp directory it
-    just made. Mapping each pass's write target onto the planned one is the
-    whole of that allowed difference, so everything left -- the flags, their
-    order, the reference, the regions, which file each pass reads -- has to
-    match exactly.
-    """
-    assert len(executed) == len(planned), (
-        f"the run made {len(executed)} passes and the plan describes {len(planned)}"
-    )
-    substitutions = {
-        _written_path(run): _written_path(plan)
-        for run, plan in zip(executed, planned, strict=True)
-    }
-    assert any(run != plan for run, plan in substitutions.items()), (
-        "the run and the plan named the same paths, so this comparison proves nothing"
-    )
-    return tuple(
-        tuple(substitutions.get(argument, argument) for argument in command)
-        for command in executed
-    )
-
-
 def test_canonical_normalization_runs_the_commands_it_fingerprints(tmp_path: Path) -> None:
     """The reuse fingerprint must describe the normalization that actually ran.
 
@@ -506,17 +477,26 @@ def test_canonical_normalization_runs_the_commands_it_fingerprints(tmp_path: Pat
     planned = write_canonical_normalized_vcf(
         config, raw_vcf=raw_vcf, output_vcf=output_vcf, dry_run=True
     )
-    with patch("snp_pipeline.population.subprocess.run", side_effect=_recording_bcftools(calls)):
+    with (
+        recording_scratch_directories(
+            "snp_pipeline.population.tempfile.TemporaryDirectory"
+        ) as scratch,
+        patch("snp_pipeline.population.subprocess.run", side_effect=_recording_bcftools(calls)),
+    ):
         executed = write_canonical_normalized_vcf(
             config, raw_vcf=raw_vcf, output_vcf=output_vcf
         )
 
     assert planned.dry_run is True
     assert executed.skipped is False
-    assert _rebound_to_plan(calls, planned.commands) == planned.commands
-    assert _rebound_to_plan([list(c) for c in executed.commands], planned.commands) == (
+    # One scratch directory, so nothing outside it can be rebound away.
+    assert len(scratch) == 1
+    assert rebound_to_plan(calls, planned.commands, scratch_directories=scratch) == (
         planned.commands
     )
+    assert rebound_to_plan(
+        [list(c) for c in executed.commands], planned.commands, scratch_directories=scratch
+    ) == planned.commands
 
 
 def test_analysis_bcf_cache_runs_the_commands_it_fingerprints(tmp_path: Path) -> None:
@@ -538,17 +518,100 @@ def test_analysis_bcf_cache_runs_the_commands_it_fingerprints(tmp_path: Path) ->
     planned = write_pop_analysis_bcf_cache(
         config, input_vcf=input_vcf, output_bcf=output_bcf, dry_run=True
     )
-    with patch("snp_pipeline.population.subprocess.run", side_effect=_recording_bcftools(calls)):
+    with (
+        recording_scratch_directories(
+            "snp_pipeline.population.tempfile.TemporaryDirectory"
+        ) as scratch,
+        patch("snp_pipeline.population.subprocess.run", side_effect=_recording_bcftools(calls)),
+    ):
         executed = write_pop_analysis_bcf_cache(
             config, input_vcf=input_vcf, output_bcf=output_bcf
         )
 
     assert planned.dry_run is True
     assert executed.skipped is False
-    assert _rebound_to_plan(calls, planned.commands) == planned.commands
-    assert _rebound_to_plan([list(c) for c in executed.commands], planned.commands) == (
+    # One scratch directory, so nothing outside it can be rebound away.
+    assert len(scratch) == 1
+    assert rebound_to_plan(calls, planned.commands, scratch_directories=scratch) == (
         planned.commands
     )
+    assert rebound_to_plan(
+        [list(c) for c in executed.commands], planned.commands, scratch_directories=scratch
+    ) == planned.commands
+
+
+def test_canonical_normalization_plan_pins_the_paths_it_fingerprints(tmp_path: Path) -> None:
+    """The stand-ins the plan names are part of what the fingerprint promises.
+
+    They are hashed into every sidecar the population arm has written, so
+    renaming one -- even to something tidier, even with the run left alone --
+    invalidates every stored fingerprint on every machine at once and makes the
+    arm renormalize from raw VCFs. Nothing else notices: the run is unchanged
+    and the plan still matches it. Pinning the plan's paths here is what makes
+    that cost a decision instead of a rename.
+    """
+    config_path = _write_synthetic_config(tmp_path)
+    config = load_population_config(config_path, project_root=tmp_path)
+    raw_vcf = tmp_path / "callers" / "freebayes" / "raw.vcf.gz"
+    raw_vcf.parent.mkdir(parents=True)
+    raw_vcf.write_text("raw\n", encoding="ascii")
+    output_vcf = raw_vcf.with_name("normalized.vcf.gz")
+
+    planned = write_canonical_normalized_vcf(
+        config, raw_vcf=raw_vcf, output_vcf=output_vcf, dry_run=True
+    )
+
+    filtered = output_vcf.parent / ".normalization.filtered.bcf"
+    atomized = output_vcf.parent / ".normalization.atomized.bcf"
+    # What each pass writes, then what each pass reads; the index pass names the
+    # file it indexes in both.
+    assert [_written_path(command) for command in planned.commands] == [
+        str(filtered),
+        str(atomized),
+        str(output_vcf),
+        str(output_vcf),
+    ]
+    assert [command[-1] for command in planned.commands] == [
+        str(raw_vcf),
+        str(filtered),
+        str(atomized),
+        str(output_vcf),
+    ]
+
+
+def test_analysis_bcf_cache_plan_pins_the_paths_it_fingerprints(tmp_path: Path) -> None:
+    """The cache's plan names its own stand-ins, and pays the same price for a rename.
+
+    It also indexes its final path rather than a scratch file, because the .csi
+    has to land beside the cache after the move. That is the one path here the
+    plan and the run agree on exactly, so a plan that names some other file
+    would describe indexing nothing indexes.
+    """
+    config_path = _write_synthetic_config(tmp_path)
+    config = load_population_config(config_path, project_root=tmp_path)
+    input_vcf = tmp_path / "callers" / "freebayes" / "normalized.vcf.gz"
+    input_vcf.parent.mkdir(parents=True)
+    input_vcf.write_text("normalized vcf\n", encoding="ascii")
+    output_bcf = tmp_path / "analysis_cache" / "freebayes.bcf"
+
+    planned = write_pop_analysis_bcf_cache(
+        config, input_vcf=input_vcf, output_bcf=output_bcf, dry_run=True
+    )
+
+    filtered = output_bcf.parent / ".analysis-cache.filtered.bcf"
+    atomized = output_bcf.parent / ".analysis-cache.atomized.bcf"
+    assert [_written_path(command) for command in planned.commands] == [
+        str(filtered),
+        str(atomized),
+        str(output_bcf),
+        str(output_bcf),
+    ]
+    assert [command[-1] for command in planned.commands] == [
+        str(input_vcf),
+        str(filtered),
+        str(atomized),
+        str(output_bcf),
+    ]
 
 
 def test_canonical_normalization_fingerprint_survives_a_new_temp_directory(

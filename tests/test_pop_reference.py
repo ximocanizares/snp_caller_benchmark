@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+from conftest import rebound_to_plan, recording_scratch_directories
 
 from snp_pipeline.errors import InputValidationError
 from snp_pipeline.population import fingerprint_sidecar_path, load_population_config
@@ -93,6 +96,105 @@ def test_reference_raw_merge_reuses_dry_run_outputs_with_matching_fingerprint(
 
     assert first.output_vcf == second.output_vcf
     assert second.skipped is True
+
+
+def test_reference_merge_runs_the_commands_it_fingerprints(tmp_path: Path) -> None:
+    """The reference callset's fingerprint has to describe the merge that ran.
+
+    The merge and the index are hashed into one fingerprint, and that
+    fingerprint decides whether the whole cohort merge is skipped on the next
+    run. The index pass was spelled twice -- once against the callset's final
+    path for the hash, once against the temporary file for the run -- and
+    nothing held the two together: swapping --tbi for --csi in the first alone
+    moved the recorded digest and changed nothing bcftools was handed.
+    """
+    config_path = _write_population_config(tmp_path)
+    config = load_population_config(config_path, project_root=tmp_path)
+    output_vcf = tmp_path / "truth" / "truth_reference_cohort.raw.vcf.gz"
+    calls: list[list[str]] = []
+
+    with (
+        recording_scratch_directories(
+            "snp_pipeline.pop_reference.tempfile.TemporaryDirectory"
+        ) as scratch,
+        patch("snp_pipeline.pop_reference.subprocess.run", side_effect=_recording_bcftools(calls)),
+    ):
+        result = _write_reference_raw_vcf(
+            config,
+            output_vcf=output_vcf,
+            bcftools="bcftools",
+            dry_run=False,
+            force=True,
+        )
+
+    assert result.skipped is False
+    # One scratch directory, so nothing outside it can be rebound away.
+    assert len(scratch) == 1
+    planned = (result.command, result.index_command)
+    assert rebound_to_plan(calls, planned, scratch_directories=scratch) == planned
+
+
+def test_reference_merge_reports_the_callset_path_not_the_scratch_file(
+    tmp_path: Path,
+) -> None:
+    """Both reported commands name the callset, on the path that did the work.
+
+    The merge and the index happen in a temporary directory and are moved into
+    place. That directory is the atomic write, not the provenance: it is gone
+    by the time anyone reads the manifest, and its name is new every run, so
+    recording it would make two identical runs write different manifests. What
+    the manifest records is what the fingerprint hashed.
+    """
+    config_path = _write_population_config(tmp_path)
+    config = load_population_config(config_path, project_root=tmp_path)
+    output_vcf = tmp_path / "truth" / "truth_reference_cohort.raw.vcf.gz"
+    calls: list[list[str]] = []
+
+    with (
+        recording_scratch_directories(
+            "snp_pipeline.pop_reference.tempfile.TemporaryDirectory"
+        ) as scratch,
+        patch("snp_pipeline.pop_reference.subprocess.run", side_effect=_recording_bcftools(calls)),
+    ):
+        executed = _write_reference_raw_vcf(
+            config,
+            output_vcf=output_vcf,
+            bcftools="bcftools",
+            dry_run=False,
+            force=True,
+        )
+    planned = _write_reference_raw_vcf(
+        config,
+        output_vcf=output_vcf,
+        bcftools="bcftools",
+        dry_run=True,
+        force=False,
+    )
+
+    assert executed.command == planned.command
+    assert executed.index_command == planned.index_command
+    assert executed.index_command[-1] == str(output_vcf)
+    assert not [
+        argument
+        for command in (executed.command, executed.index_command)
+        for argument in command
+        if any(Path(argument).is_relative_to(directory) for directory in scratch)
+    ]
+
+
+def _recording_bcftools(calls: list[list[str]]):
+    """A bcftools stand-in that records its argv and produces the files asked of it."""
+
+    def run_command(command: list[str], check: bool, capture_output: bool, text: bool):
+        calls.append(list(command))
+        if "-o" in command:
+            Path(command[command.index("-o") + 1]).write_text("merged\n", encoding="ascii")
+        if command[1] == "index":
+            suffix = ".tbi" if "--tbi" in command else ".csi"
+            Path(f"{command[-1]}{suffix}").write_text("index\n", encoding="ascii")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    return run_command
 
 
 def _write_population_config(
