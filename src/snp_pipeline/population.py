@@ -664,7 +664,9 @@ def write_canonical_normalized_vcf(
     commands = _normalization_commands(
         config=config,
         raw_vcf=raw_vcf,
-        output_vcf=normalized_vcf,
+        workspace=_placeholder_workspace(
+            _runtime_path(config.project_root, normalized_vcf), prefix="normalization"
+        ),
         bcftools=bcftools,
     )
     if dry_run:
@@ -734,56 +736,21 @@ def write_canonical_normalized_vcf(
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix=".ibs-normalized-vcf-", dir=output_path.parent) as tmp:
         tmp_dir = Path(tmp)
-        filtered_bcf = tmp_dir / "filtered.bcf"
-        atomized_bcf = tmp_dir / "atomized.bcf"
         temp_vcf = tmp_dir / normalized_vcf.name
         temp_index = Path(f"{temp_vcf}.tbi")
-        view_cmd = [
-            bcftools,
-            "view",
-            "-R",
-            str(config.regions_bed),
-            "-f",
-            "PASS,.",
-            "-Ou",
-            "-o",
-            str(filtered_bcf),
-            str(raw_path),
-        ]
-        atomize_cmd = [
-            bcftools,
-            "norm",
-            "-f",
-            str(config.reference_fasta),
-            "-a",
-            "--atom-overlaps",
-            POP_ATOM_OVERLAPS,
-            "-Ou",
-            "-o",
-            str(atomized_bcf),
-            str(filtered_bcf),
-        ]
-        split_cmd = [
-            bcftools,
-            "norm",
-            "-f",
-            str(config.reference_fasta),
-            "-m",
-            "-any",
-            "-Oz",
-            "-o",
-            str(temp_vcf),
-            str(atomized_bcf),
-        ]
-        index_cmd = [bcftools, "index", "--force", "--tbi", str(temp_vcf)]
-        executed_commands = (
-            tuple(view_cmd),
-            tuple(atomize_cmd),
-            tuple(split_cmd),
-            tuple(index_cmd),
+        executed_commands = _normalization_commands(
+            config=config,
+            raw_vcf=raw_vcf,
+            workspace=_NormalizationWorkspace(
+                filtered_bcf=tmp_dir / "filtered.bcf",
+                atomized_bcf=tmp_dir / "atomized.bcf",
+                output=temp_vcf,
+                index_target=temp_vcf,
+            ),
+            bcftools=bcftools,
         )
-        for command in (view_cmd, atomize_cmd, split_cmd, index_cmd):
-            _run_normalization_command(command)
+        for command in executed_commands:
+            _run_normalization_command(list(command))
         shutil.move(str(temp_vcf), output_path)
         shutil.move(str(temp_index), output_index_path)
     runtime_seconds = round(time.monotonic() - started, 3)
@@ -822,7 +789,9 @@ def write_pop_analysis_bcf_cache(
     commands = _analysis_bcf_cache_commands(
         config=config,
         input_vcf=input_vcf,
-        output_bcf=output_bcf,
+        workspace=_placeholder_workspace(
+            _runtime_path(config.project_root, output_bcf), prefix="analysis-cache"
+        ),
         bcftools=bcftools,
     )
     if dry_run:
@@ -894,52 +863,24 @@ def write_pop_analysis_bcf_cache(
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix=".ibs-analysis-bcf-", dir=output_path.parent) as tmp:
         tmp_dir = Path(tmp)
-        filtered_bcf = tmp_dir / "filtered.bcf"
-        atomized_bcf = tmp_dir / "atomized.bcf"
         temp_bcf = tmp_dir / output_bcf.name
-        view_cmd = [
-            bcftools,
-            "view",
-            "-R",
-            str(config.regions_bed),
-            "-f",
-            "PASS,.",
-            "-Ou",
-            "-o",
-            str(filtered_bcf),
-            str(input_path),
-        ]
-        atomize_cmd = [
-            bcftools,
-            "norm",
-            "-f",
-            str(config.reference_fasta),
-            "-a",
-            "--atom-overlaps",
-            POP_ATOM_OVERLAPS,
-            "-Ou",
-            "-o",
-            str(atomized_bcf),
-            str(filtered_bcf),
-        ]
-        split_cmd = [
-            bcftools,
-            "norm",
-            "-f",
-            str(config.reference_fasta),
-            "-m",
-            "-any",
-            "-Ob",
-            "-o",
-            str(temp_bcf),
-            str(atomized_bcf),
-        ]
-        executed_commands = (tuple(view_cmd), tuple(atomize_cmd), tuple(split_cmd))
-        for command in (view_cmd, atomize_cmd, split_cmd):
-            _run_normalization_command(command)
+        executed_commands = _analysis_bcf_cache_commands(
+            config=config,
+            input_vcf=input_vcf,
+            workspace=_NormalizationWorkspace(
+                filtered_bcf=tmp_dir / "filtered.bcf",
+                atomized_bcf=tmp_dir / "atomized.bcf",
+                output=temp_bcf,
+                # The index is the one pass that runs on the final path, after
+                # the move, so the .csi lands beside the cache it indexes.
+                index_target=output_path,
+            ),
+            bcftools=bcftools,
+        )
+        for command in executed_commands[:-1]:
+            _run_normalization_command(list(command))
         shutil.move(str(temp_bcf), output_path)
-    index_cmd = [bcftools, "index", "--force", str(output_path)]
-    _run_normalization_command(index_cmd)
+    _run_normalization_command(list(executed_commands[-1]))
     runtime_seconds = round(time.monotonic() - started, 3)
     write_dependency_fingerprint(
         fingerprint_path,
@@ -953,7 +894,7 @@ def write_pop_analysis_bcf_cache(
         output_bcf=output_bcf,
         output_index=output_index,
         runtime_seconds=runtime_seconds,
-        commands=(*executed_commands, tuple(index_cmd)),
+        commands=executed_commands,
     )
 
 
@@ -2090,16 +2031,55 @@ def _validate_required_contigs(
         )
 
 
-def _normalization_commands(
+@dataclass(frozen=True)
+class _NormalizationWorkspace:
+    """Where one normalization run reads and writes: intermediates, output, index.
+
+    This is the whole of what the fingerprinted plan and the run that happens
+    are allowed to disagree about, and they have to disagree about it: the plan
+    binds stand-ins that are the same from run to run, the run binds the
+    temporary directory it just made. The flags and their order come from
+    _normalization_pass_commands either way, so the fingerprint cannot describe
+    a normalization the pipeline did not run.
+    """
+
+    filtered_bcf: Path
+    atomized_bcf: Path
+    output: Path
+    index_target: Path
+
+
+def _placeholder_workspace(output_path: Path, *, prefix: str) -> _NormalizationWorkspace:
+    """Bind a workspace to paths that never move, for the reuse fingerprint.
+
+    Nothing is written to them. They stand in for the temporary directory,
+    whose name is new on every run: hash that name and no later run could ever
+    match the recorded fingerprint, so nothing would be reused and the
+    population arm would normalize from raw VCFs forever.
+    """
+    return _NormalizationWorkspace(
+        filtered_bcf=output_path.parent / f".{prefix}.filtered.bcf",
+        atomized_bcf=output_path.parent / f".{prefix}.atomized.bcf",
+        output=output_path,
+        index_target=output_path,
+    )
+
+
+def _normalization_pass_commands(
     *,
     config: PopulationConfig,
-    raw_vcf: Path,
-    output_vcf: Path,
+    source: Path,
+    workspace: _NormalizationWorkspace,
     bcftools: str,
+    output_type: str,
+    index_flags: tuple[str, ...],
 ) -> tuple[tuple[str, ...], ...]:
-    output_path = _runtime_path(config.project_root, output_vcf)
-    filtered_bcf = output_path.parent / ".normalization.filtered.bcf"
-    atomized_bcf = output_path.parent / ".normalization.atomized.bcf"
+    """The IBS canonical normalization, written once: restrict, atomize, split, index.
+
+    Atomizing before splitting is the policy and not an implementation detail;
+    see write_canonical_normalized_vcf for what the other order does to a
+    shared atom.
+    """
     return (
         (
             bcftools,
@@ -2110,8 +2090,8 @@ def _normalization_commands(
             "PASS,.",
             "-Ou",
             "-o",
-            str(filtered_bcf),
-            str(_runtime_path(config.project_root, raw_vcf)),
+            str(workspace.filtered_bcf),
+            str(source),
         ),
         (
             bcftools,
@@ -2123,8 +2103,8 @@ def _normalization_commands(
             POP_ATOM_OVERLAPS,
             "-Ou",
             "-o",
-            str(atomized_bcf),
-            str(filtered_bcf),
+            str(workspace.atomized_bcf),
+            str(workspace.filtered_bcf),
         ),
         (
             bcftools,
@@ -2133,12 +2113,29 @@ def _normalization_commands(
             str(config.reference_fasta),
             "-m",
             "-any",
-            "-Oz",
+            output_type,
             "-o",
-            str(output_path),
-            str(atomized_bcf),
+            str(workspace.output),
+            str(workspace.atomized_bcf),
         ),
-        (bcftools, "index", "--force", "--tbi", str(output_path)),
+        (bcftools, "index", *index_flags, str(workspace.index_target)),
+    )
+
+
+def _normalization_commands(
+    *,
+    config: PopulationConfig,
+    raw_vcf: Path,
+    workspace: _NormalizationWorkspace,
+    bcftools: str,
+) -> tuple[tuple[str, ...], ...]:
+    return _normalization_pass_commands(
+        config=config,
+        source=_runtime_path(config.project_root, raw_vcf),
+        workspace=workspace,
+        bcftools=bcftools,
+        output_type="-Oz",
+        index_flags=("--force", "--tbi"),
     )
 
 
@@ -2146,51 +2143,16 @@ def _analysis_bcf_cache_commands(
     *,
     config: PopulationConfig,
     input_vcf: Path,
-    output_bcf: Path,
+    workspace: _NormalizationWorkspace,
     bcftools: str,
 ) -> tuple[tuple[str, ...], ...]:
-    output_path = _runtime_path(config.project_root, output_bcf)
-    filtered_bcf = output_path.parent / ".analysis-cache.filtered.bcf"
-    atomized_bcf = output_path.parent / ".analysis-cache.atomized.bcf"
-    return (
-        (
-            bcftools,
-            "view",
-            "-R",
-            str(config.regions_bed),
-            "-f",
-            "PASS,.",
-            "-Ou",
-            "-o",
-            str(filtered_bcf),
-            str(_runtime_path(config.project_root, input_vcf)),
-        ),
-        (
-            bcftools,
-            "norm",
-            "-f",
-            str(config.reference_fasta),
-            "-a",
-            "--atom-overlaps",
-            POP_ATOM_OVERLAPS,
-            "-Ou",
-            "-o",
-            str(atomized_bcf),
-            str(filtered_bcf),
-        ),
-        (
-            bcftools,
-            "norm",
-            "-f",
-            str(config.reference_fasta),
-            "-m",
-            "-any",
-            "-Ob",
-            "-o",
-            str(output_path),
-            str(atomized_bcf),
-        ),
-        (bcftools, "index", "--force", str(output_path)),
+    return _normalization_pass_commands(
+        config=config,
+        source=_runtime_path(config.project_root, input_vcf),
+        workspace=workspace,
+        bcftools=bcftools,
+        output_type="-Ob",
+        index_flags=("--force",),
     )
 
 

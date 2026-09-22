@@ -432,6 +432,201 @@ def test_write_canonical_normalized_vcf_uses_common_bcftools_policy(tmp_path: Pa
     assert calls[3][:4] == ["bcftools", "index", "--force", "--tbi"]
 
 
+
+def _recording_bcftools(calls: list[list[str]]):
+    """A bcftools stand-in that records its argv and produces the files asked of it."""
+
+    def run_command(command: list[str], check: bool, capture_output: bool, text: bool):
+        calls.append(list(command))
+        if command[:2] == ["bcftools", "norm"]:
+            Path(command[command.index("-o") + 1]).write_text("normalized\n", encoding="ascii")
+        if command[:2] == ["bcftools", "index"]:
+            suffix = ".tbi" if "--tbi" in command else ".csi"
+            Path(f"{command[-1]}{suffix}").write_text("index\n", encoding="ascii")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    return run_command
+
+
+def _written_path(command: list[str] | tuple[str, ...]) -> str:
+    """The file a bcftools command produces: its ``-o`` target, or what it indexes."""
+    parts = list(command)
+    if "-o" in parts:
+        return parts[parts.index("-o") + 1]
+    return parts[-1]
+
+
+def _rebound_to_plan(
+    executed: list[list[str]],
+    planned: tuple[tuple[str, ...], ...],
+) -> tuple[tuple[str, ...], ...]:
+    """Rewrite the scratch paths in ``executed`` as the paths ``planned`` names.
+
+    The plan and the run disagree about where the intermediates live, and on
+    purpose: the plan names stable stand-ins so the reuse fingerprint does not
+    move with the temp directory, while the run names the temp directory it
+    just made. Mapping each pass's write target onto the planned one is the
+    whole of that allowed difference, so everything left -- the flags, their
+    order, the reference, the regions, which file each pass reads -- has to
+    match exactly.
+    """
+    assert len(executed) == len(planned), (
+        f"the run made {len(executed)} passes and the plan describes {len(planned)}"
+    )
+    substitutions = {
+        _written_path(run): _written_path(plan)
+        for run, plan in zip(executed, planned, strict=True)
+    }
+    assert any(run != plan for run, plan in substitutions.items()), (
+        "the run and the plan named the same paths, so this comparison proves nothing"
+    )
+    return tuple(
+        tuple(substitutions.get(argument, argument) for argument in command)
+        for command in executed
+    )
+
+
+def test_canonical_normalization_runs_the_commands_it_fingerprints(tmp_path: Path) -> None:
+    """The reuse fingerprint must describe the normalization that actually ran.
+
+    The plan is hashed into the fingerprint and reported as the stage's
+    commands; a separate spelling is what bcftools is handed. Nothing but this
+    keeps the two saying the same thing, and a fingerprint that records a
+    policy the pipeline did not run is a fingerprint that reuses the wrong
+    outputs.
+    """
+    config_path = _write_synthetic_config(tmp_path)
+    config = load_population_config(config_path, project_root=tmp_path)
+    raw_vcf = tmp_path / "callers" / "freebayes" / "raw.vcf.gz"
+    raw_vcf.parent.mkdir(parents=True)
+    raw_vcf.write_text("raw\n", encoding="ascii")
+    output_vcf = raw_vcf.with_name("normalized.vcf.gz")
+    calls: list[list[str]] = []
+
+    planned = write_canonical_normalized_vcf(
+        config, raw_vcf=raw_vcf, output_vcf=output_vcf, dry_run=True
+    )
+    with patch("snp_pipeline.population.subprocess.run", side_effect=_recording_bcftools(calls)):
+        executed = write_canonical_normalized_vcf(
+            config, raw_vcf=raw_vcf, output_vcf=output_vcf
+        )
+
+    assert planned.dry_run is True
+    assert executed.skipped is False
+    assert _rebound_to_plan(calls, planned.commands) == planned.commands
+    assert _rebound_to_plan([list(c) for c in executed.commands], planned.commands) == (
+        planned.commands
+    )
+
+
+def test_analysis_bcf_cache_runs_the_commands_it_fingerprints(tmp_path: Path) -> None:
+    """The cache's fingerprint has to describe the cache's own passes.
+
+    Same duplication, same consequence: the analysis cache is read as if it
+    were the canonical VCF, so a fingerprint that describes passes the cache
+    did not run makes the structure tables disagree with the comparison tables
+    about what is in it.
+    """
+    config_path = _write_synthetic_config(tmp_path)
+    config = load_population_config(config_path, project_root=tmp_path)
+    input_vcf = tmp_path / "callers" / "freebayes" / "normalized.vcf.gz"
+    input_vcf.parent.mkdir(parents=True)
+    input_vcf.write_text("normalized vcf\n", encoding="ascii")
+    output_bcf = tmp_path / "analysis_cache" / "freebayes.bcf"
+    calls: list[list[str]] = []
+
+    planned = write_pop_analysis_bcf_cache(
+        config, input_vcf=input_vcf, output_bcf=output_bcf, dry_run=True
+    )
+    with patch("snp_pipeline.population.subprocess.run", side_effect=_recording_bcftools(calls)):
+        executed = write_pop_analysis_bcf_cache(
+            config, input_vcf=input_vcf, output_bcf=output_bcf
+        )
+
+    assert planned.dry_run is True
+    assert executed.skipped is False
+    assert _rebound_to_plan(calls, planned.commands) == planned.commands
+    assert _rebound_to_plan([list(c) for c in executed.commands], planned.commands) == (
+        planned.commands
+    )
+
+
+def test_canonical_normalization_fingerprint_survives_a_new_temp_directory(
+    tmp_path: Path,
+) -> None:
+    """Two runs of the same work must fingerprint the same, or nothing is reused.
+
+    The passes run in a temp directory whose name is new every time. That name
+    is what the stable stand-ins in the plan exist to keep out of the hash: let
+    it in and every run would record a fingerprint no later run could match,
+    and the population arm would recompute from raw VCFs forever.
+    """
+    config_path = _write_synthetic_config(tmp_path)
+    config = load_population_config(config_path, project_root=tmp_path)
+    raw_vcf = tmp_path / "callers" / "freebayes" / "raw.vcf.gz"
+    raw_vcf.parent.mkdir(parents=True)
+    raw_vcf.write_text("raw\n", encoding="ascii")
+    output_vcf = raw_vcf.with_name("normalized.vcf.gz")
+    sidecar = fingerprint_sidecar_path(output_vcf)
+    fingerprints: list[str] = []
+    scratch_directories: list[Path] = []
+
+    for _ in range(2):
+        calls: list[list[str]] = []
+        with patch(
+            "snp_pipeline.population.subprocess.run", side_effect=_recording_bcftools(calls)
+        ):
+            write_canonical_normalized_vcf(config, raw_vcf=raw_vcf, output_vcf=output_vcf)
+        recorded = load_dependency_fingerprint(sidecar, project_root=tmp_path)
+        assert recorded is not None
+        fingerprints.append(recorded.fingerprint)
+        scratch_directories.append(Path(_written_path(calls[0])).parent)
+        output_vcf.unlink()
+        Path(f"{output_vcf}.tbi").unlink()
+
+    assert scratch_directories[0] != scratch_directories[1]
+    assert fingerprints[0] == fingerprints[1]
+    assert not [
+        argument
+        for argument in recorded.payload["command"]
+        if any(str(directory) in argument for directory in scratch_directories)
+    ]
+
+
+def test_analysis_bcf_cache_fingerprint_survives_a_new_temp_directory(tmp_path: Path) -> None:
+    """The cache keeps the same reuse property for the same reason."""
+    config_path = _write_synthetic_config(tmp_path)
+    config = load_population_config(config_path, project_root=tmp_path)
+    input_vcf = tmp_path / "callers" / "freebayes" / "normalized.vcf.gz"
+    input_vcf.parent.mkdir(parents=True)
+    input_vcf.write_text("normalized vcf\n", encoding="ascii")
+    output_bcf = tmp_path / "analysis_cache" / "freebayes.bcf"
+    sidecar = fingerprint_sidecar_path(output_bcf)
+    fingerprints: list[str] = []
+    scratch_directories: list[Path] = []
+
+    for _ in range(2):
+        calls: list[list[str]] = []
+        with patch(
+            "snp_pipeline.population.subprocess.run", side_effect=_recording_bcftools(calls)
+        ):
+            write_pop_analysis_bcf_cache(config, input_vcf=input_vcf, output_bcf=output_bcf)
+        recorded = load_dependency_fingerprint(sidecar, project_root=tmp_path)
+        assert recorded is not None
+        fingerprints.append(recorded.fingerprint)
+        scratch_directories.append(Path(_written_path(calls[0])).parent)
+        output_bcf.unlink()
+        Path(f"{output_bcf}.csi").unlink()
+
+    assert scratch_directories[0] != scratch_directories[1]
+    assert fingerprints[0] == fingerprints[1]
+    assert not [
+        argument
+        for argument in recorded.payload["command"]
+        if any(str(directory) in argument for directory in scratch_directories)
+    ]
+
+
 def test_run_command_with_resource_telemetry_writes_jsonl(tmp_path: Path) -> None:
     stdout = tmp_path / "stdout.log"
     stderr = tmp_path / "stderr.log"
