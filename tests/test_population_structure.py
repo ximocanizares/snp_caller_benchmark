@@ -1045,3 +1045,54 @@ def test_population_structure_refuses_genotype_concordance_it_cannot_read(
     assert exc_info.value.code == "IBS_TABLE_SCHEMA_VERSION_UNSUPPORTED"
     assert exc_info.value.context["table"] == "genotype_concordance"
     assert exc_info.value.context["schema_version"] == "ibs-genotype-concordance-v9"
+
+
+# Appended by the dashboard's row-bound question: what governs this table's size.
+
+
+@pytest.mark.parametrize("caller_count", (1, 5, 12))
+@pytest.mark.parametrize("sample_count", (2, 20, 157))
+def test_the_distance_correlation_table_is_bounded_by_callers_not_samples(
+    caller_count: int, sample_count: int
+) -> None:
+    """One row per caller per distance metric, whatever the cohort size.
+
+    This is what the dashboard's ``IBS_DASHBOARD_DISTANCE_CORRELATION_MAX_ROWS``
+    is really guarding, and the reason the answer is "nothing, and that is
+    fine": every sample pair collapses into ``compared_pair_count``, and only
+    (truth, caller) are paired, so neither the cohort nor the source list
+    multiplies rows. What is left is the benchmark's own shape -- how many
+    callers it runs, how many metrics exist -- and neither grows with data.
+
+    ``distance_metrics.tsv`` next door is the opposite: callers x 2 x
+    C(samples, 2), which is where a row cap earns its keep.
+    """
+    callers = tuple(f"caller{index}" for index in range(caller_count))
+    samples = tuple(f"S{index}" for index in range(sample_count))
+    rows = [
+        {
+            "schema_version": POP_DISTANCE_METRICS_SCHEMA_VERSION,
+            "caller": caller,
+            "source": source,
+            "allele_universe": "union",
+            "variant_scope": population_structure_module.VARIANT_SCOPE,
+            "sample_a": sample_a,
+            "sample_b": sample_b,
+            "compared_allele_count": "10",
+            **{metric: "0.1" for metric in population_structure_module.DISTANCE_METRICS},
+        }
+        for caller in callers
+        for source in ("truth", caller)
+        for index, sample_a in enumerate(samples)
+        for sample_b in samples[index + 1 :]
+    ]
+    assert len(rows) == caller_count * 2 * (sample_count * (sample_count - 1) // 2)
+
+    correlation = population_structure_module._distance_matrix_correlation_rows(
+        rows, allele_universe="union"
+    )
+
+    assert len(correlation) == caller_count * len(population_structure_module.DISTANCE_METRICS)
+    assert {row["compared_pair_count"] for row in correlation} == {
+        str(sample_count * (sample_count - 1) // 2)
+    }
