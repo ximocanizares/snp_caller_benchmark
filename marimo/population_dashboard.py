@@ -19,6 +19,7 @@ def _():
 
     from snp_pipeline.reporting.pop_dashboard_tables import (
         load_pop_dashboard_tables,
+        pop_dashboard_empty_reason,
         pop_dashboard_schema_problems,
     )
 
@@ -33,6 +34,7 @@ def _():
         os,
         Path,
         plt,
+        pop_dashboard_empty_reason,
         pop_dashboard_schema_problems,
     )
 
@@ -322,7 +324,7 @@ def _(dashboard_tables, mo, pop_dashboard_schema_problems):
 
 
 @app.cell
-def _(dashboard_tables, mo):
+def _(dashboard_tables, mo, pop_dashboard_empty_reason):
     def empty_panel_note(missing_message, *table_keys):
         """Why a panel has no rows: the table is absent, or it was refused.
 
@@ -337,23 +339,53 @@ def _(dashboard_tables, mo):
         Panels not fed by a checked table pass no keys and keep saying what
         they always said, which is still true for them.
         """
-        _problems = [
-            dashboard_tables[_key].problem
-            for _key in table_keys
-            if _key in dashboard_tables and dashboard_tables[_key].problem is not None
-        ]
-        if _problems:
-            return mo.callout(
-                mo.md(
-                    "This panel is empty because the table it reads was refused, "
-                    "not because it is missing:\n\n"
-                    + "\n".join(f"- {_problem}" for _problem in _problems)
-                ),
-                kind="danger",
-            )
-        return mo.callout(mo.md(missing_message), kind="warn")
+        _reason = pop_dashboard_empty_reason(dashboard_tables, missing_message, *table_keys)
+        return mo.callout(
+            mo.md(_reason.markdown), kind="danger" if _reason.refused else "warn"
+        )
 
-    return (empty_panel_note,)
+    def empty_figure_note(axis, missing_message, *table_keys):
+        """The same answer for a figure, drawn inside the axes.
+
+        Inside rather than beside, and that is the whole decision. A figure
+        leaves this page as a file -- there is an SVG download on it -- and a
+        note that lives in a callout next to the figure is not in the
+        downloaded file, so the chart a reader mails on would be blank and
+        silent about why. The page-level banner already says loudly *that*
+        some table was refused; what a figure owes the reader is which table
+        emptied *it*, carried wherever the figure goes.
+
+        Panels not fed by a checked table pass no keys, and this draws the
+        message they always drew -- the same call, with matplotlib's own
+        colour and size, so a figure that is merely waiting for its table is
+        pixel-for-pixel what it was. Only the refusal looks different, and it
+        is different: several lines of prose rather than four words, so it is
+        set smaller, left-aligned within the centred block (a wrapped
+        paragraph centred line by line is ragged on both edges and reads as
+        decoration), and in red, because it is the one of the two a reader has
+        to act on.
+        """
+        _reason = pop_dashboard_empty_reason(dashboard_tables, missing_message, *table_keys)
+        axis.text(
+            0.5,
+            0.5,
+            _reason.wrapped(),
+            ha="center",
+            va="center",
+            **(
+                {
+                    "multialignment": "left",
+                    "fontsize": 7,
+                    "color": "#b91c1c",
+                    "linespacing": 1.5,
+                }
+                if _reason.refused
+                else {}
+            ),
+        )
+        axis.set_axis_off()
+
+    return empty_figure_note, empty_panel_note
 
 
 @app.cell
@@ -1157,7 +1189,7 @@ def _(comparison_summary_rows, short_label, to_float):
 
 
 @app.cell
-def _(allele_plot_rows, fmt_count, mo, plt, variant_type_order):
+def _(allele_plot_rows, empty_figure_note, fmt_count, mo, plt, variant_type_order):
     fig_fpfn, axes_fpfn = plt.subplots(
         1,
         len(variant_type_order),
@@ -1224,8 +1256,7 @@ def _(allele_plot_rows, fmt_count, mo, plt, variant_type_order):
             fontsize=8,
         )
     else:
-        axes_fpfn[0].text(0.5, 0.5, "No allele concordance summary", ha="center", va="center")
-        axes_fpfn[0].set_axis_off()
+        empty_figure_note(axes_fpfn[0], "No allele concordance summary", "comparison_summary")
     fig_fpfn.subplots_adjust(left=0.19, right=0.98, bottom=0.2, wspace=0.32)
     mo.vstack(
         [
@@ -1275,6 +1306,7 @@ def _(
     caller_color,
     caller_order,
     concordance_detail_rows,
+    empty_figure_note,
     mo,
     plt,
     short_label,
@@ -1332,14 +1364,7 @@ def _(
             fontsize=7,
         )
     else:
-        axes_afbin_recall[0].text(
-            0.5,
-            0.5,
-            "No AF-bin concordance rows",
-            ha="center",
-            va="center",
-        )
-        axes_afbin_recall[0].set_axis_off()
+        empty_figure_note(axes_afbin_recall[0], "No AF-bin concordance rows", "comparison_summary")
     fig_afbin_recall.subplots_adjust(left=0.08, right=0.98, bottom=0.28, wspace=0.18)
     mo.vstack(
         [
@@ -1351,7 +1376,16 @@ def _(
 
 
 @app.cell
-def _(caller_order, comparison_summary_rows, mo, plt, short_label, to_float, variant_type_order):
+def _(
+    caller_order,
+    comparison_summary_rows,
+    empty_figure_note,
+    mo,
+    plt,
+    short_label,
+    to_float,
+    variant_type_order,
+):
     _summary_by_caller_type = {
         (row.get("caller", ""), row.get("variant_type", "")): row
         for row in comparison_summary_rows
@@ -1390,8 +1424,7 @@ def _(caller_order, comparison_summary_rows, mo, plt, short_label, to_float, var
         ax_fn_type.spines["right"].set_visible(False)
         ax_fn_type.legend(fontsize=8)
     else:
-        ax_fn_type.text(0.5, 0.5, "No variant-type summary rows", ha="center", va="center")
-        ax_fn_type.set_axis_off()
+        empty_figure_note(ax_fn_type, "No variant-type summary rows", "comparison_summary")
     fig_fn_type.tight_layout()
     mo.vstack(
         [
@@ -1403,7 +1436,16 @@ def _(caller_order, comparison_summary_rows, mo, plt, short_label, to_float, var
 
 
 @app.cell
-def _(caller_order, comparison_summary_rows, mo, plt, short_label, to_float, variant_type_order):
+def _(
+    caller_order,
+    comparison_summary_rows,
+    empty_figure_note,
+    mo,
+    plt,
+    short_label,
+    to_float,
+    variant_type_order,
+):
     _query_only_by_caller_type = {
         (row.get("caller", ""), row.get("variant_type", "")): row
         for row in comparison_summary_rows
@@ -1447,8 +1489,7 @@ def _(caller_order, comparison_summary_rows, mo, plt, short_label, to_float, var
         ax_query_type.spines["right"].set_visible(False)
         ax_query_type.legend(fontsize=8)
     else:
-        ax_query_type.text(0.5, 0.5, "No query-only summary rows", ha="center", va="center")
-        ax_query_type.set_axis_off()
+        empty_figure_note(ax_query_type, "No query-only summary rows", "comparison_summary")
     fig_query_type.tight_layout()
     mo.vstack(
         [
@@ -1460,7 +1501,7 @@ def _(caller_order, comparison_summary_rows, mo, plt, short_label, to_float, var
 
 
 @app.cell
-def _(allele_plot_rows, mo, plt, variant_type_order):
+def _(allele_plot_rows, empty_figure_note, mo, plt, variant_type_order):
     fig_rates, axes_rates = plt.subplots(1, len(variant_type_order), figsize=(15, 5), sharey=True)
     if len(variant_type_order) == 1:
         axes_rates = [axes_rates]
@@ -1499,8 +1540,7 @@ def _(allele_plot_rows, mo, plt, variant_type_order):
             fontsize=8,
         )
     else:
-        axes_rates[0].text(0.5, 0.5, "No allele concordance summary", ha="center", va="center")
-        axes_rates[0].set_axis_off()
+        empty_figure_note(axes_rates[0], "No allele concordance summary", "comparison_summary")
     fig_rates.subplots_adjust(left=0.08, right=0.98, bottom=0.28, wspace=0.18)
     mo.vstack(
         [
@@ -1613,7 +1653,7 @@ def _(empty_panel_note, fmt_count, genotype_plot_rows, mo):
 
 
 @app.cell
-def _(genotype_plot_rows, mo, plt, variant_type_order):
+def _(empty_figure_note, genotype_plot_rows, mo, plt, variant_type_order):
     fig_gt_concordance, axes_gt_concordance = plt.subplots(
         1,
         len(variant_type_order),
@@ -1653,8 +1693,7 @@ def _(genotype_plot_rows, mo, plt, variant_type_order):
             _ax_gt_concordance.spines["top"].set_visible(False)
             _ax_gt_concordance.spines["right"].set_visible(False)
     else:
-        axes_gt_concordance[0].text(0.5, 0.5, "No genotype summary", ha="center", va="center")
-        axes_gt_concordance[0].set_axis_off()
+        empty_figure_note(axes_gt_concordance[0], "No genotype summary", "genotype_summary")
     fig_gt_concordance.subplots_adjust(left=0.19, right=0.98, bottom=0.18, wspace=0.22)
     mo.vstack(
         [
@@ -1666,7 +1705,7 @@ def _(genotype_plot_rows, mo, plt, variant_type_order):
 
 
 @app.cell
-def _(fmt_count, genotype_plot_rows, mo, plt, variant_type_order):
+def _(empty_figure_note, fmt_count, genotype_plot_rows, mo, plt, variant_type_order):
     fig_gt_burden, axes_gt_burden = plt.subplots(
         1,
         len(variant_type_order),
@@ -1727,8 +1766,7 @@ def _(fmt_count, genotype_plot_rows, mo, plt, variant_type_order):
             fontsize=8,
         )
     else:
-        axes_gt_burden[0].text(0.5, 0.5, "No genotype summary", ha="center", va="center")
-        axes_gt_burden[0].set_axis_off()
+        empty_figure_note(axes_gt_burden[0], "No genotype summary", "genotype_summary")
     fig_gt_burden.subplots_adjust(left=0.19, right=0.98, bottom=0.24, wspace=0.3)
     mo.vstack(
         [
@@ -1809,7 +1847,7 @@ def _(empty_panel_note, fmt_count, mo, sample_metric_rows):
 
 
 @app.cell
-def _(plt):
+def _(empty_figure_note, plt):
     def heatmap_caller_label(value):
         labels = {
             "DeepVariant + GLnexus": "DeepVariant\n+ GLnexus",
@@ -1832,6 +1870,7 @@ def _(plt):
         cmap,
         vmin,
         vmax,
+        table_keys=(),
     ):
         fig = plt.figure(figsize=(24, 7.2))
         grid = fig.add_gridspec(
@@ -1876,8 +1915,7 @@ def _(plt):
             colorbar.ax.tick_params(labelsize=8)
             fig.suptitle(title, y=0.965)
         else:
-            axes[0].text(0.5, 0.5, "No per-sample rows", ha="center", va="center")
-            axes[0].set_axis_off()
+            empty_figure_note(axes[0], "No per-sample rows", *table_keys)
             colorbar_axis.set_axis_off()
         fig.subplots_adjust(left=0.22, right=0.96, bottom=0.24, top=0.86)
         return fig
@@ -1894,6 +1932,7 @@ def _(mo, plot_sample_metric_heatmap, sample_metric_rows, sample_order, variant_
                 rows=sample_metric_rows,
                 sample_order=sample_order,
                 variant_type_order=variant_type_order,
+                table_keys=("sample_summary",),
                 metric="genotype_concordance",
                 title="Genotype concordance by sample and caller",
                 colorbar_label="Concordance",
@@ -1915,6 +1954,7 @@ def _(mo, plot_sample_metric_heatmap, sample_metric_rows, sample_order, variant_
                 rows=sample_metric_rows,
                 sample_order=sample_order,
                 variant_type_order=variant_type_order,
+                table_keys=("sample_summary",),
                 metric="genotype_discordance_rate",
                 title="Genotype discordance rate by sample and caller",
                 colorbar_label="Discordant / compared genotypes",
@@ -1936,6 +1976,7 @@ def _(mo, plot_sample_metric_heatmap, sample_metric_rows, sample_order, variant_
                 rows=sample_metric_rows,
                 sample_order=sample_order,
                 variant_type_order=variant_type_order,
+                table_keys=("sample_summary",),
                 metric="caller_missing_rate",
                 title="Caller missingness by sample and caller",
                 colorbar_label="Missing caller genotypes / genotype rows",
@@ -2021,7 +2062,7 @@ def _(af_overall_rows, empty_panel_note, fmt_count, mo):
 
 
 @app.cell
-def _(af_overall_rows, mo, plt, variant_type_order):
+def _(af_overall_rows, empty_figure_note, mo, plt, variant_type_order):
     fig_af, axes_af = plt.subplots(1, len(variant_type_order), figsize=(15, 5), sharey=True)
     if len(variant_type_order) == 1:
         axes_af = [axes_af]
@@ -2067,8 +2108,7 @@ def _(af_overall_rows, mo, plt, variant_type_order):
             fontsize=8,
         )
     else:
-        axes_af[0].text(0.5, 0.5, "No AF summary", ha="center", va="center")
-        axes_af[0].set_axis_off()
+        empty_figure_note(axes_af[0], "No AF summary", "af_summary")
     fig_af.subplots_adjust(left=0.08, right=0.98, bottom=0.3, wspace=0.18)
     mo.vstack(
         [
@@ -2080,7 +2120,7 @@ def _(af_overall_rows, mo, plt, variant_type_order):
 
 
 @app.cell
-def _(af_overall_rows, mo, plt, variant_type_order):
+def _(af_overall_rows, empty_figure_note, mo, plt, variant_type_order):
     fig_af_corr, axes_af_corr = plt.subplots(
         1,
         len(variant_type_order),
@@ -2129,8 +2169,7 @@ def _(af_overall_rows, mo, plt, variant_type_order):
             fontsize=8,
         )
     else:
-        axes_af_corr[0].text(0.5, 0.5, "No AF summary", ha="center", va="center")
-        axes_af_corr[0].set_axis_off()
+        empty_figure_note(axes_af_corr[0], "No AF summary", "af_summary")
     fig_af_corr.subplots_adjust(left=0.08, right=0.98, bottom=0.28, wspace=0.18)
     mo.vstack(
         [
@@ -2142,7 +2181,7 @@ def _(af_overall_rows, mo, plt, variant_type_order):
 
 
 @app.cell
-def _(af_overall_rows, mo, plt, variant_type_order):
+def _(af_overall_rows, empty_figure_note, mo, plt, variant_type_order):
     fig_af_cal, axes_af_cal = plt.subplots(
         len(variant_type_order),
         2,
@@ -2170,8 +2209,7 @@ def _(af_overall_rows, mo, plt, variant_type_order):
                 _ax.spines["top"].set_visible(False)
                 _ax.spines["right"].set_visible(False)
     else:
-        axes_af_cal[0][0].text(0.5, 0.5, "No AF summary", ha="center", va="center")
-        axes_af_cal[0][0].set_axis_off()
+        empty_figure_note(axes_af_cal[0][0], "No AF summary", "af_summary")
         axes_af_cal[0][1].set_axis_off()
     fig_af_cal.subplots_adjust(left=0.08, right=0.98, bottom=0.12, hspace=0.55, wspace=0.18)
     mo.vstack(
@@ -2184,7 +2222,19 @@ def _(af_overall_rows, mo, plt, variant_type_order):
 
 
 @app.cell
-def _(af_bin_labels, af_bin_order, af_summary_rows, caller_color, caller_order, mo, plt, short_label, to_float, variant_type_order):
+def _(
+    af_bin_labels,
+    af_bin_order,
+    af_summary_rows,
+    caller_color,
+    caller_order,
+    empty_figure_note,
+    mo,
+    plt,
+    short_label,
+    to_float,
+    variant_type_order,
+):
     fig_af_bins, axes_af_bins = plt.subplots(1, len(variant_type_order), figsize=(15, 5), sharey=True)
     if len(variant_type_order) == 1:
         axes_af_bins = [axes_af_bins]
@@ -2233,8 +2283,7 @@ def _(af_bin_labels, af_bin_order, af_summary_rows, caller_color, caller_order, 
             fontsize=7,
         )
     else:
-        axes_af_bins[0].text(0.5, 0.5, "No AF-bin summary rows", ha="center", va="center")
-        axes_af_bins[0].set_axis_off()
+        empty_figure_note(axes_af_bins[0], "No AF-bin summary rows", "af_summary")
     fig_af_bins.subplots_adjust(left=0.08, right=0.98, bottom=0.28, wspace=0.18)
     mo.vstack(
         [
@@ -2433,6 +2482,7 @@ def _(empty_panel_note, fmt_count, mo, quality_overall_rows):
 @app.cell
 def _(
     caller_order,
+    empty_figure_note,
     fmt_count,
     mo,
     plt,
@@ -2483,8 +2533,7 @@ def _(
             fontsize=8,
         )
     else:
-        axes_filter[0].text(0.5, 0.5, "No FILTER rows", ha="center", va="center")
-        axes_filter[0].set_axis_off()
+        empty_figure_note(axes_filter[0], "No FILTER rows", "quality_summary")
     fig_filter.subplots_adjust(left=0.19, right=0.98, bottom=0.22, wspace=0.28)
     mo.vstack(
         [
@@ -2496,7 +2545,7 @@ def _(
 
 
 @app.cell
-def _(caller_order, mo, plt, qual_bin_rows, short_label, variant_type_order):
+def _(caller_order, empty_figure_note, mo, plt, qual_bin_rows, short_label, variant_type_order):
     _qual_bin_order = ("missing", "0", "1-9", "10-19", "20-29", "30-49", "50-99", "100+")
     fig_qual, axes_qual = plt.subplots(1, len(variant_type_order), figsize=(16, 5.6), sharey=True)
     if len(variant_type_order) == 1:
@@ -2538,8 +2587,7 @@ def _(caller_order, mo, plt, qual_bin_rows, short_label, variant_type_order):
             fontsize=7,
         )
     else:
-        axes_qual[0].text(0.5, 0.5, "No QUAL-bin rows", ha="center", va="center")
-        axes_qual[0].set_axis_off()
+        empty_figure_note(axes_qual[0], "No QUAL-bin rows", "quality_summary")
     fig_qual.subplots_adjust(left=0.08, right=0.98, bottom=0.3, wspace=0.18)
     mo.vstack(
         [
@@ -2623,7 +2671,16 @@ def _(empty_panel_note, fmt_count, genotype_gq_source_rows, mo):
 
 
 @app.cell
-def _(caller_order, genotype_gq_rows, genotype_gq_source_rows, mo, plt, short_label, variant_type_order):
+def _(
+    caller_order,
+    empty_figure_note,
+    genotype_gq_rows,
+    genotype_gq_source_rows,
+    mo,
+    plt,
+    short_label,
+    variant_type_order,
+):
     def _gq_source_suffix(row):
         native = row.get("gq_native_count", 0.0)
         gl = row.get("gq_estimated_from_gl_count", 0.0)
@@ -2711,8 +2768,7 @@ def _(caller_order, genotype_gq_rows, genotype_gq_source_rows, mo, plt, short_la
                 color="#7c2d12",
             )
     else:
-        axes_gq[0].text(0.5, 0.5, "No GQ-bin rows", ha="center", va="center")
-        axes_gq[0].set_axis_off()
+        empty_figure_note(axes_gq[0], "No GQ-bin rows", "genotype_quality_summary")
     fig_gq.subplots_adjust(left=0.08, right=0.98, bottom=0.36, wspace=0.18)
     mo.vstack(
         [
@@ -2924,7 +2980,15 @@ def _(fmt_count, genotype_threshold_rows, mo, quality_threshold_rows):
 
 
 @app.cell
-def _(caller_order, mo, plt, quality_threshold_rows, short_label, variant_type_order):
+def _(
+    caller_order,
+    empty_figure_note,
+    mo,
+    plt,
+    quality_threshold_rows,
+    short_label,
+    variant_type_order,
+):
     _threshold_order = ("any", ">=0", ">=1", ">=10", ">=20", ">=30", ">=50", ">=100")
     fig_qual_sweep, axes_qual_sweep = plt.subplots(
         1,
@@ -2972,8 +3036,7 @@ def _(caller_order, mo, plt, quality_threshold_rows, short_label, variant_type_o
             fontsize=7,
         )
     else:
-        axes_qual_sweep[0].text(0.5, 0.5, "No QUAL threshold rows", ha="center", va="center")
-        axes_qual_sweep[0].set_axis_off()
+        empty_figure_note(axes_qual_sweep[0], "No QUAL threshold rows", "quality_summary")
     fig_qual_sweep.subplots_adjust(left=0.08, right=0.98, bottom=0.28, wspace=0.18)
     mo.vstack(
         [
@@ -2985,7 +3048,15 @@ def _(caller_order, mo, plt, quality_threshold_rows, short_label, variant_type_o
 
 
 @app.cell
-def _(caller_order, genotype_threshold_rows, mo, plt, short_label, variant_type_order):
+def _(
+    caller_order,
+    empty_figure_note,
+    genotype_threshold_rows,
+    mo,
+    plt,
+    short_label,
+    variant_type_order,
+):
     _threshold_order_by_metric = {
         "GQ": ("any", ">=0", ">=1", ">=10", ">=20", ">=30", ">=50"),
         "DP": ("any", ">=0", ">=1", ">=5", ">=10", ">=20", ">=30", ">=50"),
@@ -3048,8 +3119,9 @@ def _(caller_order, genotype_threshold_rows, mo, plt, short_label, variant_type_
             fontsize=7,
         )
     else:
-        axes_gt_sweep[0][0].text(0.5, 0.5, "No GQ/DP threshold rows", ha="center", va="center")
-        axes_gt_sweep[0][0].set_axis_off()
+        empty_figure_note(
+            axes_gt_sweep[0][0], "No GQ/DP threshold rows", "genotype_quality_summary"
+        )
     fig_gt_sweep.subplots_adjust(left=0.08, right=0.98, bottom=0.18, hspace=0.5, wspace=0.18)
     mo.vstack(
         [
@@ -3085,7 +3157,7 @@ def _(distance_correlation_rows, empty_panel_note, mo):
 
 
 @app.cell
-def _(distance_correlation_rows, mo, plt, short_label, to_float):
+def _(distance_correlation_rows, empty_figure_note, mo, plt, short_label, to_float):
     _metrics = ("kosman_distance",)
     fig_distance_corr, axes_distance_corr = plt.subplots(1, len(_metrics), figsize=(10, 5), sharey=True)
     if len(_metrics) == 1:
@@ -3129,8 +3201,9 @@ def _(distance_correlation_rows, mo, plt, short_label, to_float):
             fontsize=8,
         )
     else:
-        axes_distance_corr[0].text(0.5, 0.5, "No matrix correlation rows", ha="center", va="center")
-        axes_distance_corr[0].set_axis_off()
+        empty_figure_note(
+            axes_distance_corr[0], "No matrix correlation rows", "distance_correlation"
+        )
     fig_distance_corr.subplots_adjust(left=0.08, right=0.98, bottom=0.3, wspace=0.18)
     mo.vstack(
         [
@@ -3142,7 +3215,7 @@ def _(distance_correlation_rows, mo, plt, short_label, to_float):
 
 
 @app.cell
-def _(distance_correlation_rows, mo, plt, short_label, to_float):
+def _(distance_correlation_rows, empty_figure_note, mo, plt, short_label, to_float):
     _metrics = ("kosman_distance",)
     fig_distance_error, axes_distance_error = plt.subplots(1, len(_metrics), figsize=(10, 5), sharey=False)
     if len(_metrics) == 1:
@@ -3177,8 +3250,7 @@ def _(distance_correlation_rows, mo, plt, short_label, to_float):
             fontsize=8,
         )
     else:
-        axes_distance_error[0].text(0.5, 0.5, "No matrix error rows", ha="center", va="center")
-        axes_distance_error[0].set_axis_off()
+        empty_figure_note(axes_distance_error[0], "No matrix error rows", "distance_correlation")
     fig_distance_error.subplots_adjust(left=0.08, right=0.98, bottom=0.3, wspace=0.18)
     mo.vstack(
         [
@@ -3193,7 +3265,7 @@ def _(distance_correlation_rows, mo, plt, short_label, to_float):
 def _(
     defaultdict,
     distance_rows,
-    empty_panel_note,
+    empty_figure_note,
     mo,
     plt,
     scatter_caller_color,
@@ -3280,28 +3352,20 @@ def _(
             fontsize=8,
         )
     else:
-        axes_distance_scatter[0].text(0.5, 0.5, "No distance rows", ha="center", va="center")
-        axes_distance_scatter[0].set_axis_off()
+        # This note used to sit beside the figure, in a callout. It is inside
+        # the axes now, like every other figure's: the panel below carries an
+        # SVG download, and a reason that lives outside the figure is not in
+        # the file a reader takes away. Said once, in one place.
+        empty_figure_note(
+            axes_distance_scatter[0],
+            "No distance_metrics.tsv found under population_structure/<universe>/.",
+            "distance",
+        )
     fig_distance_scatter.subplots_adjust(left=0.08, right=0.98, bottom=0.24, wspace=0.18)
-    # The figure draws its own "No distance rows" when there is nothing to
-    # plot, but it cannot say why, and a refused `distance_metrics.tsv` looks
-    # from here exactly like one that was never built. The note goes beside the
-    # figure rather than inside it: what the panel draws is unchanged.
     mo.vstack(
         [
             mo.md("### SNP-only Kosman Truth vs Caller Pairwise Distances"),
             fig_distance_scatter,
-            *(
-                []
-                if distance_rows
-                else [
-                    empty_panel_note(
-                        "No `distance_metrics.tsv` found under "
-                        "`population_structure/<universe>/`.",
-                        "distance",
-                    )
-                ]
-            ),
         ]
     )
     return

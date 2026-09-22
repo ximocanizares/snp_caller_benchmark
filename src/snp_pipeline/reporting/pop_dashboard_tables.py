@@ -28,6 +28,7 @@ reader will see it.
 from __future__ import annotations
 
 import csv
+import textwrap
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
@@ -231,6 +232,104 @@ def pop_dashboard_schema_problems(
 ) -> list[PopDashboardTableRead]:
     """The tables that were refused, in the order the page reads them."""
     return [read for read in reads if read.problem is not None]
+
+
+# What an empty panel says when the table under it was refused. One sentence,
+# in one place, because the page shows it in two forms -- a markdown callout
+# beside a table panel, and plain text inside a figure's own axes -- and two
+# wordings would be two things to keep true.
+POP_DASHBOARD_REFUSAL_PREAMBLE = (
+    "This panel is empty because the table it reads was refused, not because "
+    "it is missing:"
+)
+
+
+@dataclass(frozen=True)
+class PopDashboardEmptyReason:
+    """Why one panel has nothing to show, rendered for a callout or for axes.
+
+    ``problems`` is empty when no table this panel reads was refused, and the
+    panel then says what it has always said: the table has not been built.
+    When it is not empty the panel says so instead, in the validator's own
+    words, because "no such file" is a guess exactly when someone is trying to
+    find out why a panel is empty.
+
+    ``markdown`` is for a callout placed beside a panel. ``wrapped`` is for a
+    figure, which draws the reason inside its own axes: a figure leaves this
+    page as an SVG, and a note that lives outside the figure is not in the
+    downloaded file.
+    """
+
+    missing_message: str
+    problems: tuple[str, ...]
+
+    @property
+    def refused(self) -> bool:
+        return bool(self.problems)
+
+    @property
+    def markdown(self) -> str:
+        if not self.problems:
+            return self.missing_message
+        return (
+            POP_DASHBOARD_REFUSAL_PREAMBLE
+            + "\n\n"
+            + "\n".join(f"- {problem}" for problem in self.problems)
+        )
+
+    def wrapped(self, width: int = 72) -> str:
+        """The same reason, broken into lines that fit inside a figure.
+
+        matplotlib does not wrap text, so an unwrapped refusal renders as one
+        line running off both edges of the axes: in the file, unreadable on
+        the page and in the SVG. Paragraphs are filled one at a time so the
+        blank line between the preamble and the refusal survives.
+
+        Neither hyphens nor long words are broken. The two tokens a reader has
+        to act on -- the schema version found and the one accepted -- are
+        hyphenated, and ``ibs-distance-\nmetrics-v2`` is a version nobody can
+        grep for. An overlong line beats a broken identifier.
+        """
+        if not self.problems:
+            paragraphs = [self.missing_message]
+        else:
+            paragraphs = [POP_DASHBOARD_REFUSAL_PREAMBLE, *self.problems]
+        return "\n\n".join(
+            textwrap.fill(
+                paragraph,
+                width=width,
+                break_on_hyphens=False,
+                break_long_words=False,
+            )
+            for paragraph in paragraphs
+        )
+
+
+def pop_dashboard_empty_reason(
+    reads: Mapping[str, PopDashboardTableRead],
+    missing_message: str,
+    *table_keys: str,
+) -> PopDashboardEmptyReason:
+    """Why a panel drawn from ``table_keys`` is empty.
+
+    A panel that names no key can only have the ordinary reason, which is
+    what every panel fed by something other than a checked table -- runtime
+    rows, output sizes, stage status -- still has.
+
+    A key no table answers to is ignored rather than raised on: a marimo cell
+    that raises takes its downstream cells with it, so a key gone stale would
+    blank the page. What stops a stale key silently costing a panel its
+    refusal note is a source test over the notebook, which derives the tables
+    each panel is fed by instead of trusting the keys it passes.
+    """
+    return PopDashboardEmptyReason(
+        missing_message=missing_message,
+        problems=tuple(
+            reads[key].problem
+            for key in table_keys
+            if key in reads and reads[key].problem is not None
+        ),
+    )
 
 
 def _read_validated(

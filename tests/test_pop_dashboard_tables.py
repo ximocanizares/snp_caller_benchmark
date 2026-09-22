@@ -33,9 +33,12 @@ from snp_pipeline.population_structure import (
     POP_DISTANCE_METRICS_SCHEMA_VERSION,
 )
 from snp_pipeline.reporting.pop_dashboard_tables import (
+    POP_DASHBOARD_REFUSAL_PREAMBLE,
     POP_DASHBOARD_TABLES,
+    PopDashboardEmptyReason,
     load_pop_dashboard_table,
     load_pop_dashboard_tables,
+    pop_dashboard_empty_reason,
     pop_dashboard_schema_problems,
 )
 
@@ -45,6 +48,10 @@ from snp_pipeline.reporting.pop_dashboard_tables import (
 # dropped on 2026-09-20 -- and it is the table these tests use whenever they
 # need a version a reader refuses, because it is the one a reader meets.
 RETIRED_DISTANCE_METRICS_SCHEMA_VERSION = "ibs-distance-metrics-v2"
+
+# A version no table's reader lists, for the cases that only need *a* refusal
+# rather than the one the study is living with.
+UNREADABLE_SCHEMA_VERSION = "ibs-not-a-version-any-reader-accepts"
 
 FIXTURE_CALLERS = ("deepvariant_glnexus", "freebayes")
 FIXTURE_SAMPLES = ("NA20502", "NA20503")
@@ -98,12 +105,20 @@ def write_pop_dashboard_fixture(
     root: Path,
     *,
     distance_metrics_schema_version: str = POP_DISTANCE_METRICS_SCHEMA_VERSION,
+    refuse: tuple[str, ...] = (),
+    omit: tuple[str, ...] = (),
 ) -> Path:
     """A results root carrying the eight tables the dashboard reads.
 
     Only those eight: no caller manifests, no detailed comparisons, no
     run_manifest.json. The page renders without them, and a fixture that
     carried them would be testing the parts of the page that are not changing.
+
+    ``refuse`` stamps a table with a version no reader accepts and ``omit``
+    deletes it, both by the key the page knows the table by. Neither writes a
+    table of its own: they rewrite what the eight blocks below produced, so a
+    ninth table added to ``POP_DASHBOARD_TABLES`` is refusable and omittable
+    the moment it is written here, without a second place to keep in step.
     """
     tables = root / "tables"
     structure = root / "population_structure" / "union"
@@ -278,7 +293,33 @@ def write_pop_dashboard_fixture(
             for caller in FIXTURE_CALLERS
         ],
     )
+    for key in (*refuse, *omit):
+        if key not in {spec.key for spec in POP_DASHBOARD_TABLES}:
+            raise AssertionError(f"no dashboard table answers to {key!r}")
+    for spec in POP_DASHBOARD_TABLES:
+        path = (
+            tables / spec.filename
+            if spec.location == "comparison_tables"
+            else structure / spec.filename
+        )
+        if spec.key in omit:
+            path.unlink()
+        elif spec.key in refuse:
+            _restamp(path, UNREADABLE_SCHEMA_VERSION)
     return root
+
+
+def _restamp(path: Path, schema_version: str) -> None:
+    """Rewrite every row's schema_version, leaving every other column alone."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    header = lines[0].split("\t")
+    column = header.index("schema_version")
+    rewritten = [lines[0]]
+    for line in lines[1:]:
+        fields = line.split("\t")
+        fields[column] = schema_version
+        rewritten.append("\t".join(fields))
+    path.write_text("\n".join(rewritten) + "\n", encoding="utf-8")
 
 
 def load_fixture(root: Path, **kwargs) -> dict:
@@ -533,3 +574,165 @@ def test_the_page_is_handed_the_refusals_in_the_order_it_reads_them(tmp_path: Pa
     assert pop_dashboard_schema_problems(
         load_fixture(write_pop_dashboard_fixture(tmp_path / "clean")).values()
     ) == []
+
+
+# Appended by the figure empty-state work: what an empty panel is allowed to say.
+
+
+def test_a_panel_over_a_table_that_was_never_built_keeps_its_own_words(tmp_path: Path) -> None:
+    """An absent table is a table to build, and the panel has always said so.
+
+    This is the half that must not change. A panel whose table is simply not
+    there is not a defect being hidden; it is a stage that has not run.
+    """
+    reads = load_fixture(write_pop_dashboard_fixture(tmp_path / "root", omit=("distance",)))
+
+    reason = pop_dashboard_empty_reason(reads, "No distance rows.", "distance")
+
+    assert reason.refused is False
+    assert reason.problems == ()
+    assert reason.markdown == "No distance rows."
+    assert reason.wrapped() == "No distance rows."
+
+
+def test_a_panel_over_a_refused_table_says_so_in_the_validators_words(tmp_path: Path) -> None:
+    """The refusal, not a second wording of it.
+
+    Both renderings carry the validator's message verbatim: the one a callout
+    shows beside a panel and the one a figure draws inside its own axes. A
+    figure leaves this page as an SVG, so the reason has to survive the
+    download, which is why there is a plain-text form at all.
+    """
+    reads = load_fixture(
+        write_pop_dashboard_fixture(
+            tmp_path / "root",
+            distance_metrics_schema_version=RETIRED_DISTANCE_METRICS_SCHEMA_VERSION,
+        )
+    )
+
+    reason = pop_dashboard_empty_reason(reads, "No distance rows.", "distance")
+
+    assert reason.refused is True
+    assert reason.problems == (reads["distance"].problem,)
+    for rendered in (reason.markdown, reason.wrapped(width=400)):
+        assert reads["distance"].problem in rendered
+        assert "No distance rows." not in rendered
+
+
+def test_a_panel_naming_no_table_can_only_say_the_ordinary_thing(tmp_path: Path) -> None:
+    """Runtime rows, output sizes and stage status are not checked tables.
+
+    Their panels pass no keys and keep saying what they say now, which is
+    still true for them. Naming none has to mean "never a refusal", or every
+    unchecked panel would start claiming one the moment any table went stale.
+    """
+    reads = load_fixture(
+        write_pop_dashboard_fixture(
+            tmp_path / "root",
+            distance_metrics_schema_version=RETIRED_DISTANCE_METRICS_SCHEMA_VERSION,
+        )
+    )
+
+    reason = pop_dashboard_empty_reason(reads, "No runtime rows.")
+
+    assert reason.refused is False
+    assert reason.wrapped() == "No runtime rows."
+
+
+def test_a_panel_fed_by_two_tables_reports_only_the_refused_one(tmp_path: Path) -> None:
+    reads = load_fixture(
+        write_pop_dashboard_fixture(
+            tmp_path / "root",
+            distance_metrics_schema_version=RETIRED_DISTANCE_METRICS_SCHEMA_VERSION,
+        )
+    )
+
+    reason = pop_dashboard_empty_reason(
+        reads, "No matrix rows.", "distance_correlation", "distance"
+    )
+
+    assert reason.problems == (reads["distance"].problem,)
+
+
+def test_a_key_no_table_answers_to_is_not_a_refusal(tmp_path: Path) -> None:
+    """A page that raises here would be a page that does not render.
+
+    A marimo cell that raises takes its downstream cells with it, so a key
+    that has gone stale must not blank the page. What stops a stale key
+    silently disabling a panel's refusal note is a source test over the
+    notebook, which derives the keys each panel is fed by rather than
+    trusting the ones it passes.
+    """
+    reads = load_fixture(write_pop_dashboard_fixture(tmp_path / "root"))
+
+    reason = pop_dashboard_empty_reason(reads, "No rows.", "no_such_table")
+
+    assert reason.refused is False
+    assert reason.wrapped() == "No rows."
+
+
+def test_the_wrapped_reason_fits_the_axes_it_is_drawn_in(tmp_path: Path) -> None:
+    """Drawn inside a figure, the validator's message has to be broken up.
+
+    matplotlib does not wrap text, so an unwrapped refusal renders as one line
+    running off both edges of the axes -- present in the file, unreadable on
+    the page and in the downloaded SVG.
+    """
+    reads = load_fixture(
+        write_pop_dashboard_fixture(
+            tmp_path / "root",
+            distance_metrics_schema_version=RETIRED_DISTANCE_METRICS_SCHEMA_VERSION,
+        )
+    )
+
+    reason = pop_dashboard_empty_reason(reads, "No distance rows.", "distance")
+    wrapped = reason.wrapped(width=64)
+
+    assert len(wrapped.splitlines()) > 1
+    # Within the width, or a single word that could not be broken to fit --
+    # which is the bound `wrapped` offers and the only one it can, since it
+    # declines to break long words. Asserting a flat `<= width` would be
+    # asserting the opposite of what the function documents; it happens to
+    # hold for every message a validator writes today, and that is luck about
+    # the data rather than a property of the code.
+    for line in wrapped.splitlines():
+        assert len(line) <= 64 or len(line.split()) == 1, line
+    # The words survive the wrapping, up to the line breaks it inserts.
+    assert " ".join(wrapped.split()) == " ".join(
+        f"{POP_DASHBOARD_REFUSAL_PREAMBLE} {reads['distance'].problem}".split()
+    )
+    # And the two tokens a reader has to act on survive it whole. Both are
+    # hyphenated, and a version broken across a line is one nobody can grep
+    # for -- which is what textwrap does to them by default.
+    assert RETIRED_DISTANCE_METRICS_SCHEMA_VERSION in wrapped
+    assert POP_DISTANCE_METRICS_SCHEMA_VERSION in wrapped
+
+
+def test_every_refused_table_a_panel_can_name_reaches_it(tmp_path: Path) -> None:
+    """Driven from the registry: a ninth table is covered without being listed."""
+    for spec in POP_DASHBOARD_TABLES:
+        root = write_pop_dashboard_fixture(tmp_path / spec.key, refuse=(spec.key,))
+        reads = load_fixture(root)
+
+        reason = pop_dashboard_empty_reason(reads, "No rows.", spec.key)
+
+        assert reason.refused is True, spec.key
+        assert spec.table in reason.wrapped(width=200), spec.key
+
+
+def test_the_wrapped_reason_overflows_rather_than_breaking_an_unbreakable_word() -> None:
+    """The bound the wrapping declines to offer, stated as a test.
+
+    A path or a version longer than the axes are wide goes on a line of its
+    own and runs over the edge. That is the deliberate half of the trade in
+    ``wrapped``: a reader can select an overlong identifier, and cannot
+    reassemble one that has been broken across two lines.
+    """
+    token = "ibs-" + "x" * 120 + "-v9"
+    reason = PopDashboardEmptyReason(missing_message="", problems=(f"Refused: {token}",))
+
+    lines = reason.wrapped(width=40).splitlines()
+
+    assert token in lines
+    assert max(len(line) for line in lines) > 40
+    assert all(len(line) <= 40 or len(line.split()) == 1 for line in lines)
