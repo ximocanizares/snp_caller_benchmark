@@ -10,7 +10,11 @@ display is decided here rather than inside a notebook cell.
 from __future__ import annotations
 
 import csv
+import itertools
 from pathlib import Path
+from typing import Mapping
+
+import pytest
 
 from snp_pipeline.pop_comparison_summary import (
     AF_SUMMARY_FIELDNAMES,
@@ -33,13 +37,19 @@ from snp_pipeline.population_structure import (
     POP_DISTANCE_METRICS_SCHEMA_VERSION,
 )
 from snp_pipeline.reporting.pop_dashboard_tables import (
+    POP_DASHBOARD_DISTANCE_MAX_CALLERS,
+    POP_DISTANCE_PLOTTED_METRIC,
     POP_DASHBOARD_REFUSAL_PREAMBLE,
     POP_DASHBOARD_TABLES,
     PopDashboardEmptyReason,
+    PopDistanceBound,
     load_pop_dashboard_table,
     load_pop_dashboard_tables,
+    load_pop_distance_table,
     pop_dashboard_empty_reason,
+    pop_dashboard_partial_reads,
     pop_dashboard_schema_problems,
+    sample_pop_distance_pairs,
 )
 
 
@@ -77,24 +87,85 @@ def _filled(fieldnames: tuple[str, ...], values: dict[str, object]) -> dict[str,
     return {name: values.get(name, "0") for name in fieldnames}
 
 
-def distance_rows(schema_version: str) -> list[dict[str, object]]:
+def distance_rows(
+    schema_version: str,
+    *,
+    callers: tuple[str, ...] = FIXTURE_CALLERS,
+    samples: tuple[str, ...] = FIXTURE_SAMPLES,
+    plottable_pairs: Mapping[str, int] | None = None,
+    disjoint_callers: tuple[str, ...] = (),
+    truth_only_callers: tuple[str, ...] = (),
+) -> list[dict[str, object]]:
+    """The shape the writer produces: one grouped block per (caller, source).
+
+    Grouped and not interleaved, which is the property the row cap this
+    replaced fell over: a cut at a row index lands inside one caller's blocks
+    and takes every later caller with it.
+
+    ``plottable_pairs`` writes the other shape the writer produces, and the
+    one that makes "present in every block" and "drawn by the figure" two
+    different things. ``_pairwise_distances`` emits a row for every pair and
+    leaves ``kosman_distance`` blank when ``compared_allele_count`` is zero,
+    so a caller can fill both its blocks and still give the scatter almost
+    nothing to plot. The value is how many of that caller's pairs carry a
+    distance; the rest are written the way a zero-comparison pair is.
+
+    ``disjoint_callers`` writes a caller whose two blocks both carry values,
+    on different pairs. ``compared_allele_count`` is computed per source, so
+    the pairs a caller compares nothing on are not the pairs the truth does,
+    and a caller can have plenty of values on both sides and no pair with a
+    value on both. It is in the notebook's own caller list and in no legend.
+
+    ``truth_only_callers`` writes a caller name into the truth block and
+    nowhere else, which is the other half of the same question: the figure
+    joins a caller's own block against truth, so such a name is in the file
+    and in no legend.
+    """
+    plottable_pairs = dict(plottable_pairs or {})
     rows = []
-    for caller in FIXTURE_CALLERS:
+    for caller in callers:
         for index, source in enumerate(("truth", caller)):
+            for pair_index, (sample_a, sample_b) in enumerate(
+                itertools.combinations(samples, 2)
+            ):
+                blank = pair_index >= plottable_pairs.get(caller, len(samples) ** 2)
+                if caller in disjoint_callers:
+                    blank = pair_index % 2 == (0 if source == "truth" else 1)
+                rows.append(
+                    _filled(
+                        DISTANCE_FIELDNAMES,
+                        {
+                            "schema_version": schema_version,
+                            "caller": caller,
+                            "source": source,
+                            "allele_universe": "union",
+                            "variant_scope": "SNP",
+                            "sample_a": sample_a,
+                            "sample_b": sample_b,
+                            "compared_allele_count": "0" if blank else "120",
+                            "kosman_distance": "" if blank else f"0.1{index}",
+                            "genotype_discordance_distance": (
+                                "" if blank else f"0.2{index}"
+                            ),
+                        },
+                    )
+                )
+    for caller in truth_only_callers:
+        for sample_a, sample_b in itertools.combinations(samples, 2):
             rows.append(
                 _filled(
                     DISTANCE_FIELDNAMES,
                     {
                         "schema_version": schema_version,
                         "caller": caller,
-                        "source": source,
+                        "source": "truth",
                         "allele_universe": "union",
                         "variant_scope": "SNP",
-                        "sample_a": FIXTURE_SAMPLES[0],
-                        "sample_b": FIXTURE_SAMPLES[1],
+                        "sample_a": sample_a,
+                        "sample_b": sample_b,
                         "compared_allele_count": "120",
-                        "kosman_distance": f"0.1{index}",
-                        "genotype_discordance_distance": f"0.2{index}",
+                        "kosman_distance": "0.10",
+                        "genotype_discordance_distance": "0.20",
                     },
                 )
             )
@@ -736,3 +807,667 @@ def test_the_wrapped_reason_overflows_rather_than_breaking_an_unbreakable_word()
     assert token in lines
     assert max(len(line) for line in lines) > 40
     assert all(len(line) <= 40 or len(line.split()) == 1 for line in lines)
+
+
+# ---------------------------------------------------------------------------
+# The distance table's bound: callers refused, sample pairs sampled.
+#
+# `distance_metrics.tsv` used to be read under a cap on the row index, and a
+# read that hit the cap stopped with a bare `break` -- nothing recorded and
+# nothing shown. The file is written one grouped block per (caller, source),
+# so that cap did not thin the table: it kept the first callers whole and
+# dropped the last ones, and because the scatter builds its caller list from
+# the non-truth blocks, a caller whose own block fell past the cap was not
+# drawn at all. The page showed fewer callers than the run had and said
+# nothing.
+#
+# What is asserted below is that property rather than any particular number:
+# a table holding more callers than the bound cannot produce rows a figure
+# would draw as if they were the whole run.
+# ---------------------------------------------------------------------------
+
+DISTANCE_TABLE = "distance_metrics"
+DISTANCE_READABLE = (POP_DISTANCE_METRICS_SCHEMA_VERSION,)
+
+
+def write_distance_table(path: Path, **kwargs) -> Path:
+    return write_tsv(
+        path,
+        DISTANCE_FIELDNAMES,
+        distance_rows(POP_DISTANCE_METRICS_SCHEMA_VERSION, **kwargs),
+    )
+
+
+def named_callers(count: int) -> tuple[str, ...]:
+    return tuple(f"caller_{index:02d}" for index in range(count))
+
+
+def named_samples(count: int) -> tuple[str, ...]:
+    return tuple(f"NA{20500 + index}" for index in range(count))
+
+
+def read_distance(path: Path, **bound_kwargs) -> object:
+    return load_pop_distance_table(
+        path,
+        table=DISTANCE_TABLE,
+        readable=DISTANCE_READABLE,
+        bound=PopDistanceBound(**bound_kwargs),
+    )
+
+
+def scatter_callers(rows: list[dict[str, str]]) -> set[str]:
+    """The caller list ``fig_distance_scatter`` builds from these rows.
+
+    Copied from the notebook deliberately: what a reader sees is this set, not
+    the set of callers in the file, and a caller whose own block is missing
+    disappears from the figure without emptying it. Asserting on row counts
+    would miss exactly that.
+    """
+    return {row["caller"] for row in rows if row["source"] != "truth"}
+
+
+def plotted_callers(rows: list[dict[str, str]]) -> set[str]:
+    """The callers that end up in the figure's legend.
+
+    Narrower than ``scatter_callers`` and the one a reader actually sees.
+    matplotlib puts a caller in the legend when something was drawn for it,
+    and the figure draws nothing for a caller with no pair carrying a value on
+    both sides of the join -- so a caller can be in every block, in the
+    notebook's own caller list, and still be invisible.
+    """
+    return {caller for caller in scatter_callers(rows) if joined_pairs(rows, caller)}
+
+
+def joined_pairs(rows: list[dict[str, str]], caller: str) -> set[tuple[str, str]]:
+    """The pairs the figure actually plots for one caller.
+
+    It joins the truth row and the caller row per sample pair and skips a pair
+    unless both are present *and* both carry a value: the writer emits a row
+    for every pair and blanks the distance when no alleles were compared, so
+    presence is not enough. This is the notebook's own condition.
+    """
+    sides = {}
+    for source in ("truth", caller):
+        sides[source] = {
+            (row["sample_a"], row["sample_b"])
+            for row in rows
+            if row["caller"] == caller
+            and row["source"] == source
+            and row[POP_DISTANCE_PLOTTED_METRIC] != ""
+        }
+    return sides["truth"] & sides[caller]
+
+
+def test_a_table_within_the_bound_is_read_whole_and_says_nothing(tmp_path: Path) -> None:
+    """The regression check: today's study is far under every bound.
+
+    Five callers and twenty samples is 1,900 rows. Nothing may be sampled,
+    nothing refused, and no banner raised -- a page that started announcing a
+    partial read of a table it read whole would be its own kind of dishonest.
+    """
+    callers = named_callers(5)
+    samples = named_samples(20)
+    path = write_distance_table(
+        tmp_path / "distance_metrics.tsv", callers=callers, samples=samples
+    )
+
+    read = read_distance(path)
+
+    assert read.problem is None
+    assert read.truncation is None
+    assert len(read.rows) == 5 * 2 * 190
+    assert scatter_callers(read.rows) == set(callers)
+    assert pop_dashboard_partial_reads([read]) == []
+
+
+def test_a_table_holding_more_callers_than_the_bound_is_refused(tmp_path: Path) -> None:
+    """More callers than the page draws is an error, not a quiet trim.
+
+    The bound is taken from the reader rather than typed here, so this test is
+    about the rule and survives the number changing.
+    """
+    callers = named_callers(POP_DASHBOARD_DISTANCE_MAX_CALLERS + 2)
+    path = write_distance_table(
+        tmp_path / "distance_metrics.tsv", callers=callers, samples=named_samples(3)
+    )
+
+    read = read_distance(path)
+
+    assert read.rows == []
+    assert read.problem is not None
+    # Both numbers, because "too many callers" without them is not actionable.
+    assert str(len(callers)) in read.problem
+    assert str(POP_DASHBOARD_DISTANCE_MAX_CALLERS) in read.problem
+    assert "distance_metrics" in read.problem
+
+
+def test_an_oversized_table_cannot_render_a_figure_that_looks_complete(
+    tmp_path: Path,
+) -> None:
+    """The property the row cap broke, stated as the figure sees it.
+
+    Under the row cap this table would have handed the page ten whole callers
+    and a partial eleventh, and the scatter would have drawn ten of twelve
+    with nothing anywhere saying so.
+
+    The claim, stated to the path it covers: no bound this reader applies can
+    leave a figure drawing fewer callers than the table plots -- not the
+    caller bound here, and not the pair sample, which
+    ``test_the_drawn_caller_set_never_depends_on_the_bound`` covers. It is not
+    a claim that every caller *named* in the file reaches the legend. A caller
+    whose pairs compared no alleles draws nothing however the file is read,
+    and ``test_a_caller_the_whole_table_cannot_plot_is_not_the_bounds_doing``
+    pins that as a property of the data rather than something the bound owes
+    an account of.
+    """
+    callers = named_callers(POP_DASHBOARD_DISTANCE_MAX_CALLERS + 2)
+    path = write_distance_table(
+        tmp_path / "distance_metrics.tsv", callers=callers, samples=named_samples(4)
+    )
+
+    read = read_distance(path)
+
+    assert scatter_callers(read.rows) == set()
+    assert set(callers) - scatter_callers(read.rows) == set(callers)
+
+
+def test_the_caller_bound_is_about_callers_and_not_about_rows(tmp_path: Path) -> None:
+    """A tiny file with many callers is refused; a big one with few is not.
+
+    Row count and caller count are independent, and the old cap could only see
+    the first. Both tables here are the wrong side of the other's bound.
+    """
+    many_callers = write_distance_table(
+        tmp_path / "many_callers.tsv",
+        callers=named_callers(POP_DASHBOARD_DISTANCE_MAX_CALLERS + 1),
+        samples=named_samples(2),
+    )
+    many_rows = write_distance_table(
+        tmp_path / "many_rows.tsv",
+        callers=named_callers(2),
+        samples=named_samples(40),
+    )
+
+    small_file = read_distance(many_callers)
+    large_file = read_distance(many_rows)
+
+    assert len(small_file.rows) == 0
+    assert small_file.problem is not None
+    assert len(large_file.rows) == 2 * 2 * 780
+    assert large_file.problem is None
+    assert large_file.truncation is None
+
+
+def test_a_bound_raised_to_the_caller_count_admits_the_table(tmp_path: Path) -> None:
+    """The refusal names a way out, and it has to be a real one."""
+    callers = named_callers(POP_DASHBOARD_DISTANCE_MAX_CALLERS + 2)
+    path = write_distance_table(
+        tmp_path / "distance_metrics.tsv", callers=callers, samples=named_samples(3)
+    )
+
+    read = read_distance(path, max_callers=len(callers))
+
+    assert read.problem is None
+    assert scatter_callers(read.rows) == set(callers)
+
+
+def test_a_sampled_read_says_how_many_pairs_it_drew(tmp_path: Path) -> None:
+    """A partial read declares itself, with both counts and the seed."""
+    samples = named_samples(10)  # 45 pairs
+    path = write_distance_table(
+        tmp_path / "distance_metrics.tsv", callers=named_callers(2), samples=samples
+    )
+
+    read = read_distance(path, max_pairs=12, seed=7)
+
+    assert read.truncation is not None
+    assert "12" in read.truncation
+    assert "45" in read.truncation
+    assert "seed 7" in read.truncation
+    assert pop_dashboard_partial_reads([read]) == [read]
+
+
+def test_a_sampled_read_is_not_a_refusal(tmp_path: Path) -> None:
+    """The two are opposite cases and the page tells them apart by these.
+
+    A refusal means the panel is empty; a sample means it is full of real
+    numbers about fewer rows. Collapsing them into one field would make the
+    page say "this panel is empty because the table was refused" under a
+    panel of points.
+    """
+    path = write_distance_table(
+        tmp_path / "distance_metrics.tsv",
+        callers=named_callers(2),
+        samples=named_samples(8),
+    )
+
+    read = read_distance(path, max_pairs=5)
+
+    assert read.problem is None
+    assert read.rows
+    assert pop_dashboard_schema_problems([read]) == []
+    assert pop_dashboard_partial_reads([read]) == [read]
+
+
+def test_a_refused_table_is_not_reported_as_a_partial_read(tmp_path: Path) -> None:
+    path = write_distance_table(
+        tmp_path / "distance_metrics.tsv",
+        callers=named_callers(POP_DASHBOARD_DISTANCE_MAX_CALLERS + 1),
+        samples=named_samples(3),
+    )
+
+    read = read_distance(path)
+
+    assert pop_dashboard_schema_problems([read]) == [read]
+    assert pop_dashboard_partial_reads([read]) == []
+
+
+def test_a_pair_sample_keeps_the_same_pairs_on_both_sides_of_the_join(
+    tmp_path: Path,
+) -> None:
+    """The one way a seeded sample could still be wrong.
+
+    The figure joins the truth row and the caller row per sample pair and
+    skips a pair unless both are there. Sampling the two sides independently
+    would not halve the points -- keeping half of each side leaves a quarter
+    of the pairs -- and the loss would be invisible, because the panel would
+    still say how many pairs were kept.
+    """
+    callers = named_callers(4)
+    path = write_distance_table(
+        tmp_path / "distance_metrics.tsv", callers=callers, samples=named_samples(12)
+    )
+
+    read = read_distance(path, max_pairs=9, seed=3)
+
+    for caller in callers:
+        assert len(joined_pairs(read.rows, caller)) == 9
+    # ...and it is one pair set, not four that happen to be the same size.
+    assert len({frozenset(joined_pairs(read.rows, caller)) for caller in callers}) == 1
+
+
+def test_a_pair_sample_loses_no_row_of_a_kept_pair(tmp_path: Path) -> None:
+    """Every block is thinned to exactly the kept pairs, and none further."""
+    callers = named_callers(3)
+    path = write_distance_table(
+        tmp_path / "distance_metrics.tsv", callers=callers, samples=named_samples(9)
+    )
+
+    read = read_distance(path, max_pairs=6, seed=11)
+
+    blocks = {}
+    for row in read.rows:
+        blocks.setdefault((row["caller"], row["source"]), set()).add(
+            (row["sample_a"], row["sample_b"])
+        )
+    assert len(blocks) == len(callers) * 2
+    assert {frozenset(pairs) for pairs in blocks.values()} == {
+        frozenset(joined_pairs(read.rows, callers[0]))
+    }
+
+
+def test_the_same_seed_draws_the_same_pairs_and_another_seed_does_not(
+    tmp_path: Path,
+) -> None:
+    """Reproducible between renders, which is why the seed is fixed."""
+    path = write_distance_table(
+        tmp_path / "distance_metrics.tsv",
+        callers=named_callers(2),
+        samples=named_samples(14),
+    )
+
+    first = read_distance(path, max_pairs=10, seed=5)
+    again = read_distance(path, max_pairs=10, seed=5)
+    other = read_distance(path, max_pairs=10, seed=6)
+
+    assert joined_pairs(first.rows, "caller_00") == joined_pairs(again.rows, "caller_00")
+    assert joined_pairs(first.rows, "caller_00") != joined_pairs(other.rows, "caller_00")
+
+
+def test_the_pair_sample_does_not_depend_on_the_order_of_the_file() -> None:
+    """Seeded on the pairs themselves, so a reordered file draws the same ones.
+
+    Two runs whose writers emitted the blocks in a different order are still
+    the same experiment, and a sample that moved with the order would make
+    them look like different ones.
+    """
+    pairs = [(f"NA{index}", f"NA{index + 1}") for index in range(30)]
+
+    forward = sample_pop_distance_pairs(pairs, max_pairs=8, seed=2)
+    backward = sample_pop_distance_pairs(list(reversed(pairs)), max_pairs=8, seed=2)
+
+    assert forward == backward
+    assert len(forward) == 8
+
+
+@pytest.mark.parametrize("max_pairs", [0, -1])
+def test_a_pair_bound_of_zero_or_less_draws_every_pair(max_pairs: int) -> None:
+    """No bound rather than an empty figure, which is what 0 would read as."""
+    pairs = [(f"NA{index}", f"NA{index + 1}") for index in range(5)]
+
+    assert len(sample_pop_distance_pairs(pairs, max_pairs=max_pairs, seed=0)) == 5
+
+
+def test_a_bounded_read_still_refuses_an_unreadable_version(tmp_path: Path) -> None:
+    """The bound is added to the version check, not put in front of it."""
+    path = write_tsv(
+        tmp_path / "distance_metrics.tsv",
+        DISTANCE_FIELDNAMES,
+        distance_rows(
+            RETIRED_DISTANCE_METRICS_SCHEMA_VERSION,
+            callers=named_callers(2),
+            samples=named_samples(6),
+        ),
+    )
+
+    read = read_distance(path, max_pairs=2)
+
+    assert read.rows == []
+    assert read.truncation is None
+    assert "Unreadable IBS distance_metrics schema version" in read.problem
+    assert read.schema_version == RETIRED_DISTANCE_METRICS_SCHEMA_VERSION
+
+
+def test_an_absent_distance_table_is_neither_refused_nor_partial(tmp_path: Path) -> None:
+    read = read_distance(tmp_path / "absent.tsv")
+
+    assert read.rows == []
+    assert read.problem is None
+    assert read.truncation is None
+
+
+def test_the_loader_applies_the_bound_to_the_distance_table_and_nothing_else(
+    tmp_path: Path,
+) -> None:
+    """Sampling belongs to this table because of what its one figure does.
+
+    Every other table on the page is one someone reads row counts off, so a
+    quietly sampled one would be a wrong number rather than a thinner cloud.
+    This pins that the bound reaches exactly one key.
+    """
+    root = write_pop_dashboard_fixture(tmp_path / "ibs")
+    write_distance_table(
+        root / "population_structure" / "union" / "distance_metrics.tsv",
+        callers=named_callers(2),
+        samples=named_samples(7),
+    )
+
+    reads = load_fixture(root, distance_bound=PopDistanceBound(max_pairs=4))
+
+    assert reads["distance"].truncation is not None
+    assert [read.key for read in pop_dashboard_partial_reads(reads.values())] == [
+        "distance"
+    ]
+
+
+def test_the_loader_reads_the_distance_table_whole_without_a_bound(
+    tmp_path: Path,
+) -> None:
+    """A caller that passes no bound gets the file, not a silent default cut."""
+    root = write_pop_dashboard_fixture(tmp_path / "ibs")
+    write_distance_table(
+        root / "population_structure" / "union" / "distance_metrics.tsv",
+        callers=named_callers(POP_DASHBOARD_DISTANCE_MAX_CALLERS + 3),
+        samples=named_samples(3),
+    )
+
+    reads = load_fixture(root)
+
+    assert reads["distance"].problem is None
+    assert len(reads["distance"].rows) == (POP_DASHBOARD_DISTANCE_MAX_CALLERS + 3) * 2 * 3
+
+
+# ---------------------------------------------------------------------------
+# The other door to the same failure: the sample, rather than the row cap,
+# taking a caller out of the figure.
+#
+# A pair contributes a point only when the truth row and the caller's own row
+# both carry a distance, and `_pairwise_distances` writes a row for every pair
+# with the distance blank whenever no alleles were compared. So a caller can
+# be in every block, and in the notebook's own caller list, and still have a
+# handful of plottable pairs -- which a uniform sample of pairs can miss
+# entirely. The sentence "N of M sample pairs drawn" would still be true, and
+# the reader would still be looking at a legend short of a caller.
+#
+# What these pin is the invariant, not the arithmetic: the set of callers the
+# figure draws may not depend on the bound.
+# ---------------------------------------------------------------------------
+
+
+def whole_and_sampled(path: Path, **bound_kwargs):
+    """The same file read without a pair bound and with one."""
+    return (
+        read_distance(path, max_pairs=0),
+        read_distance(path, **bound_kwargs),
+    )
+
+
+def test_a_pair_sample_may_not_cost_the_figure_a_caller(tmp_path: Path) -> None:
+    """The shape that gets here: one caller with almost nothing to plot.
+
+    Twenty samples is 190 pairs. ``caller_01`` fills both its blocks but
+    carries a distance on two of them, which is what a caller comparing no
+    alleles on the rest looks like on disk. A uniform sample of twenty pairs
+    misses both, and the figure loses the caller.
+    """
+    path = write_distance_table(
+        tmp_path / "distance_metrics.tsv",
+        callers=named_callers(2),
+        samples=named_samples(20),
+        plottable_pairs={"caller_01": 2},
+    )
+
+    whole, sampled = whole_and_sampled(path, max_pairs=20, seed=0)
+
+    assert plotted_callers(whole.rows) == {"caller_00", "caller_01"}
+    assert len(joined_pairs(whole.rows, "caller_01")) == 2
+    assert sampled.rows == []
+    assert sampled.truncation is None
+    assert sampled.problem is not None
+    assert "caller_01" in sampled.problem
+    assert "caller_00" not in sampled.problem
+
+
+def test_the_refusal_names_every_caller_the_sample_would_drop(tmp_path: Path) -> None:
+    path = write_distance_table(
+        tmp_path / "distance_metrics.tsv",
+        callers=named_callers(3),
+        samples=named_samples(20),
+        plottable_pairs={"caller_01": 1, "caller_02": 2},
+    )
+
+    read = read_distance(path, max_pairs=10, seed=0)
+
+    assert read.problem is not None
+    assert "caller_01" in read.problem
+    assert "caller_02" in read.problem
+    # And the remedy has to be one a reader can act on.
+    assert "IBS_DASHBOARD_DISTANCE_MAX_PAIRS=190" in read.problem
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2, 3, 4, 5, 6, 7])
+def test_the_drawn_caller_set_never_depends_on_the_bound(
+    seed: int, tmp_path: Path
+) -> None:
+    """The invariant, over seeds, whichever way each one falls.
+
+    A seeded sample is reproducible, which is not the same as safe: what has
+    to hold for every seed is that the page either draws the callers the whole
+    table draws, or draws nothing and says why. A seed that happened to keep
+    one of ``caller_01``'s two pairs is as acceptable as one that did not; a
+    seed that quietly drops it is not.
+    """
+    path = write_distance_table(
+        tmp_path / "distance_metrics.tsv",
+        callers=named_callers(3),
+        samples=named_samples(20),
+        plottable_pairs={"caller_01": 2, "caller_02": 40},
+    )
+
+    whole, sampled = whole_and_sampled(path, max_pairs=20, seed=seed)
+
+    if sampled.problem is not None:
+        assert sampled.rows == []
+    else:
+        assert plotted_callers(sampled.rows) == plotted_callers(whole.rows)
+
+
+def test_a_sample_that_keeps_every_caller_is_allowed(tmp_path: Path) -> None:
+    """The bound still bites where it is meant to."""
+    path = write_distance_table(
+        tmp_path / "distance_metrics.tsv",
+        callers=named_callers(3),
+        samples=named_samples(20),
+    )
+
+    whole, sampled = whole_and_sampled(path, max_pairs=30, seed=0)
+
+    assert sampled.problem is None
+    assert sampled.truncation is not None
+    assert plotted_callers(sampled.rows) == plotted_callers(whole.rows)
+    for caller in plotted_callers(sampled.rows):
+        assert len(joined_pairs(sampled.rows, caller)) == 30
+
+
+def test_the_declaration_counts_callers_and_not_only_pairs(tmp_path: Path) -> None:
+    """A sentence that counts only pairs is what let a caller vanish under it."""
+    path = write_distance_table(
+        tmp_path / "distance_metrics.tsv",
+        callers=named_callers(3),
+        samples=named_samples(20),
+    )
+
+    read = read_distance(path, max_pairs=30, seed=0)
+
+    assert "3 caller" in read.truncation
+    assert "30 of 190 sample pairs" in read.truncation
+
+
+def test_a_caller_the_whole_table_cannot_plot_is_not_the_bounds_doing(
+    tmp_path: Path,
+) -> None:
+    """The residual, pinned so it is a decision rather than an oversight.
+
+    A caller whose every pair compared no alleles draws nothing whether the
+    page reads the file whole or samples it. The bound did not take it, so the
+    bound says nothing about it -- reporting it here would be reporting a
+    property of the data through a channel that exists to account for what the
+    page itself dropped. It stays visible in the audit panel's row counts and
+    invisible in the legend, exactly as on an unbounded read.
+    """
+    path = write_distance_table(
+        tmp_path / "distance_metrics.tsv",
+        callers=named_callers(2),
+        samples=named_samples(20),
+        plottable_pairs={"caller_01": 0},
+    )
+
+    whole, sampled = whole_and_sampled(path, max_pairs=20, seed=0)
+
+    assert plotted_callers(whole.rows) == {"caller_00"}
+    assert sampled.problem is None
+    assert plotted_callers(sampled.rows) == {"caller_00"}
+
+
+def test_the_caller_bound_counts_the_callers_the_figure_draws(tmp_path: Path) -> None:
+    """Names in the file are not callers on the page.
+
+    The bound used to count distinct ``caller`` values over every row, which
+    is neither what the figure draws nor what the refusal claims. A truth
+    block carries a caller name too, so a run whose truth rows mention a
+    caller with no output of its own used up the bound for a caller nobody
+    could see.
+    """
+    path = write_distance_table(
+        tmp_path / "distance_metrics.tsv",
+        callers=named_callers(POP_DASHBOARD_DISTANCE_MAX_CALLERS),
+        samples=named_samples(3),
+        truth_only_callers=("caller_98", "caller_99"),
+    )
+
+    read = read_distance(path)
+
+    assert read.problem is None
+    assert len(plotted_callers(read.rows)) == POP_DASHBOARD_DISTANCE_MAX_CALLERS
+
+
+def test_a_caller_that_plots_nothing_does_not_use_up_the_caller_bound(
+    tmp_path: Path,
+) -> None:
+    """The same question from the other side: blanks are not callers either."""
+    callers = named_callers(POP_DASHBOARD_DISTANCE_MAX_CALLERS + 2)
+    path = write_distance_table(
+        tmp_path / "distance_metrics.tsv",
+        callers=callers,
+        samples=named_samples(3),
+        plottable_pairs={callers[-1]: 0, callers[-2]: 0},
+    )
+
+    read = read_distance(path)
+
+    assert read.problem is None
+    assert len(plotted_callers(read.rows)) == POP_DASHBOARD_DISTANCE_MAX_CALLERS
+
+
+def test_the_caller_bound_still_refuses_that_many_drawable_callers(
+    tmp_path: Path,
+) -> None:
+    """Narrowing the count must not narrow the bound away."""
+    callers = named_callers(POP_DASHBOARD_DISTANCE_MAX_CALLERS + 1)
+    path = write_distance_table(
+        tmp_path / "distance_metrics.tsv",
+        callers=callers,
+        samples=named_samples(3),
+        truth_only_callers=("caller_98",),
+    )
+
+    read = read_distance(path)
+
+    assert read.rows == []
+    assert f"holds {len(callers)} callers" in read.problem
+
+
+def test_a_caller_with_no_pair_on_both_sides_does_not_use_up_the_bound(
+    tmp_path: Path,
+) -> None:
+    """Values on both sides is not the same as a value on both sides of a pair.
+
+    ``compared_allele_count`` is computed per source, so the pairs a caller
+    compares nothing on are not the pairs the truth does. Such a caller has a
+    full truth block, a full block of its own, and no pair the scatter can put
+    a point on. Counting it as a caller refuses a page over something no
+    reader could have seen, and would let it be "lost" by a sample that never
+    had it.
+    """
+    callers = named_callers(POP_DASHBOARD_DISTANCE_MAX_CALLERS + 1)
+    path = write_distance_table(
+        tmp_path / "distance_metrics.tsv",
+        callers=callers,
+        samples=named_samples(6),
+        disjoint_callers=(callers[-1],),
+    )
+
+    read = read_distance(path)
+
+    assert read.problem is None
+    assert callers[-1] in scatter_callers(read.rows)
+    assert callers[-1] not in plotted_callers(read.rows)
+    assert len(plotted_callers(read.rows)) == POP_DASHBOARD_DISTANCE_MAX_CALLERS
+
+
+def test_a_caller_with_no_pair_on_both_sides_cannot_be_lost_by_a_sample(
+    tmp_path: Path,
+) -> None:
+    """It draws nothing either way, so the bound owes no account of it."""
+    path = write_distance_table(
+        tmp_path / "distance_metrics.tsv",
+        callers=named_callers(2),
+        samples=named_samples(20),
+        disjoint_callers=("caller_01",),
+    )
+
+    whole, sampled = whole_and_sampled(path, max_pairs=20, seed=0)
+
+    assert plotted_callers(whole.rows) == {"caller_00"}
+    assert sampled.problem is None
+    assert plotted_callers(sampled.rows) == {"caller_00"}

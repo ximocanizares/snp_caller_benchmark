@@ -28,6 +28,7 @@ reader will see it.
 from __future__ import annotations
 
 import csv
+import random
 import textwrap
 from dataclasses import dataclass
 from pathlib import Path
@@ -143,6 +144,19 @@ class PopDashboardTableRead:
     always said so per panel. ``schema_version`` carries the version found on
     disk even when it was refused, so the provenance panel can report what is
     there rather than leaving its column blank.
+
+    ``truncation`` is the other half of the honesty, and it is deliberately a
+    second field rather than a second kind of ``problem``. A ``problem`` is a
+    *refusal*: it means this read produced no rows at all, and everything that
+    renders it -- the page banner headed "Tables this page refuses to read",
+    ``pop_dashboard_empty_reason``, the empty-figure note -- only ever appears
+    where a panel is empty. A partial read is the opposite case: the panel
+    renders, and what it draws is real, so the declaration has to travel
+    *beside* the numbers rather than in place of them. Folding it into
+    ``problem`` would force one of two wrong things -- empty the rows, which
+    defeats the sampling, or make an empty-panel wording appear under a panel
+    full of points. Both fields are carried on this record and both are
+    reported by the page, so a reader meets them in one place.
     """
 
     key: str
@@ -151,6 +165,7 @@ class PopDashboardTableRead:
     rows: list[dict[str, str]]
     schema_version: str
     problem: str | None
+    truncation: str | None = None
 
 
 def load_pop_dashboard_table(
@@ -194,18 +209,431 @@ def load_pop_dashboard_table(
     )
 
 
+# ---------------------------------------------------------------------------
+# The distance table, which is bounded by what its one figure does with it.
+# ---------------------------------------------------------------------------
+
+# The key ``POP_DASHBOARD_TABLES`` gives ``distance_metrics.tsv``. Named once
+# so the loader's one special case is greppable rather than a bare string.
+DISTANCE_TABLE_KEY = "distance"
+
+# How many callers the truth-versus-caller scatter will draw, and how many
+# sample pairs it will draw for each.
+#
+# ``distance_metrics.tsv`` holds ``callers x 2 x C(samples, 2)`` rows: one
+# block per ``(caller, source)``, comparing each caller against the truth and
+# against itself. The file is written grouped, not interleaved, so a cap
+# applied at a row index does not thin the table -- it decapitates the caller
+# list, keeping the first callers whole and dropping the last ones entirely.
+# That is why the bound is expressed in the two units the table is actually
+# made of.
+#
+# Ten callers is not a new limit. The row cap this replaced admitted at most
+# ten at the IBS plan's 157-sample target (24,492 rows per caller against
+# 250,000), and it admitted them by silently discarding the eleventh and
+# twelfth. The difference is that exceeding this one is an error.
+POP_DASHBOARD_DISTANCE_MAX_CALLERS = 10
+
+# Two thousand pairs is a volume bound, not a claim about the data. It is far
+# above what this study draws today (20 samples, 190 pairs, nothing sampled)
+# and below the 12,246 pairs of the 157-sample target, where a scatter of ten
+# callers would otherwise carry 122,460 points at ``s=18, alpha=0.55`` on one
+# pair of axes and show a solid blob.
+POP_DASHBOARD_DISTANCE_MAX_PAIRS = 2000
+
+# Fixed, so two renders of the same table draw the same points. A sample that
+# moved between renders would make every visual comparison of two runs a
+# comparison of two samples as well.
+POP_DASHBOARD_DISTANCE_PAIR_SEED = 0
+
+# The column ``fig_distance_scatter`` puts on both axes, and the reason
+# "in every block" and "on the page" are two different things.
+# ``_pairwise_distances`` writes a row for every sample pair and leaves this
+# blank whenever ``compared_allele_count`` is zero, and the figure skips a
+# pair unless the truth row *and* the caller's own row both carry it. So a
+# caller can fill both its blocks and give the scatter two points -- which a
+# uniform sample of pairs can miss entirely, taking the caller out of the
+# legend under a sentence that counts only pairs.
+#
+# Named here and checked against the notebook by a source test, because this
+# module bounding the table by one metric while the page plots another would
+# be a bound that measures nothing.
+POP_DISTANCE_PLOTTED_METRIC = "kosman_distance"
+
+
+@dataclass(frozen=True)
+class PopDistanceBound:
+    """How much of ``distance_metrics.tsv`` the page will draw.
+
+    ``max_callers`` is a refusal: a table holding more is not read at all,
+    because there is no way to draw some of its callers that is not a lie
+    about the rest. ``max_pairs`` is a sample: the rows are real, there are
+    just fewer of them, and the page says so.
+    """
+
+    max_callers: int = POP_DASHBOARD_DISTANCE_MAX_CALLERS
+    max_pairs: int = POP_DASHBOARD_DISTANCE_MAX_PAIRS
+    seed: int = POP_DASHBOARD_DISTANCE_PAIR_SEED
+
+
+@dataclass(frozen=True)
+class _DistanceSurvey:
+    """What one pass over the file says about its shape.
+
+    ``plottable`` is per caller the pairs the scatter can put a point on: the
+    ones whose truth row and whose own row both carry
+    ``POP_DISTANCE_PLOTTED_METRIC``. Everything the bound decides is decided
+    on this rather than on the caller column, because the caller column
+    answers a question nobody on the page is asking.
+    """
+
+    pairs: tuple[tuple[str, str], ...]
+    plottable: Mapping[str, frozenset[tuple[str, str]]]
+    row_count: int
+    schema_version: str
+    problem: str | None
+
+    @property
+    def drawn_callers(self) -> tuple[str, ...]:
+        """The callers the figure would draw from the whole file."""
+        return tuple(sorted(caller for caller, pairs in self.plottable.items() if pairs))
+
+
+def validate_pop_distance_caller_bound(
+    caller_count: int,
+    *,
+    path: Path,
+    table: str,
+    max_callers: int,
+) -> None:
+    """Refuse a distance table drawing more callers than the page will show.
+
+    Raising rather than trimming is the whole point. Trimming is what the row
+    cap did: at twelve callers it kept ten whole, handed the eleventh part of
+    its truth block and none of its own, and dropped the twelfth -- and since
+    the figure builds its caller list from the rows that are *not* truth, a
+    caller with no self-block rows is not drawn at all. The page showed ten
+    callers where there were twelve and said nothing.
+
+    ``caller_count`` is the number of callers the figure would draw, not the
+    number of names in the caller column. A truth block carries a caller name
+    too, and a caller whose every pair compared no alleles carries nothing the
+    scatter can plot; counting either would refuse a page over callers no
+    reader could have seen.
+
+    The caller of this function decides what to do with the error. At the page
+    it is caught and reported, because a marimo cell that raises takes its
+    downstream cells with it.
+    """
+    if caller_count <= max_callers:
+        return
+    raise InputValidationError(
+        f"IBS {table} holds {caller_count} callers with something to plot and "
+        f"this page draws at most {max_callers}. Reading only the first "
+        f"{max_callers} would drop "
+        f"{caller_count - max_callers} caller(s) from the scatter without "
+        "saying so, because the file is written one grouped block per caller "
+        "and source rather than interleaved. Raise "
+        f"IBS_DASHBOARD_DISTANCE_MAX_CALLERS to {caller_count} to draw them "
+        f"all -- a scatter of {caller_count} callers on one pair of axes is "
+        "hard to read -- or point the page at a run with fewer callers.",
+        code="IBS_DISTANCE_CALLER_BOUND_EXCEEDED",
+        context={
+            "table": table,
+            "path": str(path),
+            "caller_count": caller_count,
+            "max_callers": max_callers,
+        },
+    )
+
+
+def sample_pop_distance_pairs(
+    pairs: Sequence[tuple[str, str]],
+    *,
+    max_pairs: int,
+    seed: int,
+) -> tuple[tuple[str, str], ...]:
+    """A reproducible uniform sample of sample pairs, or all of them.
+
+    Sampling *pairs* rather than rows is what keeps the figure's join intact.
+    The scatter puts a caller's distance for one pair against the truth's
+    distance for that same pair and skips the pair unless both are there, so
+    thinning the two sides independently does not halve the points -- keeping
+    half of each side leaves a quarter of the pairs. One pair set, applied to
+    every block, keeps every kept pair complete on both sides.
+
+    The pairs are sorted before sampling so the result depends on the seed and
+    on which pairs exist, and not on the order the file happens to list them
+    in.
+    """
+    ordered = sorted(set(pairs))
+    if max_pairs <= 0 or len(ordered) <= max_pairs:
+        return tuple(ordered)
+    return tuple(sorted(random.Random(seed).sample(ordered, max_pairs)))
+
+
+def load_pop_distance_table(
+    path: Path,
+    *,
+    table: str,
+    readable: tuple[str, ...],
+    bound: PopDistanceBound,
+    key: str = DISTANCE_TABLE_KEY,
+) -> PopDashboardTableRead:
+    """Read ``distance_metrics.tsv`` under a bound that declares itself.
+
+    Two passes rather than one. The first surveys the file -- every row's
+    schema version, the pairs, the row count, and per caller the pairs the
+    scatter could plot -- while holding nothing but those; the second keeps
+    only the rows the bound admits.
+
+    That bounds what the page holds at ``max_callers x 2 x max_pairs`` rows,
+    which is what the row cap was there for, and without the row cap's habit
+    of deciding which callers exist by where they sit in the file. The bound
+    is arithmetic on the writer's invariant rather than a structural
+    guarantee: ``_pairwise_distances`` emits one row per (caller, source,
+    pair) for a single ``variant_scope`` and ``allele_universe``, and a file
+    carrying a second scope would hold twice this. Nothing here enforces that,
+    because enforcing it would be this module deciding the table's shape,
+    which belongs to the writer.
+    """
+    path = Path(path)
+    survey = _survey_distance(path, table=table, readable=readable)
+    if survey.problem is not None:
+        return PopDashboardTableRead(
+            key=key,
+            table=table,
+            path=path,
+            rows=[],
+            schema_version=survey.schema_version,
+            problem=survey.problem,
+        )
+    if not survey.row_count:
+        return PopDashboardTableRead(
+            key=key,
+            table=table,
+            path=path,
+            rows=[],
+            schema_version=survey.schema_version,
+            problem=None,
+        )
+    drawn_callers = survey.drawn_callers
+    try:
+        validate_pop_distance_caller_bound(
+            len(drawn_callers), path=path, table=table, max_callers=bound.max_callers
+        )
+    except InputValidationError as exc:
+        # Empty rows and the message the validator wrote, exactly as an
+        # unreadable schema version arrives. The page draws no scatter and
+        # says which table and why, rather than a scatter missing two callers.
+        return PopDashboardTableRead(
+            key=key,
+            table=table,
+            path=path,
+            rows=[],
+            schema_version=survey.schema_version,
+            problem=str(exc),
+        )
+    kept_pairs = sample_pop_distance_pairs(
+        survey.pairs, max_pairs=bound.max_pairs, seed=bound.seed
+    )
+    lost = _callers_the_sample_would_drop(survey, kept_pairs)
+    if lost:
+        # The same refusal as the caller bound, reached through the other
+        # door. A sample is allowed to draw fewer points; it is not allowed to
+        # decide which callers exist. Refusing rather than disclosing keeps
+        # one rule -- this page draws every caller the table plots, or it
+        # draws nothing and says why -- and keeps the sample uniform, which is
+        # the only reason sampling this figure is defensible at all. The
+        # remedy in the message is one setting away and always works.
+        return PopDashboardTableRead(
+            key=key,
+            table=table,
+            path=path,
+            rows=[],
+            schema_version=survey.schema_version,
+            problem=_pair_sample_refusal(
+                survey, kept_pairs, lost, table=table, seed=bound.seed
+            ),
+        )
+    if len(kept_pairs) == len(survey.pairs):
+        rows = _read_distance_rows(path, kept_pairs=None)
+        return PopDashboardTableRead(
+            key=key,
+            table=table,
+            path=path,
+            rows=rows,
+            schema_version=survey.schema_version,
+            problem=None,
+        )
+    rows = _read_distance_rows(path, kept_pairs=frozenset(kept_pairs))
+    return PopDashboardTableRead(
+        key=key,
+        table=table,
+        path=path,
+        rows=rows,
+        schema_version=survey.schema_version,
+        problem=None,
+        # One sentence, because it is shown in two places -- the page banner
+        # and inside the figure, which leaves the page as an SVG -- and two
+        # wordings would be two things to keep true.
+        truncation=(
+            f"{table}: {len(kept_pairs):,} of {len(survey.pairs):,} sample "
+            f"pairs drawn, sampled uniformly with seed {bound.seed} and the "
+            f"same pairs kept for every caller and source; all "
+            f"{len(drawn_callers)} caller(s) the whole table plots are still "
+            f"plotted ({len(rows):,} of {survey.row_count:,} rows). Set "
+            f"IBS_DASHBOARD_DISTANCE_MAX_PAIRS={len(survey.pairs)} to draw "
+            "every pair."
+        ),
+    )
+
+
+def _callers_the_sample_would_drop(
+    survey: _DistanceSurvey, kept_pairs: Sequence[tuple[str, str]]
+) -> tuple[str, ...]:
+    """The callers this sample would take out of the figure's legend.
+
+    Empty when the sample kept every pair, because then it took nothing. A
+    caller the whole table cannot plot is not here either: the bound did not
+    remove it, so the bound has nothing to say about it.
+    """
+    if len(kept_pairs) == len(survey.pairs):
+        return ()
+    kept = frozenset(kept_pairs)
+    return tuple(
+        caller
+        for caller in survey.drawn_callers
+        if not (survey.plottable[caller] & kept)
+    )
+
+
+def _pair_sample_refusal(
+    survey: _DistanceSurvey,
+    kept_pairs: Sequence[tuple[str, str]],
+    lost: Sequence[str],
+    *,
+    table: str,
+    seed: int,
+) -> str:
+    drawn = len(survey.drawn_callers)
+    losses = ", ".join(
+        f"{caller} ({len(survey.plottable[caller])} of {len(survey.pairs)} pairs)"
+        for caller in lost
+    )
+    return (
+        f"IBS {table}: a uniform sample of {len(kept_pairs)} of "
+        f"{len(survey.pairs)} sample pairs at seed {seed} keeps no pair this "
+        f"page can plot for {losses}. A caller with no point drawn is absent "
+        f"from the figure's legend, so the page would show {drawn - len(lost)} "
+        f"caller(s) where the table plots {drawn}, under a sentence that "
+        "counts only pairs. A pair is plottable only where the truth row and "
+        f"the caller's own row both carry a {POP_DISTANCE_PLOTTED_METRIC}, "
+        "which the writer leaves blank for a pair that compared no alleles. "
+        f"Set IBS_DASHBOARD_DISTANCE_MAX_PAIRS={len(survey.pairs)} to draw "
+        "every pair."
+    )
+
+
+def _survey_distance(
+    path: Path,
+    *,
+    table: str,
+    readable: tuple[str, ...],
+) -> _DistanceSurvey:
+    """One pass, holding the file's shape rather than the file.
+
+    The two sides of the figure's join are collected separately and
+    intersected at the end, so what comes back is what the scatter could draw
+    -- never a row.
+    """
+    if not path.exists():
+        return _DistanceSurvey((), {}, 0, "", None)
+    pairs: dict[tuple[str, str], None] = {}
+    truth_side: dict[str, set[tuple[str, str]]] = {}
+    caller_side: dict[str, set[tuple[str, str]]] = {}
+    row_count = 0
+    schema_version = ""
+    with path.open(encoding="utf-8", newline="") as handle:
+        for row in csv.DictReader(handle, delimiter="\t"):
+            found = str(row.get("schema_version", "") or "")
+            try:
+                validate_pop_table_schema_version(
+                    row.get("schema_version"), path=path, table=table, readable=readable
+                )
+            except InputValidationError as exc:
+                return _DistanceSurvey((), {}, 0, found, str(exc))
+            schema_version = found
+            row_count += 1
+            caller = str(row.get("caller", "") or "")
+            source = str(row.get("source", "") or "")
+            pair = (
+                str(row.get("sample_a", "") or ""),
+                str(row.get("sample_b", "") or ""),
+            )
+            # The pair universe is every pair the file mentions, plottable or
+            # not: it is what the sample is drawn from and what the page
+            # reports as the denominator.
+            pairs.setdefault(pair, None)
+            if str(row.get(POP_DISTANCE_PLOTTED_METRIC, "") or "") == "":
+                continue
+            if source == "truth":
+                truth_side.setdefault(caller, set()).add(pair)
+            elif source == caller:
+                # The figure looks up exactly ``(caller, caller)`` for the
+                # other side of the join. A block under any other source name
+                # is not one it reads.
+                caller_side.setdefault(caller, set()).add(pair)
+    return _DistanceSurvey(
+        pairs=tuple(pairs),
+        plottable={
+            caller: frozenset(truth_side.get(caller, frozenset()) & side)
+            for caller, side in caller_side.items()
+        },
+        row_count=row_count,
+        schema_version=schema_version,
+        problem=None,
+    )
+
+
+def _read_distance_rows(
+    path: Path, *, kept_pairs: frozenset[tuple[str, str]] | None
+) -> list[dict[str, str]]:
+    """The second pass. Every row's version was checked by the survey."""
+    with path.open(encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle, delimiter="\t")
+        if kept_pairs is None:
+            return list(reader)
+        return [
+            row
+            for row in reader
+            if (
+                str(row.get("sample_a", "") or ""),
+                str(row.get("sample_b", "") or ""),
+            )
+            in kept_pairs
+        ]
+
+
 def load_pop_dashboard_tables(
     *,
     comparison_tables_root: Path,
     summaries_root: Path,
     population_structure_dir: Path,
     max_rows: Mapping[str, int] | None = None,
+    distance_bound: PopDistanceBound | None = None,
 ) -> dict[str, PopDashboardTableRead]:
     """Every table the dashboard reads, by the key the page knows it by.
 
     One call rather than eight, because the set is a property of the page and
     not of any one cell: a ninth table added to ``POP_DASHBOARD_TABLES`` is
     read, checked and reported on without the notebook changing.
+
+    ``distance_bound`` is the one table-specific argument, and it is one
+    because the bound is a property of what that table's single figure does
+    with it: it joins a truth row and a caller row per sample pair. Nothing
+    else here is sampled, and nothing else should be -- a table someone counts
+    rows in must be read whole or refused.
     """
     caps = dict(max_rows or {})
     reads: dict[str, PopDashboardTableRead] = {}
@@ -217,6 +645,15 @@ def load_pop_dashboard_tables(
             ]
         else:
             candidates = [Path(population_structure_dir) / spec.filename]
+        if spec.key == DISTANCE_TABLE_KEY and distance_bound is not None:
+            reads[spec.key] = load_pop_distance_table(
+                candidates[0],
+                table=spec.table,
+                readable=spec.readable,
+                bound=distance_bound,
+                key=spec.key,
+            )
+            continue
         reads[spec.key] = load_pop_dashboard_table(
             candidates,
             table=spec.table,
@@ -232,6 +669,20 @@ def pop_dashboard_schema_problems(
 ) -> list[PopDashboardTableRead]:
     """The tables that were refused, in the order the page reads them."""
     return [read for read in reads if read.problem is not None]
+
+
+def pop_dashboard_partial_reads(
+    reads: Iterable[PopDashboardTableRead],
+) -> list[PopDashboardTableRead]:
+    """The tables the page read only part of, in the order it reads them.
+
+    Kept apart from ``pop_dashboard_schema_problems`` because the two are
+    opposite cases. A refused table shows nothing and the page says why a
+    panel is empty; a partial read shows real numbers about fewer rows, and
+    the page has to say so next to the numbers. One list would make the page
+    unable to tell a reader which of the two it is looking at.
+    """
+    return [read for read in reads if read.truncation is not None]
 
 
 # What an empty panel says when the table under it was refused. One sentence,

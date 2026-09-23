@@ -10,6 +10,7 @@ def _():
     import io
     import json
     import os
+    import textwrap
     from collections import defaultdict
     from pathlib import Path
     from statistics import mean
@@ -18,8 +19,13 @@ def _():
     from matplotlib import pyplot as plt
 
     from snp_pipeline.reporting.pop_dashboard_tables import (
+        POP_DASHBOARD_DISTANCE_MAX_CALLERS,
+        POP_DASHBOARD_DISTANCE_MAX_PAIRS,
+        POP_DASHBOARD_DISTANCE_PAIR_SEED,
+        PopDistanceBound,
         load_pop_dashboard_tables,
         pop_dashboard_empty_reason,
+        pop_dashboard_partial_reads,
         pop_dashboard_schema_problems,
     )
 
@@ -35,7 +41,13 @@ def _():
         Path,
         plt,
         pop_dashboard_empty_reason,
+        pop_dashboard_partial_reads,
         pop_dashboard_schema_problems,
+        textwrap,
+        POP_DASHBOARD_DISTANCE_MAX_CALLERS,
+        POP_DASHBOARD_DISTANCE_MAX_PAIRS,
+        POP_DASHBOARD_DISTANCE_PAIR_SEED,
+        PopDistanceBound,
     )
 
 
@@ -205,6 +217,10 @@ def _(
     read_tsv,
     read_tsv_limited,
     runtime_caller_label,
+    POP_DASHBOARD_DISTANCE_MAX_CALLERS,
+    POP_DASHBOARD_DISTANCE_MAX_PAIRS,
+    POP_DASHBOARD_DISTANCE_PAIR_SEED,
+    PopDistanceBound,
 ):
     bundle_manifest = read_json(pop_root / "run_manifest.json")
     caller_dirs = sorted((pop_root / "callers").glob("*")) if (pop_root / "callers").exists() else []
@@ -230,13 +246,38 @@ def _(
             _runtime_row["caller_dir"] = path.name
             runtime_rows.append(_runtime_row)
     af_scatter_max_rows = int(os.environ.get("IBS_DASHBOARD_AF_SCATTER_MAX_ROWS", "2000"))
-    distance_max_rows = int(os.environ.get("IBS_DASHBOARD_DISTANCE_MAX_ROWS", "250000"))
     distance_correlation_max_rows = int(
         os.environ.get("IBS_DASHBOARD_DISTANCE_CORRELATION_MAX_ROWS", "10000")
     )
+    # distance_metrics.tsv is not bounded by a row index. It is written one
+    # grouped block per (caller, source), so cutting at a row index keeps the
+    # first callers whole and drops the last ones -- and the scatter builds its
+    # caller list from the non-truth blocks, so a caller whose own block fell
+    # off the end is not drawn at all and nothing on the page says so. The
+    # bound is in the units the table is made of instead: callers, which is a
+    # refusal when exceeded, and sample pairs, which is a declared sample.
+    distance_bound = PopDistanceBound(
+        max_callers=int(
+            os.environ.get(
+                "IBS_DASHBOARD_DISTANCE_MAX_CALLERS",
+                str(POP_DASHBOARD_DISTANCE_MAX_CALLERS),
+            )
+        ),
+        max_pairs=int(
+            os.environ.get(
+                "IBS_DASHBOARD_DISTANCE_MAX_PAIRS",
+                str(POP_DASHBOARD_DISTANCE_MAX_PAIRS),
+            )
+        ),
+        seed=int(
+            os.environ.get(
+                "IBS_DASHBOARD_DISTANCE_PAIR_SEED",
+                str(POP_DASHBOARD_DISTANCE_PAIR_SEED),
+            )
+        ),
+    )
     dashboard_load_limits = {
         "comparisons/*/allele_frequency.tsv": af_scatter_max_rows,
-        "population_structure/distance_metrics.tsv": distance_max_rows,
         "population_structure/distance_matrix_correlation.tsv": distance_correlation_max_rows,
     }
     comparison_root = comparison_tables_root.parent / "comparisons"
@@ -266,9 +307,9 @@ def _(
         summaries_root=pop_root / "summaries",
         population_structure_dir=population_structure_dir,
         max_rows={
-            "distance": distance_max_rows,
             "distance_correlation": distance_correlation_max_rows,
         },
+        distance_bound=distance_bound,
     )
     comparison_summary_rows = dashboard_tables["comparison_summary"].rows
     genotype_summary_rows = dashboard_tables["genotype_summary"].rows
@@ -277,6 +318,10 @@ def _(
     quality_summary_rows = dashboard_tables["quality_summary"].rows
     genotype_quality_summary_rows = dashboard_tables["genotype_quality_summary"].rows
     distance_rows = dashboard_tables["distance"].rows
+    # Empty unless the pair sample bit. The scatter draws it inside its own
+    # axes, so the declaration is in the SVG a reader downloads and not only
+    # on the page they downloaded it from.
+    distance_pair_sample_note = dashboard_tables["distance"].truncation or ""
     distance_correlation_rows = dashboard_tables["distance_correlation"].rows
     return (
         af_summary_rows,
@@ -288,7 +333,9 @@ def _(
         comparison_summary_rows,
         dashboard_load_limits,
         dashboard_tables,
+        distance_bound,
         distance_correlation_rows,
+        distance_pair_sample_note,
         distance_rows,
         genotype_quality_summary_rows,
         genotype_summary_rows,
@@ -320,6 +367,76 @@ def _(dashboard_tables, mo, pop_dashboard_schema_problems):
         ),
         kind="danger",
     ) if _refused else None
+    return
+
+
+@app.cell
+def _(dashboard_tables, mo, pop_dashboard_partial_reads):
+    _partial = pop_dashboard_partial_reads(dashboard_tables.values())
+    # A second banner rather than a second kind of refusal, because the two
+    # say opposite things about the panels under them. A refusal means those
+    # panels are empty; a partial read means they are full of real numbers
+    # about fewer rows than the file holds. Putting both under one heading
+    # would leave a reader unable to tell which they are looking at -- and a
+    # truncated read that presents as a complete one is the whole defect this
+    # replaced.
+    #
+    # A conditional expression, not an `if`: a cell renders its last
+    # *expression*, and an output inside an `if` statement renders nothing.
+    # And a callout rather than a raise, for the same reason as above -- a
+    # marimo cell that raises takes its downstream cells with it.
+    mo.callout(
+        mo.md(
+            "### Tables this page read only part of\n\n"
+            "The panels drawn from these show real numbers about a sample of "
+            "the table, not about all of it.\n\n"
+            + "\n".join(f"- {_read.truncation}" for _read in _partial)
+        ),
+        kind="warn",
+    ) if _partial else None
+    return
+
+
+@app.cell
+def _():
+    # Settings this page used to read. Removing IBS_DASHBOARD_DISTANCE_MAX_ROWS
+    # was right -- a row cap on distance_metrics.tsv is the defect, not a knob
+    # -- but a machine that still exports it would get a page behaving
+    # differently from the one its operator configured, with nothing said. That
+    # is the same silence the bounds below exist to break, so it is broken the
+    # same way: named here, and reported when it is actually set.
+    retired_dashboard_env_vars = {
+        "IBS_DASHBOARD_DISTANCE_MAX_ROWS": (
+            "distance_metrics.tsv is bounded by IBS_DASHBOARD_DISTANCE_MAX_CALLERS "
+            "and IBS_DASHBOARD_DISTANCE_MAX_PAIRS instead. The file is written one "
+            "grouped block per caller and source, so a cap on the row index cuts "
+            "inside one caller's block and drops every caller after it."
+        ),
+    }
+    return (retired_dashboard_env_vars,)
+
+
+@app.cell
+def _(mo, os, retired_dashboard_env_vars):
+    _ignored = {
+        name: reason
+        for name, reason in retired_dashboard_env_vars.items()
+        if name in os.environ
+    }
+    # A conditional expression, not an `if`: a cell renders its last
+    # *expression*, and an output inside an `if` statement renders nothing.
+    mo.callout(
+        mo.md(
+            "### Settings this page no longer reads\n\n"
+            "Set in this environment and ignored. The page is not bounded the "
+            "way this value asks.\n\n"
+            + "\n".join(
+                f"- `{_name}={os.environ[_name]}` -- {_reason}"
+                for _name, _reason in _ignored.items()
+            )
+        ),
+        kind="warn",
+    ) if _ignored else None
     return
 
 
@@ -3264,12 +3381,14 @@ def _(distance_correlation_rows, empty_figure_note, mo, plt, short_label, to_flo
 @app.cell
 def _(
     defaultdict,
+    distance_pair_sample_note,
     distance_rows,
     empty_figure_note,
     mo,
     plt,
     scatter_caller_color,
     short_label,
+    textwrap,
     to_float,
 ):
     _metrics = ("kosman_distance",)
@@ -3361,6 +3480,24 @@ def _(
             "No distance_metrics.tsv found under population_structure/<universe>/.",
             "distance",
         )
+    if distance_pair_sample_note:
+        # Inside the figure, for the same reason the empty-state note is: this
+        # panel carries an SVG download, and a figure that says "2,000 of
+        # 12,246 pairs" only on the page it was downloaded from is a figure
+        # that arrives somewhere else claiming to be the whole table.
+        fig_distance_scatter.subplots_adjust(top=0.86)
+        fig_distance_scatter.text(
+            0.5,
+            0.975,
+            # Wrapped here rather than by `wrap=True`, which fills the figure
+            # edge to edge and puts the sentence outside the margin every
+            # other element on this page respects.
+            textwrap.fill(distance_pair_sample_note, width=104),
+            ha="center",
+            va="top",
+            fontsize=7,
+            color="#b45309",
+        )
     fig_distance_scatter.subplots_adjust(left=0.08, right=0.98, bottom=0.24, wspace=0.18)
     mo.vstack(
         [
@@ -3381,6 +3518,7 @@ def _(
     comparison_tables_root,
     dashboard_load_limits,
     dashboard_tables,
+    distance_bound,
     fig_distance_corr,
     figure_to_svg_bytes,
     fmt_bytes,
@@ -3468,6 +3606,13 @@ def _(
         counts are left to the file when a table was refused, because the rows
         the page holds for it are none and saying "0" would read as an empty
         table rather than an unread one.
+
+        A partial read fills the rows column with what the page holds and
+        carries the file's own count in the truncation sentence beside it --
+        not from this panel's row counter, which only counts the file when the
+        column is left empty, and that is the refused case. A number here
+        smaller than the file's with nothing to explain it is exactly the
+        silence this column exists to break.
         """
         _read = dashboard_tables[key]
         return _source_row(
@@ -3477,7 +3622,9 @@ def _(
             path=path,
             rows="" if _read.problem else len(_read.rows),
             schema_version=_read.schema_version,
-            notes="; ".join(value for value in (notes, _read.problem) if value),
+            notes="; ".join(
+                value for value in (notes, _read.problem, _read.truncation) if value
+            ),
         )
 
     _comparison_root = comparison_tables_root.parent / "comparisons"
@@ -3543,8 +3690,9 @@ def _(
             table="distance_metrics.tsv",
             path=population_structure_dir / "distance_metrics.tsv",
             notes=(
-                "Dashboard load capped at "
-                f"{dashboard_load_limits['population_structure/distance_metrics.tsv']} rows."
+                f"Dashboard draws at most {distance_bound.max_callers} callers "
+                f"and {distance_bound.max_pairs} sample pairs; more callers "
+                "than that is refused, not trimmed."
             ),
         ),
         _table_row(
@@ -3704,8 +3852,12 @@ def _(
             "figure_or_view": "Kosman distances and matrix correlations",
             "primary_sources": "population_structure/*/distance_metrics.tsv; distance_matrix_correlation.tsv",
             "notes": (
-                "Distances are SNP-only in the current implementation; dashboard rows "
-                "are capped by IBS_DASHBOARD_DISTANCE_MAX_ROWS, "
+                "Distances are SNP-only in the current implementation. "
+                "distance_metrics is bounded by IBS_DASHBOARD_DISTANCE_MAX_CALLERS "
+                "(exceeding it refuses the table) and "
+                "IBS_DASHBOARD_DISTANCE_MAX_PAIRS with "
+                "IBS_DASHBOARD_DISTANCE_PAIR_SEED (a declared pair sample); "
+                "distance_matrix_correlation by "
                 "IBS_DASHBOARD_DISTANCE_CORRELATION_MAX_ROWS."
             ),
         },

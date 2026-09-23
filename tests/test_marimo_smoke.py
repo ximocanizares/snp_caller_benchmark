@@ -970,3 +970,185 @@ def test_an_empty_population_panel_says_whether_the_table_is_missing_or_refused(
     assert "No allele_frequency_summary.tsv found under" in text
     # ...and not told that about the table that is sitting right there.
     assert "No allele_concordance_summary.tsv found under" not in text
+
+
+# Appended by the distance bound work: what a reader is told when the page
+# cannot draw the whole distance table.
+
+
+def test_an_oversized_ibs_distance_table_is_refused_rather_than_quietly_trimmed(
+    tmp_path: Path,
+) -> None:
+    """More callers than the scatter draws costs the figure, loudly.
+
+    ``distance_metrics.tsv`` is written one grouped block per (caller,
+    source), and the page used to read it under a cap on the row index that
+    stopped with a bare ``break``. At twelve callers that kept ten whole, gave
+    the eleventh part of its truth block and none of its own, and dropped the
+    twelfth -- and since the scatter builds its caller list from the non-truth
+    blocks, the page drew ten of twelve and said nothing anywhere.
+
+    Both renders here read the same file. The second one is bounded below its
+    caller count, and what it must not do is draw a smaller scatter that looks
+    like a complete one.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from test_pop_dashboard_tables import (  # noqa: PLC0415
+        FIXTURE_CALLERS,
+        write_pop_dashboard_fixture,
+    )
+
+    root = write_pop_dashboard_fixture(tmp_path / "ibs")
+    notebook = Path(__file__).resolve().parents[1] / "marimo" / "population_dashboard.py"
+
+    whole = _export_notebook(
+        notebook,
+        tmp_path / "unused_results",
+        tmp_path,
+        extra_env={"IBS_DASHBOARD_ROOT": str(root)},
+        label="distance_whole",
+    )
+    bounded = _export_notebook(
+        notebook,
+        tmp_path / "unused_results",
+        tmp_path,
+        extra_env={
+            "IBS_DASHBOARD_ROOT": str(root),
+            "IBS_DASHBOARD_DISTANCE_MAX_CALLERS": "1",
+            # Retired with the row cap it named. A machine still exporting it
+            # has to be told, or it runs a page bounded differently from the
+            # one its operator configured.
+            "IBS_DASHBOARD_DISTANCE_MAX_ROWS": "250000",
+        },
+        label="distance_bounded",
+    )
+
+    assert failed_cells(whole) == [], failed_cells(whole)
+    assert failed_cells(bounded) == [], failed_cells(bounded)
+
+    # The unbounded render is the regression check: a table under every bound
+    # says nothing about bounds at all.
+    whole_text = _population_page_text(whole)
+    assert "Tables this page refuses to read" not in whole_text
+    assert "Tables this page read only part of" not in whole_text
+
+    bounded_text = _population_page_text(bounded)
+    assert "Tables this page refuses to read" in bounded_text
+    assert "Settings this page no longer reads" in bounded_text
+    assert "IBS_DASHBOARD_DISTANCE_MAX_ROWS=250000" in bounded_text
+    # ...and a page nobody configured that way says nothing about it.
+    assert "Settings this page no longer reads" not in whole_text
+    # Both counts, or the refusal is not something a reader can act on.
+    assert f"holds {len(FIXTURE_CALLERS)} callers" in bounded_text
+    assert "at most 1" in bounded_text
+    assert "IBS_DASHBOARD_DISTANCE_MAX_CALLERS" in bounded_text
+
+    # And the figure drawn from that table is the only one that changes.
+    whole_images = [images for images in cell_images(whole) if images]
+    bounded_images = [images for images in cell_images(bounded) if images]
+    differing = [
+        index
+        for index, (before, after) in enumerate(
+            zip(whole_images, bounded_images, strict=True)
+        )
+        if before != after
+    ]
+    assert len(differing) == 1, differing
+
+
+def test_a_sampled_ibs_distance_table_says_it_is_sampled(tmp_path: Path) -> None:
+    """A partial read declares itself, and not as a refusal.
+
+    The panel is not empty here -- it is full of real points about fewer pairs
+    than the file holds -- so the wording a refused table gets would be wrong
+    under it. The page says how many of how many, and with which seed.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from test_pop_dashboard_tables import (  # noqa: PLC0415
+        named_callers,
+        named_samples,
+        write_distance_table,
+        write_pop_dashboard_fixture,
+    )
+
+    root = write_pop_dashboard_fixture(tmp_path / "ibs")
+    write_distance_table(
+        root / "population_structure" / "union" / "distance_metrics.tsv",
+        callers=named_callers(2),
+        samples=named_samples(3),  # three pairs
+    )
+
+    page = _export_notebook(
+        Path(__file__).resolve().parents[1] / "marimo" / "population_dashboard.py",
+        tmp_path / "unused_results",
+        tmp_path,
+        extra_env={
+            "IBS_DASHBOARD_ROOT": str(root),
+            "IBS_DASHBOARD_DISTANCE_MAX_PAIRS": "1",
+        },
+        label="distance_sampled",
+    )
+
+    assert failed_cells(page) == [], failed_cells(page)
+    text = _population_page_text(page)
+
+    assert "Tables this page read only part of" in text
+    assert "1 of 3 sample pairs drawn" in text
+    assert "seed 0" in text
+    # Not a refusal: the scatter has points on it, and nothing may say the
+    # panel is empty because the table was refused.
+    assert "Tables this page refuses to read" not in text
+    assert "This panel is empty because the table it reads was refused" not in text
+
+
+def test_a_pair_sample_that_would_drop_a_caller_is_refused_on_the_page(
+    tmp_path: Path,
+) -> None:
+    """The sample may not decide which callers exist, and the page says so.
+
+    A caller can fill both its blocks and still give the scatter almost
+    nothing: `_pairwise_distances` writes a row for every pair and leaves
+    `kosman_distance` blank when no alleles were compared, and the figure
+    skips a pair unless both sides carry it. A uniform sample of pairs can
+    miss every one of them, and "N of M sample pairs drawn" would still be
+    true over a legend short of a caller.
+
+    Both renders read the same file. The bounded one must not draw a smaller
+    legend under a sentence that counts only pairs.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from test_pop_dashboard_tables import (  # noqa: PLC0415
+        named_callers,
+        named_samples,
+        write_distance_table,
+        write_pop_dashboard_fixture,
+    )
+
+    root = write_pop_dashboard_fixture(tmp_path / "ibs")
+    write_distance_table(
+        root / "population_structure" / "union" / "distance_metrics.tsv",
+        callers=named_callers(2),
+        samples=named_samples(20),  # 190 pairs
+        plottable_pairs={"caller_01": 2},
+    )
+    notebook = Path(__file__).resolve().parents[1] / "marimo" / "population_dashboard.py"
+
+    page = _export_notebook(
+        notebook,
+        tmp_path / "unused_results",
+        tmp_path,
+        extra_env={
+            "IBS_DASHBOARD_ROOT": str(root),
+            "IBS_DASHBOARD_DISTANCE_MAX_PAIRS": "20",
+        },
+        label="distance_sample_drops_caller",
+    )
+
+    assert failed_cells(page) == [], failed_cells(page)
+    text = _population_page_text(page)
+
+    assert "Tables this page refuses to read" in text
+    assert "keeps no pair this page can plot for caller_01" in text
+    assert "IBS_DASHBOARD_DISTANCE_MAX_PAIRS=190" in text
+    # Not presented as a successful partial read, which is the whole point.
+    assert "Tables this page read only part of" not in text

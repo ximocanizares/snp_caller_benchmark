@@ -18,9 +18,20 @@ def test_pop_dashboard_reads_only_bounded_materialized_inputs() -> None:
     assert "pysam" not in source
 
     assert "IBS_DASHBOARD_AF_SCATTER_MAX_ROWS" in source
-    assert "IBS_DASHBOARD_DISTANCE_MAX_ROWS" in source
     assert "IBS_DASHBOARD_DISTANCE_CORRELATION_MAX_ROWS" in source
     assert "IBS_DASHBOARD_AUDIT_COUNT_MAX_BYTES" in source
+    # distance_metrics is not bounded by a row index any more, and must not go
+    # back to being one. The file is written one grouped block per (caller,
+    # source), so a cut at a row index keeps the first callers whole and drops
+    # the last ones -- and the scatter derives its caller list from the
+    # non-truth blocks, so a caller whose own block fell past the cap is not
+    # drawn at all. Reinstating a row cap here would restore that silently.
+    # That the retired name survives only as a retired name is pinned by
+    # `test_a_retired_dashboard_setting_is_named_as_retired_and_read_nowhere`.
+    assert not re.search(r"MAX_ROWS\"\s*,\s*\"250000", source)
+    assert "IBS_DASHBOARD_DISTANCE_MAX_CALLERS" in source
+    assert "IBS_DASHBOARD_DISTANCE_MAX_PAIRS" in source
+    assert "IBS_DASHBOARD_DISTANCE_PAIR_SEED" in source
 
     assert re.search(
         r"af_detail_rows\s*=\s*\[\].*?read_tsv_limited\(\s*"
@@ -30,13 +41,16 @@ def test_pop_dashboard_reads_only_bounded_materialized_inputs() -> None:
     )
     # The two population-structure tables are read through
     # `reporting.pop_dashboard_tables`, which checks their schema version. The
-    # caps came with them and are what this test is about: the call has to be
-    # handed both, or the page loads a whole distance table into a cell.
+    # bounds came with them and are what this test is about: the call has to
+    # be handed both, or the page loads a whole distance table into a cell.
+    # The correlation table is bounded by design at callers x metrics and
+    # keeps its row cap; the distance table is bounded in callers and sample
+    # pairs, which is what it is actually made of.
     assert re.search(
         r"load_pop_dashboard_tables\(.*?"
         r"max_rows=\{.*?"
-        r"\"distance\": distance_max_rows,.*?"
-        r"\"distance_correlation\": distance_correlation_max_rows,",
+        r"\"distance_correlation\": distance_correlation_max_rows,.*?"
+        r"distance_bound=distance_bound,",
         source,
         flags=re.DOTALL,
     )
@@ -152,3 +166,171 @@ def test_the_pop_dashboard_reports_a_refused_table_without_raising() -> None:
     assert isinstance(body[-1], ast.Expr), ast.dump(body[-1])
     assert isinstance(body[-1].value, ast.IfExp), ast.dump(body[-1].value)
     assert not [node for node in ast.walk(banner[0]) if isinstance(node, ast.Raise)]
+
+
+def test_the_pop_dashboard_reports_a_partial_read_without_raising() -> None:
+    """A truncated read is announced, in its own words, and separately.
+
+    Two things are pinned here, and the second is the point of the whole
+    change. The banner is a conditional expression in a cell that does not
+    raise, for the reasons the refusal banner above is -- a marimo cell's
+    output is its last expression, and a cell that raises takes its downstream
+    cells with it.
+
+    And it is a *second* banner rather than a second entry in the refusal one.
+    The refusal banner says the panels under it are empty. A partial read
+    means the opposite: those panels are full of real numbers about fewer rows
+    than the file holds. Folding the two together would leave a reader unable
+    to tell which they are looking at, which is the failure this replaced --
+    a truncated read that presents as a complete one.
+    """
+    source = DASHBOARD.read_text(encoding="utf-8")
+    assert "pop_dashboard_partial_reads" in source
+
+    banner = [
+        cell
+        for cell in _dashboard_cells()
+        if any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "pop_dashboard_partial_reads"
+            for node in ast.walk(cell)
+        )
+    ]
+    assert len(banner) == 1, "expected exactly one cell reporting partial reads"
+    body = [node for node in banner[0].body if not isinstance(node, ast.Return)]
+    assert isinstance(body[-1], ast.Expr), ast.dump(body[-1])
+    assert isinstance(body[-1].value, ast.IfExp), ast.dump(body[-1].value)
+    assert not [node for node in ast.walk(banner[0]) if isinstance(node, ast.Raise)]
+
+    # And the two banners are not the same cell, so neither can be reported
+    # under the other's heading.
+    refused = [
+        cell
+        for cell in _dashboard_cells()
+        if any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "pop_dashboard_schema_problems"
+            for node in ast.walk(cell)
+        )
+    ]
+    assert banner[0] is not refused[0]
+
+
+def test_the_distance_scatter_carries_its_own_pair_sample_note() -> None:
+    """The declaration has to be inside the figure, not beside it.
+
+    That panel carries an SVG download. A note that lives in a callout next to
+    the figure is not in the file a reader takes away, so the chart they mail
+    on would claim to be the whole table.
+    """
+    source = DASHBOARD.read_text(encoding="utf-8")
+    assert "distance_pair_sample_note" in source
+
+    drawn = [
+        node
+        for node in ast.walk(_scatter_cell())
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in {"text", "annotate", "set_title"}
+        # Anywhere inside the argument, not only as the argument: the note is
+        # wrapped before it is drawn, and a check that insisted on a bare name
+        # would forbid that rather than check anything.
+        and any(
+            isinstance(inner, ast.Name)
+            and inner.id == "distance_pair_sample_note"
+            for argument in node.args
+            for inner in ast.walk(argument)
+        )
+    ]
+    assert drawn, (
+        "the distance scatter does not draw distance_pair_sample_note into the "
+        "figure, so a downloaded SVG of a sampled table would not say it was "
+        "sampled"
+    )
+
+
+def _assigned_names(cell: ast.FunctionDef) -> set[str]:
+    return {
+        name.id
+        for node in ast.walk(cell)
+        if isinstance(node, ast.Assign)
+        for target in node.targets
+        for name in ast.walk(target)
+        if isinstance(name, ast.Name)
+    }
+
+
+def test_the_reader_bounds_the_table_by_the_metric_the_scatter_plots() -> None:
+    """One metric, named in two places, checked rather than assumed.
+
+    The reader decides which callers the figure can draw by looking for a
+    non-empty value in one column. If the scatter ever plots a different one,
+    that decision is made about a column nobody is looking at -- a bound that
+    measures nothing, and silently.
+    """
+    sys.path.insert(0, str(PROJECT_ROOT / "src"))
+    from snp_pipeline.reporting.pop_dashboard_tables import (  # noqa: PLC0415
+        POP_DISTANCE_PLOTTED_METRIC,
+    )
+
+    scatter = _scatter_cell()
+    metrics = [
+        ast.literal_eval(node.value)
+        for node in ast.walk(scatter)
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "_metrics"
+            for target in node.targets
+        )
+    ]
+    assert len(metrics) == 1, metrics
+    assert metrics[0] == (POP_DISTANCE_PLOTTED_METRIC,), metrics[0]
+
+
+def test_a_retired_dashboard_setting_is_named_as_retired_and_read_nowhere() -> None:
+    """Removing a knob is right; removing it in silence is what this objects to.
+
+    `IBS_DASHBOARD_DISTANCE_MAX_ROWS` is gone because a row cap on this file
+    *is* the defect, and no honest alias for it exists. A machine still
+    exporting it would otherwise run a page bounded differently from the one
+    its operator configured, with nothing said anywhere. So the name survives
+    in exactly one place -- the mapping the page reports from -- and nowhere
+    that could read it as a cap again.
+    """
+    tree = ast.parse(DASHBOARD.read_text(encoding="utf-8"))
+    retired = [
+        ast.literal_eval(node.value)
+        for cell in _dashboard_cells()
+        for node in ast.walk(cell)
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "retired_dashboard_env_vars"
+            for target in node.targets
+        )
+    ]
+    assert len(retired) == 1, retired
+    assert "IBS_DASHBOARD_DISTANCE_MAX_ROWS" in retired[0]
+
+    # Reading it back needs the literal, so one literal in the whole page is
+    # the claim. Counted over the syntax tree rather than the text, because a
+    # comment naming it -- there is one, saying why it went -- is not a read.
+    literals = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and node.value == "IBS_DASHBOARD_DISTANCE_MAX_ROWS"
+    ]
+    assert len(literals) == 1, (
+        f"{len(literals)} string literals name the retired setting; only the "
+        "retired mapping may"
+    )
+
+
+def _scatter_cell() -> ast.FunctionDef:
+    scatter = [
+        cell for cell in _dashboard_cells() if "fig_distance_scatter" in _assigned_names(cell)
+    ]
+    assert len(scatter) == 1, "expected exactly one cell building the distance scatter"
+    return scatter[0]
