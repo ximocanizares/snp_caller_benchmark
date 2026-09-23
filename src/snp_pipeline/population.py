@@ -204,6 +204,23 @@ POP_ATOM_OVERLAPS = "."
 
 @dataclass(frozen=True)
 class CanonicalVcfNormalizationResult:
+    """The canonical normalization, described in the paths it leaves behind.
+
+    ``commands`` names the raw VCF, the reference, the regions and the output
+    on every return path -- dry run, reuse and the run that did the work alike.
+    The passes happen inside a temporary directory and the result is moved into
+    place, but that directory is the atomic write and not the provenance: it is
+    gone by the time anyone reads the manifest, its name is new on every run,
+    and ``to_metadata`` puts these commands in five of them. Recording it would
+    make two identical runs write different provenance, and a reused run write
+    a different command list than the run that produced the artifact.
+
+    The intermediates keep the stand-in names the plan gives them, which is the
+    one thing here that names no file anyone can open. They are hashed into the
+    reuse fingerprint, so they have to be the same from run to run; see
+    _placeholder_workspace.
+    """
+
     raw_vcf: Path
     output_vcf: Path
     output_index: Path
@@ -233,6 +250,15 @@ class CanonicalVcfNormalizationResult:
 
 @dataclass(frozen=True)
 class PopAnalysisBcfCacheResult:
+    """The analysis BCF cache, described in the paths it leaves behind.
+
+    ``commands`` names the cache and its index on every return path, for the
+    reasons in CanonicalVcfNormalizationResult. This one had a second way to be
+    wrong: the run splits into the temporary directory and indexes the final
+    path after the move, so the tuple it used to record mixed the two and read
+    as a split of one file followed by an index of another.
+    """
+
     input_vcf: Path
     output_bcf: Path
     output_index: Path
@@ -766,7 +792,10 @@ def write_canonical_normalized_vcf(
         output_vcf=normalized_vcf,
         output_index=normalized_index,
         runtime_seconds=runtime_seconds,
-        commands=executed_commands,
+        # The plan, not executed_commands: the temporary directory those name
+        # is already deleted, and the run that reuses this output reports the
+        # plan too. See CanonicalVcfNormalizationResult.
+        commands=commands,
     )
 
 
@@ -894,7 +923,8 @@ def write_pop_analysis_bcf_cache(
         output_bcf=output_bcf,
         output_index=output_index,
         runtime_seconds=runtime_seconds,
-        commands=executed_commands,
+        # The plan, not executed_commands: see PopAnalysisBcfCacheResult.
+        commands=commands,
     )
 
 

@@ -863,6 +863,76 @@ class CallerInterfaceTests(unittest.TestCase):
             self.assertTrue(metadata["split_multiallelic"])
             self.assertTrue(metadata["left_aligned"])
 
+    def test_normalize_raw_vcf_records_every_pass_it_ran(self) -> None:
+        """The record has to cover the whole of what ran, not its first pass.
+
+        Normalizing writes the VCF and then indexes it, and the index pass used
+        to appear nowhere in ``run_metadata["normalization"]``: the manifest
+        described a normalization that had produced a ``.tbi`` by itself. What
+        is expected here is derived from the argv the run handed out rather
+        than written down again, so it says the record is complete instead of
+        saying the flags are still spelled the way they were.
+        """
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_dir = Path(temp_dir)
+            (output_dir / "raw.vcf.gz").write_text("placeholder\n", encoding="utf-8")
+
+            with patch("snp_pipeline.run_caller.subprocess.run") as subprocess_run:
+                metadata = normalize_raw_vcf(
+                    output_dir,
+                    reference_fasta=Path("source/reference/ref.fa"),
+                    caller_exit_code=0,
+                )
+
+            ran = [call.args[0] for call in subprocess_run.call_args_list]
+            recorded = [
+                metadata[key] for key in ("command", "index_command") if key in metadata
+            ]
+            self.assertEqual(
+                recorded, ran, "the record does not cover every pass that ran"
+            )
+
+    def test_normalize_raw_vcf_names_the_pass_that_failed(self) -> None:
+        """A failure reports the argv it is about, not the first one in the function.
+
+        Both handlers wrapped both passes, so a ``tabix`` that would not start
+        was reported with the ``bcftools norm`` argv, and one that failed was
+        reported with ``exc.cmd`` -- whichever of the two the exception
+        happened to carry -- under a message about normalization either way.
+        """
+        for failure, expected_tool in (
+            (FileNotFoundError("tabix"), "tabix"),
+            (
+                subprocess.CalledProcessError(1, ["tabix"], stderr="was not bgzipped"),
+                "tabix",
+            ),
+        ):
+            with self.subTest(failure=type(failure).__name__):
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    output_dir = Path(temp_dir)
+                    (output_dir / "raw.vcf.gz").write_text("placeholder\n", encoding="utf-8")
+
+                    def only_the_index_pass_fails(command, **kwargs):
+                        if command[0] == expected_tool:
+                            raise failure
+                        return subprocess.CompletedProcess(command, 0, "", "")
+
+                    with patch(
+                        "snp_pipeline.run_caller.subprocess.run",
+                        side_effect=only_the_index_pass_fails,
+                    ):
+                        with self.assertRaises(NormalizationError) as raised:
+                            normalize_raw_vcf(
+                                output_dir,
+                                reference_fasta=Path("source/reference/ref.fa"),
+                                caller_exit_code=0,
+                            )
+
+                    self.assertEqual(
+                        raised.exception.context["command"][0],
+                        expected_tool,
+                    )
+
     def test_normalize_raw_vcf_reports_explicit_command_failure(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             output_dir = Path(temp_dir)

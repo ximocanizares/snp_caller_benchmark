@@ -494,9 +494,10 @@ def test_canonical_normalization_runs_the_commands_it_fingerprints(tmp_path: Pat
     assert rebound_to_plan(calls, planned.commands, scratch_directories=scratch) == (
         planned.commands
     )
-    assert rebound_to_plan(
-        [list(c) for c in executed.commands], planned.commands, scratch_directories=scratch
-    ) == planned.commands
+    # What the run reported is the plan itself now, so rebinding it would have
+    # nothing to rewrite; the scratch directory it used is proven above, from
+    # the argv, which is where that truth is.
+    assert executed.commands == planned.commands
 
 
 def test_analysis_bcf_cache_runs_the_commands_it_fingerprints(tmp_path: Path) -> None:
@@ -535,9 +536,101 @@ def test_analysis_bcf_cache_runs_the_commands_it_fingerprints(tmp_path: Path) ->
     assert rebound_to_plan(calls, planned.commands, scratch_directories=scratch) == (
         planned.commands
     )
-    assert rebound_to_plan(
-        [list(c) for c in executed.commands], planned.commands, scratch_directories=scratch
-    ) == planned.commands
+    # See the canonical VCF's test: the run reports the plan, and the argv is
+    # what proves it went through a scratch directory to get there.
+    assert executed.commands == planned.commands
+
+
+def _canonical_vcf_stage(config, tmp_path: Path):
+    """Bind write_canonical_normalized_vcf to fixtures; the rest is its keywords."""
+    raw_vcf = tmp_path / "callers" / "freebayes" / "raw.vcf.gz"
+    raw_vcf.parent.mkdir(parents=True, exist_ok=True)
+    raw_vcf.write_text("raw\n", encoding="ascii")
+    output_vcf = raw_vcf.with_name("normalized.vcf.gz")
+
+    def call(**kwargs: object):
+        return write_canonical_normalized_vcf(
+            config, raw_vcf=raw_vcf, output_vcf=output_vcf, **kwargs
+        )
+
+    return call
+
+
+def _analysis_bcf_stage(config, tmp_path: Path):
+    """Bind write_pop_analysis_bcf_cache to fixtures; the rest is its keywords."""
+    input_vcf = tmp_path / "callers" / "freebayes" / "normalized.vcf.gz"
+    input_vcf.parent.mkdir(parents=True, exist_ok=True)
+    input_vcf.write_text("normalized vcf\n", encoding="ascii")
+    output_bcf = tmp_path / "analysis_cache" / "freebayes.bcf"
+
+    def call(**kwargs: object):
+        return write_pop_analysis_bcf_cache(
+            config, input_vcf=input_vcf, output_bcf=output_bcf, **kwargs
+        )
+
+    return call
+
+
+@pytest.mark.parametrize(
+    "stage",
+    (_canonical_vcf_stage, _analysis_bcf_stage),
+    ids=("canonical_vcf", "analysis_bcf"),
+)
+def test_normalization_reports_one_command_list_on_every_return_path(
+    tmp_path: Path, stage
+) -> None:
+    """A stage records what it did, not whether it was the one that did it.
+
+    These two results reach five manifests through ``to_metadata``, and they
+    used to say different things on different return paths: the plan when the
+    run was a dry run or a reuse, the temporary directory's spelling when it
+    did the work. So two identical runs recorded different provenance, a
+    reused run contradicted the run that produced the artifact it handed back,
+    and the cache's executed tuple even mixed the two -- a split writing to the
+    scratch file followed by an index of the final path.
+
+    What is checked is the property and not an argv: the three return paths
+    agree, and nothing they record lives in the directory the run deleted. The
+    run's own use of that directory is established from the argv it handed
+    bcftools, in the tests above.
+    """
+    config_path = _write_synthetic_config(tmp_path)
+    config = load_population_config(config_path, project_root=tmp_path)
+    call = stage(config, tmp_path)
+    calls: list[list[str]] = []
+
+    planned = call(dry_run=True)
+    with (
+        recording_scratch_directories(
+            "snp_pipeline.population.tempfile.TemporaryDirectory"
+        ) as scratch,
+        patch("snp_pipeline.population.subprocess.run", side_effect=_recording_bcftools(calls)),
+    ):
+        executed = call(force=True)
+    reused = call()
+
+    assert planned.dry_run is True
+    assert executed.skipped is False
+    assert reused.skipped is True
+    assert executed.commands == planned.commands
+    assert reused.commands == planned.commands
+    assert executed.to_metadata(project_root=tmp_path)["commands"] == [
+        list(command) for command in planned.commands
+    ]
+    assert scratch
+    assert not [
+        argument
+        for command in executed.commands
+        for argument in command
+        if any(Path(argument).is_relative_to(directory) for directory in scratch)
+    ]
+    # The run did go through that directory, whatever it reports.
+    assert [
+        argument
+        for command in calls
+        for argument in command
+        if any(Path(argument).is_relative_to(directory) for directory in scratch)
+    ]
 
 
 def test_canonical_normalization_plan_pins_the_paths_it_fingerprints(tmp_path: Path) -> None:

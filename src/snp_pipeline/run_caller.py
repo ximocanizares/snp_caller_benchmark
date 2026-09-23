@@ -662,7 +662,20 @@ def normalize_raw_vcf(
     reference_fasta: Path,
     caller_exit_code: int,
 ) -> dict[str, object] | None:
-    """Write a split, left-aligned, indexed VCF for a successful caller run."""
+    """Write a split, left-aligned, indexed VCF for a successful caller run.
+
+    Normalizing is two passes, and the record names both. The index pass used
+    to run inside the same ``try`` and appear nowhere afterwards, so the
+    metadata described a normalization that wrote a ``.tbi`` nothing had asked
+    for -- and the two error handlers, shared between the passes, reported the
+    normalization argv for a ``tabix`` that would not start and ``exc.cmd`` for
+    one that failed, under the same message either way. Each pass now carries
+    its own handler, so a failure names the argv it is about.
+
+    This metadata reaches ``run_metadata["normalization"]`` and no fingerprint:
+    nothing is reused on the strength of it, and it is worth having right for
+    the same reason a lab notebook is.
+    """
     raw_vcf = output_dir / "raw.vcf.gz"
     if caller_exit_code != 0 or not raw_vcf.exists():
         return None
@@ -682,46 +695,43 @@ def normalize_raw_vcf(
         str(normalized_vcf),
         str(raw_vcf),
     ]
+    index_command = ["tabix", "-f", "-p", "vcf", str(normalized_vcf)]
     start_monotonic = time.monotonic()
-    try:
-        subprocess.run(
-            command,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        subprocess.run(
-            ["tabix", "-f", "-p", "vcf", str(normalized_vcf)],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    except OSError as exc:
-        normalized_vcf.unlink(missing_ok=True)
-        normalized_index.unlink(missing_ok=True)
-        raise NormalizationError(
-            f"Unable to start VCF normalization for {raw_vcf}: {exc}",
-            code="NORMALIZATION_UNAVAILABLE",
-            context={"path": str(raw_vcf), "command": command},
-        ) from exc
-    except subprocess.CalledProcessError as exc:
-        normalized_vcf.unlink(missing_ok=True)
-        normalized_index.unlink(missing_ok=True)
-        detail = (exc.stderr or exc.stdout or str(exc)).strip()
-        raise NormalizationError(
-            f"VCF normalization failed for {raw_vcf}: {detail}",
-            code="NORMALIZATION_COMMAND_FAILED",
-            context={
-                "path": str(raw_vcf),
-                "command": exc.cmd,
-                "return_code": exc.returncode,
-                "detail": detail,
-            },
-        ) from exc
+    for pass_command in (command, index_command):
+        try:
+            subprocess.run(
+                pass_command,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except OSError as exc:
+            normalized_vcf.unlink(missing_ok=True)
+            normalized_index.unlink(missing_ok=True)
+            raise NormalizationError(
+                f"Unable to start VCF normalization for {raw_vcf}: {exc}",
+                code="NORMALIZATION_UNAVAILABLE",
+                context={"path": str(raw_vcf), "command": pass_command},
+            ) from exc
+        except subprocess.CalledProcessError as exc:
+            normalized_vcf.unlink(missing_ok=True)
+            normalized_index.unlink(missing_ok=True)
+            detail = (exc.stderr or exc.stdout or str(exc)).strip()
+            raise NormalizationError(
+                f"VCF normalization failed for {raw_vcf}: {detail}",
+                code="NORMALIZATION_COMMAND_FAILED",
+                context={
+                    "path": str(raw_vcf),
+                    "command": pass_command,
+                    "return_code": exc.returncode,
+                    "detail": detail,
+                },
+            ) from exc
 
     return {
         "tool": "bcftools norm",
         "command": command,
+        "index_command": index_command,
         "reference_fasta": str(reference_fasta),
         "split_multiallelic": True,
         "left_aligned": True,

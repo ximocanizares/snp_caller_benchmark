@@ -473,6 +473,36 @@ def output_paths(unit: Unit) -> tuple[Path, Path, Path]:
     return output, Path(f"{output}.crai"), Path(f"{output}.metadata.json")
 
 
+def extraction_command(config: Config, unit: Unit, *, output: Path) -> list[str]:
+    """The regional extraction, written once and bound to an output path late.
+
+    The run hands it the temporary file it is about to move into place; the
+    metadata JSON records it against the CRAM that file becomes. Spelling it
+    once is what keeps those two the same command: the recorded one used to be
+    the run's, ``-o`` and all, so every metadata JSON named a directory the
+    enclosing TemporaryDirectory had already removed -- beside an
+    ``output_cram`` field naming the real destination.
+    """
+    return [
+        config.samtools,
+        "view",
+        "-@",
+        str(config.threads_per_job),
+        "-T",
+        str(config.reference),
+        "-h",
+        "-C",
+        "-M",
+        "-F",
+        "4",
+        "-L",
+        str(config.regions_bed),
+        "-o",
+        str(output),
+        str(unit.input_cram),
+    ]
+
+
 def output_payload(snapshot: Snapshot, unit: Unit) -> dict[str, Any]:
     output, output_index, metadata = output_paths(unit)
     payload = {
@@ -628,25 +658,10 @@ def create_output(snapshot: Snapshot, unit: Unit, *, force: bool = False) -> dic
         temporary_dir = Path(temporary_name)
         temporary_cram = temporary_dir / output.name
         temporary_index = Path(f"{temporary_cram}.crai")
-        command = [
-            config.samtools,
-            "view",
-            "-@",
-            str(config.threads_per_job),
-            "-T",
-            str(config.reference),
-            "-h",
-            "-C",
-            "-M",
-            "-F",
-            "4",
-            "-L",
-            str(config.regions_bed),
-            "-o",
-            str(temporary_cram),
-            str(unit.input_cram),
-        ]
-        run(command, f"extract {unit.collection.name} {unit.input_cram.name}")
+        run(
+            extraction_command(config, unit, output=temporary_cram),
+            f"extract {unit.collection.name} {unit.input_cram.name}",
+        )
         run(
             [config.samtools, "quickcheck", "-v", str(temporary_cram)],
             f"quickcheck {unit.input_cram.name}",
@@ -688,7 +703,7 @@ def create_output(snapshot: Snapshot, unit: Unit, *, force: bool = False) -> dic
         fsync_directory(output.parent)
     payload.update(
         {
-            "command": command,
+            "command": extraction_command(config, unit, output=output),
             "selected_read_count": selected_reads,
             "output_size_bytes": output.stat().st_size,
             "status": "created",

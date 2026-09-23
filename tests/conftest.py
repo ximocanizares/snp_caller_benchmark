@@ -165,3 +165,95 @@ def machine(tmp_path: Path) -> MachineConfig:
         )
     )
     return load_machine_config(config)
+
+
+# The largest file this scan reads. Fixture trees are small; a file above this
+# is a generated blob, and a scratch path inside one is not a provenance record.
+_SCAN_SIZE_LIMIT_BYTES = 8 * 1024 * 1024
+
+
+@pytest.fixture(autouse=True)
+def no_record_names_a_removed_scratch_path(
+    tmp_path: Path,
+) -> Iterator[None]:
+    """Fail any test that leaves a record naming a directory the run deleted.
+
+    This is the one property behind three separate defects: a manifest, a
+    sidecar or a metadata JSON that spells a command against the temporary
+    directory the stage built the artifact in. That directory is the atomic
+    write and not the provenance -- it is gone before anyone reads the record,
+    and its name is new on every run, so two identical runs would record
+    different provenance and a reused run would record something the run that
+    produced the artifact never said.
+
+    It is derived rather than listed, in the same way the schema-version check
+    is: the scratch directories come from the code under test, by wrapping the
+    ``tempfile`` entry points every stage in this package goes through, and the
+    records come from whatever the test wrote. A stage added tomorrow that
+    records its scratch directory fails this in its own test, with nothing to
+    add here.
+
+    What it cannot see, and why:
+
+      * a record written outside ``tmp_path`` -- tests that build their tree in
+        a ``TemporaryDirectory`` of their own take the record down with it, so
+        there is nothing left to read;
+      * a stand-in path that never existed in the first place. The
+        normalization plan names ``.normalization.filtered.bcf`` beside its
+        output on purpose: the reuse fingerprint hashes those names, and
+        hashing a temporary directory's name would give every run a
+        fingerprint no later run could match. They are pinned by their own
+        tests, because renaming one costs a full recomputation;
+      * a step that ran and was not recorded at all. Nothing in a record says
+        how many steps it claims to describe, so that half of the property is
+        stated per stage, against the argv the run handed out.
+    """
+    created: list[Path] = []
+    real_directory = tempfile.TemporaryDirectory
+    real_mkdtemp = tempfile.mkdtemp
+
+    def make_directory(*args: object, **kwargs: object) -> tempfile.TemporaryDirectory:
+        handle = real_directory(*args, **kwargs)  # type: ignore[arg-type]
+        created.append(Path(handle.name))
+        return handle
+
+    def make_mkdtemp(*args: object, **kwargs: object) -> str:
+        name = real_mkdtemp(*args, **kwargs)  # type: ignore[arg-type]
+        created.append(Path(name))
+        return name
+
+    with (
+        patch("tempfile.TemporaryDirectory", make_directory),
+        patch("tempfile.mkdtemp", make_mkdtemp),
+    ):
+        yield
+
+    removed = [directory for directory in created if not directory.exists()]
+    if not removed:
+        return
+    violations = [
+        f"{record} names {directory}, which the run removed"
+        for record, directory in _records_naming(tmp_path, removed)
+    ]
+    assert not violations, (
+        "a record names a directory the run deleted, so it describes a path "
+        "nobody can read it against:\n  " + "\n  ".join(violations)
+    )
+
+
+def _records_naming(root: Path, removed: Sequence[Path]) -> Iterator[tuple[Path, Path]]:
+    """Yield each file under ``root`` that spells one of the removed directories."""
+    needles = [(directory, str(directory).encode("utf-8")) for directory in removed]
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            if path.stat().st_size > _SCAN_SIZE_LIMIT_BYTES:
+                continue
+            content = path.read_bytes()
+        except OSError:  # pragma: no cover - defensive
+            continue
+        for directory, needle in needles:
+            if needle in content:
+                yield path.relative_to(root), directory
+                break
