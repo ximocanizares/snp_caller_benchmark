@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import gzip
 import json
 import shutil
@@ -1352,17 +1353,24 @@ def test_a_loaded_fingerprint_does_not_carry_its_runtime_into_the_next_sidecar(
 _ATOMIZE_CONTIG = "GCTAAAGACAATTACATAACATACACGTCGTAATCCCCATGCATGCATGAGTGTGAATCG"
 
 
-def _write_atomization_config(tmp_path: Path) -> Path:
+def _write_atomization_config(
+    tmp_path: Path,
+    *,
+    sample_ids: tuple[str, ...] = ("S1", "S2"),
+    contig: str = "chrT",
+) -> Path:
     """A population config over a real FASTA, so bcftools can be run for real."""
     reference = tmp_path / "ref.fa"
-    reference.write_text(f">chrT\n{_ATOMIZE_CONTIG}\n", encoding="ascii")
+    reference.write_text(f">{contig}\n{_ATOMIZE_CONTIG}\n", encoding="ascii")
     fai = tmp_path / "ref.fa.fai"
+    offset = len(contig) + 2
     fai.write_text(
-        f"chrT\t{len(_ATOMIZE_CONTIG)}\t6\t{len(_ATOMIZE_CONTIG)}\t{len(_ATOMIZE_CONTIG) + 1}\n",
+        f"{contig}\t{len(_ATOMIZE_CONTIG)}\t{offset}"
+        f"\t{len(_ATOMIZE_CONTIG)}\t{len(_ATOMIZE_CONTIG) + 1}\n",
         encoding="ascii",
     )
     bed = tmp_path / "regions.bed"
-    bed.write_text(f"chrT\t0\t{len(_ATOMIZE_CONTIG)}\n", encoding="ascii")
+    bed.write_text(f"{contig}\t0\t{len(_ATOMIZE_CONTIG)}\n", encoding="ascii")
     bam = tmp_path / "sample.bam"
     bai = tmp_path / "sample.bam.bai"
     truth = tmp_path / "sample.vcf"
@@ -1372,8 +1380,10 @@ def _write_atomization_config(tmp_path: Path) -> Path:
     samples = tmp_path / "samples.tsv"
     samples.write_text(
         "sample_id\tpopulation\tsex\tbam\tbam_index\ttruth_vcf\ttruth_vcf_index\n"
-        f"S1\tIBS\t\t{bam}\t{bai}\t{truth}\t{tbi}\n"
-        f"S2\tIBS\t\t{bam}\t{bai}\t{truth}\t{tbi}\n",
+        + "".join(
+            f"{sample_id}\tIBS\t\t{bam}\t{bai}\t{truth}\t{tbi}\n"
+            for sample_id in sample_ids
+        ),
         encoding="utf-8",
     )
     config = tmp_path / "ibs.yaml"
@@ -1392,15 +1402,22 @@ def _write_atomization_config(tmp_path: Path) -> Path:
     return config
 
 
-def _write_indexed_raw_vcf(path: Path, rows: str) -> None:
+def _write_indexed_raw_vcf(
+    path: Path,
+    rows: str,
+    *,
+    sample_ids: tuple[str, ...] = ("S1", "S2"),
+    contig: str = "chrT",
+) -> None:
     """Write rows as a bgzipped, indexed VCF, which `bcftools view -R` needs."""
     plain = path.with_suffix(".plain.vcf")
     plain.parent.mkdir(parents=True, exist_ok=True)
+    columns = "\t".join(("#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO", "FORMAT"))
     plain.write_text(
         "##fileformat=VCFv4.2\n"
-        f"##contig=<ID=chrT,length={len(_ATOMIZE_CONTIG)}>\n"
+        f"##contig=<ID={contig},length={len(_ATOMIZE_CONTIG)}>\n"
         '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
-        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n" + rows,
+        f"{columns}\t" + "\t".join(sample_ids) + "\n" + rows,
         encoding="ascii",
     )
     subprocess.run(
@@ -1477,16 +1494,17 @@ def test_canonical_normalization_breaks_block_substitutions_into_single_snvs(
 
 
 @pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
-def test_canonical_normalization_emits_no_star_allele(tmp_path: Path) -> None:
-    """Atomization invents star alleles unless it is told not to.
+def test_canonical_normalization_reports_an_overlapped_atom_without_losing_a_genotype(
+    tmp_path: Path,
+) -> None:
+    """Where two atoms overlap, one of them has no allele at that position.
 
-    An atom covered by a deletion on another haplotype has no allele to report,
-    and bcftools writes `*` there by default. `*` is one character long, so
-    classify_variant_type would call it a SNP and every table would count it as
-    a call the caller never made -- and the 1000 Genomes reference has no star
-    allele to match it against, so all of them would land in query_only. The
-    canonical form asks for the missing genotype instead, which the tables
-    already model.
+    bcftools can say so in two ways: a star allele of its own, or the unknown
+    genotype on every sample of the record. The unknown genotype does not stay
+    in the overlap -- it lands on every sample that carried any other ALT, on
+    every multiallelic record -- so a caller that decomposed cleanly loses calls
+    it made. The star costs nothing, because it is an allele and the writers
+    already refuse to count one.
     """
     config_path = _write_atomization_config(tmp_path)
     config = load_population_config(config_path, project_root=tmp_path)
@@ -1497,7 +1515,13 @@ def test_canonical_normalization_emits_no_star_allele(tmp_path: Path) -> None:
 
     records = _read_normalized_records(result.output_vcf)
     assert records, "the fixture must produce records for the assertion to mean anything"
-    assert [(pos, ref, alt) for pos, ref, alt, _ in records if alt == "*"] == []
+    assert [entry for entry in records if entry[2] == "*"], (
+        "the fixture must make atoms overlap, or it is not testing the overlap"
+    )
+    # Every genotype in the fixture is called, and every genotype of an allele
+    # the tables will read stays called.
+    called = [entry for entry in records if entry[2] != "*"]
+    assert [entry for entry in called if any("." in gt for gt in entry[3])] == []
 
 
 @pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
@@ -1510,11 +1534,16 @@ def test_analysis_bcf_cache_applies_the_same_canonical_policy(tmp_path: Path) ->
     """
     config_path = _write_atomization_config(tmp_path)
     config = load_population_config(config_path, project_root=tmp_path)
-    raw_vcf = tmp_path / "callers" / "freebayes" / "normalized.vcf.gz"
+    raw_vcf = tmp_path / "callers" / "freebayes" / "raw.vcf.gz"
     _write_indexed_raw_vcf(raw_vcf, _ATOMIZATION_FIXTURE_ROWS)
     output_bcf = tmp_path / "cache" / "analysis.bcf"
 
     result = write_pop_analysis_bcf_cache(config, input_vcf=raw_vcf, output_bcf=output_bcf)
+    normalized = write_canonical_normalized_vcf(
+        config,
+        raw_vcf=raw_vcf,
+        output_vcf=tmp_path / "canonical" / "normalized.vcf.gz",
+    )
 
     dumped = subprocess.run(
         ["bcftools", "query", "-f", "%POS\t%REF\t%ALT\n", str(result.output_bcf)],
@@ -1527,7 +1556,12 @@ def test_analysis_bcf_cache_applies_the_same_canonical_policy(tmp_path: Path) ->
     assert (30, "G", "T") in alleles
     assert (34, "T", "A") in alleles
     assert [entry for entry in alleles if len(entry[1]) == len(entry[2]) > 1] == []
-    assert [entry for entry in alleles if entry[2] == "*"] == []
+    # Whatever the policy is, it is one policy: the cache holds the alleles the
+    # canonical VCF holds, star alleles included, or the structure tables and
+    # the comparison tables are reading two different callsets.
+    assert alleles == {
+        (pos, ref, alt) for pos, ref, alt, _ in _read_normalized_records(normalized.output_vcf)
+    }
 
 
 @pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
@@ -1560,3 +1594,136 @@ def test_canonical_normalization_writes_a_shared_atom_once_with_its_whole_count(
     assert len(shared) == 1, f"the shared atom was written {len(shared)} times: {records}"
     # And it carries both carriers, not one row per source ALT with one each.
     assert shared[0][3] == ("0/1", "0/1")
+
+
+# Three samples over a triallelic SNP and a multiallelic indel, neither of which
+# needs decomposing: every ALT is already one atom. They are here because
+# --atom-overlaps applies to every multiallelic record and not only to the
+# complex ones it was reached for. S3 carries the second ALT twice and the first
+# not at all, which is the genotype the canonical form has to keep saying.
+_MULTIALLELIC_FIXTURE_CONTIG = "chr1"
+_MULTIALLELIC_FIXTURE_ROWS = (
+    "chr1\t5\t.\tA\tG,T\t500\tPASS\t.\tGT\t0/1\t1/2\t2/2\n"
+    "chr1\t20\t.\tCAT\tC,CATAT\t500\tPASS\t.\tGT\t0/1\t1/2\t2/2\n"
+)
+
+
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
+def test_canonical_normalization_does_not_record_a_non_carrier_as_unknown(
+    tmp_path: Path,
+) -> None:
+    """"Does not carry this allele" and "we do not know" are different answers.
+
+    Splitting a multiallelic record writes one row per ALT, and a sample that
+    carried a different ALT is reference on the row it did not carry: it has
+    been genotyped, and the answer is zero. If decomposition is asked to write
+    the unknown genotype where two ALTs overlap, it writes it on every
+    multiallelic record instead -- including plain triallelic SNPs, which have
+    nothing to decompose -- and those zeroes become dots. A dot contributes
+    nothing to AC or AN, turns a concordant call into query_missing and puts NaN
+    in the dosage matrix the distances are built from, so a caller is charged
+    for how it grouped its ALTs.
+    """
+    config_path = _write_atomization_config(
+        tmp_path,
+        sample_ids=("S1", "S2", "S3"),
+        contig=_MULTIALLELIC_FIXTURE_CONTIG,
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+    raw_vcf = tmp_path / "callers" / "freebayes" / "raw.vcf.gz"
+    _write_indexed_raw_vcf(
+        raw_vcf,
+        _MULTIALLELIC_FIXTURE_ROWS,
+        sample_ids=("S1", "S2", "S3"),
+        contig=_MULTIALLELIC_FIXTURE_CONTIG,
+    )
+
+    result = write_canonical_normalized_vcf(config, raw_vcf=raw_vcf)
+
+    records = _read_normalized_records(result.output_vcf)
+    # Every input genotype is fully called, so no output genotype of an allele
+    # the tables will read may hold a dot.
+    unknown = [entry for entry in records if entry[2] != "*" and any("." in gt for gt in entry[3])]
+    assert unknown == [], f"a called genotype became unknown: {unknown}"
+    # And the answer each sample gave is the one that comes out, allele by
+    # allele: S3 is 2/2, so it carries the second ALT twice and the first never.
+    genotypes = {(pos, ref, alt): gts for pos, ref, alt, gts in records if alt != "*"}
+    assert genotypes[(5, "A", "G")] == ("0/1", "1/0", "0/0")
+    assert genotypes[(5, "A", "T")] == ("0/0", "0/1", "1/1")
+    assert genotypes[(20, "CAT", "C")] == ("0/1", "1/0", "0/0")
+    assert genotypes[(20, "C", "CAT")] == ("0/0", "0/1", "1/1")
+
+
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
+def test_caller_tables_count_a_non_carrier_of_a_split_allele_as_reference(
+    tmp_path: Path,
+) -> None:
+    """The same property where it is spent: AC, AN and the dosage matrix.
+
+    The normalized VCF is only ever read by the two table writers, so what the
+    canonical form costs or saves is what those tables say. A sample that did
+    not carry an allele has to arrive as a called dosage of zero, counted in AN,
+    and not as a missing genotype that no denominator includes.
+    """
+    from snp_pipeline.pop_comparison import _write_caller_tables
+
+    config_path = _write_atomization_config(
+        tmp_path,
+        sample_ids=("S1", "S2", "S3"),
+        contig=_MULTIALLELIC_FIXTURE_CONTIG,
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+    raw_vcf = tmp_path / "callers" / "freebayes" / "raw.vcf.gz"
+    _write_indexed_raw_vcf(
+        raw_vcf,
+        _MULTIALLELIC_FIXTURE_ROWS,
+        sample_ids=("S1", "S2", "S3"),
+        contig=_MULTIALLELIC_FIXTURE_CONTIG,
+    )
+    normalized = write_canonical_normalized_vcf(config, raw_vcf=raw_vcf)
+    allele_table = tmp_path / "tables" / "caller_alleles.tsv"
+    genotype_table = tmp_path / "tables" / "caller_genotypes.tsv"
+
+    _write_caller_tables(
+        config,
+        caller="freebayes",
+        caller_vcf=normalized.output_vcf,
+        allele_table=allele_table,
+        genotype_table=genotype_table,
+        bcftools="bcftools",
+        dry_run=False,
+    )
+
+    alleles = _read_table_rows(allele_table)
+    genotypes = _read_table_rows(genotype_table)
+    # No star reaches a table, whatever normalization wrote.
+    assert "*" not in {row["alt"] for row in alleles}
+    assert "*" not in {row["alt"] for row in genotypes}
+    # Three samples, six haplotypes, all of them counted.
+    for allele_id in ("chr1:5:A:G", "chr1:5:A:T", "chr1:20:CAT:C", "chr1:20:C:CAT"):
+        row = next(row for row in alleles if row["allele_id"] == allele_id)
+        assert row["an"] == "6", f"{allele_id} counted {row['an']} haplotypes, not 6"
+        assert row["missing_genotype_count"] == "0"
+    # S1 and S2 each carry G once and S3 not at all; S2 carries T once and S3
+    # twice. Under the unknown genotype, G counted 1 of its 2 and T 2 of its 3.
+    assert {row["allele_id"]: row["ac"] for row in alleles} == {
+        "chr1:5:A:G": "2",
+        "chr1:5:A:T": "3",
+        "chr1:20:CAT:C": "2",
+        "chr1:20:C:CAT": "3",
+    }
+    # S3 is 2/2 at chrT:5, so it is a called homozygous reference for G.
+    s3_for_g = next(
+        row
+        for row in genotypes
+        if row["allele_id"] == "chr1:5:A:G" and row["sample_id"] == "S3"
+    )
+    assert s3_for_g["dosage"] == "0"
+    assert s3_for_g["is_missing"] == "false"
+    assert s3_for_g["is_called"] == "true"
+    assert s3_for_g["is_hom_ref"] == "true"
+
+
+def _read_table_rows(path: Path) -> list[dict[str, str]]:
+    with path.open(encoding="utf-8", newline="") as handle:
+        return list(csv.DictReader(handle, delimiter="\t"))

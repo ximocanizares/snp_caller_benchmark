@@ -27,9 +27,10 @@ from snp_pipeline.population import (
 
 
 # The VCF star allele: "the allele is missing here because a deletion on
-# another haplotype covers this position". Atomizing complex variants is what
-# brings it within reach of these tables, and it is one character long, so the
-# length rules below would otherwise call it a SNP.
+# another haplotype covers this position". It is one character long, so the
+# length rules below would otherwise call it a SNP. Callers write it on their
+# own -- the 1000 Genomes truth reference and both GATK arms do, inside the
+# study's BED -- and decomposing complex variants produces more of it.
 STAR_ALLELE = "*"
 STAR_ALLELE_VARIANT_TYPE = "OVERLAPPING_DELETION"
 POP_REFERENCE_TABLES_SCHEMA_VERSION = "ibs-reference-tables-v1"
@@ -270,12 +271,15 @@ def _write_reference_tables(
                 for alt_index, alt in enumerate(record.alts, start=1):
                     variant_type = classify_variant_type(record.ref, alt)
                     if variant_type == STAR_ALLELE_VARIANT_TYPE:
-                        # Not a call, so not a row. The 1000 Genomes reference
-                        # has no star allele for one to match, so every one of
-                        # these would be counted as an allele nobody called.
-                        # Skipping inside the loop keeps enumerate walking the
-                        # original ALT list, which is what the genotype indices
-                        # are written against.
+                        # Not a call, so not a row: the star stands for an
+                        # allele that a deletion on another haplotype has taken
+                        # away, and counting an absence as an allele is what the
+                        # length rules would have done. The 1000 Genomes
+                        # reference carries 232 of them inside the study's BED,
+                        # so this is a row these tables used to write, not one
+                        # they never saw. Skipping inside the loop keeps
+                        # enumerate walking the original ALT list, which is what
+                        # the genotype indices are written against.
                         continue
                     allele_id = _allele_id(record.chrom, record.pos, record.ref, alt)
                     genotype_rows, allele_summary = _genotype_rows_for_allele(

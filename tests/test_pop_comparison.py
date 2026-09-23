@@ -457,7 +457,7 @@ def test_build_pop_caller_comparison_keeps_star_alleles_out_of_the_tables(
 ) -> None:
     """The caller tables read the same records, so they need the same guard.
 
-    A star allele counted here would reach allele_concordance as query_only and
+    A star allele counted here would reach allele_concordance as an allele and
     the genotype tables as a real dosage, and from there the structure tables,
     which keep every row whose variant_type is SNP.
     """

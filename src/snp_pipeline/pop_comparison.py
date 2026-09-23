@@ -524,6 +524,8 @@ def _write_caller_tables(
                         # See the reference tables: the star allele stands for
                         # an allele that is not there, and the alt indices the
                         # genotypes use are the ones enumerate is producing.
+                        # Dropping the row does not drop the sample: the other
+                        # alleles of the record still carry it, as reference.
                         continue
                     allele_id = _allele_id(record.chrom, record.pos, record.ref, alt)
                     genotype_rows, allele_summary = _caller_rows_for_allele(

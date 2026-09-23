@@ -194,12 +194,25 @@ class TruthGenotypeStateReport:
 
 # What overlapping atoms become when a complex variant is decomposed. bcftools
 # writes the star allele there by default; `.` asks for the missing genotype
-# instead. The star has no counterpart in the 1000 Genomes reference, so every
-# one of them would be scored as an allele the caller alone reported -- the
-# representation artefact atomizing is meant to remove, in a new shape. The
-# tables refuse to classify a star as a SNP whatever this says, but they should
-# not have to.
-POP_ATOM_OVERLAPS = "."
+# instead, and `.` is not confined to the overlap. The option applies to every
+# multiallelic record, including the plain triallelic SNPs that have nothing to
+# decompose: splitting one under `.` writes a dot for every sample that carried
+# a different ALT, so "this sample does not carry this allele" becomes "we do
+# not know". A dot is counted in neither AC nor AN, turns a concordant call into
+# query_missing and puts NaN in the dosage matrix the IBS distances are built
+# from -- by an amount that depends on how each caller groups its ALTs, which is
+# the representation penalty decomposition exists to remove, in a new shape.
+# Measured over the study's whole callsets: `.` makes 2.3% of the
+# deepvariant_glnexus genotype cells missing, 2.2% of each GATK arm's and 0.9%
+# of the truth reference's, where `*` makes none of them missing that the
+# pre-decomposition policy did not.
+#
+# The star says the same thing without discarding a genotype: it is an allele of
+# its own, and a sample that carried another ALT stays reference on the row it
+# did not carry. classify_variant_type returns STAR_ALLELE_VARIANT_TYPE for it
+# and both table writers skip that type before writing a row, so no star is ever
+# counted as a call.
+POP_ATOM_OVERLAPS = "*"
 
 
 @dataclass(frozen=True)

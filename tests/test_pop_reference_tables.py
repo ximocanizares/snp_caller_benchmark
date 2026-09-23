@@ -230,13 +230,12 @@ def test_classify_variant_type_does_not_call_the_star_allele_a_snp() -> None:
 def test_build_pop_reference_tables_keeps_star_alleles_out_of_the_tables(
     tmp_path: Path,
 ) -> None:
-    """A star allele has no counterpart in the reference, so it can only be noise.
+    """A star is the absence of an allele, so it is not a call to count.
 
-    Every star would land in query_only and be counted as a call the caller
-    never made -- the same kind of representation artefact atomization is meant
-    to remove. Dropping the allele must not disturb the alt indices the
-    genotypes are written against, which is why the fixture puts a real allele
-    after the star.
+    Counting one would put an allele in the tables that no sample carries and
+    charge it to whichever side of the comparison happened to write it. Dropping
+    the allele must not disturb the alt indices the genotypes are written
+    against, which is why the fixture puts a real allele after the star.
     """
     config_path = _write_population_config(tmp_path)
     reference_vcf = tmp_path / "truth_reference_cohort.normalized.vcf"
