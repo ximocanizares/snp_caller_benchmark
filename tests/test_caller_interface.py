@@ -1974,6 +1974,140 @@ class CallerInterfaceTests(unittest.TestCase):
             self.assertEqual(payload["error_code"], "CALLER_EXIT_NONZERO")
             self.assertEqual(payload["context"]["return_code"], 7)
 
+    def _run_main_capturing_deepvariant_environment(
+        self,
+        *,
+        environment: dict,
+    ) -> dict:
+        """Start main() for DeepVariant and return the caller's environment.
+
+        Popen is made to fail immediately: the environment is built before the
+        process starts, so it can be read off the call without a container,
+        a reference or any data on disk.
+        """
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = Path(temp_dir)
+            output_dir = temp_path / "results"
+            manifest = self._base_manifest("deepvariant")
+            manifest["params"]["model_type"] = "WGS"
+            manifest_path = temp_path / "manifest.yaml"
+            manifest_path.write_text(
+                yaml.safe_dump(manifest),
+                encoding="utf-8",
+            )
+
+            with (
+                patch.dict(os.environ, environment, clear=True),
+                patch(
+                    "snp_pipeline.run_caller.validate_input_files",
+                    return_value=[],
+                ),
+                patch(
+                    "snp_pipeline.run_caller.collect_input_provenance",
+                    return_value={},
+                ),
+                patch(
+                    "snp_pipeline.run_caller.collect_caller_provenance",
+                    return_value={
+                        "caller_version": "test",
+                        "container_image": "test-image",
+                        "container_image_id": "sha256:test-id",
+                    },
+                ),
+                patch(
+                    "snp_pipeline.run_caller.build_caller_command",
+                    return_value=["missing-command"],
+                ),
+                patch(
+                    "snp_pipeline.run_caller.subprocess.Popen",
+                    side_effect=FileNotFoundError("missing executable"),
+                ) as popen,
+            ):
+                main(
+                    [
+                        "--caller",
+                        "deepvariant",
+                        "--manifest",
+                        str(manifest_path),
+                        "--output-dir",
+                        str(output_dir),
+                    ]
+                )
+
+            popen.assert_called_once()
+            return popen.call_args.kwargs["env"]
+
+    def test_main_exports_declared_threads_as_deepvariant_cpus(self) -> None:
+        caller_environment = self._run_main_capturing_deepvariant_environment(
+            environment={},
+        )
+
+        # The manifest declares 8 threads and --num_shards=8 follows from it;
+        # without this the container is capped at one CPU and the declared
+        # resources recorded in provenance are not what ran.
+        self.assertEqual(caller_environment["DEEPVARIANT_CPUS"], "8")
+        # A cgroup memory limit above physical memory does not bind, and it
+        # would widen an OOM kill from the container to the whole machine.
+        self.assertNotIn("DEEPVARIANT_MEMORY_GB", caller_environment)
+
+    def test_main_does_not_override_explicit_deepvariant_cpus(self) -> None:
+        # A concurrency budget knows how many jobs share the machine; a
+        # single run's manifest does not, so the environment wins.
+        caller_environment = self._run_main_capturing_deepvariant_environment(
+            environment={"DEEPVARIANT_CPUS": "2"},
+        )
+
+        self.assertEqual(caller_environment["DEEPVARIANT_CPUS"], "2")
+
+    def test_main_leaves_deepvariant_cpus_unset_for_other_callers(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = Path(temp_dir)
+            output_dir = temp_path / "results"
+            manifest_path = temp_path / "manifest.yaml"
+            manifest_path.write_text(
+                yaml.safe_dump(self._base_manifest()),
+                encoding="utf-8",
+            )
+
+            with (
+                patch.dict(os.environ, {}, clear=True),
+                patch(
+                    "snp_pipeline.run_caller.validate_input_files",
+                    return_value=[],
+                ),
+                patch(
+                    "snp_pipeline.run_caller.collect_input_provenance",
+                    return_value={},
+                ),
+                patch(
+                    "snp_pipeline.run_caller.collect_caller_provenance",
+                    return_value={
+                        "caller_version": "test",
+                        "container_image": "test-image",
+                    },
+                ),
+                patch(
+                    "snp_pipeline.run_caller.build_caller_command",
+                    return_value=["missing-command"],
+                ),
+                patch(
+                    "snp_pipeline.run_caller.subprocess.Popen",
+                    side_effect=FileNotFoundError("missing executable"),
+                ) as popen,
+            ):
+                main(
+                    [
+                        "--caller",
+                        "freebayes",
+                        "--manifest",
+                        str(manifest_path),
+                        "--output-dir",
+                        str(output_dir),
+                    ]
+                )
+
+            self.assertNotIn("DEEPVARIANT_CPUS", popen.call_args.kwargs["env"])
+
 
 if __name__ == "__main__":
     unittest.main()

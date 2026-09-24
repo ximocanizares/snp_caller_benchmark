@@ -1723,6 +1723,20 @@ def _main(
         caller_environment["SNP_PIPELINE_CALLER_IMAGE_ID"] = caller_provenance[
             "container_image_id"
         ]
+        # run_deepvariant.sh caps the container at one CPU unless told
+        # otherwise, so --num_shards from the manifest would contend for a
+        # single core and the declared threads recorded in provenance would
+        # mean nothing. An explicit DEEPVARIANT_CPUS already in the
+        # environment comes from a concurrency budget that knows how many
+        # jobs share the machine, so it wins over this single-run manifest.
+        # DEEPVARIANT_MEMORY_GB is deliberately not exported: a cgroup limit
+        # above physical memory does not bind, and it would trade an
+        # OOM kill confined to the container for one the kernel aims
+        # anywhere on the machine.
+        if "DEEPVARIANT_CPUS" not in caller_environment:
+            caller_environment["DEEPVARIANT_CPUS"] = str(
+                manifest["resources"]["threads"]
+            )
 
     start_time_utc = _utc_now_iso()
     start_monotonic = time.monotonic()
