@@ -27,6 +27,9 @@ from snp_pipeline.population import (
     write_fingerprinted_json_artifact,
 )
 from snp_pipeline.pop_reference_tables import (
+    POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,
+    PloidyQuarantine,
+    QuarantinedCoordinate,
     _allele_id,
     _bool_text,
     _count_data_rows,
@@ -37,6 +40,11 @@ from snp_pipeline.pop_reference_tables import (
     _write_header_only_table,
     STAR_ALLELE_VARIANT_TYPE,
     classify_variant_type,
+    iter_coordinate_groups,
+    ploidy_quarantine_metadata,
+    read_ploidy_quarantine_table,
+    scan_coordinate_for_impossible_ploidy,
+    write_ploidy_quarantine_table,
 )
 
 
@@ -188,11 +196,16 @@ class PopCallerComparisonResult:
     genotype_concordance_parquet: Path
     allele_frequency_parquet: Path
     manifest_path: Path
+    ploidy_quarantine_table: Path
     caller_allele_row_count: int
     caller_genotype_row_count: int
     allele_concordance_row_count: int
     genotype_concordance_row_count: int
     allele_frequency_row_count: int
+    quarantined_coordinate_count: int = 0
+    quarantined_allele_row_count: int = 0
+    quarantined_genotype_row_count: int = 0
+    quarantined_sample_cell_count: int = 0
     skipped: bool = False
     dry_run: bool = False
 
@@ -249,9 +262,19 @@ def build_pop_caller_comparison(
         fingerprint=fingerprint,
         force=force,
     ):
+        # The reused tables are missing whatever the run that built them
+        # quarantined, so the manifest this run writes has to say the same
+        # thing that run's did. Reading it back is how: a skipped run that
+        # reported nothing would publish thinned tables under a manifest
+        # claiming nothing was thinned.
+        quarantine = read_ploidy_quarantine_table(
+            paths["ploidy_quarantine"],
+            callset=canonical_caller,
+        )
         result = _result_from_existing_tables(
             output_dir=comparison_dir,
             paths=paths,
+            quarantine=quarantine,
             dry_run=dry_run,
             skipped=True,
         )
@@ -264,12 +287,13 @@ def build_pop_caller_comparison(
             reference_genotypes=ref_genotypes,
             result=result,
             summary=_summary_from_tables(paths["allele_concordance"], paths["genotype_concordance"]),
+            quarantine=quarantine,
             dry_run=dry_run,
             skipped=True,
         )
         return result
 
-    caller_allele_rows, caller_genotype_rows = _write_caller_tables(
+    caller_allele_rows, caller_genotype_rows, quarantine = _write_caller_tables(
         config,
         caller=canonical_caller,
         caller_vcf=caller_vcf,
@@ -278,6 +302,7 @@ def build_pop_caller_comparison(
         bcftools=bcftools,
         dry_run=dry_run,
     )
+    write_ploidy_quarantine_table(paths["ploidy_quarantine"], quarantine)
     summary = _write_concordance_tables(
         config,
         caller=canonical_caller,
@@ -310,11 +335,16 @@ def build_pop_caller_comparison(
         genotype_concordance_parquet=paths["genotype_concordance_parquet"],
         allele_frequency_parquet=paths["allele_frequency_parquet"],
         manifest_path=paths["manifest"],
+        ploidy_quarantine_table=paths["ploidy_quarantine"],
         caller_allele_row_count=caller_allele_rows,
         caller_genotype_row_count=caller_genotype_rows,
         allele_concordance_row_count=_count_data_rows(paths["allele_concordance"]),
         genotype_concordance_row_count=_count_data_rows(paths["genotype_concordance"]),
         allele_frequency_row_count=_count_data_rows(paths["allele_frequency"]),
+        quarantined_coordinate_count=quarantine.coordinate_count,
+        quarantined_allele_row_count=quarantine.allele_row_count,
+        quarantined_genotype_row_count=quarantine.genotype_row_count,
+        quarantined_sample_cell_count=quarantine.sample_cell_count,
         skipped=False,
         dry_run=dry_run,
     )
@@ -327,6 +357,7 @@ def build_pop_caller_comparison(
         reference_genotypes=ref_genotypes,
         result=result,
         summary=summary,
+        quarantine=quarantine,
         dry_run=dry_run,
         skipped=False,
     )
@@ -469,11 +500,11 @@ def _write_caller_tables(
     genotype_table: Path,
     bcftools: str,
     dry_run: bool,
-) -> tuple[int, int]:
+) -> tuple[int, int, PloidyQuarantine]:
     if dry_run:
         _write_header_only_table(allele_table, CALLER_ALLELE_FIELDNAMES)
         _write_header_only_table(genotype_table, CALLER_GENOTYPE_FIELDNAMES)
-        return (0, 0)
+        return (0, 0, PloidyQuarantine(callset=caller))
     runtime_caller_vcf = _runtime_path(config.project_root, caller_vcf)
     if not runtime_caller_vcf.exists():
         raise InputValidationError(
@@ -484,6 +515,7 @@ def _write_caller_tables(
     sample_ids = tuple(sample.sample_id for sample in config.samples)
     allele_count = 0
     genotype_count = 0
+    quarantined_coordinates: list[QuarantinedCoordinate] = []
     allele_table.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".ibs-caller-comparison-", dir=allele_table.parent) as tmp:
         tmp_dir = Path(tmp)
@@ -505,46 +537,67 @@ def _write_caller_tables(
             )
             allele_writer.writeheader()
             genotype_writer.writeheader()
-            for record in _iter_reference_records(
-                runtime_caller_vcf,
-                expected_samples=sample_ids,
-                bcftools=bcftools,
+            # A coordinate at a time, for the reason the reference writer
+            # walks one: the impossible arithmetic only shows once the alleles
+            # decomposition scattered over several records are added back up.
+            for coordinate in iter_coordinate_groups(
+                _iter_reference_records(
+                    runtime_caller_vcf,
+                    expected_samples=sample_ids,
+                    bcftools=bcftools,
+                ),
+                path=runtime_caller_vcf,
+                context_key="caller_vcf",
             ):
-                validate_pop_autosomal_contig(
-                    record.chrom,
-                    context={
-                        "stage": "ibs_caller_tables",
-                        "caller": caller,
-                        "caller_vcf": str(caller_vcf),
-                    },
-                )
-                for alt_index, alt in enumerate(record.alts, start=1):
-                    variant_type = classify_variant_type(record.ref, alt)
-                    if variant_type == STAR_ALLELE_VARIANT_TYPE:
-                        # See the reference tables: the star allele stands for
-                        # an allele that is not there, and the alt indices the
-                        # genotypes use are the ones enumerate is producing.
-                        # Dropping the row does not drop the sample: the other
-                        # alleles of the record still carry it, as reference.
-                        continue
-                    allele_id = _allele_id(record.chrom, record.pos, record.ref, alt)
-                    genotype_rows, allele_summary = _caller_rows_for_allele(
-                        record,
-                        caller=caller,
-                        alt=alt,
-                        alt_index=alt_index,
-                        allele_id=allele_id,
-                        variant_type=variant_type,
-                        sample_ids=sample_ids,
+                for record in coordinate:
+                    validate_pop_autosomal_contig(
+                        record.chrom,
+                        context={
+                            "stage": "ibs_caller_tables",
+                            "caller": caller,
+                            "caller_vcf": str(caller_vcf),
+                        },
                     )
-                    allele_writer.writerow(allele_summary)
-                    allele_count += 1
-                    for genotype_row in genotype_rows:
-                        genotype_writer.writerow(genotype_row)
-                        genotype_count += 1
+                quarantined = scan_coordinate_for_impossible_ploidy(
+                    coordinate,
+                    sample_ids=sample_ids,
+                )
+                if quarantined is not None:
+                    quarantined_coordinates.append(quarantined)
+                    continue
+                for record in coordinate:
+                    for alt_index, alt in enumerate(record.alts, start=1):
+                        variant_type = classify_variant_type(record.ref, alt)
+                        if variant_type == STAR_ALLELE_VARIANT_TYPE:
+                            # See the reference tables: the star allele stands
+                            # for an allele that is not there, and the alt
+                            # indices the genotypes use are the ones enumerate
+                            # is producing. Dropping the row does not drop the
+                            # sample: the other alleles of the record still
+                            # carry it, as reference.
+                            continue
+                        allele_id = _allele_id(record.chrom, record.pos, record.ref, alt)
+                        genotype_rows, allele_summary = _caller_rows_for_allele(
+                            record,
+                            caller=caller,
+                            alt=alt,
+                            alt_index=alt_index,
+                            allele_id=allele_id,
+                            variant_type=variant_type,
+                            sample_ids=sample_ids,
+                        )
+                        allele_writer.writerow(allele_summary)
+                        allele_count += 1
+                        for genotype_row in genotype_rows:
+                            genotype_writer.writerow(genotype_row)
+                            genotype_count += 1
         tmp_alleles.replace(allele_table)
         tmp_genotypes.replace(genotype_table)
-    return allele_count, genotype_count
+    return (
+        allele_count,
+        genotype_count,
+        PloidyQuarantine(callset=caller, coordinates=tuple(quarantined_coordinates)),
+    )
 
 
 def _caller_rows_for_allele(
@@ -1211,6 +1264,11 @@ def _comparison_fingerprint(
             "allele_concordance_schema_version": POP_ALLELE_CONCORDANCE_SCHEMA_VERSION,
             "genotype_concordance_schema_version": POP_GENOTYPE_CONCORDANCE_SCHEMA_VERSION,
             "allele_frequency_schema_version": POP_ALLELE_FREQUENCY_SCHEMA_VERSION,
+            # The sixth is not like the other five. It versions a table of its
+            # own, and it also decides which coordinates the other five get a
+            # row for, so a bump has to rebuild all of them and not only its
+            # own file.
+            "ploidy_quarantine_schema_version": POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,
         },
         project_root=config.project_root,
     )
@@ -1243,6 +1301,7 @@ def _write_comparison_manifest(
     reference_genotypes: Path,
     result: PopCallerComparisonResult,
     summary: _ComparisonSummary,
+    quarantine: PloidyQuarantine,
     dry_run: bool,
     skipped: bool,
 ) -> None:
@@ -1285,7 +1344,25 @@ def _write_comparison_manifest(
                 result.allele_frequency_table,
                 result.allele_frequency_row_count,
             ),
+            # The one descriptor here carrying a schema_version, because it is
+            # the one table with no parquet twin to carry it: the five above
+            # are versioned under "parquet_tables". A version sitting in a
+            # descriptor is a claim about bytes a skipped run hands back, and
+            # tests/test_pop_table_schema_fingerprints.py holds every such
+            # claim to being in the fingerprint that decides the skip.
+            "ploidy_quarantine": {
+                "schema_version": POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,
+                **_table_metadata(
+                    config,
+                    result.ploidy_quarantine_table,
+                    quarantine.coordinate_count,
+                ),
+            },
         },
+        # Written on every return path, at zero as well. A manifest with no
+        # block is what a checkout without the guard writes, and that has to
+        # read differently from a run that checked and found nothing.
+        "ploidy_quarantine": ploidy_quarantine_metadata(quarantine),
         "parquet_tables": {
             "caller_alleles": _parquet_table_metadata(
                 config,
@@ -1346,6 +1423,7 @@ def _write_comparison_manifest(
             result.allele_concordance_table,
             result.genotype_concordance_table,
             result.allele_frequency_table,
+            result.ploidy_quarantine_table,
             result.caller_allele_parquet,
             result.caller_genotype_parquet,
             result.allele_concordance_parquet,
@@ -1359,6 +1437,7 @@ def _write_comparison_manifest(
             result.allele_concordance_table,
             result.genotype_concordance_table,
             result.allele_frequency_table,
+            result.ploidy_quarantine_table,
             result.caller_allele_parquet,
             result.caller_genotype_parquet,
             result.allele_concordance_parquet,
@@ -1372,6 +1451,8 @@ def _write_comparison_manifest(
             "parquet_partition_columns": list(PARQUET_PARTITION_COLUMNS),
             "comparison_table_partitioning": COMPARISON_TABLE_PARTITIONING,
             "caller": caller,
+            "ploidy_quarantine_schema_version": POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,
+            "quarantined_coordinate_count": quarantine.coordinate_count,
         },
     )
 
@@ -1408,6 +1489,7 @@ def _result_from_existing_tables(
     *,
     output_dir: Path,
     paths: dict[str, Path],
+    quarantine: PloidyQuarantine,
     dry_run: bool,
     skipped: bool,
 ) -> PopCallerComparisonResult:
@@ -1424,11 +1506,16 @@ def _result_from_existing_tables(
         genotype_concordance_parquet=paths["genotype_concordance_parquet"],
         allele_frequency_parquet=paths["allele_frequency_parquet"],
         manifest_path=paths["manifest"],
+        ploidy_quarantine_table=paths["ploidy_quarantine"],
         caller_allele_row_count=_count_data_rows(paths["caller_alleles"]),
         caller_genotype_row_count=_count_data_rows(paths["caller_genotypes"]),
         allele_concordance_row_count=_count_data_rows(paths["allele_concordance"]),
         genotype_concordance_row_count=_count_data_rows(paths["genotype_concordance"]),
         allele_frequency_row_count=_count_data_rows(paths["allele_frequency"]),
+        quarantined_coordinate_count=quarantine.coordinate_count,
+        quarantined_allele_row_count=quarantine.allele_row_count,
+        quarantined_genotype_row_count=quarantine.genotype_row_count,
+        quarantined_sample_cell_count=quarantine.sample_cell_count,
         skipped=skipped,
         dry_run=dry_run,
     )
@@ -1473,6 +1560,7 @@ def _comparison_paths(output_dir: Path) -> dict[str, Path]:
         "allele_concordance_parquet": output_dir / "parquet" / "allele_concordance",
         "genotype_concordance_parquet": output_dir / "parquet" / "genotype_concordance",
         "allele_frequency_parquet": output_dir / "parquet" / "allele_frequency",
+        "ploidy_quarantine": output_dir / "ploidy_quarantine.tsv",
         "manifest": output_dir / "comparison_manifest.json",
     }
 

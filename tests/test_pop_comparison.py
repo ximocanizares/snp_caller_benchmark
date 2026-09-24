@@ -31,6 +31,10 @@ _TABLE_SCHEMA_VERSION_CONSTANTS = (
     "POP_ALLELE_CONCORDANCE_SCHEMA_VERSION",
     "POP_GENOTYPE_CONCORDANCE_SCHEMA_VERSION",
     "POP_ALLELE_FREQUENCY_SCHEMA_VERSION",
+    # Not a sixth table of the same kind. This one versions the rule that
+    # decides which coordinates the five above get a row for, so a bump of it
+    # has to rebuild all of them and not only the quarantine table itself.
+    "POP_PLOIDY_QUARANTINE_SCHEMA_VERSION",
 )
 
 

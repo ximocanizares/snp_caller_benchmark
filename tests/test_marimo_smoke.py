@@ -1152,3 +1152,70 @@ def test_a_pair_sample_that_would_drop_a_caller_is_refused_on_the_page(
     assert "IBS_DASHBOARD_DISTANCE_MAX_PAIRS=190" in text
     # Not presented as a successful partial read, which is the whole point.
     assert "Tables this page read only part of" not in text
+
+
+# Appended by the impossible-genotype guard: the page's one unconditional
+# declaration.
+
+
+def test_the_population_page_declares_the_quarantine_even_when_it_is_empty(
+    tmp_path: Path,
+) -> None:
+    """Three states, three sentences, and never no sentence at all.
+
+    The other two declarations on this page -- the refusal banner and the
+    partial-read banner -- render only when there is something to say, which is
+    right for an event. A quarantine is not an event but a check, and a page
+    that mentions it only when it fired reads exactly like a page built before
+    the check existed. The reader is then looking at numbers computed over a
+    set of coordinates whose size the page never states.
+
+    So all three renders here are asserted on, including the one with nothing
+    removed, and the third is the results root that has no quarantine table at
+    all -- which must not read as zero.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from test_pop_dashboard_tables import (  # noqa: PLC0415
+        _write_quarantine_table,
+        write_pop_dashboard_fixture,
+    )
+
+    removed_root = write_pop_dashboard_fixture(tmp_path / "removed_ibs")
+    _write_quarantine_table(
+        removed_root / "comparisons" / "freebayes" / "ploidy_quarantine.tsv",
+        [
+            {
+                "callset": "freebayes",
+                "chrom": "chr11",
+                "pos": "123865154",
+                "allele_row_count": "5",
+                "violating_sample_count": "7",
+            }
+        ],
+    )
+    clean_root = write_pop_dashboard_fixture(tmp_path / "clean_ibs")
+    _write_quarantine_table(
+        clean_root / "comparisons" / "freebayes" / "ploidy_quarantine.tsv", []
+    )
+    unchecked_root = write_pop_dashboard_fixture(tmp_path / "unchecked_ibs")
+
+    removed = _population_page_text(_population_page(removed_root, tmp_path, "removed"))
+    clean = _population_page_text(_population_page(clean_root, tmp_path, "clean"))
+    unchecked = _population_page_text(
+        _population_page(unchecked_root, tmp_path, "unchecked")
+    )
+
+    heading = "Coordinates removed as impossible genotypes"
+    assert heading in removed
+    assert heading in clean
+    assert heading in unchecked
+
+    assert "chr11:123865154" in removed
+    assert "7 impossible sample genotypes" in removed
+
+    assert "checked, no coordinate removed" in clean
+    assert "chr11:123865154" not in clean
+
+    assert "cannot say whether" in unchecked
+    assert "That is not the same as none" in unchecked
+    assert "checked, no coordinate removed" not in unchecked

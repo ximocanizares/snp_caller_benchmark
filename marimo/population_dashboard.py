@@ -24,6 +24,7 @@ def _():
         POP_DASHBOARD_DISTANCE_PAIR_SEED,
         PopDistanceBound,
         load_pop_dashboard_tables,
+        load_pop_ploidy_quarantine,
         pop_dashboard_empty_reason,
         pop_dashboard_partial_reads,
         pop_dashboard_schema_problems,
@@ -35,6 +36,7 @@ def _():
         io,
         json,
         load_pop_dashboard_tables,
+        load_pop_ploidy_quarantine,
         mean,
         mo,
         os,
@@ -395,6 +397,34 @@ def _(dashboard_tables, mo, pop_dashboard_partial_reads):
         kind="warn",
     ) if _partial else None
     return
+
+
+@app.cell
+def _(Path, comparison_tables_root, load_pop_ploidy_quarantine, mo, pop_root):
+    # The third declaration on this page, and the only unconditional one.
+    #
+    # Decomposition can write genotypes no sample can carry, and the stages
+    # that build these tables remove those coordinates whole. A removal nobody
+    # can see is worse than the corruption, because it looks like clean data --
+    # so this renders whatever the count is, including zero, and says something
+    # different again when no callset published a quarantine table at all.
+    #
+    # That is why it is not folded into the refusal banner above: a refusal is
+    # an event and is silent when there is nothing to report, and silence is
+    # exactly the state this must never produce.
+    _quarantine_root = comparison_tables_root.parent / "comparisons"
+    if not _quarantine_root.exists():
+        _quarantine_root = pop_root / "comparisons"
+    ploidy_quarantine = load_pop_ploidy_quarantine(
+        comparison_root=_quarantine_root,
+        truth_tables_dir=Path(pop_root) / "truth" / "tables",
+    )
+    # A conditional *expression* is what the two banners above need because
+    # they can have nothing to say. This one always has something to say, so it
+    # is a plain call -- and a call, not an `if`, because a cell renders its
+    # last expression and an output inside an `if` statement renders nothing.
+    mo.callout(mo.md(ploidy_quarantine.markdown), kind=ploidy_quarantine.kind)
+    return (ploidy_quarantine,)
 
 
 @app.cell
@@ -3748,6 +3778,11 @@ def _(
             ("genotype_concordance.tsv", "Detailed genotype audit"),
             ("caller_alleles.tsv", "Caller allele export"),
             ("caller_genotypes.tsv", "Caller genotype export"),
+            # The coordinates the four tables above are missing. It belongs in
+            # the provenance panel for the same reason it has a banner: a
+            # reader auditing one of those exports has to be able to reach the
+            # list of what was taken out of it.
+            ("ploidy_quarantine.tsv", "Impossible-genotype quarantine"),
         ):
             _source_artifact_rows.append(
                 _source_row(

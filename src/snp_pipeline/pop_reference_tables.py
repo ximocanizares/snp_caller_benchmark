@@ -10,7 +10,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable, Iterator, Sequence
 
 from snp_pipeline.errors import CallerExecutionError, InputValidationError
 from snp_pipeline.population import (
@@ -21,6 +21,7 @@ from snp_pipeline.population import (
     load_population_config,
     should_reuse_fingerprinted_outputs,
     validate_pop_autosomal_contig,
+    validate_pop_table_schema_version,
     write_dependency_fingerprint,
     write_fingerprinted_json_artifact,
 )
@@ -73,6 +74,344 @@ GENOTYPE_FIELDNAMES = (
 )
 
 
+# ---------------------------------------------------------------------------
+# The impossible-genotype guard.
+#
+# `bcftools norm -a` carries state between records: the genotypes it writes for
+# one record depend on what preceded it in the stream. Two records reproduce it
+# -- the study's FreeBayes record at chr11:123865154 gives HG01506 0/0
+# normalized alone and 0/1 with a single chr8 record in front of it -- on
+# bcftools 1.21 and 1.24 alike, and under both `--atom-overlaps '*'` and `.`.
+# It is a bug upstream of this repository, it is being reported there, and
+# nothing here tries to correct it.
+#
+# What is left, and what this is, is detection. The corruption is arithmetic: a
+# diploid sample cannot carry more than two alternate alleles at one
+# coordinate. Summing each sample's ALT dosage across the non-star alleles
+# published at a (chrom, pos) and comparing it with that sample's *observed*
+# ploidy finds it. Observed rather than a literal 2, so a haploid row is judged
+# against 1 and not quietly given a second haplotype it does not have.
+#
+# Measured over the study's six callsets, normalized by the canonical two
+# passes: freebayes 20 coordinates / 55 allele rows / 134 sample cells,
+# join_per_sample 13 / 40 / 78, deepvariant_glnexus 2 / 6 / 17, both GATK arms
+# and the 1000 Genomes truth reference 0 / 0 / 0. Every one of the six is at
+# zero before atomization, so this is decomposition's arithmetic and not the
+# callers'.
+# ---------------------------------------------------------------------------
+
+POP_PLOIDY_QUARANTINE_SCHEMA_VERSION = "ibs-ploidy-quarantine-v1"
+READABLE_POP_PLOIDY_QUARANTINE_SCHEMA_VERSIONS = (POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,)
+# Named rather than spelled out at each writer, because the tables, the two
+# manifests and the dashboard all print it and three wordings would be three
+# things to keep true.
+PLOIDY_QUARANTINE_RULE = "alt_dosage_over_coordinate_above_observed_ploidy"
+PLOIDY_QUARANTINE_REASON = (
+    "summed ALT dosage over the non-star alleles published at this coordinate "
+    "exceeds the sample's observed ploidy, which no genotype can do"
+)
+PLOIDY_QUARANTINE_FIELDNAMES = (
+    "schema_version",
+    "callset",
+    "chrom",
+    "pos",
+    "rule",
+    "allele_row_count",
+    "genotype_row_count",
+    "violating_sample_count",
+    "max_alt_dosage",
+    "violating_samples",
+    "reason",
+)
+# What the two writers call themselves in the `callset` column. The caller
+# tables use the canonical caller label; the reference tables are not a caller
+# and would otherwise have no name at all.
+TRUTH_REFERENCE_CALLSET = "truth_reference"
+
+
+@dataclass(frozen=True)
+class PloidyViolation:
+    """One sample's impossible arithmetic at one coordinate."""
+
+    sample_id: str
+    alt_dosage: int
+    observed_ploidy: int
+
+    def __str__(self) -> str:
+        return f"{self.sample_id}={self.alt_dosage}/{self.observed_ploidy}"
+
+
+@dataclass(frozen=True)
+class QuarantinedCoordinate:
+    """One (chrom, pos) removed from the tables, and what was removed with it.
+
+    The whole coordinate goes and not the offending cell. At chr11:123865154
+    the corruption moved the allele count on three different alleles and only
+    one of them carried the impossible sample, so dropping that cell would
+    leave a corrupted allele frequency on the other two -- published, and
+    looking clean. The rows counted here are the rows the tables did not get.
+    """
+
+    chrom: str
+    pos: str
+    allele_row_count: int
+    genotype_row_count: int
+    violations: tuple[PloidyViolation, ...]
+
+    @property
+    def max_alt_dosage(self) -> int:
+        return max(violation.alt_dosage for violation in self.violations)
+
+
+@dataclass(frozen=True)
+class PloidyQuarantine:
+    """Every coordinate one callset lost, and the counts a reader is owed.
+
+    Built even when it is empty, and published even when it is empty. A table
+    that never mentions the check cannot be told apart from one where the check
+    did not run, and the second is what a stale checkout produces.
+    """
+
+    callset: str
+    coordinates: tuple[QuarantinedCoordinate, ...] = ()
+
+    @property
+    def coordinate_count(self) -> int:
+        return len(self.coordinates)
+
+    @property
+    def allele_row_count(self) -> int:
+        return sum(entry.allele_row_count for entry in self.coordinates)
+
+    @property
+    def genotype_row_count(self) -> int:
+        return sum(entry.genotype_row_count for entry in self.coordinates)
+
+    @property
+    def sample_cell_count(self) -> int:
+        return sum(len(entry.violations) for entry in self.coordinates)
+
+    @property
+    def max_alt_dosage(self) -> int:
+        return max((entry.max_alt_dosage for entry in self.coordinates), default=0)
+
+
+def iter_coordinate_groups(
+    records: Iterable[_ReferenceRecord],
+    *,
+    path: Path,
+    context_key: str,
+) -> Iterator[list[_ReferenceRecord]]:
+    """Group a position-sorted record stream into one list per (chrom, pos).
+
+    The grouping is over *adjacent* records, which costs nothing in memory
+    beyond one coordinate: both writers read the output of the canonical
+    normalization, whose second ``bcftools norm`` pass writes a sorted VCF, and
+    the study's widest coordinate holds five alleles.
+
+    Sortedness is therefore checked rather than assumed. An input that revisits
+    a coordinate after leaving it would split it into two innocent-looking
+    groups, and the guard would pass over a corruption it was built to find --
+    so it is an error, not a quiet half-scan.
+    """
+    group: list[_ReferenceRecord] = []
+    seen_chroms: set[str] = set()
+    chrom: str | None = None
+    pos = -1
+    for record in records:
+        record_pos = int(record.pos)
+        if group and record.chrom == chrom and record_pos == pos:
+            group.append(record)
+            continue
+        if group:
+            if record.chrom == chrom and record_pos < pos:
+                _raise_unsorted(path, context_key, chrom, pos, record.chrom, record_pos)
+            if record.chrom != chrom and record.chrom in seen_chroms:
+                _raise_unsorted(path, context_key, chrom, pos, record.chrom, record_pos)
+            yield group
+        if chrom is not None:
+            seen_chroms.add(chrom)
+        group = [record]
+        chrom = record.chrom
+        pos = record_pos
+    if group:
+        yield group
+
+
+def _raise_unsorted(
+    path: Path,
+    context_key: str,
+    previous_chrom: str | None,
+    previous_pos: int,
+    chrom: str,
+    pos: int,
+) -> None:
+    raise InputValidationError(
+        f"IBS table input is not position-sorted: {chrom}:{pos} follows "
+        f"{previous_chrom}:{previous_pos} in {path.name}. The impossible-genotype "
+        "guard groups adjacent records by coordinate, so an unsorted input would "
+        "hide a violation rather than report it. Re-run the canonical "
+        "normalization, whose second bcftools norm pass writes a sorted file.",
+        code="IBS_TABLE_INPUT_NOT_POSITION_SORTED",
+        context={
+            context_key: str(path),
+            "chrom": chrom,
+            "pos": pos,
+            "previous_chrom": previous_chrom,
+            "previous_pos": previous_pos,
+        },
+    )
+
+
+def scan_coordinate_for_impossible_ploidy(
+    records: Sequence[_ReferenceRecord],
+    *,
+    sample_ids: tuple[str, ...],
+) -> QuarantinedCoordinate | None:
+    """The coordinate's verdict, or ``None`` when its arithmetic is possible.
+
+    Only the alleles the tables publish are summed: the star allele is the
+    absence of an allele, both writers skip it before writing a row, and
+    counting it would make a sample that carries one deletion look as if it
+    carried two.
+    """
+    dosage = dict.fromkeys(sample_ids, 0)
+    ploidy = dict.fromkeys(sample_ids, 0)
+    allele_rows = 0
+    for record in records:
+        published = tuple(
+            index
+            for index, alt in enumerate(record.alts, start=1)
+            if classify_variant_type(record.ref, alt) != STAR_ALLELE_VARIANT_TYPE
+        )
+        allele_rows += len(published)
+        for sample_id, gt in zip(sample_ids, record.genotypes, strict=True):
+            alleles = _parse_gt_alleles(gt)
+            if not alleles or any(allele == "." for allele in alleles):
+                continue
+            ploidy[sample_id] = max(ploidy[sample_id], len(alleles))
+            for index in published:
+                dosage[sample_id] += sum(1 for allele in alleles if allele == str(index))
+    violations = tuple(
+        PloidyViolation(
+            sample_id=sample_id,
+            alt_dosage=dosage[sample_id],
+            observed_ploidy=ploidy[sample_id],
+        )
+        for sample_id in sample_ids
+        # A sample missing on every record of the coordinate has no observed
+        # ploidy to judge against, and its dosage is zero anyway.
+        if ploidy[sample_id] and dosage[sample_id] > ploidy[sample_id]
+    )
+    if not violations:
+        return None
+    first = records[0]
+    return QuarantinedCoordinate(
+        chrom=first.chrom,
+        pos=first.pos,
+        allele_row_count=allele_rows,
+        genotype_row_count=allele_rows * len(sample_ids),
+        violations=violations,
+    )
+
+
+def write_ploidy_quarantine_table(path: Path, quarantine: PloidyQuarantine) -> None:
+    """Publish the quarantine, header and all, however empty it is."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=PLOIDY_QUARANTINE_FIELDNAMES, delimiter="\t")
+        writer.writeheader()
+        for entry in quarantine.coordinates:
+            writer.writerow(
+                {
+                    "schema_version": POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,
+                    "callset": quarantine.callset,
+                    "chrom": entry.chrom,
+                    "pos": entry.pos,
+                    "rule": PLOIDY_QUARANTINE_RULE,
+                    "allele_row_count": str(entry.allele_row_count),
+                    "genotype_row_count": str(entry.genotype_row_count),
+                    "violating_sample_count": str(len(entry.violations)),
+                    "max_alt_dosage": str(entry.max_alt_dosage),
+                    "violating_samples": ";".join(
+                        str(violation) for violation in entry.violations
+                    ),
+                    "reason": PLOIDY_QUARANTINE_REASON,
+                }
+            )
+
+
+def read_ploidy_quarantine_table(path: Path, *, callset: str) -> PloidyQuarantine:
+    """Read a published quarantine table back, for a run that reuses its tables.
+
+    A skipped run rewrites its manifest, so it has to be able to say what the
+    run it is reusing removed. Reporting nothing there would publish thinned
+    tables under a manifest claiming nothing was thinned, which is the silent
+    state this guard exists to prevent.
+    """
+    if not path.exists():
+        return PloidyQuarantine(callset=callset)
+    coordinates: list[QuarantinedCoordinate] = []
+    with path.open(encoding="utf-8", newline="") as handle:
+        for row in csv.DictReader(handle, delimiter="\t"):
+            validate_pop_table_schema_version(
+                row.get("schema_version"),
+                path=path,
+                table="ploidy_quarantine",
+                readable=READABLE_POP_PLOIDY_QUARANTINE_SCHEMA_VERSIONS,
+            )
+            coordinates.append(
+                QuarantinedCoordinate(
+                    chrom=row["chrom"],
+                    pos=row["pos"],
+                    allele_row_count=int(row["allele_row_count"]),
+                    genotype_row_count=int(row["genotype_row_count"]),
+                    violations=_parse_violations(row["violating_samples"]),
+                )
+            )
+    return PloidyQuarantine(callset=callset, coordinates=tuple(coordinates))
+
+
+def _parse_violations(text: str) -> tuple[PloidyViolation, ...]:
+    violations = []
+    for entry in text.split(";"):
+        if not entry:
+            continue
+        sample_id, _, counts = entry.partition("=")
+        dosage, _, observed = counts.partition("/")
+        violations.append(
+            PloidyViolation(
+                sample_id=sample_id,
+                alt_dosage=int(dosage),
+                observed_ploidy=int(observed),
+            )
+        )
+    return tuple(violations)
+
+
+def ploidy_quarantine_metadata(quarantine: PloidyQuarantine) -> dict[str, Any]:
+    """The manifest block, written on every return path including a zero one.
+
+    ``checked`` is not decoration. A manifest with no block at all is what a
+    checkout without this guard writes, and a reader has to be able to tell
+    that apart from a run that checked and found nothing.
+    """
+    return {
+        "checked": True,
+        "rule": PLOIDY_QUARANTINE_RULE,
+        "reason": PLOIDY_QUARANTINE_REASON,
+        "schema_version": POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,
+        "coordinate_count": quarantine.coordinate_count,
+        "allele_row_count": quarantine.allele_row_count,
+        "genotype_row_count": quarantine.genotype_row_count,
+        "sample_cell_count": quarantine.sample_cell_count,
+        "max_alt_dosage": quarantine.max_alt_dosage,
+        "coordinates": [
+            f"{entry.chrom}:{entry.pos}" for entry in quarantine.coordinates
+        ],
+    }
+
+
 @dataclass(frozen=True)
 class PopReferenceTablesResult:
     output_dir: Path
@@ -80,8 +419,13 @@ class PopReferenceTablesResult:
     genotype_table: Path
     manifest_path: Path
     pynei_adapter_manifest_path: Path
+    ploidy_quarantine_table: Path
     allele_row_count: int
     genotype_row_count: int
+    quarantined_coordinate_count: int = 0
+    quarantined_allele_row_count: int = 0
+    quarantined_genotype_row_count: int = 0
+    quarantined_sample_cell_count: int = 0
     skipped: bool = False
     dry_run: bool = False
 
@@ -115,6 +459,7 @@ def build_pop_reference_tables(
 
     allele_table = tables_dir / "truth_reference_alleles.tsv"
     genotype_table = tables_dir / "truth_reference_genotypes.tsv"
+    quarantine_table = tables_dir / "truth_reference_ploidy_quarantine.tsv"
     manifest_path = tables_dir / "reference_tables_manifest.json"
     pynei_dir = tables_dir.parent / "pynei"
     pynei_manifest = pynei_dir / "pynei_adapter_manifest.json"
@@ -124,14 +469,32 @@ def build_pop_reference_tables(
         reference_path,
         output_paths=(allele_table,),
         artifact_type="ibs_reference_allele_table",
-        parameters={"schema_version": POP_REFERENCE_ALLELES_SCHEMA_VERSION},
+        parameters={
+            "schema_version": POP_REFERENCE_ALLELES_SCHEMA_VERSION,
+            # The guard decides which coordinates get a row, so bumping it has
+            # to rebuild this table. The fingerprint records outputs as bare
+            # paths and never as bytes, so a checkout that changes which rows a
+            # table holds is otherwise reused -- which is how
+            # distance_metrics.tsv once shipped v2 bytes under a v3 name.
+            "ploidy_quarantine_schema_version": POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,
+        },
     )
     genotype_fingerprint = _table_fingerprint(
         config,
         reference_path,
         output_paths=(genotype_table,),
         artifact_type="ibs_reference_genotype_table",
-        parameters={"schema_version": POP_REFERENCE_GENOTYPES_SCHEMA_VERSION},
+        parameters={
+            "schema_version": POP_REFERENCE_GENOTYPES_SCHEMA_VERSION,
+            "ploidy_quarantine_schema_version": POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,
+        },
+    )
+    quarantine_fingerprint = _table_fingerprint(
+        config,
+        reference_path,
+        output_paths=(quarantine_table,),
+        artifact_type="ibs_reference_ploidy_quarantine_table",
+        parameters={"schema_version": POP_PLOIDY_QUARANTINE_SCHEMA_VERSION},
     )
     can_reuse = (
         should_reuse_fingerprinted_outputs(
@@ -148,14 +511,29 @@ def build_pop_reference_tables(
             project_root=config.project_root,
             force=force,
         )
+        # A run that reuses the two tables must also find the quarantine table
+        # that says what they are missing. Without this a directory written
+        # before the guard existed would be handed back as if it had been
+        # checked.
+        and should_reuse_fingerprinted_outputs(
+            output_paths=(quarantine_table,),
+            fingerprint_path=fingerprint_sidecar_path(quarantine_table),
+            expected=quarantine_fingerprint,
+            project_root=config.project_root,
+            force=force,
+        )
     )
 
     if can_reuse:
         allele_rows = _count_data_rows(allele_table)
         genotype_rows = _count_data_rows(genotype_table)
+        quarantine = read_ploidy_quarantine_table(
+            quarantine_table,
+            callset=TRUTH_REFERENCE_CALLSET,
+        )
         skipped = True
     else:
-        allele_rows, genotype_rows = _write_reference_tables(
+        allele_rows, genotype_rows, quarantine = _write_reference_tables(
             config,
             reference_path=reference_path,
             allele_table=allele_table,
@@ -163,6 +541,7 @@ def build_pop_reference_tables(
             bcftools=bcftools,
             dry_run=dry_run,
         )
+        write_ploidy_quarantine_table(quarantine_table, quarantine)
         skipped = False
         write_dependency_fingerprint(
             fingerprint_sidecar_path(allele_table),
@@ -172,6 +551,11 @@ def build_pop_reference_tables(
         write_dependency_fingerprint(
             fingerprint_sidecar_path(genotype_table),
             genotype_fingerprint,
+            project_root=config.project_root,
+        )
+        write_dependency_fingerprint(
+            fingerprint_sidecar_path(quarantine_table),
+            quarantine_fingerprint,
             project_root=config.project_root,
         )
 
@@ -191,9 +575,11 @@ def build_pop_reference_tables(
         reference_vcf=reference_path,
         allele_table=allele_table,
         genotype_table=genotype_table,
+        quarantine_table=quarantine_table,
         pynei_manifest=pynei_manifest,
         allele_row_count=allele_rows,
         genotype_row_count=genotype_rows,
+        quarantine=quarantine,
         skipped=skipped,
         dry_run=dry_run,
     )
@@ -203,8 +589,13 @@ def build_pop_reference_tables(
         genotype_table=genotype_table,
         manifest_path=manifest_path,
         pynei_adapter_manifest_path=pynei_manifest,
+        ploidy_quarantine_table=quarantine_table,
         allele_row_count=allele_rows,
         genotype_row_count=genotype_rows,
+        quarantined_coordinate_count=quarantine.coordinate_count,
+        quarantined_allele_row_count=quarantine.allele_row_count,
+        quarantined_genotype_row_count=quarantine.genotype_row_count,
+        quarantined_sample_cell_count=quarantine.sample_cell_count,
         skipped=skipped,
         dry_run=dry_run,
     )
@@ -218,11 +609,11 @@ def _write_reference_tables(
     genotype_table: Path,
     bcftools: str,
     dry_run: bool,
-) -> tuple[int, int]:
+) -> tuple[int, int, PloidyQuarantine]:
     if dry_run:
         _write_header_only_table(allele_table, ALLELE_FIELDNAMES)
         _write_header_only_table(genotype_table, GENOTYPE_FIELDNAMES)
-        return (0, 0)
+        return (0, 0, PloidyQuarantine(callset=TRUTH_REFERENCE_CALLSET))
 
     runtime_reference = _runtime_path(config.project_root, reference_path)
     if not runtime_reference.exists():
@@ -235,6 +626,7 @@ def _write_reference_tables(
     sample_ids = tuple(sample.sample_id for sample in config.samples)
     allele_count = 0
     genotype_count = 0
+    quarantined_coordinates: list[QuarantinedCoordinate] = []
     allele_table.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".ibs-reference-tables-", dir=allele_table.parent) as tmp:
         tmp_dir = Path(tmp)
@@ -256,48 +648,74 @@ def _write_reference_tables(
             )
             allele_writer.writeheader()
             genotype_writer.writeheader()
-            for record in _iter_reference_records(
-                runtime_reference,
-                expected_samples=sample_ids,
-                bcftools=bcftools,
+            # A coordinate at a time, not a record at a time. The guard's unit
+            # is the (chrom, pos) because that is the unit the arithmetic is
+            # impossible in: decomposition puts several alleles of one site on
+            # several records, and a sample's dosage is only impossible once
+            # they are added up.
+            for coordinate in iter_coordinate_groups(
+                _iter_reference_records(
+                    runtime_reference,
+                    expected_samples=sample_ids,
+                    bcftools=bcftools,
+                ),
+                path=runtime_reference,
+                context_key="reference_vcf",
             ):
-                validate_pop_autosomal_contig(
-                    record.chrom,
-                    context={
-                        "stage": "pop_reference_tables",
-                        "reference_vcf": str(reference_path),
-                    },
-                )
-                for alt_index, alt in enumerate(record.alts, start=1):
-                    variant_type = classify_variant_type(record.ref, alt)
-                    if variant_type == STAR_ALLELE_VARIANT_TYPE:
-                        # Not a call, so not a row: the star stands for an
-                        # allele that a deletion on another haplotype has taken
-                        # away, and counting an absence as an allele is what the
-                        # length rules would have done. The 1000 Genomes
-                        # reference carries 232 of them inside the study's BED,
-                        # so this is a row these tables used to write, not one
-                        # they never saw. Skipping inside the loop keeps
-                        # enumerate walking the original ALT list, which is what
-                        # the genotype indices are written against.
-                        continue
-                    allele_id = _allele_id(record.chrom, record.pos, record.ref, alt)
-                    genotype_rows, allele_summary = _genotype_rows_for_allele(
-                        record,
-                        alt=alt,
-                        alt_index=alt_index,
-                        allele_id=allele_id,
-                        variant_type=variant_type,
-                        sample_ids=sample_ids,
+                for record in coordinate:
+                    validate_pop_autosomal_contig(
+                        record.chrom,
+                        context={
+                            "stage": "pop_reference_tables",
+                            "reference_vcf": str(reference_path),
+                        },
                     )
-                    allele_writer.writerow(allele_summary)
-                    allele_count += 1
-                    for genotype_row in genotype_rows:
-                        genotype_writer.writerow(genotype_row)
-                        genotype_count += 1
+                quarantined = scan_coordinate_for_impossible_ploidy(
+                    coordinate,
+                    sample_ids=sample_ids,
+                )
+                if quarantined is not None:
+                    quarantined_coordinates.append(quarantined)
+                    continue
+                for record in coordinate:
+                    for alt_index, alt in enumerate(record.alts, start=1):
+                        variant_type = classify_variant_type(record.ref, alt)
+                        if variant_type == STAR_ALLELE_VARIANT_TYPE:
+                            # Not a call, so not a row: the star stands for an
+                            # allele that a deletion on another haplotype has
+                            # taken away, and counting an absence as an allele
+                            # is what the length rules would have done. The
+                            # 1000 Genomes reference carries 232 of them inside
+                            # the study's BED, so this is a row these tables
+                            # used to write, not one they never saw. Skipping
+                            # inside the loop keeps enumerate walking the
+                            # original ALT list, which is what the genotype
+                            # indices are written against.
+                            continue
+                        allele_id = _allele_id(record.chrom, record.pos, record.ref, alt)
+                        genotype_rows, allele_summary = _genotype_rows_for_allele(
+                            record,
+                            alt=alt,
+                            alt_index=alt_index,
+                            allele_id=allele_id,
+                            variant_type=variant_type,
+                            sample_ids=sample_ids,
+                        )
+                        allele_writer.writerow(allele_summary)
+                        allele_count += 1
+                        for genotype_row in genotype_rows:
+                            genotype_writer.writerow(genotype_row)
+                            genotype_count += 1
         tmp_alleles.replace(allele_table)
         tmp_genotypes.replace(genotype_table)
-    return allele_count, genotype_count
+    return (
+        allele_count,
+        genotype_count,
+        PloidyQuarantine(
+            callset=TRUTH_REFERENCE_CALLSET,
+            coordinates=tuple(quarantined_coordinates),
+        ),
+    )
 
 
 def classify_variant_type(ref: str, alt: str) -> str:
@@ -663,9 +1081,11 @@ def _write_reference_tables_manifest(
     reference_vcf: Path,
     allele_table: Path,
     genotype_table: Path,
+    quarantine_table: Path,
     pynei_manifest: Path,
     allele_row_count: int,
     genotype_row_count: int,
+    quarantine: PloidyQuarantine,
     skipped: bool,
     dry_run: bool,
 ) -> None:
@@ -697,7 +1117,17 @@ def _write_reference_tables_manifest(
                 "path": _project_path(config.project_root, genotype_table),
                 "row_count": genotype_row_count,
             },
+            "truth_reference_ploidy_quarantine": {
+                "schema_version": POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,
+                "path": _project_path(config.project_root, quarantine_table),
+                "row_count": quarantine.coordinate_count,
+            },
         },
+        # Written on every return path, at zero as well: a manifest with no
+        # block at all is what a checkout without the guard writes, and a
+        # reader has to be able to tell that apart from a run that checked and
+        # found nothing.
+        "ploidy_quarantine": ploidy_quarantine_metadata(quarantine),
         "pynei": {
             "adapter_manifest": _project_path(config.project_root, pynei_manifest),
             "status": "reserved_for_follow_up_adapter",
@@ -707,14 +1137,23 @@ def _write_reference_tables_manifest(
         path,
         payload,
         artifact_type="ibs_reference_tables_manifest",
-        input_paths=(config.config_path, reference_vcf, allele_table, genotype_table, pynei_manifest),
+        input_paths=(
+            config.config_path,
+            reference_vcf,
+            allele_table,
+            genotype_table,
+            quarantine_table,
+            pynei_manifest,
+        ),
         project_root=config.project_root,
-        output_paths=(allele_table, genotype_table, pynei_manifest),
+        output_paths=(allele_table, genotype_table, quarantine_table, pynei_manifest),
         command=("build-ibs-reference-tables",),
         parameters={
             "schema_version": POP_REFERENCE_TABLES_SCHEMA_VERSION,
             "allele_row_count": allele_row_count,
             "genotype_row_count": genotype_row_count,
+            "ploidy_quarantine_schema_version": POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,
+            "quarantined_coordinate_count": quarantine.coordinate_count,
         },
     )
 

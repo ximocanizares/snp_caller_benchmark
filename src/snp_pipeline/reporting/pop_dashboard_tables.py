@@ -43,6 +43,11 @@ from snp_pipeline.pop_comparison_summary import (
     READABLE_POP_QUALITY_FILTER_SUMMARY_SCHEMA_VERSIONS,
     READABLE_POP_SAMPLE_CONCORDANCE_SUMMARY_SCHEMA_VERSIONS,
 )
+from snp_pipeline.pop_reference_tables import (
+    PLOIDY_QUARANTINE_RULE,
+    READABLE_POP_PLOIDY_QUARANTINE_SCHEMA_VERSIONS,
+    TRUTH_REFERENCE_CALLSET,
+)
 from snp_pipeline.population import validate_pop_table_schema_version
 from snp_pipeline.population_structure import (
     READABLE_POP_DISTANCE_MATRIX_CORRELATION_SCHEMA_VERSIONS,
@@ -813,3 +818,180 @@ def _read_validated(
             schema_version = found
             rows.append(row)
     return rows, schema_version, None
+
+
+# ---------------------------------------------------------------------------
+# The impossible-genotype quarantine, which is the page's third declaration.
+#
+# The first two are the refusal banner and the partial-read banner, and both
+# are conditional: they appear when there is something to say. This one is not,
+# and the difference is the point. A refusal and a truncation are events; the
+# quarantine is a *check*, and a page that mentions it only when it fired
+# cannot be told apart from a page built by a checkout where it never ran. The
+# panels above are then full of numbers computed over a set of coordinates the
+# reader has no way to learn the size of.
+#
+# So the note is always rendered, and it says one of three different things:
+# coordinates were removed, the check ran and removed none, or no callset
+# published a quarantine table at all -- which is the stale-checkout case and
+# is not the same as zero.
+# ---------------------------------------------------------------------------
+
+POP_PLOIDY_QUARANTINE_FILENAME = "ploidy_quarantine.tsv"
+TRUTH_PLOIDY_QUARANTINE_FILENAME = "truth_reference_ploidy_quarantine.tsv"
+
+# How many coordinates the note names before it stops naming them. The study's
+# worst callset has twenty, so nothing is elided today; the cap is here because
+# the note is a banner and a callset with thousands would push the page off the
+# screen. The table itself is published and holds them all, and the note says
+# where it is.
+POP_DASHBOARD_QUARANTINE_MAX_NAMED = 25
+
+POP_DASHBOARD_QUARANTINE_HEADING = "### Coordinates removed as impossible genotypes"
+
+
+@dataclass(frozen=True)
+class PopPloidyQuarantineRead:
+    """What one callset's quarantine table says, or why the page could not read it."""
+
+    callset: str
+    path: Path
+    coordinates: tuple[str, ...]
+    sample_cell_count: int
+    allele_row_count: int
+    problem: str | None = None
+
+    @property
+    def coordinate_count(self) -> int:
+        return len(self.coordinates)
+
+
+@dataclass(frozen=True)
+class PopPloidyQuarantineReport:
+    """Every callset's quarantine, and the one note the page always shows."""
+
+    reads: tuple[PopPloidyQuarantineRead, ...]
+
+    @property
+    def coordinate_count(self) -> int:
+        return sum(read.coordinate_count for read in self.reads)
+
+    @property
+    def kind(self) -> str:
+        """The callout kind, which is part of what the note says.
+
+        ``warn`` for a page that cannot find the check at all, because that is
+        the state a reader has to act on: the numbers above it were computed by
+        something this page cannot describe. ``danger`` where coordinates were
+        removed, ``neutral`` where the check ran and removed none.
+        """
+        if not self.reads or any(read.problem for read in self.reads):
+            return "warn"
+        return "danger" if self.coordinate_count else "neutral"
+
+    @property
+    def markdown(self) -> str:
+        if not self.reads:
+            return (
+                POP_DASHBOARD_QUARANTINE_HEADING
+                + "\n\n"
+                + "No callset published a `ploidy_quarantine.tsv`, so this page "
+                "cannot say whether decomposition left impossible genotypes in "
+                "the tables above, or whether anything was removed. That is not "
+                "the same as none: rebuild the IBS reference-table and "
+                "comparison stages to find out."
+            )
+        lines = [
+            POP_DASHBOARD_QUARANTINE_HEADING,
+            "",
+            "Decomposition can write genotypes no sample can carry -- more "
+            "alternate alleles at one coordinate than it has haplotypes. Each "
+            "coordinate below was removed whole from every table on this page, "
+            "because the corruption moves allele counts on alleles whose own "
+            f"genotypes look possible. Rule: `{PLOIDY_QUARANTINE_RULE}`.",
+            "",
+        ]
+        for read in sorted(self.reads, key=lambda read: read.callset):
+            if read.problem:
+                lines.append(f"- **{read.callset}**: {read.problem}")
+                continue
+            if not read.coordinates:
+                lines.append(
+                    f"- **{read.callset}**: checked, no coordinate removed."
+                )
+                continue
+            named = read.coordinates[:POP_DASHBOARD_QUARANTINE_MAX_NAMED]
+            elided = read.coordinate_count - len(named)
+            detail = ", ".join(named) + (f", and {elided} more" if elided else "")
+            lines.append(
+                f"- **{read.callset}**: {read.coordinate_count} coordinates "
+                f"removed, {read.allele_row_count} allele rows, "
+                f"{read.sample_cell_count} impossible sample genotypes "
+                f"({detail}). Full list: `{read.path}`."
+            )
+        return "\n".join(lines)
+
+
+def load_pop_ploidy_quarantine(
+    *,
+    comparison_root: Path,
+    truth_tables_dir: Path,
+) -> PopPloidyQuarantineReport:
+    """Every published quarantine table, by callset.
+
+    Read straight from the per-callset files rather than from a summary,
+    because there is no summary stage between them and the page and inventing
+    one would put a second count in a second place to keep true.
+    """
+    reads: list[PopPloidyQuarantineRead] = []
+    truth_path = Path(truth_tables_dir) / TRUTH_PLOIDY_QUARANTINE_FILENAME
+    if truth_path.exists():
+        reads.append(_read_quarantine(truth_path, callset=TRUTH_REFERENCE_CALLSET))
+    comparison_root = Path(comparison_root)
+    if comparison_root.exists():
+        for comparison_dir in sorted(
+            path for path in comparison_root.glob("*") if path.is_dir()
+        ):
+            path = comparison_dir / POP_PLOIDY_QUARANTINE_FILENAME
+            if path.exists():
+                reads.append(_read_quarantine(path, callset=comparison_dir.name))
+    return PopPloidyQuarantineReport(reads=tuple(reads))
+
+
+def _read_quarantine(path: Path, *, callset: str) -> PopPloidyQuarantineRead:
+    coordinates: list[str] = []
+    sample_cells = 0
+    allele_rows = 0
+    with path.open(encoding="utf-8", newline="") as handle:
+        for row in csv.DictReader(handle, delimiter="\t"):
+            try:
+                validate_pop_table_schema_version(
+                    row.get("schema_version"),
+                    path=path,
+                    table="ploidy_quarantine",
+                    readable=READABLE_POP_PLOIDY_QUARANTINE_SCHEMA_VERSIONS,
+                )
+            except InputValidationError as exc:
+                # Named as a problem rather than raised, for the reason every
+                # other read on this page is: a marimo cell that raises takes
+                # its downstream cells with it. The note still appears, and it
+                # says this callset's quarantine could not be read -- which a
+                # reader must not mistake for zero.
+                return PopPloidyQuarantineRead(
+                    callset=callset,
+                    path=path,
+                    coordinates=(),
+                    sample_cell_count=0,
+                    allele_row_count=0,
+                    problem=str(exc),
+                )
+            coordinates.append(f"{row.get('chrom', '')}:{row.get('pos', '')}")
+            sample_cells += int(row.get("violating_sample_count") or 0)
+            allele_rows += int(row.get("allele_row_count") or 0)
+    return PopPloidyQuarantineRead(
+        callset=callset,
+        path=path,
+        coordinates=tuple(coordinates),
+        sample_cell_count=sample_cells,
+        allele_row_count=allele_rows,
+    )

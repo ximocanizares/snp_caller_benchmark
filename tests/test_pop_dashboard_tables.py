@@ -1471,3 +1471,129 @@ def test_a_caller_with_no_pair_on_both_sides_cannot_be_lost_by_a_sample(
     assert plotted_callers(whole.rows) == {"caller_00"}
     assert sampled.problem is None
     assert plotted_callers(sampled.rows) == {"caller_00"}
+
+
+# ---------------------------------------------------------------------------
+# The impossible-genotype quarantine, which the page declares whatever it says.
+# ---------------------------------------------------------------------------
+
+
+def _write_quarantine_table(path: Path, rows: list[dict[str, str]]) -> Path:
+    from snp_pipeline.pop_reference_tables import (
+        PLOIDY_QUARANTINE_FIELDNAMES,
+        POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,
+    )
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(
+            handle, fieldnames=PLOIDY_QUARANTINE_FIELDNAMES, delimiter="\t"
+        )
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(
+                {
+                    **{name: "" for name in PLOIDY_QUARANTINE_FIELDNAMES},
+                    "schema_version": POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,
+                    **row,
+                }
+            )
+    return path
+
+
+def test_the_quarantine_note_names_what_was_removed(tmp_path: Path) -> None:
+    from snp_pipeline.reporting.pop_dashboard_tables import load_pop_ploidy_quarantine
+
+    _write_quarantine_table(
+        tmp_path / "comparisons" / "freebayes" / "ploidy_quarantine.tsv",
+        [
+            {
+                "callset": "freebayes",
+                "chrom": "chr11",
+                "pos": "123865154",
+                "allele_row_count": "5",
+                "violating_sample_count": "7",
+            }
+        ],
+    )
+    _write_quarantine_table(tmp_path / "truth" / "tables" / "truth_reference_ploidy_quarantine.tsv", [])
+
+    report = load_pop_ploidy_quarantine(
+        comparison_root=tmp_path / "comparisons",
+        truth_tables_dir=tmp_path / "truth" / "tables",
+    )
+
+    assert report.coordinate_count == 1
+    assert report.kind == "danger"
+    assert "chr11:123865154" in report.markdown
+    assert "7 impossible sample genotypes" in report.markdown
+    # The callset that removed nothing is named too, so a reader can tell a
+    # callset that was checked from one whose table is not there.
+    assert "**truth_reference**: checked, no coordinate removed." in report.markdown
+
+
+def test_the_quarantine_note_is_written_when_nothing_was_removed(tmp_path: Path) -> None:
+    """Zero is a sentence, not an absence of one."""
+    from snp_pipeline.reporting.pop_dashboard_tables import load_pop_ploidy_quarantine
+
+    _write_quarantine_table(
+        tmp_path / "comparisons" / "gatk_genomicsdb_by_chrom" / "ploidy_quarantine.tsv",
+        [],
+    )
+
+    report = load_pop_ploidy_quarantine(
+        comparison_root=tmp_path / "comparisons",
+        truth_tables_dir=tmp_path / "truth" / "tables",
+    )
+
+    assert report.coordinate_count == 0
+    assert report.kind == "neutral"
+    assert "Coordinates removed as impossible genotypes" in report.markdown
+    assert "**gatk_genomicsdb_by_chrom**: checked, no coordinate removed." in report.markdown
+
+
+def test_no_quarantine_table_at_all_does_not_read_as_zero(tmp_path: Path) -> None:
+    """A results root built before the guard existed must not look clean.
+
+    This is the case a conditional banner would render as silence, and silence
+    is indistinguishable from a page whose tables were checked and found
+    perfect.
+    """
+    from snp_pipeline.reporting.pop_dashboard_tables import load_pop_ploidy_quarantine
+
+    report = load_pop_ploidy_quarantine(
+        comparison_root=tmp_path / "comparisons",
+        truth_tables_dir=tmp_path / "truth" / "tables",
+    )
+
+    assert report.reads == ()
+    assert report.kind == "warn"
+    assert "cannot say whether" in report.markdown
+    assert "That is not the same as none" in report.markdown
+
+
+def test_a_quarantine_table_at_an_unreadable_version_is_not_read_as_zero(
+    tmp_path: Path,
+) -> None:
+    """A refused table costs the page that callset's count, and says so."""
+    from snp_pipeline.reporting.pop_dashboard_tables import load_pop_ploidy_quarantine
+
+    path = _write_quarantine_table(
+        tmp_path / "comparisons" / "freebayes" / "ploidy_quarantine.tsv",
+        [{"callset": "freebayes", "chrom": "chr1", "pos": "10"}],
+    )
+    path.write_text(
+        path.read_text(encoding="utf-8").replace(
+            "ibs-ploidy-quarantine-v1", "ibs-ploidy-quarantine-v0-unreadable"
+        ),
+        encoding="utf-8",
+    )
+
+    report = load_pop_ploidy_quarantine(
+        comparison_root=tmp_path / "comparisons",
+        truth_tables_dir=tmp_path / "truth" / "tables",
+    )
+
+    assert report.coordinate_count == 0
+    assert report.kind == "warn"
+    assert "ibs-ploidy-quarantine-v0-unreadable" in report.markdown
