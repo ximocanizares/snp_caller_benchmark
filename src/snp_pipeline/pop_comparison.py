@@ -8,7 +8,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 from urllib.parse import quote
 
 from snp_pipeline.project_config import results_root
@@ -27,6 +27,7 @@ from snp_pipeline.population import (
     write_fingerprinted_json_artifact,
 )
 from snp_pipeline.pop_reference_tables import (
+    POP_DECOMPOSED_ALLELE_MERGE_SCHEMA_VERSION,
     POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,
     PloidyQuarantine,
     QuarantinedCoordinate,
@@ -41,6 +42,7 @@ from snp_pipeline.pop_reference_tables import (
     STAR_ALLELE_VARIANT_TYPE,
     classify_variant_type,
     iter_coordinate_groups,
+    merge_decomposed_allele_rows,
     ploidy_quarantine_metadata,
     read_ploidy_quarantine_table,
     scan_coordinate_for_impossible_ploidy,
@@ -117,6 +119,24 @@ CALLER_GENOTYPE_FIELDNAMES = (
     "is_hom_alt",
     "is_missing",
 )
+# The per-sample columns that describe the evidence for one sample's call
+# rather than the cohort's arithmetic. When one allele arrives on two rows they
+# travel together, so no genotype is published with one row's quality beside
+# another row's depth.
+CALLER_GENOTYPE_QUALITY_FIELDNAMES = ("gq", "gq_source", "dp")
+# The gq_source values that mean the number was derived from a likelihood
+# vector rather than read from the caller. `bcftools norm -m -any` leaves each
+# split row only the (0/0, 0/k, k/k) slice of the source GL, so the estimate is
+# re-derived per row over a different slice -- see _merge_caller_quality.
+ESTIMATED_GQ_SOURCES = frozenset({"estimated_from_GL", "estimated_from_PL"})
+# What gq_source says on a merged row whose quality no row can supply. A fifth
+# value beside native, estimated_from_GL, estimated_from_PL and missing,
+# because "the caller emitted nothing" and "the caller emitted likelihoods that
+# describe other genotypes" are different facts and a GQ filter is tuned on the
+# difference.
+MERGED_GQ_UNSCORABLE_SOURCE = "unscorable_merged_rows"
+
+
 ALLELE_CONCORDANCE_FIELDNAMES = (
     "schema_version",
     "caller",
@@ -565,6 +585,10 @@ def _write_caller_tables(
                 if quarantined is not None:
                     quarantined_coordinates.append(quarantined)
                     continue
+                # See the reference writer: keyed by allele_id, because
+                # decomposition can put one allele on two of this coordinate's
+                # records and last-wins would drop one row's carriers.
+                pending: dict[str, list[tuple[dict[str, str], list[dict[str, str]]]]] = {}
                 for record in coordinate:
                     for alt_index, alt in enumerate(record.alts, start=1):
                         variant_type = classify_variant_type(record.ref, alt)
@@ -586,11 +610,25 @@ def _write_caller_tables(
                             variant_type=variant_type,
                             sample_ids=sample_ids,
                         )
-                        allele_writer.writerow(allele_summary)
-                        allele_count += 1
-                        for genotype_row in genotype_rows:
-                            genotype_writer.writerow(genotype_row)
-                            genotype_count += 1
+                        pending.setdefault(allele_id, []).append(
+                            (allele_summary, genotype_rows)
+                        )
+                for allele_id, entries in pending.items():
+                    allele_summary, genotype_rows = merge_decomposed_allele_rows(
+                        entries,
+                        allele_id=allele_id,
+                        quality_merger=_merge_caller_quality,
+                        context={
+                            "stage": "ibs_caller_tables",
+                            "caller": caller,
+                            "caller_vcf": str(caller_vcf),
+                        },
+                    )
+                    allele_writer.writerow(allele_summary)
+                    allele_count += 1
+                    for genotype_row in genotype_rows:
+                        genotype_writer.writerow(genotype_row)
+                        genotype_count += 1
         tmp_alleles.replace(allele_table)
         tmp_genotypes.replace(genotype_table)
     return (
@@ -675,6 +713,52 @@ def _caller_rows_for_allele(
         "sample_count": str(len(sample_ids)),
     }
     return rows, allele_summary
+
+
+def _merge_caller_quality(rows: Sequence[dict[str, str]]) -> dict[str, str]:
+    """The quality columns of a merged genotype, from the rows it rests on.
+
+    One principle, in both directions: a merged genotype is an assertion every
+    one of these rows contributes to -- the row that gave the sample a copy and
+    the row that gave it none, because the second is exactly what makes the
+    merged dosage one rather than two -- so the merged call is only as good as
+    the weakest of them. The weakest row supplies gq, gq_source and dp
+    together, so no sample is published with one row's quality beside another
+    row's depth. An absent quality outranks nothing: it is not a low number, it
+    is no number.
+
+    Except that for an estimated quality there is no honest number to carry.
+    `bcftools norm -m -any` gives each split row only the (0/0, 0/k, k/k) slice
+    of the source GL, so the likelihoods of the joint genotypes that decide the
+    merged dosage are on no row at all, and _estimate_gq_from_gl reads the gap
+    between the best two entries of a slice regardless of which genotype was
+    called. Measured at the study's chr6:120315923, HG01528 is 1/2 in the
+    source; on the row where it is published 0/1 its slice is
+    -30.1965,-9.89667,-6.28431, whose best entry is the 1/1 one, so the 36 that
+    comes out is the distance between two genotypes it was not called as. On
+    another row the slice is flat and the estimate is 0. Neither number
+    describes the merged call, and picking between them would hide that, so a
+    merged row whose quality rests on any estimate publishes none and says why.
+
+    A caller that emits GQ is not affected: bcftools copies GQ to every split
+    row unchanged, which is why join_per_sample's cells at that site do not
+    move. The rule keys on gq_source for exactly that reason.
+    """
+    weakest = min(rows, key=lambda row: _quality_rank(row["gq"]))
+    merged = {field: weakest[field] for field in CALLER_GENOTYPE_QUALITY_FIELDNAMES}
+    if any(row["gq_source"] in ESTIMATED_GQ_SOURCES for row in rows):
+        merged["gq"] = ""
+        merged["gq_source"] = MERGED_GQ_UNSCORABLE_SOURCE
+    return merged
+
+
+def _quality_rank(value: str) -> tuple[int, float]:
+    if value == "":
+        return (0, 0.0)
+    try:
+        return (1, float(value))
+    except ValueError:
+        return (0, 0.0)
 
 
 def _write_concordance_tables(
@@ -1269,6 +1353,13 @@ def _comparison_fingerprint(
             # row for, so a bump has to rebuild all of them and not only its
             # own file.
             "ploidy_quarantine_schema_version": POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,
+            # The seventh is like the sixth: no column of any table moves, but
+            # the merge rule decides how many rows one allele gets and what its
+            # counts and its per-sample quality say, so a bump of it has to
+            # rebuild all five.
+            "decomposed_allele_merge_schema_version": (
+                POP_DECOMPOSED_ALLELE_MERGE_SCHEMA_VERSION
+            ),
         },
         project_root=config.project_root,
     )
@@ -1452,6 +1543,9 @@ def _write_comparison_manifest(
             "comparison_table_partitioning": COMPARISON_TABLE_PARTITIONING,
             "caller": caller,
             "ploidy_quarantine_schema_version": POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,
+            "decomposed_allele_merge_schema_version": (
+                POP_DECOMPOSED_ALLELE_MERGE_SCHEMA_VERSION
+            ),
             "quarantined_coordinate_count": quarantine.coordinate_count,
         },
     )

@@ -132,7 +132,11 @@ def _read_tsv(path: Path) -> list[dict[str, str]]:
         return list(csv.DictReader(handle, delimiter="\t"))
 
 
-def _write_population_config(tmp_path: Path) -> Path:
+def _write_population_config(
+    tmp_path: Path,
+    *,
+    sample_ids: tuple[str, ...] = ("S1", "S2"),
+) -> Path:
     reference = tmp_path / "ref.fa"
     reference.write_text(">chr1\nAAAA\n>chr2\nAAAA\n", encoding="ascii")
     fai = tmp_path / "ref.fa.fai"
@@ -141,7 +145,7 @@ def _write_population_config(tmp_path: Path) -> Path:
     bed.write_text("chr1\t0\t5\nchr2\t10\t20\n", encoding="ascii")
     samples = tmp_path / "samples.tsv"
     rows = []
-    for sample_id in ("S1", "S2"):
+    for sample_id in sample_ids:
         bam = tmp_path / f"{sample_id}.bam"
         bai = Path(f"{bam}.bai")
         vcf = tmp_path / f"{sample_id}.vcf"
@@ -272,3 +276,77 @@ def test_build_pop_reference_tables_keeps_star_alleles_out_of_the_tables(
         if row["allele_id"] == "chr1:2:A:G"
     }
     assert dosages == {"S1": "1", "S2": "2"}
+
+
+# One allele written on two rows, the way decomposition leaves a repeat
+# expansion: one source ALT is "this deletion plus an internal SNP" and another
+# is "that deletion alone", both atomize to the same deletion and both
+# left-align onto the same anchor. The rows are complementary -- S1 and S5 reach
+# the allele through one source ALT, S2 and S3 through the other, and no sample
+# draws a copy from more than one row -- and a third allele sits between them at
+# the same coordinate, because the duplicates are not adjacent in a real
+# callset.
+_DECOMPOSED_DUPLICATE_SAMPLES = ("S1", "S2", "S3", "S4", "S5", "S6")
+
+
+def _write_duplicate_allele_reference_vcf(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##contig=<ID=chr1,length=100>\n"
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t"
+        + "\t".join(_DECOMPOSED_DUPLICATE_SAMPLES)
+        + "\n"
+        "chr1\t3\t.\tAT\tA\t50\tPASS\t.\tGT\t0/0\t0/1\t1/1\t0/0\t./.\t./.\n"
+        "chr1\t3\t.\tAT\tATT\t50\tPASS\t.\tGT\t0/0\t0/1\t0/0\t0/0\t0/0\t./.\n"
+        "chr1\t3\t.\tAT\tA\t50\tPASS\t.\tGT\t0/1\t0/0\t0/0\t0/0\t0/1\t./.\n",
+        encoding="utf-8",
+    )
+
+
+def test_reference_tables_keep_every_carrier_of_an_allele_written_on_two_rows(
+    tmp_path: Path,
+) -> None:
+    """The truth tables are written by the same rule, for the same reason.
+
+    The study's own truth callset has no duplicate outside a star allele, which
+    never reaches a row -- so this is a property of the writer and not a fix
+    for a number the study publishes today. Another truth callset would reach
+    it, and the reference tables are the artifact the comparison, the
+    imputation bundle and the dashboards read.
+    """
+    config_path = _write_population_config(
+        tmp_path, sample_ids=_DECOMPOSED_DUPLICATE_SAMPLES
+    )
+    reference_vcf = tmp_path / "truth_reference_cohort.normalized.vcf"
+    _write_duplicate_allele_reference_vcf(reference_vcf)
+    config = load_population_config(config_path, project_root=tmp_path)
+
+    result = build_pop_reference_tables(config, reference_vcf=reference_vcf)
+
+    allele_rows = _read_tsv(result.allele_table)
+    assert [row["allele_id"] for row in allele_rows] == ["chr1:3:AT:A", "chr1:3:AT:ATT"]
+    merged = next(row for row in allele_rows if row["allele_id"] == "chr1:3:AT:A")
+    # AC is the sum of the merged dosages; AN, AF and the called and missing
+    # counts are recomputed from the merged genotypes rather than summed.
+    assert (merged["ac"], merged["an"], merged["af"]) == ("5", "10", "0.5")
+    assert (merged["called_genotype_count"], merged["missing_genotype_count"]) == ("5", "1")
+
+    genotype_rows = [
+        row
+        for row in _read_tsv(result.genotype_table)
+        if row["allele_id"] == "chr1:3:AT:A"
+    ]
+    assert {row["sample_id"]: row["dosage"] for row in genotype_rows} == {
+        "S1": "1",
+        "S2": "1",
+        "S3": "2",
+        "S4": "0",
+        "S5": "1",
+        "S6": "",
+    }
+    # No source genotype describes the merged allele: S3 reaches it on both
+    # haplotypes through one source ALT and is reference on the other row.
+    assert {row["sample_id"]: row["gt"] for row in genotype_rows}["S3"] == "1/1"
+    assert {row["sample_id"]: row["is_hom_alt"] for row in genotype_rows}["S3"] == "true"

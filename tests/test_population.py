@@ -1358,19 +1358,20 @@ def _write_atomization_config(
     *,
     sample_ids: tuple[str, ...] = ("S1", "S2"),
     contig: str = "chrT",
+    sequence: str = _ATOMIZE_CONTIG,
 ) -> Path:
     """A population config over a real FASTA, so bcftools can be run for real."""
     reference = tmp_path / "ref.fa"
-    reference.write_text(f">{contig}\n{_ATOMIZE_CONTIG}\n", encoding="ascii")
+    reference.write_text(f">{contig}\n{sequence}\n", encoding="ascii")
     fai = tmp_path / "ref.fa.fai"
     offset = len(contig) + 2
     fai.write_text(
-        f"{contig}\t{len(_ATOMIZE_CONTIG)}\t{offset}"
-        f"\t{len(_ATOMIZE_CONTIG)}\t{len(_ATOMIZE_CONTIG) + 1}\n",
+        f"{contig}\t{len(sequence)}\t{offset}"
+        f"\t{len(sequence)}\t{len(sequence) + 1}\n",
         encoding="ascii",
     )
     bed = tmp_path / "regions.bed"
-    bed.write_text(f"{contig}\t0\t{len(_ATOMIZE_CONTIG)}\n", encoding="ascii")
+    bed.write_text(f"{contig}\t0\t{len(sequence)}\n", encoding="ascii")
     bam = tmp_path / "sample.bam"
     bai = tmp_path / "sample.bam.bai"
     truth = tmp_path / "sample.vcf"
@@ -1408,6 +1409,7 @@ def _write_indexed_raw_vcf(
     *,
     sample_ids: tuple[str, ...] = ("S1", "S2"),
     contig: str = "chrT",
+    sequence: str = _ATOMIZE_CONTIG,
 ) -> None:
     """Write rows as a bgzipped, indexed VCF, which `bcftools view -R` needs."""
     plain = path.with_suffix(".plain.vcf")
@@ -1415,7 +1417,7 @@ def _write_indexed_raw_vcf(
     columns = "\t".join(("#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO", "FORMAT"))
     plain.write_text(
         "##fileformat=VCFv4.2\n"
-        f"##contig=<ID={contig},length={len(_ATOMIZE_CONTIG)}>\n"
+        f"##contig=<ID={contig},length={len(sequence)}>\n"
         '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
         f"{columns}\t" + "\t".join(sample_ids) + "\n" + rows,
         encoding="ascii",
@@ -1727,3 +1729,216 @@ def test_caller_tables_count_a_non_carrier_of_a_split_allele_as_reference(
 def _read_table_rows(path: Path) -> list[dict[str, str]]:
     with path.open(encoding="utf-8", newline="") as handle:
         return list(csv.DictReader(handle, delimiter="\t"))
+
+
+# A (GT)n expansion, the shape the study's FreeBayes callset writes at
+# chr6:120315923: one record whose REF is the repeat and whose ALTs are
+# deletions of it, one of them carrying an internal SNP as well. The alleles
+# are the real mechanism, shortened only by the flanks around them.
+_REPEAT_CONTIG = "ACCTTGA" + "C" + "GT" * 19 + "A" + "TCCGTAA"
+_REPEAT_FIXTURE_CONTIG = "chr1"
+_REPEAT_SAMPLES = ("S1", "S2", "S3", "S4", "S5")
+# ALT1 is "a two-base deletion plus an internal SNP" and ALT2 is "that same
+# two-base deletion alone", so both atomize to the same deletion. S1 carries
+# ALT1, S2 carries ALT2, S3 is homozygous for ALT2 -- so it carries the
+# deletion on both haplotypes, through one source ALT and so on one row -- S4
+# carries a longer deletion and S5 is not called. No sample reaches the
+# deletion through both ALTs, which is the premise the merge checks.
+_REPEAT_FIXTURE_ROW = (
+    "chr1\t8\t.\tC" + "GT" * 19 + "A\t"
+    "CGTGTGTGTGTGTGTATGTGTGTGTGTGTGTGTGTGTA,"
+    "CGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTA,"
+    "CGTGTGTGTGTGTGTGTGTGTGTGTGTGTA,"
+    "CGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTA,"
+    "CGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTA"
+    "\t500\tPASS\t.\tGT\t0/1\t0/2\t2/2\t0/3\t./.\n"
+)
+
+
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
+def test_caller_tables_keep_every_carrier_when_one_allele_arrives_on_two_rows(
+    tmp_path: Path,
+) -> None:
+    """Decomposition can write one allele twice, and the table has to be one row.
+
+    Atomizing before splitting gives two source ALTs the same deletion atom,
+    but when one ALT's atoms come out at distinct offsets the split pass
+    left-aligns both onto the same anchor and nothing re-merges them. Two
+    records then carry chr1:8:CGT:C, each holding only the samples that reached
+    the deletion through its own ALT. Keyed by allele_id the second replaced
+    the first, so the carriers the first row alone held were published as
+    called homozygous references: a wrong allele frequency, and a wrong dosage
+    in every table built from this one.
+
+    Through the real bcftools, because the premise is a property of the
+    canonical normalization and not of a hand-written VCF. The coordinate's own
+    arithmetic is possible -- no sample carries more than two of its alleles --
+    so the ploidy guard passes it through, which is what leaves the merge
+    anything to do.
+    """
+    from snp_pipeline.pop_comparison import _write_caller_tables
+
+    config_path = _write_atomization_config(
+        tmp_path,
+        sample_ids=_REPEAT_SAMPLES,
+        contig=_REPEAT_FIXTURE_CONTIG,
+        sequence=_REPEAT_CONTIG,
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+    raw_vcf = tmp_path / "callers" / "freebayes" / "raw.vcf.gz"
+    _write_indexed_raw_vcf(
+        raw_vcf,
+        _REPEAT_FIXTURE_ROW,
+        sample_ids=_REPEAT_SAMPLES,
+        contig=_REPEAT_FIXTURE_CONTIG,
+        sequence=_REPEAT_CONTIG,
+    )
+    normalized = write_canonical_normalized_vcf(config, raw_vcf=raw_vcf)
+
+    # The premise, asserted rather than assumed: the canonical form really does
+    # write this allele on two records, and they are complementary -- S3
+    # carries it once on each.
+    duplicated = [
+        entry
+        for entry in _read_normalized_records(normalized.output_vcf)
+        if (entry[0], entry[1], entry[2]) == (8, "CGT", "C")
+    ]
+    assert len(duplicated) == 2, f"the fixture no longer duplicates the atom: {duplicated}"
+    assert [entry[3] for entry in duplicated] == [
+        ("0/0", "0/1", "1/1", "0/0", "./."),
+        ("0/1", "0/0", "0/0", "0/0", "./."),
+    ]
+
+    allele_table = tmp_path / "tables" / "caller_alleles.tsv"
+    genotype_table = tmp_path / "tables" / "caller_genotypes.tsv"
+    _, _, quarantine = _write_caller_tables(
+        config,
+        caller="freebayes",
+        caller_vcf=normalized.output_vcf,
+        allele_table=allele_table,
+        genotype_table=genotype_table,
+        bcftools="bcftools",
+        dry_run=False,
+    )
+    assert quarantine.coordinate_count == 0
+
+    alleles = _read_table_rows(allele_table)
+    genotypes = _read_table_rows(genotype_table)
+    deletion = [row for row in alleles if row["allele_id"] == "chr1:8:CGT:C"]
+    assert len(deletion) == 1, f"the allele was published {len(deletion)} times"
+    # Every carrier of either row is a carrier of the merged allele, and none
+    # of them is counted twice: S1 and S2 once each from opposite rows, S3 on
+    # both haplotypes from one.
+    dosages = {
+        row["sample_id"]: row["dosage"]
+        for row in genotypes
+        if row["allele_id"] == "chr1:8:CGT:C"
+    }
+    assert dosages == {"S1": "1", "S2": "1", "S3": "2", "S4": "0", "S5": ""}
+    assert (deletion[0]["ac"], deletion[0]["an"], deletion[0]["af"]) == ("4", "8", "0.5")
+    assert deletion[0]["missing_genotype_count"] == "1"
+    # The other deletions of the same repeat share the coordinate and are still
+    # their own alleles.
+    assert sorted(row["allele_id"] for row in alleles) == sorted(
+        (
+            "chr1:8:C:CGT",
+            "chr1:8:CGT:C",
+            "chr1:8:CGTGTGTGT:C",
+            "chr1:8:CGTGTGTGTGT:C",
+            "chr1:23:G:A",
+        )
+    )
+
+
+# Two source records that are not one record decomposed: the same one-unit
+# deletion written at two offsets inside the repeat. bcftools left-aligns both
+# onto chr1:8:CGT:C, so the normalized stream is indistinguishable from the
+# fixture above -- and a sample heterozygous on each is one haplotype described
+# twice, not two haplotypes.
+_TWO_SOURCE_RECORD_ROWS = (
+    "chr1\t8\t.\tCGT\tC\t500\tPASS\t.\tGT\t0/1\t0/0\n"
+    "chr1\t12\t.\tTGT\tT\t500\tPASS\t.\tGT\t0/1\t0/1\n"
+)
+
+
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
+def test_caller_tables_refuse_a_copy_summed_from_two_source_records(
+    tmp_path: Path,
+) -> None:
+    """The merge's premise is checked, because the stream can break it.
+
+    Summing a sample's dosages over the rows of one allele_id is sound only
+    while each row holds a different haplotype, which is true when one source
+    record decomposes and false when two separate records left-align onto the
+    same allele. Through the real bcftools: a one-unit deletion written at
+    chr1:8 and at chr1:12 inside a (GT)n run both normalize to chr1:8:CGT:C,
+    and S1 is heterozygous on each.
+
+    The ploidy guard passes the coordinate and is not a backstop for this: it
+    finds samples pushed above their ploidy, and a heterozygote counted twice
+    lands exactly at it -- dosage two on two haplotypes. Without the check the
+    writer publishes S1 as a homozygote, which is a genotype no source record
+    contains.
+    """
+    from snp_pipeline.pop_comparison import _write_caller_tables
+    from snp_pipeline.pop_reference_tables import (
+        iter_coordinate_groups,
+        scan_coordinate_for_impossible_ploidy,
+        _iter_reference_records,
+    )
+
+    config_path = _write_atomization_config(
+        tmp_path,
+        sample_ids=("S1", "S2"),
+        contig=_REPEAT_FIXTURE_CONTIG,
+        sequence=_REPEAT_CONTIG,
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+    raw_vcf = tmp_path / "callers" / "freebayes" / "raw.vcf.gz"
+    _write_indexed_raw_vcf(
+        raw_vcf,
+        _TWO_SOURCE_RECORD_ROWS,
+        sample_ids=("S1", "S2"),
+        contig=_REPEAT_FIXTURE_CONTIG,
+        sequence=_REPEAT_CONTIG,
+    )
+    normalized = write_canonical_normalized_vcf(config, raw_vcf=raw_vcf)
+
+    # The premise, asserted: two independent records really do land on one
+    # allele_id, with S1 heterozygous on both.
+    duplicated = [
+        entry
+        for entry in _read_normalized_records(normalized.output_vcf)
+        if (entry[0], entry[1], entry[2]) == (8, "CGT", "C")
+    ]
+    assert len(duplicated) == 2
+    assert [entry[3] for entry in duplicated] == [("0/1", "0/0"), ("0/1", "0/1")]
+
+    # And the ploidy guard passes it, which is why this needs its own check.
+    coordinates = list(
+        iter_coordinate_groups(
+            _iter_reference_records(
+                normalized.output_vcf, expected_samples=("S1", "S2"), bcftools="bcftools"
+            ),
+            path=normalized.output_vcf,
+            context_key="caller_vcf",
+        )
+    )
+    assert all(
+        scan_coordinate_for_impossible_ploidy(coordinate, sample_ids=("S1", "S2")) is None
+        for coordinate in coordinates
+    )
+
+    with pytest.raises(InputValidationError) as excinfo:
+        _write_caller_tables(
+            config,
+            caller="freebayes",
+            caller_vcf=normalized.output_vcf,
+            allele_table=tmp_path / "tables" / "caller_alleles.tsv",
+            genotype_table=tmp_path / "tables" / "caller_genotypes.tsv",
+            bcftools="bcftools",
+            dry_run=False,
+        )
+
+    assert excinfo.value.code == "IBS_DECOMPOSED_ALLELE_CARRIER_ON_SEVERAL_ROWS"
+    assert excinfo.value.context["sample_id"] == "S1"

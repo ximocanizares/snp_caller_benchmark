@@ -35,6 +35,10 @@ _TABLE_SCHEMA_VERSION_CONSTANTS = (
     # decides which coordinates the five above get a row for, so a bump of it
     # has to rebuild all of them and not only the quarantine table itself.
     "POP_PLOIDY_QUARANTINE_SCHEMA_VERSION",
+    # Nor is this one. It versions how the rows of an allele decomposition
+    # wrote twice are merged, which decides how many rows the five get for
+    # that allele and what its counts and per-sample quality say.
+    "POP_DECOMPOSED_ALLELE_MERGE_SCHEMA_VERSION",
 )
 
 
@@ -299,7 +303,11 @@ def _read_parquet_dataset(path: Path) -> list[dict[str, str]]:
     return dataset.to_table().to_pylist()
 
 
-def _write_population_config(tmp_path: Path) -> Path:
+def _write_population_config(
+    tmp_path: Path,
+    *,
+    sample_ids: tuple[str, ...] = ("S1", "S2"),
+) -> Path:
     reference = tmp_path / "ref.fa"
     reference.write_text(">chr1\nAAAA\n>chr2\nAAAA\n", encoding="ascii")
     fai = tmp_path / "ref.fa.fai"
@@ -308,7 +316,7 @@ def _write_population_config(tmp_path: Path) -> Path:
     bed.write_text("chr1\t0\t5\nchr2\t10\t20\n", encoding="ascii")
     samples = tmp_path / "samples.tsv"
     rows = []
-    for sample_id in ("S1", "S2"):
+    for sample_id in sample_ids:
         bam = tmp_path / f"{sample_id}.bam"
         bai = Path(f"{bam}.bai")
         vcf = tmp_path / f"{sample_id}.vcf"
@@ -512,3 +520,327 @@ def test_build_pop_caller_comparison_keeps_star_alleles_out_of_the_tables(
     genotype_concordance = _read_tsv(result.genotype_concordance_table)
     assert "*" not in {row["alt"] for row in genotype_concordance}
     assert STAR_ALLELE_VARIANT_TYPE not in {row["variant_type"] for row in genotype_concordance}
+
+
+# The shape the study's FreeBayes callset writes at chr6:120315923, which is
+# the one duplicate coordinate that survives the ploidy guard: a (TTA)n repeat
+# whose ALT2 and ALT3 are both nine bases shorter, so both carry the same
+# deletion atom and the split pass left-aligns both onto the same anchor.
+#
+# The likelihoods are the real ones from that site, and their shape is the
+# point. `bcftools norm -m -any` leaves each split row only the (0/0, 0/k, k/k)
+# slice of the source GL, so the hom-ref entry is *shared* by every row of the
+# coordinate -- S2's is -30.1965 on both rows below, as HG01528's is on all
+# five real ones -- and the two ALT entries are re-derived per row over a
+# different slice. A fixture whose rows carry unrelated GL vectors is a shape
+# bcftools never emits, and a fixture giving every row one GQ cannot see this
+# defect at all.
+#
+# S2 is the exhibit: modelled on HG01528, which is 1/2 in the source record. On
+# the row where it is published 0/1 its slice is -30.1965,-9.89667,-6.28431,
+# whose best entry is the 1/1 one, so _estimate_gq_from_gl returns the gap
+# between two genotypes it was not called as. On the other row the slice is
+# flat and the estimate is 0. No row holds the quality of the merged call.
+_DUPLICATE_SAMPLES = ("S1", "S2", "S3", "S4", "S5", "S6")
+# S1 is a carrier through the second row only (modelled on HG01525, 0/3), S2
+# through the first (HG01528, 1/2, which is why it also carries the middle
+# allele), S3 on both haplotypes through the first (HG01768, 2/2), S4 carries
+# nothing, S5 is missing on the first row and a carrier on the second, and S6
+# is missing everywhere with no likelihoods at all. No sample draws a copy from
+# more than one row, which is what the real site does and what the merge
+# requires.
+_DUPLICATE_CALLER_ROWS = (
+    "chr1\t3\t.\tAT\tA\t50\tPASS\t.\tGT:GL:DP\t"
+    "0/0:-17.035,-20.0453,-43.4957:21\t0/1:-30.1965,-9.89667,-6.28431:21\t"
+    "1/1:-56.4375,-7.82678,0:21\t0/0:-7.73587,-10.7462,-33.9361:21\t"
+    "./.:-12,-15,-40:21\t./.:.:21\n"
+    "chr1\t3\t.\tAT\tATT\t50\tPASS\t.\tGT:GL:DP\t"
+    "0/0:-17.035,-20.0453,-43.4957:21\t0/1:-30.1965,-20.3127,-18.5065:21\t"
+    "0/0:-56.4375,-56.4375,-56.4375:21\t0/0:-7.73587,0,-21.3566:21\t"
+    "0/0:-12,-18,-44:21\t./.:.:21\n"
+    "chr1\t3\t.\tAT\tA\t50\tPASS\t.\tGT:GL:DP\t"
+    "0/1:-17.035,0,-20.7352:21\t0/0:-30.1965,-30.1965,-30.1965:21\t"
+    "0/0:-56.4375,-56.4375,-56.4375:21\t0/0:-7.73587,-10.7462,-33.9361:21\t"
+    "0/1:-12,0,-20:21\t./.:.:21\n"
+)
+# The same coordinate from a caller that emits GQ. bcftools copies GQ to every
+# split row unchanged, so the study's GQ-native caller has identical values on
+# both rows and none of its cells move; a fixture built that way could not tell
+# a right rule from a wrong one, so these rows disagree on purpose. S1 is the
+# probe the two directions have to answer the same way: reference at GQ 3 on
+# one row and a carrier at GQ 99 on the other.
+_DUPLICATE_NATIVE_ROWS = (
+    "chr1\t3\t.\tAT\tA\t50\tPASS\t.\tGT:GQ:DP\t"
+    "0/0:3:11\t0/1:48:21\t1/1:80:21\t0/0:42:21\t./.:9:21\t./.:.:21\n"
+    "chr1\t3\t.\tAT\tATT\t50\tPASS\t.\tGT:GQ:DP\t"
+    "0/0:70:21\t0/1:70:21\t0/0:70:21\t0/0:70:21\t0/0:70:21\t./.:.:21\n"
+    "chr1\t3\t.\tAT\tA\t50\tPASS\t.\tGT:GQ:DP\t"
+    "0/1:99:31\t0/0:60:21\t0/0:55:21\t0/0:57:21\t0/1:20:21\t./.:.:21\n"
+)
+
+
+def _write_duplicate_allele_vcfs(
+    tmp_path: Path, *, caller_rows: str = _DUPLICATE_CALLER_ROWS
+) -> tuple[Path, Path]:
+    quality = "GQ" if "GT:GQ" in caller_rows else "GL"
+    header = (
+        "##fileformat=VCFv4.2\n"
+        "##contig=<ID=chr1,length=100>\n"
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+        f'##FORMAT=<ID={quality},Number=G,Type=Float,Description="Quality">\n'
+        '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Read depth">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t"
+        + "\t".join(_DUPLICATE_SAMPLES)
+        + "\n"
+    )
+    reference_vcf = tmp_path / "truth_reference_cohort.normalized.vcf"
+    reference_vcf.write_text(
+        header + "chr1\t3\t.\tAT\tA\t50\tPASS\t.\tGT\t0/1\t0/1\t1/1\t0/0\t0/1\t./.\n",
+        encoding="utf-8",
+    )
+    caller_vcf = tmp_path / "freebayes.normalized.vcf"
+    caller_vcf.write_text(header + caller_rows, encoding="utf-8")
+    return reference_vcf, caller_vcf
+
+
+def _build_duplicate_allele_comparison(
+    tmp_path: Path, *, caller_rows: str = _DUPLICATE_CALLER_ROWS
+):
+    config_path = _write_population_config(tmp_path, sample_ids=_DUPLICATE_SAMPLES)
+    reference_vcf, caller_vcf = _write_duplicate_allele_vcfs(
+        tmp_path, caller_rows=caller_rows
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+    reference = build_pop_reference_tables(config, reference_vcf=reference_vcf)
+    return build_pop_caller_comparison(
+        config,
+        caller="freebayes",
+        caller_vcf=caller_vcf,
+        reference_alleles=reference.allele_table,
+        reference_genotypes=reference.genotype_table,
+    )
+
+
+def test_caller_tables_keep_every_carrier_of_an_allele_written_on_two_rows(
+    tmp_path: Path,
+) -> None:
+    """Decomposition can write one allele on two rows; the table has to be one.
+
+    caller_alleles.tsv and caller_genotypes.tsv are the canonical artifacts:
+    the dashboards, the imputation bundle and anyone reading the TSV go through
+    them. Keyed by allele_id, the second row replaced the first, and every
+    sample that carried the allele only through the other source ALT was
+    published as a called homozygous reference.
+    """
+    result = _build_duplicate_allele_comparison(tmp_path)
+
+    allele_rows = _read_tsv(result.caller_allele_table)
+    assert [row["allele_id"] for row in allele_rows] == ["chr1:3:AT:A", "chr1:3:AT:ATT"]
+    merged = next(row for row in allele_rows if row["allele_id"] == "chr1:3:AT:A")
+    # AC is the sum of the merged dosages; AN, AF and the called and missing
+    # counts are recomputed from the merged genotypes. Summing AN would count
+    # every called sample once per source row and halve the frequency.
+    assert (merged["ac"], merged["an"], merged["af"]) == ("5", "10", "0.5")
+    assert (merged["called_genotype_count"], merged["missing_genotype_count"]) == ("5", "1")
+    # QUAL and FILTER describe the source record, and both rows are the same
+    # record decomposed. Measured identical across the duplicate rows of both
+    # affected callsets, and asserted here rather than assumed.
+    assert (merged["qual"], merged["filter"]) == ("50", "PASS")
+
+    genotype_rows = [
+        row
+        for row in _read_tsv(result.caller_genotype_table)
+        if row["allele_id"] == "chr1:3:AT:A"
+    ]
+    assert {row["sample_id"]: row["dosage"] for row in genotype_rows} == {
+        "S1": "1",
+        "S2": "1",
+        "S3": "2",
+        "S4": "0",
+        "S5": "1",
+        "S6": "",
+    }
+    # The merged row carries the unphased genotype its dosage means, because no
+    # source genotype describes the merged allele.
+    assert {row["sample_id"]: row["gt"] for row in genotype_rows}["S3"] == "1/1"
+
+    # And the merged table is what the comparison reads: the truth callset
+    # carries the same allele once, with the dosages the two caller rows add up
+    # to, so every compared genotype agrees.
+    concordance = [
+        row
+        for row in _read_tsv(result.genotype_concordance_table)
+        if row["allele_id"] == "chr1:3:AT:A"
+    ]
+    assert {row["sample_id"]: row["genotype_status"] for row in concordance} == {
+        "S1": "concordant",
+        "S2": "concordant",
+        "S3": "concordant",
+        "S4": "concordant",
+        "S5": "concordant",
+        "S6": "both_missing",
+    }
+    allele_concordance = next(
+        row
+        for row in _read_tsv(result.allele_concordance_table)
+        if row["allele_id"] == "chr1:3:AT:A"
+    )
+    assert allele_concordance["signed_af_error"] == "0"
+
+
+def test_merged_genotype_publishes_no_estimated_quality_it_cannot_support(
+    tmp_path: Path,
+) -> None:
+    """An estimate re-derived per split row does not describe the merged call.
+
+    `bcftools norm -m -any` leaves each row only the (0/0, 0/k, k/k) slice of
+    the source GL, so the joint genotypes that decide the merged dosage are on
+    no row, and _estimate_gq_from_gl reads the gap between the best two entries
+    of a slice whatever the GT says. S2's calling row scores 36 -- the distance
+    between its 1/1 and 0/1 entries, for a genotype published 0/1 -- and its
+    other row scores 0. Choosing between them would publish a number no row
+    supports, which is the defect this set out to fix wearing a better
+    disguise, so a merged row resting on any estimate publishes none.
+    """
+    result = _build_duplicate_allele_comparison(tmp_path)
+
+    genotype_rows = {
+        row["sample_id"]: row
+        for row in _read_tsv(result.caller_genotype_table)
+        if row["allele_id"] == "chr1:3:AT:A"
+    }
+    # Every sample the merge touched: no number, and a source that says why
+    # rather than one that reads as the caller having emitted nothing.
+    assert {
+        sample_id: (row["gq"], row["gq_source"])
+        for sample_id, row in genotype_rows.items()
+    } == {
+        "S1": ("", "unscorable_merged_rows"),
+        "S2": ("", "unscorable_merged_rows"),
+        "S3": ("", "unscorable_merged_rows"),
+        "S4": ("", "unscorable_merged_rows"),
+        "S5": ("", "unscorable_merged_rows"),
+        # No row ever scored S6, which is a different fact and keeps its name.
+        "S6": ("", "missing"),
+    }
+    # The un-merged allele at the same coordinate is untouched: this is a rule
+    # about merged rows, not about estimated qualities in general.
+    other = next(
+        row
+        for row in _read_tsv(result.caller_genotype_table)
+        if row["allele_id"] == "chr1:3:AT:ATT" and row["sample_id"] == "S2"
+    )
+    assert (other["gq"], other["gq_source"]) == ("18", "estimated_from_GL")
+
+    # DP is not a likelihood slice and survives the merge.
+    assert {row["dp"] for row in genotype_rows.values()} == {"21"}
+    # And the summary counts the fifth source rather than dropping it, so the
+    # gq_source breakdown still adds up.
+    concordance = {
+        row["sample_id"]: row
+        for row in _read_tsv(result.genotype_concordance_table)
+        if row["allele_id"] == "chr1:3:AT:A"
+    }
+    assert concordance["S2"]["caller_gq_source"] == "unscorable_merged_rows"
+
+
+def test_merged_genotype_carries_the_quality_of_the_weakest_row_it_rests_on(
+    tmp_path: Path,
+) -> None:
+    """One principle in both directions, for the caller that emits a GQ.
+
+    A merged genotype is an assertion every row that called the sample
+    contributes to: the row that gave it a copy, and the row that gave it none,
+    which is exactly what makes the merged dosage one rather than two. So it is
+    only as good as the weakest of them, whether the sample is a carrier or
+    not. S1 is the probe -- reference at GQ 3 on one row, a carrier at GQ 99 on
+    the other -- and taking the calling row would publish 99 for a call that
+    rests on a row scored 3.
+
+    bcftools copies GQ to every split row unchanged, so the study's GQ-native
+    caller has identical values on both rows and none of its cells move. That
+    is a measured property of the normalization, not something the writer may
+    assume, so these rows disagree.
+    """
+    result = _build_duplicate_allele_comparison(
+        tmp_path, caller_rows=_DUPLICATE_NATIVE_ROWS
+    )
+
+    genotype_rows = {
+        row["sample_id"]: row
+        for row in _read_tsv(result.caller_genotype_table)
+        if row["allele_id"] == "chr1:3:AT:A"
+    }
+    assert {sample_id: row["gq"] for sample_id, row in genotype_rows.items()} == {
+        # A carrier whose call rests on a row scored 3.
+        "S1": "3",
+        # A carrier the other way round: 48 on its calling row, 60 on the row
+        # that made its dosage one rather than two.
+        "S2": "48",
+        # Both haplotypes from one row, still bounded by the row that said the
+        # other allele was not there.
+        "S3": "55",
+        # A non-carrier, by the same rule and not a different one.
+        "S4": "42",
+        # The row that did not call it asserts nothing, so it is not counted:
+        # 20 from the row that made the call, not 9.
+        "S5": "20",
+        "S6": "",
+    }
+    assert genotype_rows["S6"]["gq_source"] == "missing"
+    assert {row["gq_source"] for row in genotype_rows.values()} == {"native", "missing"}
+    # The quality columns travel together: S1's weakest row carries dp 11, and
+    # the row scored 99 carries dp 31.
+    assert genotype_rows["S1"]["dp"] == "11"
+
+
+# Two records that are not one record decomposed. A deletion of one repeat unit
+# written at two offsets inside the repeat left-aligns to one allele_id, and a
+# sample heterozygous on each is one haplotype described twice. Summing would
+# publish it as a homozygote, and the ploidy guard does not catch it: a
+# heterozygote counted twice lands exactly at its ploidy, not above it.
+_TWO_SOURCE_RECORD_ROWS = (
+    "chr1\t3\t.\tAT\tA\t50\tPASS\t.\tGT:GQ:DP\t"
+    "0/1:44:21\t0/0:44:21\t0/0:44:21\t0/0:44:21\t0/0:44:21\t./.:.:21\n"
+    "chr1\t3\t.\tAT\tA\t50\tPASS\t.\tGT:GQ:DP\t"
+    "0/1:44:21\t0/0:44:21\t0/0:44:21\t0/0:44:21\t0/0:44:21\t./.:.:21\n"
+)
+
+
+def test_caller_tables_refuse_to_sum_a_copy_that_came_from_several_rows(
+    tmp_path: Path,
+) -> None:
+    """Where summing would be a guess, it is refused rather than guessed at.
+
+    Summing assumes every row of an allele_id came from one source record
+    decomposing, so a haplotype reaches the allele through exactly one of them.
+    Two separate source records can left-align onto the same allele, and then a
+    sample heterozygous on each is one haplotype described twice. The
+    normalized stream carries no record of which source record a row came from,
+    so the two situations are indistinguishable and the cell is refused.
+
+    This also refuses the case the merge was written for -- a sample carrying
+    the allele through two ALTs of one record -- because nothing here can tell
+    it from the other. Measured over the study's six callsets, no sample draws
+    a copy from more than one row, so this refuses nothing published today.
+    """
+    config_path = _write_population_config(tmp_path, sample_ids=_DUPLICATE_SAMPLES)
+    reference_vcf, caller_vcf = _write_duplicate_allele_vcfs(
+        tmp_path, caller_rows=_TWO_SOURCE_RECORD_ROWS
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+    reference = build_pop_reference_tables(config, reference_vcf=reference_vcf)
+
+    with pytest.raises(InputValidationError) as excinfo:
+        build_pop_caller_comparison(
+            config,
+            caller="freebayes",
+            caller_vcf=caller_vcf,
+            reference_alleles=reference.allele_table,
+            reference_genotypes=reference.genotype_table,
+        )
+
+    assert excinfo.value.code == "IBS_DECOMPOSED_ALLELE_CARRIER_ON_SEVERAL_ROWS"
+    assert excinfo.value.context["allele_id"] == "chr1:3:AT:A"
+    assert excinfo.value.context["sample_id"] == "S1"
+    assert excinfo.value.context["contributing_row_count"] == "2"

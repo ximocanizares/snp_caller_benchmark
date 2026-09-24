@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from snp_pipeline.pop_comparison import (
+    MERGED_GQ_UNSCORABLE_SOURCE,
     READABLE_POP_ALLELE_CONCORDANCE_SCHEMA_VERSIONS,
     READABLE_POP_ALLELE_FREQUENCY_SCHEMA_VERSIONS,
     READABLE_POP_GENOTYPE_CONCORDANCE_SCHEMA_VERSIONS,
@@ -42,7 +43,7 @@ POP_GENOTYPE_CONCORDANCE_SUMMARY_SCHEMA_VERSION = "ibs-genotype-concordance-summ
 POP_ALLELE_FREQUENCY_SUMMARY_SCHEMA_VERSION = "ibs-allele-frequency-summary-v1"
 POP_SAMPLE_CONCORDANCE_SUMMARY_SCHEMA_VERSION = "ibs-sample-concordance-summary-v1"
 POP_QUALITY_FILTER_SUMMARY_SCHEMA_VERSION = "ibs-quality-filter-summary-v1"
-POP_GENOTYPE_QUALITY_SUMMARY_SCHEMA_VERSION = "ibs-genotype-quality-summary-v2"
+POP_GENOTYPE_QUALITY_SUMMARY_SCHEMA_VERSION = "ibs-genotype-quality-summary-v3"
 # What a reader of these six published summaries accepts, following the tuples
 # pop_comparison.py keeps for the three tables this package reads back.
 #
@@ -182,6 +183,11 @@ GENOTYPE_QUALITY_SUMMARY_FIELDNAMES = (
     "gq_estimated_from_gl_count",
     "gq_estimated_from_pl_count",
     "gq_missing_count",
+    # The fifth gq_source, so the breakdown still adds up to the compared
+    # count. A merged row whose quality rests on a per-row likelihood estimate
+    # publishes no GQ, and counting it as missing would read as the caller
+    # having emitted nothing.
+    "gq_unscorable_merged_rows_count",
     "dp_observed_count",
     "mean_gq",
     "mean_dp",
@@ -305,6 +311,7 @@ class _GenotypeQualityStats:
     gq_estimated_from_gl: int = 0
     gq_estimated_from_pl: int = 0
     gq_missing: int = 0
+    gq_unscorable_merged_rows: int = 0
 
     def observe_gq(self, value: float) -> None:
         self.gq_observed += 1
@@ -657,6 +664,7 @@ def _add_genotype_quality_row(stats: _GenotypeQualityStats, row: dict[str, str])
     stats.gq_estimated_from_gl += int(source == "estimated_from_GL")
     stats.gq_estimated_from_pl += int(source == "estimated_from_PL")
     stats.gq_missing += int(source == "missing")
+    stats.gq_unscorable_merged_rows += int(source == MERGED_GQ_UNSCORABLE_SOURCE)
     if dp is not None:
         stats.observe_dp(dp)
 
@@ -783,6 +791,7 @@ def _genotype_quality_summary_row(stats: _GenotypeQualityStats) -> dict[str, str
         "gq_estimated_from_gl_count": str(stats.gq_estimated_from_gl),
         "gq_estimated_from_pl_count": str(stats.gq_estimated_from_pl),
         "gq_missing_count": str(stats.gq_missing),
+        "gq_unscorable_merged_rows_count": str(stats.gq_unscorable_merged_rows),
         "dp_observed_count": str(stats.dp_observed),
         "mean_gq": _format_float(stats.mean_gq),
         "mean_dp": _format_float(stats.mean_dp),

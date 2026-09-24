@@ -634,3 +634,51 @@ def _build_one_comparison(tmp_path: Path):
         reference_genotypes=reference.genotype_table,
     )
     return comparison, config
+
+
+def test_the_gq_source_breakdown_counts_a_merged_row_that_could_not_be_scored() -> None:
+    """The fifth source is counted, or the breakdown stops adding up.
+
+    gq_native, gq_estimated_from_gl, gq_estimated_from_pl and gq_missing are
+    published side by side as a partition of the compared rows. A merged row
+    whose quality no source row could supply carries a fifth value, and a
+    counter that did not know about it would leave the four short of the total
+    while each of them stayed individually correct. Counting it as missing
+    would be worse than that: it would read as the caller having emitted
+    nothing, which is the opposite of what happened.
+    """
+    from snp_pipeline.pop_comparison import MERGED_GQ_UNSCORABLE_SOURCE
+    from snp_pipeline.pop_comparison_summary import (
+        _GenotypeQualityStats,
+        _add_genotype_quality_row,
+    )
+
+    stats = _GenotypeQualityStats(
+        caller="freebayes",
+        variant_type="INDEL",
+        truth_af_bin="ALL",
+        genotype_status="ALL",
+        gq_bin="ALL",
+        dp_bin="ALL",
+    )
+    rows = [
+        {"caller_gq": "44", "caller_gq_source": "native", "caller_dp": "21"},
+        {"caller_gq": "36", "caller_gq_source": "estimated_from_GL", "caller_dp": "21"},
+        {"caller_gq": "", "caller_gq_source": "missing", "caller_dp": ""},
+        {"caller_gq": "", "caller_gq_source": MERGED_GQ_UNSCORABLE_SOURCE, "caller_dp": "21"},
+    ]
+    for row in rows:
+        _add_genotype_quality_row(stats, dict(row, genotype_status="concordant"))
+
+    assert stats.gq_unscorable_merged_rows == 1
+    assert stats.gq_missing == 1
+    # The partition still covers every row.
+    assert (
+        stats.gq_native
+        + stats.gq_estimated_from_gl
+        + stats.gq_estimated_from_pl
+        + stats.gq_missing
+        + stats.gq_unscorable_merged_rows
+    ) == len(rows)
+    # And the unscored row is not dragged into the mean as a zero.
+    assert stats.gq_observed == 2

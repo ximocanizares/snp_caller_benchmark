@@ -10,7 +10,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Sequence
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
 from snp_pipeline.errors import CallerExecutionError, InputValidationError
 from snp_pipeline.population import (
@@ -127,6 +127,13 @@ PLOIDY_QUARANTINE_FIELDNAMES = (
 # tables use the canonical caller label; the reference tables are not a caller
 # and would otherwise have no name at all.
 TRUTH_REFERENCE_CALLSET = "truth_reference"
+
+# Versions the rule below, not a table: no column moves, but which rows a table
+# holds and what two of its cells say does. It is hashed into the fingerprint
+# of every table the rule can rewrite, for the reason
+# POP_PLOIDY_QUARANTINE_SCHEMA_VERSION is -- the fingerprint records output
+# paths and never output bytes.
+POP_DECOMPOSED_ALLELE_MERGE_SCHEMA_VERSION = "ibs-decomposed-allele-merge-v1"
 
 
 @dataclass(frozen=True)
@@ -477,6 +484,12 @@ def build_pop_reference_tables(
             # table holds is otherwise reused -- which is how
             # distance_metrics.tsv once shipped v2 bytes under a v3 name.
             "ploidy_quarantine_schema_version": POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,
+            # And the merge rule decides how many rows one allele gets and what
+            # its counts say, for the same reason and with the same cost if it
+            # is left out.
+            "decomposed_allele_merge_schema_version": (
+                POP_DECOMPOSED_ALLELE_MERGE_SCHEMA_VERSION
+            ),
         },
     )
     genotype_fingerprint = _table_fingerprint(
@@ -487,6 +500,9 @@ def build_pop_reference_tables(
         parameters={
             "schema_version": POP_REFERENCE_GENOTYPES_SCHEMA_VERSION,
             "ploidy_quarantine_schema_version": POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,
+            "decomposed_allele_merge_schema_version": (
+                POP_DECOMPOSED_ALLELE_MERGE_SCHEMA_VERSION
+            ),
         },
     )
     quarantine_fingerprint = _table_fingerprint(
@@ -677,6 +693,11 @@ def _write_reference_tables(
                 if quarantined is not None:
                     quarantined_coordinates.append(quarantined)
                     continue
+                # Keyed by allele_id and not written straight out, because
+                # decomposition can put one allele on two of this coordinate's
+                # records. Insertion order is record order, so a coordinate
+                # with no duplicate writes exactly the rows it always did.
+                pending: dict[str, list[tuple[dict[str, str], list[dict[str, str]]]]] = {}
                 for record in coordinate:
                     for alt_index, alt in enumerate(record.alts, start=1):
                         variant_type = classify_variant_type(record.ref, alt)
@@ -701,11 +722,23 @@ def _write_reference_tables(
                             variant_type=variant_type,
                             sample_ids=sample_ids,
                         )
-                        allele_writer.writerow(allele_summary)
-                        allele_count += 1
-                        for genotype_row in genotype_rows:
-                            genotype_writer.writerow(genotype_row)
-                            genotype_count += 1
+                        pending.setdefault(allele_id, []).append(
+                            (allele_summary, genotype_rows)
+                        )
+                for allele_id, entries in pending.items():
+                    allele_summary, genotype_rows = merge_decomposed_allele_rows(
+                        entries,
+                        allele_id=allele_id,
+                        context={
+                            "stage": "pop_reference_tables",
+                            "reference_vcf": str(reference_path),
+                        },
+                    )
+                    allele_writer.writerow(allele_summary)
+                    allele_count += 1
+                    for genotype_row in genotype_rows:
+                        genotype_writer.writerow(genotype_row)
+                        genotype_count += 1
         tmp_alleles.replace(allele_table)
         tmp_genotypes.replace(genotype_table)
     return (
@@ -792,6 +825,144 @@ def _genotype_rows_for_allele(
         "sample_count": str(len(sample_ids)),
     }
     return rows, allele_summary
+
+
+def merge_decomposed_allele_rows(
+    entries: Sequence[tuple[dict[str, str], list[dict[str, str]]]],
+    *,
+    allele_id: str,
+    quality_merger: Callable[[Sequence[dict[str, str]]], dict[str, str]] | None = None,
+    context: dict[str, str],
+) -> tuple[dict[str, str], list[dict[str, str]]]:
+    """One allele from the rows decomposition scattered it over.
+
+    Atomizing before splitting is what lets two source ALTs reach the same
+    atom, and the split pass can then left-align both onto the same anchor
+    without re-merging them. Two records at one coordinate carry the same
+    chrom:pos:ref:alt, each holding the haplotypes that reached the allele
+    through its own source ALT. They are not two alleles, and the readers key
+    on allele_id with last-wins, so one row's carriers were published as called
+    homozygous references.
+
+    Each sample's dosage is the sum of what the rows give it. Missing is no
+    information rather than a zero: a sample called on one row and missing on
+    the other keeps the call, one missing everywhere stays missing. AC follows
+    from the merged dosages, but AN, AF and the called and missing counts are
+    recomputed rather than summed -- summing AN would count every called sample
+    once per source row and halve the frequency. The merged row carries the
+    unphased genotype its dosage means, because no source genotype describes
+    the merged allele.
+
+    Summing is only sound while each sample draws its copies from at most one
+    row; see _refuse_carrier_on_several_rows for what happens when it does not.
+
+    ``quality_merger`` decides the per-sample columns that describe the
+    evidence rather than the cohort. It is handed the rows the merged genotype
+    rests on -- the rows that called the sample, or all of them when no row
+    did -- because the merged genotype is an assertion every one of those rows
+    contributes to: a row that called the sample reference is exactly what
+    makes its merged dosage one rather than two. The reference tables pass
+    nothing, because their genotype rows carry no quality column at all.
+    """
+    if len(entries) == 1:
+        return entries[0]
+    allele_summary = dict(entries[0][0])
+    merged_rows: list[dict[str, str]] = []
+    ac = 0
+    an = 0
+    called_genotypes = 0
+    missing_genotypes = 0
+    for sample_rows in zip(*(rows for _, rows in entries), strict=True):
+        merged = dict(sample_rows[0])
+        called = [row for row in sample_rows if row["dosage"] != ""]
+        contributing = [row for row in called if row["dosage"] != "0"]
+        if len(contributing) > 1:
+            raise _refuse_carrier_on_several_rows(
+                sample_rows,
+                contributing=contributing,
+                allele_id=allele_id,
+                sample_id=merged["sample_id"],
+                context=context,
+            )
+        dosage = None if not called else sum(int(row["dosage"]) for row in called)
+        # The denominator is the widest genotype any row wrote for the sample,
+        # which is the rule the ploidy guard already judges a coordinate by.
+        ploidy = max((len(_parse_gt_alleles(row["gt"])) for row in called), default=0)
+        if dosage is None:
+            missing_genotypes += 1
+        else:
+            merged["gt"] = "/".join(["0"] * (ploidy - dosage) + ["1"] * dosage)
+            merged["dosage"] = str(dosage)
+            ac += dosage
+            an += ploidy
+            called_genotypes += 1
+        merged["is_called"] = _bool_text(dosage is not None)
+        merged["is_hom_ref"] = _bool_text(dosage == 0)
+        merged["is_het"] = _bool_text(dosage == 1)
+        merged["is_hom_alt"] = _bool_text(dosage is not None and dosage >= 2)
+        merged["is_missing"] = _bool_text(dosage is None)
+        if quality_merger is not None:
+            merged.update(quality_merger(called or list(sample_rows)))
+        merged_rows.append(merged)
+    allele_summary["ac"] = str(ac)
+    allele_summary["an"] = str(an)
+    allele_summary["af"] = "" if an == 0 else f"{ac / an:.8g}"
+    allele_summary["called_genotype_count"] = str(called_genotypes)
+    allele_summary["missing_genotype_count"] = str(missing_genotypes)
+    return allele_summary, merged_rows
+
+
+def _refuse_carrier_on_several_rows(
+    sample_rows: Sequence[dict[str, str]],
+    *,
+    contributing: Sequence[dict[str, str]],
+    allele_id: str,
+    sample_id: str,
+    context: dict[str, str],
+) -> InputValidationError:
+    """Refuse the one cell where summing the rows would be a guess.
+
+    Summing a sample's dosages assumes every row of an allele_id came from one
+    source record decomposing, so that a haplotype reaches the allele through
+    exactly one of them. That premise is not checked anywhere upstream and it
+    is not always true. Two *separate* source records can left-align onto the
+    same anchor -- a deletion of one repeat unit written at two offsets inside
+    the repeat is the plain case, and bcftools normalizes both to the same
+    chrom:pos:ref:alt. A sample heterozygous on each is then one haplotype
+    described twice, not two haplotypes, and summing would publish it as a
+    homozygote.
+
+    The two situations are indistinguishable in this stream: the canonical
+    passes carry no record of which source record a split row came from, and
+    adding one would be a change to the normalization itself. So the sum is
+    taken only where the answer does not depend on which situation it is --
+    where at most one row gives the sample a copy -- and the cell where it does
+    is refused rather than guessed at. That refusal covers the case this merge
+    was written for as well, a sample carrying the allele through two ALTs of
+    one record, because nothing here can tell it from the other.
+
+    The ploidy guard does not catch this and is not a backstop for it: it finds
+    samples pushed *above* their ploidy, and a heterozygote counted twice lands
+    exactly at it. Measured over the study's six callsets, no sample draws a
+    copy from more than one row, so this refuses nothing that is published
+    today.
+    """
+    return InputValidationError(
+        f"Merging the decomposed rows of {allele_id} would sum a copy of the "
+        f"allele from {len(contributing)} rows for sample {sample_id}. That is "
+        "one haplotype per row only if the rows came from one source record "
+        "decomposing, and two source records can left-align onto the same "
+        "allele; the normalized stream does not say which, so the dosage is "
+        "refused rather than guessed.",
+        code="IBS_DECOMPOSED_ALLELE_CARRIER_ON_SEVERAL_ROWS",
+        context={
+            **context,
+            "allele_id": allele_id,
+            "sample_id": sample_id,
+            "contributing_row_count": str(len(contributing)),
+            "genotypes": ",".join(row["gt"] for row in sample_rows),
+        },
+    )
 
 
 def _iter_reference_records(
@@ -1153,6 +1324,9 @@ def _write_reference_tables_manifest(
             "allele_row_count": allele_row_count,
             "genotype_row_count": genotype_row_count,
             "ploidy_quarantine_schema_version": POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,
+            "decomposed_allele_merge_schema_version": (
+                POP_DECOMPOSED_ALLELE_MERGE_SCHEMA_VERSION
+            ),
             "quarantined_coordinate_count": quarantine.coordinate_count,
         },
     )
