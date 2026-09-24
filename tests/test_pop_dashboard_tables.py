@@ -30,6 +30,10 @@ from snp_pipeline.pop_comparison_summary import (
     QUALITY_SUMMARY_FIELDNAMES,
     SAMPLE_SUMMARY_FIELDNAMES,
 )
+from snp_pipeline.pop_comparison import (
+    ALLELE_FREQUENCY_FIELDNAMES,
+    POP_ALLELE_FREQUENCY_SCHEMA_VERSION,
+)
 from snp_pipeline.population_structure import (
     DISTANCE_CORRELATION_FIELDNAMES,
     DISTANCE_FIELDNAMES,
@@ -37,6 +41,8 @@ from snp_pipeline.population_structure import (
     POP_DISTANCE_METRICS_SCHEMA_VERSION,
 )
 from snp_pipeline.reporting.pop_dashboard_tables import (
+    COMPARISON_DETAIL,
+    COMPARISON_TABLES,
     POP_DASHBOARD_DISTANCE_MAX_CALLERS,
     POP_DISTANCE_PLOTTED_METRIC,
     POP_DASHBOARD_REFUSAL_PREAMBLE,
@@ -179,11 +185,12 @@ def write_pop_dashboard_fixture(
     refuse: tuple[str, ...] = (),
     omit: tuple[str, ...] = (),
 ) -> Path:
-    """A results root carrying the eight tables the dashboard reads.
+    """A results root carrying the nine tables the dashboard reads.
 
-    Only those eight: no caller manifests, no detailed comparisons, no
-    run_manifest.json. The page renders without them, and a fixture that
-    carried them would be testing the parts of the page that are not changing.
+    Only those nine: no caller manifests, no run_manifest.json, and of the
+    detailed comparisons only ``allele_frequency.tsv``, which the AF scatter
+    reads. The page renders without the rest, and a fixture that carried them
+    would be testing the parts of the page that are not changing.
 
     ``refuse`` stamps a table with a version no reader accepts and ``omit``
     deletes it, both by the key the page knows the table by. Neither writes a
@@ -364,19 +371,32 @@ def write_pop_dashboard_fixture(
             for caller in FIXTURE_CALLERS
         ],
     )
+    for caller in FIXTURE_CALLERS:
+        write_tsv(
+            root / "comparisons" / caller / "allele_frequency.tsv",
+            ALLELE_FREQUENCY_FIELDNAMES,
+            _af_detail_rows(POP_ALLELE_FREQUENCY_SCHEMA_VERSION, caller, 3),
+        )
     for key in (*refuse, *omit):
         if key not in {spec.key for spec in POP_DASHBOARD_TABLES}:
             raise AssertionError(f"no dashboard table answers to {key!r}")
     for spec in POP_DASHBOARD_TABLES:
-        path = (
-            tables / spec.filename
-            if spec.location == "comparison_tables"
-            else structure / spec.filename
-        )
-        if spec.key in omit:
-            path.unlink()
-        elif spec.key in refuse:
-            _restamp(path, UNREADABLE_SCHEMA_VERSION)
+        # One table is a file per comparison rather than one file, so `refuse`
+        # and `omit` act on every one of them: the reader's rule is that a
+        # refusal empties the panel, not that it drops a caller.
+        if spec.location == COMPARISON_DETAIL:
+            paths = [
+                root / "comparisons" / caller / spec.filename for caller in FIXTURE_CALLERS
+            ]
+        elif spec.location == COMPARISON_TABLES:
+            paths = [tables / spec.filename]
+        else:
+            paths = [structure / spec.filename]
+        for path in paths:
+            if spec.key in omit:
+                path.unlink()
+            elif spec.key in refuse:
+                _restamp(path, UNREADABLE_SCHEMA_VERSION)
     return root
 
 
@@ -398,6 +418,7 @@ def load_fixture(root: Path, **kwargs) -> dict:
         comparison_tables_root=root / "tables",
         summaries_root=root / "summaries",
         population_structure_dir=root / "population_structure" / "union",
+        comparisons_root=root / "comparisons",
         **kwargs,
     )
 
@@ -591,6 +612,7 @@ def test_every_dashboard_table_accepts_only_the_version_its_writer_stamps() -> N
         "genotype_summary": POP_GENOTYPE_CONCORDANCE_SUMMARY_SCHEMA_VERSION,
         "sample_summary": POP_SAMPLE_CONCORDANCE_SUMMARY_SCHEMA_VERSION,
         "af_summary": POP_ALLELE_FREQUENCY_SUMMARY_SCHEMA_VERSION,
+        "af_detail": POP_ALLELE_FREQUENCY_SCHEMA_VERSION,
         "quality_summary": POP_QUALITY_FILTER_SUMMARY_SCHEMA_VERSION,
         "genotype_quality_summary": POP_GENOTYPE_QUALITY_SUMMARY_SCHEMA_VERSION,
         "distance": POP_DISTANCE_METRICS_SCHEMA_VERSION,
@@ -1597,3 +1619,131 @@ def test_a_quarantine_table_at_an_unreadable_version_is_not_read_as_zero(
     assert report.coordinate_count == 0
     assert report.kind == "warn"
     assert "ibs-ploidy-quarantine-v0-unreadable" in report.markdown
+
+
+# ---------------------------------------------------------------------------
+# The ninth table: one file per comparison, read through the same reader.
+# ---------------------------------------------------------------------------
+
+
+def _af_detail_rows(schema_version: str, caller: str, count: int) -> list[dict[str, object]]:
+    return [
+        _filled(
+            ALLELE_FREQUENCY_FIELDNAMES,
+            {
+                "schema_version": schema_version,
+                "caller": caller,
+                "allele_id": f"chr1:{index + 1}:A:G",
+                "chrom": "chr1",
+                "pos": str(index + 1),
+                "ref": "A",
+                "alt": "G",
+                "variant_type": "SNP",
+                "allele_status": "shared",
+                "truth_af": "0.25",
+                "caller_af": "0.26",
+                "signed_af_error": "0.01",
+                "absolute_af_error": "0.01",
+                "truth_af_bin": "common",
+            },
+        )
+        for index in range(count)
+    ]
+
+
+def test_the_af_detail_table_is_read_through_the_checked_reader(tmp_path: Path) -> None:
+    """The AF scatter's own file, under the validation the other eight get.
+
+    It is the one table the page drew from a bare reader, so its schema version
+    was printed in the provenance panel and compared with nothing -- which is
+    the state every other table was in before ``c19e0c0``.
+    """
+    reads = load_fixture(write_pop_dashboard_fixture(tmp_path / "root"))
+
+    read = reads["af_detail"]
+    assert read.problem is None
+    assert read.schema_version == POP_ALLELE_FREQUENCY_SCHEMA_VERSION
+    # Every comparison directory's rows, in directory order.
+    assert [row["caller"] for row in read.rows] == [
+        caller for caller in FIXTURE_CALLERS for _ in range(3)
+    ]
+
+
+def test_one_stale_comparison_refuses_the_whole_af_scatter(tmp_path: Path) -> None:
+    """A version no reader accepts costs the panel its rows and says so.
+
+    All of them, not that caller's. ``problem`` means "this read produced no
+    rows", and every panel that renders it -- the banner, the empty-figure note
+    -- says the panel under it is empty. A read that dropped one caller and
+    kept the rest would be a scatter silently missing a caller while the page
+    claimed a refusal, which is the shape ``load_pop_distance_table`` already
+    refuses for the same reason.
+    """
+    root = write_pop_dashboard_fixture(tmp_path / "root")
+    _restamp(
+        root / "comparisons" / FIXTURE_CALLERS[0] / "allele_frequency.tsv",
+        UNREADABLE_SCHEMA_VERSION,
+    )
+
+    reads = load_fixture(root)
+
+    read = reads["af_detail"]
+    assert read.rows == []
+    assert read.problem is not None
+    assert "allele_frequency" in read.problem
+    assert UNREADABLE_SCHEMA_VERSION in read.problem
+    assert read.schema_version == UNREADABLE_SCHEMA_VERSION
+    # And it reaches the banner and the panels through the one channel.
+    assert [read.key for read in pop_dashboard_schema_problems(reads.values())] == [
+        "af_detail"
+    ]
+    reason = pop_dashboard_empty_reason(reads, "No allele_frequency.tsv rows", "af_detail")
+    assert reason.refused is True
+    # The other eight are untouched.
+    assert [key for key, value in reads.items() if value.problem] == ["af_detail"]
+
+
+def test_a_missing_comparisons_tree_is_absent_rather_than_refused(tmp_path: Path) -> None:
+    """No file is a table to build, and the panel has always said so."""
+    root = write_pop_dashboard_fixture(tmp_path / "root")
+    for caller in FIXTURE_CALLERS:
+        (root / "comparisons" / caller / "allele_frequency.tsv").unlink()
+
+    read = load_fixture(root)["af_detail"]
+
+    assert read.rows == []
+    assert read.problem is None
+
+
+def test_the_af_detail_row_cap_declares_itself_when_it_bites(tmp_path: Path) -> None:
+    """The cap is per file, and the panel says whether it fired.
+
+    Measured on the study's own published comparisons, the cap fires today:
+    freebayes writes 2,060 rows and the default is 2,000. The file is ordered
+    by genomic position, so what the cap keeps is the lowest coordinates --
+    and the figure's own caption declared the policy rather than whether it
+    had bitten, which reads as a whole-genome scatter of the first chromosome.
+    """
+    root = write_pop_dashboard_fixture(tmp_path / "root")
+
+    reads = load_fixture(root, max_rows={"af_detail": 2})
+
+    read = reads["af_detail"]
+    assert read.problem is None
+    assert len(read.rows) == 2 * len(FIXTURE_CALLERS)
+    assert read.truncation is not None
+    assert "allele_frequency" in read.truncation
+    assert "IBS_DASHBOARD_AF_SCATTER_MAX_ROWS" in read.truncation
+    assert [value.key for value in pop_dashboard_partial_reads(reads.values())] == [
+        "af_detail"
+    ]
+
+
+def test_a_cap_the_files_do_not_reach_says_nothing(tmp_path: Path) -> None:
+    """The precision half: a declaration that always appears declares nothing."""
+    reads = load_fixture(
+        write_pop_dashboard_fixture(tmp_path / "root"), max_rows={"af_detail": 1000}
+    )
+
+    assert reads["af_detail"].truncation is None
+    assert pop_dashboard_partial_reads(reads.values()) == []

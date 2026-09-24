@@ -43,6 +43,9 @@ from snp_pipeline.pop_comparison_summary import (
     READABLE_POP_QUALITY_FILTER_SUMMARY_SCHEMA_VERSIONS,
     READABLE_POP_SAMPLE_CONCORDANCE_SUMMARY_SCHEMA_VERSIONS,
 )
+from snp_pipeline.pop_comparison import (
+    READABLE_POP_ALLELE_FREQUENCY_SCHEMA_VERSIONS,
+)
 from snp_pipeline.pop_reference_tables import (
     PLOIDY_QUARANTINE_RULE,
     READABLE_POP_PLOIDY_QUARANTINE_SCHEMA_VERSIONS,
@@ -61,6 +64,10 @@ from snp_pipeline.population_structure import (
 # universe directory.
 COMPARISON_TABLES = "comparison_tables"
 POPULATION_STRUCTURE = "population_structure"
+# One file per comparison directory rather than one file: ``comparisons/<caller>/
+# <filename>``. The AF scatter's own table is the only one shaped this way, and
+# it is why ``load_pop_dashboard_tables`` takes a comparisons root.
+COMPARISON_DETAIL = "comparison_detail"
 
 
 @dataclass(frozen=True)
@@ -107,6 +114,16 @@ POP_DASHBOARD_TABLES: tuple[PopDashboardTableSpec, ...] = (
         filename="allele_frequency_summary.tsv",
         readable=READABLE_POP_ALLELE_FREQUENCY_SUMMARY_SCHEMA_VERSIONS,
         location=COMPARISON_TABLES,
+    ),
+    # The detail behind af_summary, and the one table the page used to read
+    # past this reader. It sits next to its summary so the refusal banner --
+    # which reports in registry order -- names the two together.
+    PopDashboardTableSpec(
+        key="af_detail",
+        table="allele_frequency",
+        filename="allele_frequency.tsv",
+        readable=READABLE_POP_ALLELE_FREQUENCY_SCHEMA_VERSIONS,
+        location=COMPARISON_DETAIL,
     ),
     PopDashboardTableSpec(
         key="quality_summary",
@@ -620,11 +637,127 @@ def _read_distance_rows(
         ]
 
 
+# The setting that bounds the AF scatter, named here so the sentence a partial
+# read prints can tell a reader what to change. The page owns the value; this
+# module owns the declaration, because the declaration has to travel with the
+# rows.
+POP_DASHBOARD_AF_SCATTER_SETTING = "IBS_DASHBOARD_AF_SCATTER_MAX_ROWS"
+
+
+def load_pop_comparison_detail_table(
+    comparisons_root: Path | None,
+    *,
+    table: str,
+    readable: tuple[str, ...],
+    filename: str,
+    max_rows: int | None = None,
+    key: str = "",
+) -> PopDashboardTableRead:
+    """Read one detail table across every comparison directory, refusing as one.
+
+    The other eight tables are one file each. This one is a file per caller,
+    and that changes nothing about the rule and one thing about the arithmetic.
+
+    The rule: a version no reader accepts refuses the *table*, not the file it
+    was found in. ``problem`` means "this read produced no rows", and every
+    place that renders it -- the page banner, ``pop_dashboard_empty_reason``,
+    the empty-figure note -- says the panel under it is empty. Dropping the
+    stale caller and keeping the rest would put a scatter silently missing a
+    caller under a banner claiming a refusal, which is the pair of wrongs
+    ``load_pop_distance_table`` already declines to commit. The first refusal
+    in directory order is the one reported, in the validator's own words,
+    exactly as the first bad row is for a single file.
+
+    The arithmetic: ``max_rows`` is per file, because that is what the page's
+    setting has always meant and because one file is one caller -- so the cap
+    cannot drop a caller from the figure. It can still cut one short, and each
+    of these files is written in genomic order, so what a cut keeps is the
+    lowest coordinates. That is a partial read and it says so, on the channel
+    partial reads travel: rows are kept, the numbers are real, and the sentence
+    beside them says how many of how many.
+    """
+    root = None if comparisons_root is None else Path(comparisons_root)
+    rows: list[dict[str, str]] = []
+    schema_version = ""
+    truncated: list[tuple[Path, int, int]] = []
+    directories = (
+        sorted(path for path in root.glob("*") if path.is_dir())
+        if root is not None and root.is_dir()
+        else []
+    )
+    for directory in directories:
+        path = directory / filename
+        found, version, problem = _read_validated(
+            path, table=table, readable=readable, max_rows=max_rows
+        )
+        if problem is not None:
+            return PopDashboardTableRead(
+                key=key or table,
+                table=table,
+                path=path,
+                rows=[],
+                schema_version=version,
+                problem=problem,
+            )
+        if version:
+            schema_version = version
+        rows.extend(found)
+        if max_rows is not None and len(found) == max_rows:
+            total = _tsv_row_count(path)
+            if total > max_rows:
+                truncated.append((path, max_rows, total))
+    return PopDashboardTableRead(
+        key=key or table,
+        table=table,
+        path=root if root is not None else Path(filename),
+        rows=rows,
+        schema_version=schema_version,
+        problem=None,
+        truncation=(
+            _detail_truncation(table, truncated, scanned=len(directories))
+            if truncated
+            else None
+        ),
+    )
+
+
+def _tsv_row_count(path: Path) -> int:
+    """Rows after the header, counted without holding the file."""
+    with path.open(encoding="utf-8", newline="") as handle:
+        return max(sum(1 for _ in handle) - 1, 0)
+
+
+def _detail_truncation(
+    table: str, truncated: Sequence[tuple[Path, int, int]], *, scanned: int
+) -> str:
+    """One sentence, for the banner and for the figure's own axes.
+
+    It names how many comparisons were cut, out of how many were read, by how
+    much each -- and the one setting that stops it. The figure's caption says
+    what the cap is, which is true whether or not the cap fired; this says
+    which of those happened, and it is the half a reader cannot infer.
+    """
+    cap = truncated[0][1]
+    largest = max(total for _, _, total in truncated)
+    cuts = ", ".join(
+        f"{path.parent.name} {kept:,} of {total:,}"
+        for path, kept, total in sorted(truncated, key=lambda entry: entry[0].parent.name)
+    )
+    return (
+        f"{table}: {len(truncated)} of {scanned} comparison(s) cut at "
+        f"{POP_DASHBOARD_AF_SCATTER_SETTING}={cap:,} rows ({cuts}). Each file "
+        "is written in genomic order, so the rows kept are the lowest "
+        "coordinates rather than a sample of the file. Set "
+        f"{POP_DASHBOARD_AF_SCATTER_SETTING}={largest} to draw every row."
+    )
+
+
 def load_pop_dashboard_tables(
     *,
     comparison_tables_root: Path,
     summaries_root: Path,
     population_structure_dir: Path,
+    comparisons_root: Path | None = None,
     max_rows: Mapping[str, int] | None = None,
     distance_bound: PopDistanceBound | None = None,
 ) -> dict[str, PopDashboardTableRead]:
@@ -633,6 +766,12 @@ def load_pop_dashboard_tables(
     One call rather than eight, because the set is a property of the page and
     not of any one cell: a ninth table added to ``POP_DASHBOARD_TABLES`` is
     read, checked and reported on without the notebook changing.
+
+    ``comparisons_root`` is where the detail tables live -- one directory per
+    comparison. It is optional because a caller that has no comparisons tree
+    has no such table, and an absent table is one to build rather than one to
+    refuse; leaving it out reads as absent, which is what the page's panels
+    have always said about a table that is not there.
 
     ``distance_bound`` is the one table-specific argument, and it is one
     because the bound is a property of what that table's single figure does
@@ -643,6 +782,16 @@ def load_pop_dashboard_tables(
     caps = dict(max_rows or {})
     reads: dict[str, PopDashboardTableRead] = {}
     for spec in POP_DASHBOARD_TABLES:
+        if spec.location == COMPARISON_DETAIL:
+            reads[spec.key] = load_pop_comparison_detail_table(
+                comparisons_root,
+                table=spec.table,
+                readable=spec.readable,
+                filename=spec.filename,
+                max_rows=caps.get(spec.key),
+                key=spec.key,
+            )
+            continue
         if spec.location == COMPARISON_TABLES:
             candidates = [
                 Path(comparison_tables_root) / spec.filename,

@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import gzip
 import json
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
+from conftest import recording_scratch_directories
 
 from snp_pipeline import pop_freebayes
 from snp_pipeline.errors import InputValidationError
@@ -274,3 +278,55 @@ def _write_population_config(
         encoding="utf-8",
     )
     return config
+
+
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
+def test_the_sample_reorder_leaves_no_header_line_naming_its_scratch_directory(
+    tmp_path: Path,
+) -> None:
+    """The reorder is an atomic write, so its argv names nothing that lasts.
+
+    It writes the sample file and the reordered VCF into a temporary directory
+    beside the output and moves the result over the original. bcftools would
+    stamp both of those paths into the header, and this is the file the
+    regional-imputation bundle passes on.
+
+    Measured on the header rather than on the argv, because the argv is what
+    the fix changes and the header is what a reader opens. The autouse
+    scratch-path guard cannot reach it: a VCF header is bgzipped, so the dead
+    path is in the file without being in its bytes.
+    """
+    config_path = _write_population_config(tmp_path)
+    config = load_population_config(config_path, project_root=tmp_path)
+    output_vcf = tmp_path / "raw.vcf.gz"
+    plain = tmp_path / "raw.vcf"
+    plain.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##contig=<ID=chr1,length=100>\n"
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS2\tS1\n"
+        "chr1\t2\t.\tA\tG\t50\tPASS\t.\tGT\t0/1\t1/1\n",
+        encoding="ascii",
+    )
+    subprocess.run(
+        ["bcftools", "view", "-Oz", "-o", str(output_vcf), str(plain)],
+        check=True,
+        capture_output=True,
+    )
+
+    with recording_scratch_directories(
+        "snp_pipeline.pop_freebayes.tempfile.TemporaryDirectory"
+    ) as scratch:
+        pop_freebayes._reorder_vcf_samples(config, output_vcf=output_vcf)
+
+    assert len(scratch) == 1
+    assert not scratch[0].exists(), "the run kept its scratch directory"
+    with gzip.open(output_vcf, "rt", encoding="utf-8") as handle:
+        header = [line for line in handle if line.startswith("#")]
+    # The reorder happened -- otherwise this test proves nothing about it.
+    assert any(line.startswith("#CHROM") and "\tS1\tS2\n" in line for line in header), header
+    named = [line.rstrip("\n") for line in header if str(scratch[0]) in line]
+    assert not named, (
+        "the reordered VCF's header names a directory the run deleted:\n  "
+        + "\n  ".join(named)
+    )

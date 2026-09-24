@@ -74,18 +74,6 @@ def _(csv, io, json, Path):
         with path.open(encoding="utf-8", newline="") as handle:
             return list(csv.DictReader(handle, delimiter="\t"))
 
-    def read_tsv_limited(path: Path, *, max_rows: int) -> list[dict[str, str]]:
-        if not path.exists() or max_rows <= 0:
-            return []
-        with path.open(encoding="utf-8", newline="") as handle:
-            reader = csv.DictReader(handle, delimiter="\t")
-            rows = []
-            for index, row in enumerate(reader):
-                if index >= max_rows:
-                    break
-                rows.append(row)
-            return rows
-
     def read_json(path: Path) -> dict:
         if not path.exists():
             return {}
@@ -197,7 +185,6 @@ def _(csv, io, json, Path):
         fmt_seconds,
         read_json,
         read_tsv,
-        read_tsv_limited,
         resolve_existing_path,
         runtime_caller_label,
         rows_to_tsv_bytes,
@@ -217,7 +204,6 @@ def _(
     os,
     read_json,
     read_tsv,
-    read_tsv_limited,
     runtime_caller_label,
     POP_DASHBOARD_DISTANCE_MAX_CALLERS,
     POP_DASHBOARD_DISTANCE_MAX_PAIRS,
@@ -285,20 +271,12 @@ def _(
     comparison_root = comparison_tables_root.parent / "comparisons"
     if not comparison_root.exists():
         comparison_root = pop_root / "comparisons"
-    af_detail_rows = []
-    if comparison_root.exists():
-        for comparison_dir in sorted(path for path in comparison_root.glob("*") if path.is_dir()):
-            for _row in read_tsv_limited(
-                comparison_dir / "allele_frequency.tsv",
-                max_rows=af_scatter_max_rows,
-            ):
-                af_detail_rows.append(_row)
     population_structure_universe = os.environ.get("IBS_DASHBOARD_DISTANCE_UNIVERSE", "union")
     population_structure_root = pop_root / "population_structure"
     population_structure_dir = population_structure_root / population_structure_universe
     if not population_structure_dir.exists():
         population_structure_dir = population_structure_root
-    # The eight published tables this page shows a schema_version for are read
+    # The nine published tables this page shows a schema_version for are read
     # through one guarded call. Each carries its own version in every row, and
     # the reader refuses a version whose columns these panels were not written
     # for -- rather than binning by a column that moved and drawing a plausible
@@ -308,8 +286,17 @@ def _(
         comparison_tables_root=comparison_tables_root,
         summaries_root=pop_root / "summaries",
         population_structure_dir=population_structure_dir,
+        # allele_frequency.tsv is one file per comparison rather than one
+        # file. It was the one table the page read past this call, so its
+        # schema version was printed in the provenance panel and compared with
+        # nothing -- the state the other eight were in before c19e0c0.
+        comparisons_root=comparison_root,
         max_rows={
             "distance_correlation": distance_correlation_max_rows,
+            # Per file, which is per caller, so the cap cannot take a caller
+            # out of the scatter. It can still cut one short, and the reader
+            # says so on the partial-read channel when it does.
+            "af_detail": af_scatter_max_rows,
         },
         distance_bound=distance_bound,
     )
@@ -325,10 +312,16 @@ def _(
     # on the page they downloaded it from.
     distance_pair_sample_note = dashboard_tables["distance"].truncation or ""
     distance_correlation_rows = dashboard_tables["distance_correlation"].rows
+    af_detail_rows = dashboard_tables["af_detail"].rows
+    # Empty unless the per-file row cap bit. Drawn inside the scatter's own
+    # axes, so the declaration is in the SVG a reader downloads and not only on
+    # the page they downloaded it from.
+    af_scatter_truncation_note = dashboard_tables["af_detail"].truncation or ""
     return (
         af_summary_rows,
         af_detail_rows,
         af_scatter_max_rows,
+        af_scatter_truncation_note,
         bundle_manifest,
         caller_dirs,
         caller_manifests,
@@ -2445,10 +2438,13 @@ def _(
 def _(
     af_detail_rows,
     af_scatter_max_rows,
+    af_scatter_truncation_note,
+    empty_figure_note,
     mo,
     plt,
     scatter_caller_color,
     short_label,
+    textwrap,
     to_float,
     variant_type_order,
 ):
@@ -2507,9 +2503,39 @@ def _(
             fontsize=10,
         )
     else:
-        axes_af_scatter[0].text(0.5, 0.5, "No allele_frequency.tsv rows", ha="center", va="center")
-        axes_af_scatter[0].set_axis_off()
-    fig_af_scatter.subplots_adjust(left=0.08, right=0.98, bottom=0.24, top=0.88, wspace=0.14)
+        # Not a hard-coded "no rows": this table is read through the checked
+        # loader now, so an empty panel can mean the file is missing or that a
+        # version no reader accepts was refused, and "no such file" is a guess
+        # exactly when a reader is trying to tell the two apart.
+        empty_figure_note(
+            axes_af_scatter[0],
+            "No allele_frequency.tsv rows under comparisons/<caller>/.",
+            "af_detail",
+        )
+    if af_scatter_truncation_note:
+        # Inside the figure, for the reason the empty-state note is: this panel
+        # carries an SVG download, and the caption above declares the policy --
+        # "capped at 2,000 rows per caller" -- whether or not the cap fired.
+        # Which of those happened is the fact a reader needs, and it has to
+        # travel with the file.
+        fig_af_scatter.text(
+            0.5,
+            0.985,
+            textwrap.fill(af_scatter_truncation_note, width=104),
+            ha="center",
+            va="top",
+            fontsize=7,
+            color="#b45309",
+        )
+    # The note needs room above the axes, and this is the last word on the
+    # layout -- setting `top` inside the branch above would be overwritten here.
+    fig_af_scatter.subplots_adjust(
+        left=0.08,
+        right=0.98,
+        bottom=0.24,
+        top=0.82 if af_scatter_truncation_note else 0.88,
+        wspace=0.14,
+    )
     mo.vstack(
         [
             mo.md("### Truth AF vs Caller AF Scatter"),

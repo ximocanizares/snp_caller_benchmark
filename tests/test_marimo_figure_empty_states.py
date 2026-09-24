@@ -15,15 +15,17 @@ Ten figures hand-edited is how this gap comes back with the eleventh, so what
 is checked here is not a list of panels. It is derived from the notebook:
 
   * the checked tables are whatever ``load_pop_dashboard_tables`` returns, and
-    the keys are narrowed at each ``dashboard_tables["key"]`` subscript;
+    the keys are narrowed at each ``dashboard_tables["key"]`` subscript and
+    each ``dashboard_tables.get("key")``;
   * taint follows assignments, comprehensions, ``for`` targets and container
     mutation (``rows.append(...)``) through the marimo dataflow graph -- a
     cell's parameters are its inputs and its ``return`` tuple its outputs --
     and into the parameters of a helper defined inside a cell, once per call
-    site rather than once over all of them;
-  * an empty state is a ``.text``/``.annotate`` call drawing a string
-    *constant* into the axes -- every one in this tree is an empty state, and
-    nothing else draws a constant string;
+    site rather than once over all of them; and it follows what a loop over
+    those rows *decided*, so a flag set inside one carries the table too;
+  * an empty state is a ``.text``/``.annotate`` call drawing a written message
+    into the axes -- a string constant, or a choice between two of them.
+    Every one in this tree is an empty state, and nothing else draws one;
   * the tables an empty state is about are the ones feeding the nearest
     ``if`` it sits under, in whichever branch. The guard is what decides: a
     cell can read a checked table and still have a figure that is empty for
@@ -37,27 +39,46 @@ What this covers. A figure panel added over a checked table fails this test
 until it says why it is empty -- with no list to remember -- when its rows
 reach it as a cell parameter, through intermediate variables, comprehensions,
 ``for`` targets or ``rows.append(...)``, or as a parameter of a plotting
-helper called by name, judged once per call site; and whatever its guard is
-written as, ``if rows:``, ``if not rows:`` or ``if len(rows) == 0:``, in
-either branch.
+helper called by name, judged once per call site; whatever its guard is
+written as, ``if rows:``, ``if not rows:``, ``if len(rows) == 0:`` or
+``if not _plotted:`` over a flag a loop over those rows set, in either branch.
 
-What it cannot see, measured rather than assumed and pinned by
+What it cannot see. Two different shapes of gap, both measured against this
+page rather than assumed, and both pinned as code so the list cannot drift
+from the behaviour.
+
+Empty states it recognises and cannot trace to a table, pinned by
 ``test_the_shapes_this_check_cannot_see``:
 
   * a helper that hands its rows to a second helper -- taint crosses one
     call, not two;
   * a helper called through ``**kwargs``, reached under another name, or
     defined with ``@app.function`` instead of inside a cell;
-  * ``dashboard_tables[<variable>]`` -- only a string literal narrows to a
-    table, so a computed key derives none;
-  * a panel that signals emptiness without drawing a message: an empty axes
-    with a title and nothing in it. There is no honest check for that one --
-    "renders nothing" is what most of these figures do most of the time.
+  * ``dashboard_tables[<variable>]`` and ``.get(<variable>)`` -- only a string
+    literal narrows to a table, so a computed key derives none.
 
-Those are the limits of an AST taint pass, and the first three are shapes this
-page does not use. The guarantee is worth having for the shapes it does cover.
-It is not a proof that no figure can be silent, and it should not be quoted as
-one.
+Messages about an empty figure it does not read as empty states at all, so no
+check here has anything to say about them, pinned by
+``test_the_shapes_this_check_does_not_read_as_an_empty_state``:
+
+  * an empty state written as the axes title, ``axis.set_title("No distance
+    rows")``. Not an oversight and not fixable here: this page draws twelve
+    constant-string titles and five of them sit under a guard deriving a
+    checked table, every one the title of a figure full of data. Nothing in
+    the syntax tells a title from a message;
+  * an empty state written as an f-string. Both f-string messages this page
+    draws into axes are data labels beside a bar, and both sit under a guard
+    deriving a checked table, so reading one as an empty state would report
+    two full figures.
+
+And one that is neither, because there is nothing to read: a panel that
+signals emptiness without drawing a message at all -- an empty axes with a
+title and nothing in it. There is no honest check for that one; "renders
+nothing" is what most of these figures do most of the time.
+
+Those are the limits of an AST pass over one page. The guarantee is worth
+having for the shapes it does cover. It is not a proof that no figure can be
+silent, and it should not be quoted as one.
 """
 
 from __future__ import annotations
@@ -143,12 +164,28 @@ def table_keys_of(expression: ast.expr, taint: dict[str, frozenset[str]]) -> fro
 
     A subscript of the loader's result by a string literal narrows to that one
     table and is not descended into, which is what turns one ``ALL`` seed into
-    the eight per-table facts the panels are actually about.
+    the nine per-table facts the panels are actually about. ``.get("key")``
+    narrows the same way and for the same reason: it is the other spelling of
+    the same read, and a panel written with it was exempt -- the taint stayed
+    ``{"*"}``, which is stripped before a figure is judged, so the panel looked
+    fed by nothing at all.
     """
     keys: set[str] = set()
     pending: list[ast.AST] = [expression]
     while pending:
         node = pending.pop()
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get"
+            and isinstance(node.func.value, ast.Name)
+            and EVERY_TABLE in taint.get(node.func.value.id, frozenset())
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        ):
+            keys.add(node.args[0].value)
+            continue
         if (
             isinstance(node, ast.Subscript)
             and isinstance(node.value, ast.Name)
@@ -219,6 +256,20 @@ def scope_taint(
             keys = table_keys_of(source, taint)
             if keys:
                 for name in _assigned(node):
+                    taint[name] = taint.get(name, frozenset()) | keys
+        # And what a loop over a checked table's rows *decides*, not only what
+        # it carries. `_plotted = False; for row in rows: _plotted = True; if
+        # not _plotted:` guards the same panel on the same table through a
+        # name the data never flows into, and that panel was exempt. A value
+        # bound inside such a loop is a fact about the rows it looped over.
+        for node in _own_nodes(scope):
+            if not isinstance(node, (ast.For, ast.AsyncFor)):
+                continue
+            keys = table_keys_of(node.iter, taint)
+            if not keys:
+                continue
+            for statement in ast.walk(node):
+                for name in _assigned(statement):
                     taint[name] = taint.get(name, frozenset()) | keys
         if taint == before:
             break
@@ -355,19 +406,32 @@ def _message_argument(call: ast.AST) -> ast.expr | None:
     return message
 
 
-def is_inline_empty_state(node: ast.AST) -> bool:
-    """A hard-coded message drawn into the axes.
+def _is_written_message(message: ast.expr | None) -> bool:
+    """Whether this message is words someone wrote rather than a computed one.
 
-    A computed message is not one: the figure-note helper draws the reason it
-    was handed, and recognising that as an empty state would flag the helper
-    itself. That is the escape hatch, and it reads as ordinary code rather
-    than as a marker to remember -- the same bargain
+    A string constant is, and so is a choice between two of them --
+    ``"No rows" if not rows else ""`` draws the same four words under the same
+    condition and was exempt for being an ``IfExp``. Both branches have to be
+    constants: one computed branch makes the whole thing a computed message.
+
+    A computed message is not one, and that is the escape hatch. The
+    figure-note helper draws the reason it was handed, and recognising that as
+    an empty state would flag the helper itself. It reads as ordinary code
+    rather than as a marker to remember -- the same bargain
     ``test_marimo_cell_outputs`` strikes.
     """
+    if isinstance(message, ast.Constant):
+        return isinstance(message.value, str)
+    if isinstance(message, ast.IfExp):
+        return _is_written_message(message.body) and _is_written_message(message.orelse)
+    return False
+
+
+def is_inline_empty_state(node: ast.AST) -> bool:
+    """A hard-coded message drawn into the axes."""
     if not isinstance(node, ast.Call):
         return False
-    message = _message_argument(node)
-    return isinstance(message, ast.Constant) and isinstance(message.value, str)
+    return _is_written_message(_message_argument(node))
 
 
 def is_routed_empty_state(node: ast.AST) -> bool:
@@ -915,6 +979,131 @@ def _(plot_metric, runtime_rows):
     ]
 
 
+def test_the_derivation_narrows_through_get_as_well_as_a_subscript(tmp_path: Path) -> None:
+    """``dashboard_tables.get("distance")`` is the same read, spelled twice.
+
+    It used to leave the taint at the loader's own ``{"*"}``, which is stripped
+    before a figure is judged, so a panel written this way derived no table and
+    its empty state was exempt -- the one spelling difference between a checked
+    panel and an unchecked one.
+    """
+    states = _states(
+        LOADER_CELL
+        + '''@app.cell
+def _(dashboard_tables, plt):
+    picked_rows = dashboard_tables.get("distance").rows
+    fig, ax = plt.subplots()
+    if picked_rows:
+        ax.plot(picked_rows)
+    else:
+        ax.text(0.5, 0.5, "No distance rows", ha="center")
+    return
+''',
+        tmp_path,
+    )
+
+    assert [(state.inline, state.fed_by) for state in states] == [(True, ("distance",))]
+
+
+def test_the_derivation_reads_a_guard_on_what_a_loop_over_the_rows_decided(
+    tmp_path: Path,
+) -> None:
+    """A flag is not rows, and it is still a fact about them.
+
+    ``_plotted`` never holds a row, so no amount of following the data reaches
+    it; what reaches it is the loop it was set inside. A panel guarded this way
+    is empty exactly when the checked table had nothing in it, which is the
+    property the whole module is about.
+    """
+    states = _states(
+        LOADER_CELL
+        + '''@app.cell
+def _(distance_rows, plt):
+    fig, ax = plt.subplots()
+    _plotted = False
+    for _row in distance_rows:
+        ax.plot(_row)
+        _plotted = True
+    if not _plotted:
+        ax.text(0.5, 0.5, "No distance rows", ha="center")
+    return
+''',
+        tmp_path,
+    )
+
+    assert [(state.inline, state.fed_by) for state in states] == [(True, ("distance",))]
+
+
+def test_a_flag_set_in_a_loop_over_an_unchecked_source_is_left_alone(
+    tmp_path: Path,
+) -> None:
+    """The precision half of reading a loop's decision."""
+    states = _states(
+        LOADER_CELL
+        + '''@app.cell
+def _(plt, runtime_rows):
+    fig, ax = plt.subplots()
+    _plotted = False
+    for _row in runtime_rows:
+        ax.plot(_row)
+        _plotted = True
+    if not _plotted:
+        ax.text(0.5, 0.5, "No runtime rows", ha="center")
+    return
+''',
+        tmp_path,
+    )
+
+    assert [(state.inline, state.fed_by) for state in states] == [(True, ())]
+
+
+def test_the_derivation_sees_a_message_chosen_between_two_constants(
+    tmp_path: Path,
+) -> None:
+    """``"No rows" if not rows else ""`` draws the same words under the same test.
+
+    Written as a conditional it was not a ``Constant``, so it was not an empty
+    state at all -- the panel drew four words about a refused table and this
+    module had nothing to say about it.
+    """
+    states = _states(
+        LOADER_CELL
+        + '''@app.cell
+def _(distance_rows, plt):
+    fig, ax = plt.subplots()
+    ax.plot(distance_rows)
+    if not distance_rows:
+        ax.text(0.5, 0.5, "No distance rows" if not distance_rows else "", ha="center")
+    return
+''',
+        tmp_path,
+    )
+
+    assert [(state.inline, state.fed_by) for state in states] == [(True, ("distance",))]
+
+
+def test_a_message_with_one_computed_branch_stays_the_escape_hatch(tmp_path: Path) -> None:
+    """One computed branch makes the whole message computed.
+
+    That is what keeps ``empty_figure_note`` -- which draws the reason it was
+    handed -- from being reported as an inline empty state, and with it every
+    figure routed through it.
+    """
+    states = _states(
+        LOADER_CELL
+        + '''@app.cell
+def _(distance_rows, plt, reason):
+    fig, ax = plt.subplots()
+    if not distance_rows:
+        ax.text(0.5, 0.5, reason if not distance_rows else "", ha="center")
+    return
+''',
+        tmp_path,
+    )
+
+    assert states == []
+
+
 LIMITS = {
     "a helper handing its rows to a second helper": '''@app.cell
 def _(plt):
@@ -1026,4 +1215,68 @@ def test_the_shapes_this_check_cannot_see(shape: str, tmp_path: Path) -> None:
 
     assert [(state.inline, state.fed_by) for state in states] == [(True, ())], (
         f"{shape!r} is no longer a gap; update the module docstring"
+    )
+
+
+# The other half of the limits, and a different shape of gap. The cases in
+# ``LIMITS`` are empty states this module recognises and cannot trace to a
+# table. These are messages about an empty figure that it does not recognise
+# as empty states at all, so nothing about them reaches any of the checks
+# above -- not the silence check, not the naming check.
+#
+# Both were reproduced against this page before being written down, and both
+# are here because recognising them would report figures that are full.
+SHAPES_NOT_READ_AS_EMPTY_STATES = {
+    # Measured rather than assumed, and the measurement is the reason. The
+    # population dashboard draws twelve constant-string titles and five of
+    # them sit under a guard that derives a checked table -- every one of them
+    # the title of a figure full of data. A title is what a figure is called,
+    # not what it says when it has nothing to draw, and no rule over the
+    # syntax can tell "SNP-only Kosman distance" from "No distance rows".
+    "an empty state drawn as the axes title": '''@app.cell
+def _(distance_rows, plt):
+    fig, ax = plt.subplots()
+    if distance_rows:
+        ax.plot(distance_rows)
+    else:
+        ax.set_title("No distance rows")
+    return
+''',
+    # Also measured. Both f-string messages this page draws into axes are data
+    # labels -- `f'{_value:.4f}'` beside a bar, `f' {fmt_count(_total)}'` at
+    # the end of one -- and both sit under a guard deriving a checked table.
+    # Recognising an f-string as an empty state would report both, and the
+    # only ways out would be to mark them or to weaken the rule until it
+    # caught nothing.
+    "an empty state written as an f-string": '''@app.cell
+def _(distance_rows, plt):
+    fig, ax = plt.subplots()
+    if distance_rows:
+        ax.plot(distance_rows)
+    else:
+        ax.text(0.5, 0.5, f"No distance rows", ha="center")
+    return
+''',
+}
+
+
+@pytest.mark.parametrize(
+    "shape", sorted(SHAPES_NOT_READ_AS_EMPTY_STATES), ids=lambda text: text
+)
+def test_the_shapes_this_check_does_not_read_as_an_empty_state(
+    shape: str, tmp_path: Path
+) -> None:
+    """Messages about an empty figure that this module never sees.
+
+    Pinned for the same reason ``LIMITS`` is: the docstring says these are not
+    covered, and a stated limit that has quietly stopped matching the
+    behaviour is worse than no statement at all.
+
+    Unlike ``LIMITS``, these produce no state -- so a panel written this way
+    is not exempt from the rule, it is outside it. If one starts failing, the
+    analysis got better; delete the case and take the bullet out of the module
+    docstring.
+    """
+    assert _states(LOADER_CELL + SHAPES_NOT_READ_AS_EMPTY_STATES[shape], tmp_path) == [], (
+        f"{shape!r} is read as an empty state now; update the module docstring"
     )

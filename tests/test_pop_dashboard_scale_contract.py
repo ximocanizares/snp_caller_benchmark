@@ -33,23 +33,26 @@ def test_pop_dashboard_reads_only_bounded_materialized_inputs() -> None:
     assert "IBS_DASHBOARD_DISTANCE_MAX_PAIRS" in source
     assert "IBS_DASHBOARD_DISTANCE_PAIR_SEED" in source
 
-    assert re.search(
-        r"af_detail_rows\s*=\s*\[\].*?read_tsv_limited\(\s*"
-        r"comparison_dir / \"allele_frequency\.tsv\"",
-        source,
-        flags=re.DOTALL,
-    )
-    # The two population-structure tables are read through
-    # `reporting.pop_dashboard_tables`, which checks their schema version. The
-    # bounds came with them and are what this test is about: the call has to
-    # be handed both, or the page loads a whole distance table into a cell.
+    # The AF scatter's own table went the other way: it used to be read past
+    # the checked loader, with its cap applied by a bare `break`. It is read
+    # through the loader now, and the cap travels with it as a per-file bound
+    # -- per file is per caller, so the cap cannot take a caller out of the
+    # figure. That it is read through the loader at all is pinned by the
+    # registry-driven test below; what this pins is that the bound came with
+    # it, or the page loads every comparison's whole detail table into a cell.
+    #
+    # The two population-structure tables are read the same way. The bounds
+    # came with them and are what this test is about: the call has to be
+    # handed all three, or the page loads a whole distance table into a cell.
     # The correlation table is bounded by design at callers x metrics and
     # keeps its row cap; the distance table is bounded in callers and sample
     # pairs, which is what it is actually made of.
     assert re.search(
         r"load_pop_dashboard_tables\(.*?"
+        r"comparisons_root=comparison_root,.*?"
         r"max_rows=\{.*?"
         r"\"distance_correlation\": distance_correlation_max_rows,.*?"
+        r"\"af_detail\": af_scatter_max_rows,.*?"
         r"distance_bound=distance_bound,",
         source,
         flags=re.DOTALL,
@@ -334,3 +337,45 @@ def _scatter_cell() -> ast.FunctionDef:
     ]
     assert len(scatter) == 1, "expected exactly one cell building the distance scatter"
     return scatter[0]
+
+
+def _af_scatter_cell() -> ast.FunctionDef:
+    scatter = [cell for cell in _dashboard_cells() if "fig_af_scatter" in _assigned_names(cell)]
+    assert len(scatter) == 1, "expected exactly one cell building the AF scatter"
+    return scatter[0]
+
+
+def test_the_af_scatter_carries_its_own_truncation_note() -> None:
+    """The caption declares the policy; this declares whether it fired.
+
+    "Capped at 2,000 rows per caller" is true of a figure drawing 1,900 rows
+    and of one drawing the first 2,000 of 2,060, and those are different
+    pictures: each comparison's file is written in genomic order, so what a cut
+    keeps is the lowest coordinates. Measured on the study's own published
+    comparisons the cap does fire -- freebayes writes 2,060 rows against a
+    default of 2,000 -- so this is not a precaution.
+
+    Inside the figure rather than beside it, for the reason the distance
+    scatter's note is: that panel carries an SVG download, and a note in a
+    callout next to the figure is not in the file a reader takes away.
+    """
+    source = DASHBOARD.read_text(encoding="utf-8")
+    assert "af_scatter_truncation_note" in source
+
+    drawn = [
+        node
+        for node in ast.walk(_af_scatter_cell())
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in {"text", "annotate", "set_title"}
+        and any(
+            isinstance(inner, ast.Name) and inner.id == "af_scatter_truncation_note"
+            for argument in node.args
+            for inner in ast.walk(argument)
+        )
+    ]
+    assert drawn, (
+        "the AF scatter does not draw af_scatter_truncation_note into the "
+        "figure, so a downloaded SVG of a truncated read would claim to be "
+        "the whole table"
+    )

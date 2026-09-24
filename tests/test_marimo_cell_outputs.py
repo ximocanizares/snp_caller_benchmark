@@ -1,4 +1,9 @@
-"""Every renderable a notebook cell builds has to reach the page.
+"""No notebook cell may build a panel and throw it away.
+
+That is the rule. What this module enforces it over is narrower than that
+sentence, and the narrowing is written down at the bottom and pinned by a
+test -- because a rule stated wider than it is checked is how the next person
+stops reading either.
 
 A marimo cell renders exactly one thing: the value of its last *expression*.
 Everything else it evaluates is computed and thrown away. Two shapes lose a
@@ -34,7 +39,11 @@ A renderable expression is one whose value exists only to be looked at:
 
   * a call rooted at the notebook's ``marimo`` alias -- ``mo.md(...)``,
     ``mo.ui.table(...)``, ``mo.vstack(...)``, ``mo.callout(...)``,
-    ``mo.download(...)``;
+    ``mo.download(...)`` -- other than the ones that produce an effect rather
+    than a value to show, listed in ``MARIMO_EFFECT_CALLS``;
+  * a call to a helper this page defines whose every return is one of those.
+    Factoring three panels into ``render_panel(rows)`` used to move all three
+    out of this check's reach while the page lost them just the same;
   * a bare name (``fig_output_sizes``), which is a pure expression, so
     evaluating one and discarding it cannot have any purpose but display;
   * a conditional or boolean expression over those.
@@ -47,6 +56,25 @@ There is no marker and no allowlist, and none is needed: a cell that genuinely
 wants to build a renderable without showing it can bind it to a name, which is
 what every cell that hands a panel to a later ``mo.vstack`` already does. An
 escape hatch that reads as ordinary code beats one that has to be remembered.
+
+What this cannot see, pinned as code by ``test_the_shapes_this_check_cannot_see``
+so the list cannot drift from the behaviour:
+
+  * a panel helper reached under another name -- ``_draw = render_panel``
+    then ``_draw(rows)``. The call is matched on the name, and following a
+    binding would be a dataflow pass this file does not have;
+  * a helper defined outside a cell entirely. ``@app.cell`` and
+    ``@app.function`` are the two ways these pages define one, and a helper
+    that is neither is not part of the notebook's dataflow graph;
+  * a renderable marimo would display that is not built through ``mo`` and
+    not bound to a name -- ``px.scatter(rows)`` evaluated as a statement.
+    marimo renders many objects it did not make, and there is no list of them
+    here; this page builds its panels through ``mo`` and its figures through
+    matplotlib, and a matplotlib figure reaches the page as a bare name,
+    which is covered.
+
+The rule is worth having for the shapes it does cover. It is not a proof that
+no panel can be lost, and it should not be quoted as one.
 """
 
 from __future__ import annotations
@@ -63,6 +91,22 @@ NOTEBOOK_DIR = Path(__file__).resolve().parents[1] / "marimo"
 # recognising every renderable on it, and the test would pass by seeing
 # nothing.
 MARIMO_ALIAS = "mo"
+
+# Calls rooted at that alias that produce an effect rather than something to
+# look at. ``mo.stop`` halts the cell; the ``mo.output`` family *is* the way a
+# cell shows something outside its last expression, which is the opposite of
+# discarding it. Reading either as a discarded renderable would report an
+# ordinary marimo idiom as a defect, and the only way to pass would be to stop
+# writing it. Neither is on these pages today; this is here so that using one
+# is not a test failure waiting to happen.
+MARIMO_EFFECT_CALLS = frozenset(
+    {
+        "mo.stop",
+        "mo.output.append",
+        "mo.output.replace",
+        "mo.output.clear",
+    }
+)
 
 
 def notebooks() -> list[Path]:
@@ -104,17 +148,114 @@ def _attribute_root(node: ast.expr) -> str | None:
     return node.id if isinstance(node, ast.Name) else None
 
 
-def is_renderable(value: ast.expr) -> bool:
-    """Whether evaluating this expression produces something to look at."""
+def _is_marimo_render_call(value: ast.AST) -> bool:
+    """A call rooted at the marimo alias whose value exists to be shown."""
+    return (
+        isinstance(value, ast.Call)
+        and _attribute_root(value.func) == MARIMO_ALIAS
+        and ast.unparse(value.func) not in MARIMO_EFFECT_CALLS
+    )
+
+
+def is_renderable(value: ast.expr, panel_helpers: frozenset[str] = frozenset()) -> bool:
+    """Whether evaluating this expression produces something to look at.
+
+    ``panel_helpers`` names the cell-defined helpers that return a panel. A
+    call to one is a renderable for the same reason ``mo.vstack(...)`` is: its
+    value exists only to be looked at, so evaluating it and dropping it can
+    have no other purpose. Without them, factoring three panels into
+    ``render_panel(rows)`` moved every one of them out of this check's reach
+    while the page still lost them.
+    """
     if isinstance(value, ast.Name):
         return True
     if isinstance(value, ast.Call):
-        return _attribute_root(value.func) == MARIMO_ALIAS
+        if isinstance(value.func, ast.Name) and value.func.id in panel_helpers:
+            return True
+        return _is_marimo_render_call(value)
     if isinstance(value, ast.IfExp):
-        return is_renderable(value.body) or is_renderable(value.orelse)
+        return is_renderable(value.body, panel_helpers) or is_renderable(
+            value.orelse, panel_helpers
+        )
     if isinstance(value, ast.BoolOp):
-        return any(is_renderable(operand) for operand in value.values)
+        return any(is_renderable(operand, panel_helpers) for operand in value.values)
     return False
+
+
+def _panel_expression(value: ast.expr, panels: frozenset[str]) -> bool:
+    """Whether this expression is a panel, judged strictly.
+
+    Stricter than ``is_renderable`` on purpose, and in one way: a bare name is
+    not a panel unless this scope bound it to one. ``is_renderable`` treats
+    every name as renderable because a cell that evaluates a name and drops it
+    can have had no other purpose; a *helper* that returns a name usually
+    returns rows -- ``read_tsv`` returns ``rows`` -- and calling that rule in
+    here would make every such helper panel-returning and every call to one a
+    discarded renderable.
+    """
+    if isinstance(value, ast.Name):
+        return value.id in panels
+    if isinstance(value, ast.Call):
+        return _is_marimo_render_call(value)
+    if isinstance(value, ast.IfExp):
+        return _panel_expression(value.body, panels) or _panel_expression(
+            value.orelse, panels
+        )
+    if isinstance(value, ast.BoolOp):
+        return any(_panel_expression(operand, panels) for operand in value.values)
+    return False
+
+
+def returns_a_panel(definition: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Whether every value this function returns is a panel.
+
+    Every one, not any: a helper that returns a panel on one path and rows on
+    another is not a thing whose value exists only to be looked at, and
+    reporting its call sites would be a guess.
+    """
+    panels: frozenset[str] = frozenset()
+    for _ in range(8):
+        grown = set(panels)
+        for node in ast.walk(definition):
+            if not isinstance(node, ast.Assign):
+                continue
+            if not _panel_expression(node.value, panels):
+                continue
+            grown.update(
+                name.id
+                for target in node.targets
+                for name in ast.walk(target)
+                if isinstance(name, ast.Name)
+            )
+        if grown == set(panels):
+            break
+        panels = frozenset(grown)
+    returned = [
+        node.value
+        for node in ast.walk(definition)
+        if isinstance(node, ast.Return) and node.value is not None
+    ]
+    return bool(returned) and all(_panel_expression(value, panels) for value in returned)
+
+
+def panel_helpers(tree: ast.Module) -> frozenset[str]:
+    """The names of cell-defined helpers whose value is a panel.
+
+    Defined inside a cell or decorated ``@app.function``, which are the two
+    ways this page defines one. A helper reached under another name, or one
+    imported from elsewhere, is not seen; both are listed among this module's
+    limits.
+    """
+    found: set[str] = set()
+    for cell in cells(tree):
+        if cell.name != "_" and returns_a_panel(cell):
+            found.add(cell.name)
+        for node in cell.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and returns_a_panel(
+                node
+            ):
+                found.add(node.name)
+    return frozenset(found)
 
 
 def _docstring_statements(node: ast.AST) -> set[int]:
@@ -141,7 +282,10 @@ def _docstring_statements(node: ast.AST) -> set[int]:
     return found
 
 
-def discarded_renderables(cell: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.Expr]:
+def discarded_renderables(
+    cell: ast.FunctionDef | ast.AsyncFunctionDef,
+    helpers: frozenset[str] = frozenset(),
+) -> list[ast.Expr]:
     """Renderables this cell evaluates that the page will never show.
 
     marimo appends a ``return`` of the cell's exported names when it saves the
@@ -158,7 +302,7 @@ def discarded_renderables(cell: ast.FunctionDef | ast.AsyncFunctionDef) -> list[
         if isinstance(node, ast.Expr)
         and node is not output
         and id(node) not in docstrings
-        and is_renderable(node.value)
+        and is_renderable(node.value, helpers)
     ]
 
 
@@ -172,9 +316,10 @@ def test_no_cell_discards_a_renderable(notebook: Path) -> None:
     meant to be, and a heading that was never there is not missed.
     """
     tree = ast.parse(notebook.read_text(encoding="utf-8"))
+    helpers = panel_helpers(tree)
     lost = []
     for cell in cells(tree):
-        for node in discarded_renderables(cell):
+        for node in discarded_renderables(cell, helpers):
             lost.append(
                 f"  {notebook.name}:{node.lineno} (cell at line {cell.lineno}): "
                 f"{ast.unparse(node.value).splitlines()[0][:90]}"
@@ -295,3 +440,161 @@ def test_the_check_leaves_a_cell_that_renders_nothing_on_purpose_alone() -> None
         "    return (panels,)\n"
     )
     assert discarded_renderables(cells(held_for_later)[0]) == []
+
+
+def test_the_check_sees_a_panel_a_cell_defined_helper_returns() -> None:
+    """A panel factored into a helper is still a panel the page loses.
+
+    The rule keyed on a call rooted at ``mo``, so a cell that built its panels
+    through ``render_panel(rows)`` was outside it entirely -- and the shape a
+    page most naturally grows into once it has three panels that look alike.
+    """
+    tree = ast.parse(
+        "@app.cell\n"
+        "def _(mo, rows):\n"
+        "    def render_panel(rows):\n"
+        "        return mo.vstack([mo.md('## Heading'), mo.ui.table(rows)])\n"
+        "\n"
+        "    render_panel(rows)\n"
+        "    mo.md('the output')\n"
+        "    return\n"
+    )
+    helpers = panel_helpers(tree)
+
+    assert helpers == frozenset({"render_panel"})
+    discarded = [
+        ast.unparse(node.value)
+        for cell in cells(tree)
+        for node in discarded_renderables(cell, helpers)
+    ]
+    assert discarded == ["render_panel(rows)"]
+
+
+def test_a_helper_that_returns_rows_is_not_a_panel_helper() -> None:
+    """The precision half, and the reason a returned bare name is not a panel.
+
+    ``read_tsv`` returns ``rows``, and so do a dozen helpers on these pages.
+    Treating a returned name as a panel would make every one of them
+    panel-returning and every one of their several hundred call sites a
+    discarded renderable.
+    """
+    tree = ast.parse(
+        "@app.cell\n"
+        "def _(csv, Path):\n"
+        "    def read_tsv(path):\n"
+        "        rows = list(csv.DictReader(path.open()))\n"
+        "        return rows\n"
+        "\n"
+        "    read_tsv(Path('x'))\n"
+        "    return\n"
+    )
+
+    assert panel_helpers(tree) == frozenset()
+    assert [node for cell in cells(tree) for node in discarded_renderables(cell)] == []
+
+
+def test_a_helper_that_returns_a_panel_on_only_one_path_is_not_one() -> None:
+    """Every return, not any: a mixed helper's call sites would be a guess."""
+    tree = ast.parse(
+        "@app.cell\n"
+        "def _(mo, rows):\n"
+        "    def maybe_panel(rows):\n"
+        "        if not rows:\n"
+        "            return rows\n"
+        "        return mo.ui.table(rows)\n"
+        "\n"
+        "    return (maybe_panel,)\n"
+    )
+
+    assert panel_helpers(tree) == frozenset()
+
+
+def test_the_check_leaves_marimos_effect_calls_alone() -> None:
+    """``mo.stop`` and the ``mo.output`` family are not panels to lose.
+
+    Both are rooted at the alias and neither produces a value to look at:
+    ``mo.stop`` halts the cell, and ``mo.output.append`` is the supported way
+    to show something *outside* the last expression -- the opposite of
+    dropping it. Flagging them would report an ordinary marimo idiom as a
+    defect, and the only way to pass would be to stop writing it.
+
+    Neither is on these pages today, which is why this is a latent false
+    positive rather than a failing test. It is fixed now so that reaching for
+    one later is not a test failure nobody expected.
+    """
+    tree = ast.parse(
+        "@app.cell\n"
+        "def _(mo, rows):\n"
+        "    mo.stop(not rows, mo.md('nothing to show'))\n"
+        "    mo.output.append(mo.md('progress'))\n"
+        "    mo.md('the output')\n"
+        "    return\n"
+    )
+
+    assert [node for cell in cells(tree) for node in discarded_renderables(cell)] == []
+
+    # And the effect list is not so wide that it exempts a real panel: the
+    # same call written as a panel is still caught.
+    still_caught = ast.parse(
+        "@app.cell\n"
+        "def _(mo, rows):\n"
+        "    mo.md('## Heading')\n"
+        "    mo.md('the output')\n"
+        "    return\n"
+    )
+    assert [
+        ast.unparse(node.value)
+        for cell in cells(still_caught)
+        for node in discarded_renderables(cell)
+    ] == ["mo.md('## Heading')"]
+
+
+# The shapes this module cannot see, as code rather than as a promise. Each is
+# a panel genuinely built and thrown away that the check does not report, so
+# the module docstring's list cannot quietly stop matching the behaviour.
+LIMITS = {
+    "a panel helper reached under another name": (
+        "@app.cell\n"
+        "def _(mo, rows):\n"
+        "    def render_panel(rows):\n"
+        "        return mo.vstack([mo.md('## Heading'), mo.ui.table(rows)])\n"
+        "\n"
+        "    _draw = render_panel\n"
+        "    _draw(rows)\n"
+        "    mo.md('the output')\n"
+        "    return\n"
+    ),
+    "a panel helper defined outside any cell": (
+        "def render_panel(mo, rows):\n"
+        "    return mo.vstack([mo.md('## Heading'), mo.ui.table(rows)])\n"
+        "\n"
+        "\n"
+        "@app.cell\n"
+        "def _(mo, rows):\n"
+        "    render_panel(mo, rows)\n"
+        "    mo.md('the output')\n"
+        "    return\n"
+    ),
+    "a renderable built by something other than marimo": (
+        "@app.cell\n"
+        "def _(mo, px, rows):\n"
+        "    px.scatter(rows, x='a', y='b')\n"
+        "    mo.md('the output')\n"
+        "    return\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(LIMITS), ids=lambda text: text)
+def test_the_shapes_this_check_cannot_see(shape: str) -> None:
+    """The gaps the module docstring claims, pinned.
+
+    If one of these starts failing, the check got better -- delete the case
+    and take the matching bullet out of the module docstring.
+    """
+    tree = ast.parse("import marimo\n\napp = marimo.App()\n\n\n" + LIMITS[shape])
+    helpers = panel_helpers(tree)
+
+    assert [
+        node for cell in cells(tree) for node in discarded_renderables(cell, helpers)
+    ] == [], f"{shape!r} is no longer a gap; update the module docstring"

@@ -52,9 +52,10 @@ def test_synthetic_normalization_uses_canonical_bcftools_policy(tmp_path: Path) 
 
     assert result.output_vcf == output_vcf
     assert output_vcf.read_text(encoding="ascii") == "normalized\n"
-    assert calls[0][:7] == [
+    assert calls[0][:8] == [
         "bcftools",
         "view",
+        "--no-version",
         "-R",
         str(config.regions_bed),
         "-f",
@@ -63,16 +64,18 @@ def test_synthetic_normalization_uses_canonical_bcftools_policy(tmp_path: Path) 
     ]
     # Atomize, then split: see write_canonical_normalized_vcf on why the order
     # is the policy and not an implementation detail.
-    assert calls[1][:5] == [
+    assert calls[1][:6] == [
         "bcftools",
         "norm",
+        "--no-version",
         "-f",
         str(config.reference_fasta),
         "-a",
     ]
-    assert calls[2][:6] == [
+    assert calls[2][:7] == [
         "bcftools",
         "norm",
+        "--no-version",
         "-f",
         str(config.reference_fasta),
         "-m",

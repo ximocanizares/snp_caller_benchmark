@@ -215,6 +215,31 @@ class TruthGenotypeStateReport:
 POP_ATOM_OVERLAPS = "*"
 
 
+# bcftools writes its own argv, and its version, into the header of whatever it
+# writes. The canonical normalization runs its passes inside a temporary
+# directory and moves the result into place, so the argv it would stamp names a
+# directory that is deleted before anyone opens the file -- and these VCFs are
+# what the regional-imputation bundle hands to a separate project, so the dead
+# path travels. There is no way to correct the line; bcftools writes the
+# command it was given. --no-version is the only way not to write it.
+#
+# What a reader loses, stated rather than waved at: the bcftools and htslib
+# versions that performed these passes are no longer in the header of a callset
+# whose raw VCF was not assembled by `bcftools concat` -- measured on the
+# study's published callsets, that is join_per_sample, and only that one; the
+# other four keep a ##bcftools_concatVersion line, whose paths outlive the run.
+# The commands themselves are in the stage manifest, against paths that last,
+# and the version reaches the downstream project in the bundle manifest, which
+# records it outright. A line naming a directory nobody can open is not
+# provenance; it is a wrong answer to the question provenance is asked.
+#
+# Not applied to `bcftools index`, which accepts no such option because it
+# writes no header, nor to passes whose output path outlives the run: the
+# per-partition `concat` names results that are still there, and its line is
+# worth keeping for exactly the reason these are not.
+NO_HEADER_PROVENANCE = "--no-version"
+
+
 @dataclass(frozen=True)
 class CanonicalVcfNormalizationResult:
     """The canonical normalization, described in the paths it leaves behind.
@@ -2122,11 +2147,16 @@ def _normalization_pass_commands(
     Atomizing before splitting is the policy and not an implementation detail;
     see write_canonical_normalized_vcf for what the other order does to a
     shared atom.
+
+    Every pass that writes a header carries ``--no-version``; see
+    NO_HEADER_PROVENANCE for why. ``index`` does not, because it takes no such
+    option -- it writes no header of its own.
     """
     return (
         (
             bcftools,
             "view",
+            NO_HEADER_PROVENANCE,
             "-R",
             str(config.regions_bed),
             "-f",
@@ -2139,6 +2169,7 @@ def _normalization_pass_commands(
         (
             bcftools,
             "norm",
+            NO_HEADER_PROVENANCE,
             "-f",
             str(config.reference_fasta),
             "-a",
@@ -2152,6 +2183,7 @@ def _normalization_pass_commands(
         (
             bcftools,
             "norm",
+            NO_HEADER_PROVENANCE,
             "-f",
             str(config.reference_fasta),
             "-m",

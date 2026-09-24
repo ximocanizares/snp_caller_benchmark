@@ -17,6 +17,7 @@ from snp_pipeline.benchmark.stratifications import BedInterval, load_bed
 from snp_pipeline.errors import CallerExecutionError, InputValidationError
 from snp_pipeline.population import (
     CanonicalVcfNormalizationResult,
+    NO_HEADER_PROVENANCE,
     PopulationConfig,
     PopResourceTelemetry,
     build_pop_dependency_fingerprint,
@@ -508,6 +509,14 @@ def _concat_partitions(
 
 
 def _reorder_vcf_samples(config: PopulationConfig, *, output_vcf: Path) -> None:
+    """Rewrite the concatenated VCF with the configured sample order.
+
+    Written into a temporary directory and moved into place, so the pass
+    carries ``NO_HEADER_PROVENANCE``: the argv bcftools would otherwise stamp
+    into the header names both that directory and the sample file inside it,
+    and both are gone before anyone reads the VCF. The stage manifest records
+    the sample order itself, which is what the pass is actually about.
+    """
     sample_ids = [sample.sample_id for sample in config.samples]
     with tempfile.TemporaryDirectory(prefix=".ibs-freebayes-sample-order-", dir=output_vcf.parent) as tmp:
         tmp_dir = Path(tmp)
@@ -518,6 +527,7 @@ def _reorder_vcf_samples(config: PopulationConfig, *, output_vcf: Path) -> None:
             [
                 "bcftools",
                 "view",
+                NO_HEADER_PROVENANCE,
                 "-S",
                 _relative_or_absolute(config.project_root, sample_file),
                 "-Oz",

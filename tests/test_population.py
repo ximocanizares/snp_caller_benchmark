@@ -426,11 +426,38 @@ def test_write_canonical_normalized_vcf_uses_common_bcftools_policy(tmp_path: Pa
     assert Path(f"{output_vcf}.tbi").read_text(encoding="ascii") == "index\n"
     assert result.output_vcf == output_vcf
     assert result.skipped is False
-    assert calls[0][:7] == ["bcftools", "view", "-R", str(config.regions_bed), "-f", "PASS,.", "-Ou"]
+    # --no-version on every writing pass: these run inside a temporary
+    # directory, so the argv bcftools would stamp into the header names a path
+    # nobody can open. See NO_HEADER_PROVENANCE.
+    assert calls[0][:8] == [
+        "bcftools",
+        "view",
+        "--no-version",
+        "-R",
+        str(config.regions_bed),
+        "-f",
+        "PASS,.",
+        "-Ou",
+    ]
     # Atomize, then split: see write_canonical_normalized_vcf on why the order
     # is the policy and not an implementation detail.
-    assert calls[1][:5] == ["bcftools", "norm", "-f", str(config.reference_fasta), "-a"]
-    assert calls[2][:6] == ["bcftools", "norm", "-f", str(config.reference_fasta), "-m", "-any"]
+    assert calls[1][:6] == [
+        "bcftools",
+        "norm",
+        "--no-version",
+        "-f",
+        str(config.reference_fasta),
+        "-a",
+    ]
+    assert calls[2][:7] == [
+        "bcftools",
+        "norm",
+        "--no-version",
+        "-f",
+        str(config.reference_fasta),
+        "-m",
+        "-any",
+    ]
     assert calls[3][:4] == ["bcftools", "index", "--force", "--tbi"]
 
 
@@ -1942,3 +1969,94 @@ def test_caller_tables_refuse_a_copy_summed_from_two_source_records(
 
     assert excinfo.value.code == "IBS_DECOMPOSED_ALLELE_CARRIER_ON_SEVERAL_ROWS"
     assert excinfo.value.context["sample_id"] == "S1"
+
+
+# ---------------------------------------------------------------------------
+# What the shipped VCF's own header says about where it was built.
+# ---------------------------------------------------------------------------
+
+
+def _bcftools_header_lines(path: Path) -> list[str]:
+    """Every ``##bcftools_*`` line in a bgzipped VCF's header."""
+    lines: list[str] = []
+    with gzip.open(path, "rt", encoding="utf-8") as handle:
+        for line in handle:
+            if not line.startswith("#"):
+                break
+            if line.startswith("##bcftools"):
+                lines.append(line.rstrip("\n"))
+    return lines
+
+
+def test_the_normalization_plan_suppresses_the_header_line_of_every_pass_that_writes_one(
+    tmp_path: Path,
+) -> None:
+    """The passes that write into the scratch directory write no provenance line.
+
+    bcftools stamps its own argv into the header of what it writes, and the
+    canonical normalization runs inside a temporary directory that is gone
+    before anyone opens the result. So the line it would leave behind spells a
+    path nobody can resolve, in the one artifact this study hands to a separate
+    project. ``--no-version`` is the only way to not write it.
+
+    ``index`` is excluded because it takes no such option -- it writes no
+    header -- and passing it one would fail the pass outright.
+    """
+    config_path = _write_synthetic_config(tmp_path)
+    config = load_population_config(config_path, project_root=tmp_path)
+    raw_vcf = tmp_path / "callers" / "freebayes" / "raw.vcf.gz"
+    raw_vcf.parent.mkdir(parents=True)
+    raw_vcf.write_text("raw\n", encoding="ascii")
+
+    for planned in (
+        write_canonical_normalized_vcf(
+            config, raw_vcf=raw_vcf, output_vcf=raw_vcf.with_name("n.vcf.gz"), dry_run=True
+        ),
+        write_pop_analysis_bcf_cache(
+            config,
+            input_vcf=raw_vcf,
+            output_bcf=tmp_path / "analysis_cache" / "freebayes.bcf",
+            dry_run=True,
+        ),
+    ):
+        writing = [command for command in planned.commands if command[1] != "index"]
+        assert writing, "found no writing pass; this assertion is watching nothing"
+        for command in writing:
+            assert "--no-version" in command, command
+        assert [
+            command for command in planned.commands if command[1] == "index"
+        ], "found no index pass"
+        for command in planned.commands:
+            if command[1] == "index":
+                assert "--no-version" not in command, command
+
+
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
+def test_the_normalized_vcf_header_names_no_directory_the_run_removed(
+    tmp_path: Path,
+) -> None:
+    """Measured on the file itself, because that is where the claim lives.
+
+    The autouse scratch-path guard cannot see this one: it scans the bytes of
+    the records a test leaves behind, and a VCF header is bgzipped, so the dead
+    path is in the file and not in its bytes. Reading the header back is the
+    only check that is about the artifact rather than about the argv.
+    """
+    config_path = _write_atomization_config(tmp_path)
+    config = load_population_config(config_path, project_root=tmp_path)
+    raw_vcf = tmp_path / "callers" / "freebayes" / "raw.vcf.gz"
+    _write_indexed_raw_vcf(raw_vcf, _ATOMIZATION_FIXTURE_ROWS)
+
+    with recording_scratch_directories(
+        "snp_pipeline.population.tempfile.TemporaryDirectory"
+    ) as scratch:
+        result = write_canonical_normalized_vcf(config, raw_vcf=raw_vcf)
+
+    assert len(scratch) == 1
+    assert not scratch[0].exists(), "the run kept its scratch directory"
+    header = _bcftools_header_lines(result.output_vcf)
+    named = [line for line in header if str(scratch[0]) in line]
+    assert not named, (
+        "the shipped VCF's header names a directory the run deleted:\n  "
+        + "\n  ".join(named)
+    )
