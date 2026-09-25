@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from snp_pipeline.benchmark.accuracy import load_accuracy_tsv
 from snp_pipeline.benchmark.quality import load_normalized_bcf
-from snp_pipeline.coverage import coverage_label
+from snp_pipeline.benchmark.run_paths import RunPaths
 
 
 MODES = ("join_per_sample", "join_per_sample_no_dust_no_baq")
@@ -103,36 +103,14 @@ TRACE_SUMMARY_FIELDS = (
 )
 
 
-def seed_from_run_id(run_id: str) -> int | None:
-    if "_seed" not in run_id:
-        return None
-    return int(run_id.rsplit("_seed", 1)[-1])
+def run_paths(project_root: Path, record: object) -> RunPaths:
+    """Resolve one accuracy row's run through the layout its writer used.
 
-
-def run_root(project_root: Path, sample: str, mode: str, coverage: float, run_id: str) -> Path:
-    seed = seed_from_run_id(run_id)
-    if seed is not None:
-        return project_root / f"results/coverage_{coverage_label(coverage)}.seed{seed}/{mode}/{sample}"
-    lower = sample.lower()
-    if mode == "join_per_sample":
-        return project_root / f"results/{lower}_selected_100/join_per_sample/{sample}"
-    return project_root / f"results/{lower}_selected_100_no_dust_no_baq/join_per_sample/{sample}"
-
-
-def truth_bcf(project_root: Path, sample: str, run_id: str) -> Path:
-    if run_id.startswith("coverage_"):
-        return project_root / f"results/analysis_cache/truth/{sample}.analysis_norm.bcf"
-    return project_root / f"results/analysis_cache/selected_100_truth/{sample}.analysis_norm.bcf"
-
-
-def query_bcf(project_root: Path, sample: str, mode: str, coverage: float, run_id: str) -> Path:
-    seed = seed_from_run_id(run_id)
-    if seed is not None:
-        return (
-            project_root
-            / f"results/coverage_{coverage_label(coverage)}.seed{seed}/cache/{sample}/{mode}.analysis_norm.bcf"
-        )
-    return project_root / f"results/analysis_cache/selected_100_query/{sample}/{mode}.analysis_norm.bcf"
+    The run id is a label: the full-coverage rows are called
+    `coverage_<sample>_300x_seed42` and written under the selected_100 layout,
+    so only the coverage on the row says which tree holds the artifacts.
+    """
+    return RunPaths.for_record(record, results_root=project_root / "results")
 
 
 def open_vcf(path: Path):
@@ -394,9 +372,10 @@ def build_tables(
         mode = record.caller
         coverage = float(record.coverage)
         run_id = record.run_id
-        root = run_root(project_root, sample, mode, coverage, run_id)
-        t_bcf = truth_bcf(project_root, sample, run_id)
-        q_bcf = query_bcf(project_root, sample, mode, coverage, run_id)
+        paths = run_paths(project_root, record)
+        root = paths.caller_run_dir(mode)
+        t_bcf = paths.truth_analysis_bcf()
+        q_bcf = paths.query_analysis_bcf(mode)
         if t_bcf not in truth_cache:
             truth_cache[t_bcf] = [
                 variant

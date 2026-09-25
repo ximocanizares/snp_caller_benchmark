@@ -108,7 +108,7 @@ def test_versions_are_keyed_by_the_label_the_tables_use(tmp_path: Path) -> None:
 def test_ablation_suffix_on_the_experiment_dir_belongs_to_the_label(tmp_path: Path) -> None:
     """The coverage matrix puts the variant suffix on the caller directory; the
     selected_100 family puts it on the experiment directory and keeps the caller
-    directory plain. `run_coverage_benchmarks.selected_100_root` already encodes
+    directory plain. `snp_pipeline.benchmark.run_paths.selected_100_root` already encodes
     that pairing, and both spellings must resolve to one label."""
     _write_bundle(tmp_path, "coverage_5x.seed42", "join_per_sample", "cov5", "6bc8b807")
     _write_bundle(

@@ -202,3 +202,78 @@ def test_build_false_negative_snps_uses_accuracy_runs(
     assert [(record.chrom, record.pos, record.ref, record.alt) for record in records] == [
         ("chr1", 20, "G", "T")
     ]
+
+
+def test_build_false_negative_snps_reads_a_full_coverage_run_where_it_was_written(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """The full-coverage arm is labelled `coverage_...300x_seed42` and written
+    under `results/hg002_selected_100/`.
+
+    The builder used to read the label: it looked for the query BCF in
+    `results/coverage_300x.seed42/cache/`, which does not exist, and exited on
+    the first row. Its truth path had the mirror-image mistake -- the branch it
+    took for this run id was right, and the other branch named
+    `analysis_cache/selected_100_truth/`, which no writer produces -- so the
+    two are asserted together here.
+    """
+    accuracy_path = tmp_path / "accuracy.tsv"
+    write_accuracy_tsv(
+        [
+            AccuracyRecord(
+                run_id="coverage_hg002_300x_seed42",
+                caller="freebayes",
+                sample_id="HG002",
+                family_role="child",
+                variant_type="SNP",
+                region_stratum="GIAB_CONFIDENT_SELECTED_100",
+                filter_mode="PASS",
+                coverage=300,
+                replicate=1,
+                truth_tp=1,
+                query_tp=1,
+                fp=0,
+                fn=1,
+            ),
+        ],
+        accuracy_path,
+    )
+    truth_bcf = (
+        tmp_path / "results" / "analysis_cache" / "truth" / "HG002.analysis_norm.bcf"
+    )
+    query_bcf = (
+        tmp_path
+        / "results"
+        / "analysis_cache"
+        / "selected_100_query"
+        / "HG002"
+        / "freebayes.analysis_norm.bcf"
+    )
+    truth_bcf.parent.mkdir(parents=True)
+    query_bcf.parent.mkdir(parents=True)
+    truth_bcf.write_text("truth\n", encoding="utf-8")
+    query_bcf.write_text("query\n", encoding="utf-8")
+
+    def fake_load_normalized_bcf(path: Path, *, bcftools: str):
+        if path == truth_bcf:
+            return [
+                NormalizedVariant("chr1", 10, "A", "C", 60),
+                NormalizedVariant("chr1", 20, "G", "T", 50),
+            ]
+        if path == query_bcf:
+            return [NormalizedVariant("chr1", 10, "A", "C", 40)]
+        raise AssertionError(path)
+
+    monkeypatch.setattr(builder, "load_normalized_bcf", fake_load_normalized_bcf)
+
+    records = builder.build_false_negative_snp_records(
+        accuracy_path=accuracy_path,
+        project_root=tmp_path,
+        filter_mode="PASS",
+        bcftools="bcftools",
+    )
+
+    assert [(record.chrom, record.pos, record.ref, record.alt) for record in records] == [
+        ("chr1", 20, "G", "T")
+    ]

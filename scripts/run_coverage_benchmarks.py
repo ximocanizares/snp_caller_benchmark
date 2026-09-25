@@ -45,6 +45,15 @@ from snp_pipeline.benchmark.quality import (
     write_normalized_bcf,
     write_quality_tsv,
 )
+from snp_pipeline.benchmark.run_paths import (
+    FULL_COVERAGE,
+    FULL_COVERAGE_SEED,
+    RunPaths,
+    coverage_run_root,
+    is_full_coverage,
+    seed_from_run_id,
+    truth_analysis_bcf_path,
+)
 from snp_pipeline.coverage import coverage_label
 from snp_pipeline.errors import ComparisonError
 from snp_pipeline.reporting.accuracy import summarize_caller_overlap
@@ -63,7 +72,9 @@ from snp_pipeline.reporting.quality import quality_sweep
 
 
 SAMPLES = ("HG002", "HG003", "HG004")
-COVERAGES = (5.0, 10.0, 15.0, 20.0, 30.0, 50.0, 300.0)
+# The last entry is the undownsampled arm, which the resolver gives its own
+# results layout; naming the constant is what says the two are the same thing.
+COVERAGES = (5.0, 10.0, 15.0, 20.0, 30.0, 50.0, FULL_COVERAGE)
 SEEDS = (42, 43, 44)
 CALLERS = (
     "freebayes",
@@ -78,8 +89,6 @@ CALLERS = (
 # caller versions in one accuracy table under labels that do not say so. The
 # helpers below still resolve the label, so the archived runs stay readable.
 SEED_REPLICATES = {seed: index for index, seed in enumerate(SEEDS, start=1)}
-FULL_COVERAGE = 300.0
-FULL_COVERAGE_SEED = 42
 REFERENCE_FASTA = Path("source/genomes/GRCh38_hg002.fna")
 DEFAULT_SDF_DIR = Path("source/genomes/GRCh38_hg002.sdf")
 RTG_BIN = "/opt/hap.py/libexec/rtg-tools-install/rtg"
@@ -221,50 +230,32 @@ class ResourceBudget:
         return self.jobs * self.memory_per_job_gb
 
 
+# Every path below is the shared resolver's, called through a signature this
+# script and its tests already spell. The layouts themselves live in
+# `snp_pipeline.benchmark.run_paths` so that the dashboards and the table
+# builders resolve a run exactly as this writer laid it down.
+def _paths(sample_id: str, coverage: float, seed: int) -> RunPaths:
+    return RunPaths(sample_id=sample_id, coverage=coverage, seed=seed)
+
+
 def run_root(coverage: float, seed: int) -> Path:
-    return Path("results") / f"coverage_{coverage_label(coverage)}.seed{seed}"
+    return coverage_run_root(coverage, seed)
 
 
 def run_id(sample_id: str, coverage: float, seed: int) -> str:
     return f"coverage_{sample_id.lower()}_{coverage_label(coverage)}_seed{seed}"
 
 
-def is_full_coverage(coverage: float) -> bool:
-    return coverage == FULL_COVERAGE
-
-
-def selected_100_root(sample_id: str, caller: str) -> Path:
-    lower_sample_id = sample_id.lower()
-    if caller == "join_per_sample_no_dust_no_baq":
-        return Path("results") / f"{lower_sample_id}_selected_100_no_dust_no_baq"
-    return Path("results") / f"{lower_sample_id}_selected_100"
-
-
-def selected_100_caller_dir(caller: str) -> str:
-    if caller == "join_per_sample_no_dust_no_baq":
-        return "join_per_sample"
-    return caller
-
-
 def query_vcf(sample_id: str, caller: str, coverage: float, seed: int) -> Path:
-    if is_full_coverage(coverage):
-        return (
-            selected_100_root(sample_id, caller)
-            / selected_100_caller_dir(caller)
-            / sample_id
-            / "normalized.vcf.gz"
-        )
-    return run_root(coverage, seed) / caller / sample_id / "normalized.vcf.gz"
+    return _paths(sample_id, coverage, seed).query_vcf(caller)
 
 
 def happy_prefix(sample_id: str, caller: str, coverage: float, seed: int) -> Path:
-    if is_full_coverage(coverage):
-        return selected_100_root(sample_id, caller) / "benchmark" / caller
-    return run_root(coverage, seed) / "benchmark" / sample_id / caller
+    return _paths(sample_id, coverage, seed).happy_prefix(caller)
 
 
 def happy_summary(sample_id: str, caller: str, coverage: float, seed: int) -> Path:
-    return happy_prefix(sample_id, caller, coverage, seed).with_suffix(".summary.csv")
+    return _paths(sample_id, coverage, seed).happy_summary(caller)
 
 
 def accuracy_fragment_path(
@@ -273,32 +264,15 @@ def accuracy_fragment_path(
     coverage: float,
     seed: int,
 ) -> Path:
-    return run_root(coverage, seed) / "accuracy" / sample_id / f"{caller}.tsv"
+    return _paths(sample_id, coverage, seed).accuracy_fragment(caller)
 
 
 def quality_cache_path(sample_id: str, caller: str, coverage: float, seed: int) -> Path:
-    return run_root(coverage, seed) / "quality" / sample_id / f"{caller}.tsv"
+    return _paths(sample_id, coverage, seed).quality_cache(caller)
 
 
 def analysis_bcf_path(sample_id: str, caller: str, coverage: float, seed: int) -> Path:
-    if is_full_coverage(coverage):
-        return (
-            Path("results")
-            / "analysis_cache"
-            / "selected_100_query"
-            / sample_id
-            / f"{caller}.analysis_norm.bcf"
-        )
-    return (
-        run_root(coverage, seed)
-        / "cache"
-        / sample_id
-        / f"{caller}.analysis_norm.bcf"
-    )
-
-
-def truth_analysis_bcf_path(sample_id: str) -> Path:
-    return Path("results") / "analysis_cache" / "truth" / f"{sample_id}.analysis_norm.bcf"
+    return _paths(sample_id, coverage, seed).query_analysis_bcf(caller)
 
 
 def dependency_manifest_path(output_path: Path) -> Path:
@@ -1284,13 +1258,7 @@ def build_caller_overlap_rows(records: Iterable[QualityRecord]) -> list[dict[str
 
 
 def _seed_from_run_id(run_id_value: str) -> int | None:
-    _prefix, separator, seed_text = run_id_value.rpartition("_seed")
-    if not separator:
-        return None
-    try:
-        return int(seed_text)
-    except ValueError:
-        return None
+    return seed_from_run_id(run_id_value)
 
 
 def _normalized_gt(genotype: str) -> tuple[int, int] | None:

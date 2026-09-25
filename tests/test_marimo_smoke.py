@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 
 def session_cells(page: str) -> list[dict]:
     """The exported page's own record of what each of its cells produced.
@@ -1219,3 +1221,164 @@ def test_the_population_page_declares_the_quarantine_even_when_it_is_empty(
     assert "cannot say whether" in unchecked
     assert "That is not the same as none" in unchecked
     assert "checked, no coordinate removed" not in unchecked
+# Appended to tests/test_marimo_smoke.py: the two panels that resolved a run
+# directory by reading its run id.
+
+
+_EXTENDED_CSV_COLUMNS = (
+    "Type",
+    "Subtype",
+    "Subset",
+    "Filter",
+    "Genotype",
+    "QQ",
+    "TRUTH.TOTAL.TiTv_ratio",
+    "QUERY.TOTAL.TiTv_ratio",
+    "QUERY.TP.TiTv_ratio",
+    "QUERY.FP.TiTv_ratio",
+)
+
+
+def _write_run_artifacts(
+    results_root: Path,
+    *,
+    run_id: str,
+    coverage: float,
+    seed: int,
+    sample_id: str = "HG002",
+) -> dict[str, dict[str, float]]:
+    """Write one run's accuracy table, run metadata and hap.py extended CSVs.
+
+    The layout comes from the shared resolver rather than from strings spelled
+    here, so this fixture cannot drift from the writer -- and the assertions
+    below stay about what the page shows.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from snp_pipeline.benchmark.accuracy import (  # noqa: PLC0415
+        AccuracyRecord,
+        write_accuracy_tsv,
+    )
+    from snp_pipeline.benchmark.run_paths import RunPaths  # noqa: PLC0415
+
+    callers = ("freebayes", "gatk")
+    write_accuracy_tsv(
+        [
+            AccuracyRecord(
+                run_id=run_id,
+                caller=caller,
+                sample_id=sample_id,
+                family_role="child",
+                variant_type=variant_type,
+                region_stratum="GIAB_CONFIDENT_SELECTED_100",
+                filter_mode="PASS",
+                coverage=coverage,
+                replicate=1,
+                truth_tp=90,
+                query_tp=90,
+                fp=5,
+                fn=10,
+            )
+            for caller in callers
+            for variant_type in ("SNP", "INDEL")
+        ],
+        results_root / "trio_benchmark" / "tables" / "accuracy.tsv",
+    )
+
+    paths = RunPaths(
+        sample_id=sample_id, coverage=coverage, seed=seed, results_root=results_root
+    )
+    # Two callers with values that differ, so a panel reading one caller's file
+    # for both cannot pass.
+    expected = {
+        "freebayes": {"duration_seconds": 32.5, "max_rss_mb": 713.0, "fp_titv": 0.41},
+        "gatk": {"duration_seconds": 128.25, "max_rss_mb": 2048.0, "fp_titv": 1.17},
+    }
+    for caller in callers:
+        metadata_path = paths.run_metadata(caller)
+        metadata_path.parent.mkdir(parents=True, exist_ok=True)
+        metadata_path.write_text(
+            json.dumps(
+                {
+                    "caller": caller,
+                    "run_id": run_id,
+                    "sample_id": sample_id,
+                    "duration_seconds": expected[caller]["duration_seconds"],
+                    "max_rss_mb": expected[caller]["max_rss_mb"],
+                    "memory_sampling_interval_seconds": 1.0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        extended_path = paths.happy_extended_csv(caller)
+        extended_path.parent.mkdir(parents=True, exist_ok=True)
+        extended_path.write_text(
+            ",".join(_EXTENDED_CSV_COLUMNS)
+            + "\n"
+            + ",".join(
+                [
+                    "SNP",
+                    "*",
+                    "*",
+                    "PASS",
+                    "*",
+                    "*",
+                    "2.10",
+                    "2.05",
+                    "2.08",
+                    str(expected[caller]["fp_titv"]),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    return expected
+
+
+@pytest.mark.parametrize(
+    ("run_id", "coverage", "seed"),
+    [
+        ("coverage_hg002_300x_seed42", 300.0, 42),
+        ("coverage_hg002_10x_seed42", 10.0, 42),
+    ],
+)
+def test_the_trio_dashboard_finds_a_run_where_its_writer_put_it(
+    tmp_path: Path,
+    run_id: str,
+    coverage: float,
+    seed: int,
+) -> None:
+    """Runtime and Ti/Tv read the run's own directory, at either coverage.
+
+    These two panels used to infer that directory from the run id, and the
+    full-coverage arm is labelled `coverage_<sample>_300x_seed42` while living
+    under `results/<sample>_selected_100/`. Both panels rendered their empty
+    state over a complete set of files. The downsampled case is here because it
+    is the case that worked: a fix that traded one branch for the other would
+    pass on the first parameter alone.
+    """
+    # `results` under the notebook's working directory, which is where the
+    # panels used to look before they resolved anything: this test is about
+    # the layout inside that root, not about finding the root.
+    results_root = tmp_path / "results"
+    expected = _write_run_artifacts(
+        results_root, run_id=run_id, coverage=coverage, seed=seed
+    )
+    page = _export_notebook(
+        Path(__file__).resolve().parents[1] / "marimo" / "trio_dashboard.py",
+        results_root,
+        tmp_path,
+        label=f"runpaths_{coverage:g}",
+    )
+
+    assert failed_cells(page) == []
+    assert "No run metadata found for this selection." not in page
+    assert "No hap.py extended CSV files found for this run." not in page
+
+    page_tables = _rendered_tables(page)
+    assert page_tables, "no table payload parsed out of the page"
+    runtime = _rendered_table_with(page_tables, {"duration_seconds", "max_rss_mb"})
+    shown = {row["caller"]: row for row in runtime}
+    assert set(shown) == set(expected)
+    for caller, values in expected.items():
+        assert shown[caller]["duration_seconds"] == values["duration_seconds"]
+        assert shown[caller]["max_rss_mb"] == values["max_rss_mb"]

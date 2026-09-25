@@ -14,6 +14,7 @@ def _():
     from snp_pipeline.benchmark.accuracy import load_accuracy_tsv
     from snp_pipeline.benchmark.false_negatives import load_false_negative_snps_tsv
     from snp_pipeline.benchmark.quality import load_quality_tsv
+    from snp_pipeline.benchmark.run_paths import RunPaths
     from snp_pipeline.errors import ComparisonError
     from snp_pipeline.reporting.accuracy import (
         plot_accuracy_metrics,
@@ -77,6 +78,7 @@ def _():
         ComparisonError,
         GENOTYPE_QUALITY_TABLE_COMMAND,
         Path,
+        RunPaths,
         best_genotype_quality_thresholds,
         best_quality_thresholds,
         depth_panel_points,
@@ -830,48 +832,30 @@ def _(mo):
 
 
 @app.cell
-def _(Path, load_runtime_rows, selected_records):
+def _(RunPaths, load_runtime_rows, selected_records):
+    # A run id is a label, not an address. `run_coverage_benchmarks` mints
+    # `coverage_<sample>_300x_seed42` for the full-coverage arm but writes that
+    # arm under `results/<sample>_selected_100/`, so resolving the directory by
+    # reading the run id sent every full-coverage lookup into the coverage tree,
+    # which holds only the fragment caches. The shared resolver branches on the
+    # coverage instead, exactly as the writer does.
+    from snp_pipeline.project_config import results_root as _results_root
+
     if selected_records:
-        _first = selected_records[0]
-        if _first.run_id.startswith("coverage_"):
-            _coverage_label = (
-                f"{int(_first.coverage)}x"
-                if float(_first.coverage).is_integer()
-                else f"{_first.coverage:g}x"
+        _paths = RunPaths.for_record(
+            selected_records[0],
+            results_root=_results_root(),
+        )
+        _runtime_paths = {
+            caller: _paths.run_metadata(caller)
+            for caller in (
+                "freebayes",
+                "gatk",
+                "deepvariant",
+                "join_per_sample",
+                "join_per_sample_no_dust_no_baq",
             )
-            _seed = _first.run_id.rsplit("_seed", 1)[-1]
-            _run_root = (
-                Path("results")
-                / f"coverage_{_coverage_label}.seed{_seed}"
-            )
-            _runtime_paths = {
-                caller: _run_root / caller / _first.sample_id / "run_metadata.json"
-                for caller in ("freebayes", "gatk", "deepvariant", "join_per_sample")
-            }
-            _runtime_paths["join_per_sample_no_dust_no_baq"] = (
-                _run_root
-                / "join_per_sample_no_dust_no_baq"
-                / _first.sample_id
-                / "run_metadata.json"
-            )
-        else:
-            _runtime_paths = {
-                caller: (
-                    Path("results")
-                    / _first.run_id
-                    / caller
-                    / _first.sample_id
-                    / "run_metadata.json"
-                )
-                for caller in ("freebayes", "gatk", "deepvariant", "join_per_sample")
-            }
-            _runtime_paths["join_per_sample_no_dust_no_baq"] = (
-                Path("results")
-                / f"{_first.run_id}_no_dust_no_baq"
-                / "join_per_sample"
-                / _first.sample_id
-                / "run_metadata.json"
-            )
+        }
         runtime_rows = load_runtime_rows(_runtime_paths)
     else:
         runtime_rows = []
@@ -1260,35 +1244,27 @@ def _(mo):
 
 
 @app.cell
-def _(Path, load_titv_rows, selected_records):
+def _(RunPaths, load_titv_rows, selected_records):
+    # Same resolution as the runtime panel: the hap.py outputs of a
+    # full-coverage run are `results/<sample>_selected_100/benchmark/`, whatever
+    # the run id says.
+    from snp_pipeline.project_config import results_root as _results_root
+
     if selected_records:
-        _first = selected_records[0]
-        _run_id = _first.run_id
-        if _run_id.startswith("coverage_"):
-            _coverage_label = (
-                f"{int(_first.coverage)}x"
-                if float(_first.coverage).is_integer()
-                else f"{_first.coverage:g}x"
-            )
-            _seed = _run_id.rsplit("_seed", 1)[-1]
-            _benchmark_dir = Path("results") / f"coverage_{_coverage_label}.seed{_seed}" / "benchmark" / _first.sample_id
-        else:
-            _benchmark_dir = Path("results") / _run_id / "benchmark"
+        _paths = RunPaths.for_record(
+            selected_records[0],
+            results_root=_results_root(),
+        )
         _extended_paths = {
-            caller: _benchmark_dir / f"{caller}.extended.csv"
-            for caller in ("freebayes", "gatk", "deepvariant", "join_per_sample")
+            caller: _paths.happy_extended_csv(caller)
+            for caller in (
+                "freebayes",
+                "gatk",
+                "deepvariant",
+                "join_per_sample",
+                "join_per_sample_no_dust_no_baq",
+            )
         }
-        if _run_id.startswith("coverage_"):
-            _extended_paths["join_per_sample_no_dust_no_baq"] = (
-                _benchmark_dir / "join_per_sample_no_dust_no_baq.extended.csv"
-            )
-        else:
-            _extended_paths["join_per_sample_no_dust_no_baq"] = (
-                Path("results")
-                / f"{_run_id}_no_dust_no_baq"
-                / "benchmark"
-                / "join_per_sample_no_dust_no_baq.extended.csv"
-            )
         titv_rows = load_titv_rows(_extended_paths)
     else:
         titv_rows = []

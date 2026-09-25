@@ -177,8 +177,8 @@ def write_comparison_table(
 # Two families spell one configuration differently. The coverage matrix writes
 # `<experiment>/<caller>_<variant>/<sample>/`, while the selected_100 family
 # writes `<experiment>_<variant>/<caller>/<sample>/` — the pairing
-# `run_coverage_benchmarks.selected_100_root` and `selected_100_caller_dir`
-# already encode. Both must resolve to the label the accuracy table uses.
+# `snp_pipeline.benchmark.run_paths.selected_100_root` and
+# `selected_100_caller_dir` already encode. Both must resolve to the label the accuracy table uses.
 VARIANT_SUFFIXES = ("_no_dust_no_baq",)
 
 

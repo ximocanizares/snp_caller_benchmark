@@ -15,54 +15,18 @@ from snp_pipeline.benchmark.false_negatives import (
 )
 from snp_pipeline.benchmark.quality import load_normalized_bcf
 from snp_pipeline.benchmark.quality import NormalizedVariant
-from snp_pipeline.coverage import coverage_label
+from snp_pipeline.benchmark.run_paths import RunPaths
 
 
-def _seed_from_run_id(run_id: str) -> int | None:
-    if "_seed" not in run_id:
-        return None
-    suffix = run_id.rsplit("_seed", 1)[-1]
-    try:
-        return int(suffix)
-    except ValueError as error:
-        raise SystemExit(f"Cannot parse seed from run_id: {run_id}") from error
+def _run_paths(record: object, *, project_root: Path) -> RunPaths:
+    """Resolve where this accuracy row's BCFs were written.
 
-
-def _truth_bcf_path(record: object, *, project_root: Path) -> Path:
-    sample_id = getattr(record, "sample_id")
-    run_id = getattr(record, "run_id")
-    if str(run_id).startswith("coverage_"):
-        return project_root / "results" / "analysis_cache" / "truth" / (
-            f"{sample_id}.analysis_norm.bcf"
-        )
-    return project_root / "results" / "analysis_cache" / "selected_100_truth" / (
-        f"{sample_id}.analysis_norm.bcf"
-    )
-
-
-def _query_bcf_path(record: object, *, project_root: Path) -> Path:
-    sample_id = getattr(record, "sample_id")
-    caller = getattr(record, "caller")
-    coverage = getattr(record, "coverage")
-    run_id = getattr(record, "run_id")
-    seed = _seed_from_run_id(str(run_id))
-    if seed is not None:
-        return (
-            project_root
-            / "results"
-            / f"coverage_{coverage_label(float(coverage))}.seed{seed}"
-            / "cache"
-            / sample_id
-            / f"{caller}.analysis_norm.bcf"
-        )
-    return (
-        project_root
-        / "results"
-        / "analysis_cache"
-        / "selected_100_query"
-        / sample_id
-        / f"{caller}.analysis_norm.bcf"
-    )
+    The run id alone cannot say: `run_coverage_benchmarks` labels the
+    full-coverage rows `coverage_<sample>_300x_seed42` while writing their
+    artifacts under the selected_100 layout. The coverage on the row is what
+    decides, and the shared resolver is what the writer lays them down with.
+    """
+    return RunPaths.for_record(record, results_root=project_root / "results")
 
 
 def _require_existing(path: Path, *, label: str) -> Path:
@@ -87,12 +51,13 @@ def build_false_negative_snp_records(
         if record.variant_type == "SNP" and record.filter_mode == filter_mode
     ]
     for record in selected_accuracy:
+        paths = _run_paths(record, project_root=project_root)
         truth_bcf = _require_existing(
-            _truth_bcf_path(record, project_root=project_root),
+            paths.truth_analysis_bcf(),
             label=f"truth BCF for {record.sample_id}",
         )
         query_bcf = _require_existing(
-            _query_bcf_path(record, project_root=project_root),
+            paths.query_analysis_bcf(record.caller),
             label=f"query BCF for {record.sample_id}/{record.caller}/{record.run_id}",
         )
         if truth_bcf not in truth_cache:
