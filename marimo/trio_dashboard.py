@@ -17,6 +17,7 @@ def _():
     from snp_pipeline.benchmark.run_paths import RunPaths
     from snp_pipeline.errors import ComparisonError
     from snp_pipeline.reporting.accuracy import (
+        CALLER_LABELS,
         plot_accuracy_metrics,
         plot_caller_overlap_upset,
         plot_coverage_accuracy,
@@ -97,6 +98,7 @@ def _():
         load_titv_rows,
         metadata_to_json_bytes,
         mo,
+        CALLER_LABELS,
         os,
         plot_accuracy_metrics,
         plot_caller_overlap_upset,
@@ -133,7 +135,7 @@ def _(mo, os):
     mo.md(f"""
     # GIAB caller benchmark
 
-    Comparison of FreeBayes, GATK, DeepVariant, and `join_per_sample`
+    Comparison of FreeBayes, GATK, DeepVariant, and Pop_var_caller
     with both DUST and BAQ disabled and no additional QUAL filter.
     Every section shows **SNP and INDEL simultaneously**.
 
@@ -389,7 +391,7 @@ def _(quality_records, selected_records):
 
 
 @app.cell
-def _(mo, selected_quality_records):
+def _(CALLER_LABELS, mo, selected_quality_records):
     _threshold_elements = {}
     _snp_quality_records = [
         record for record in selected_quality_records if record.variant_type == "SNP"
@@ -408,7 +410,7 @@ def _(mo, selected_quality_records):
             step=_step,
             value=0.0,
             debounce=False,
-            label=f"{_caller} minimum SNP QUAL",
+            label=f"{CALLER_LABELS.get(_caller, _caller)} minimum SNP QUAL",
             full_width=True,
         )
     snp_quality_selector = mo.ui.dictionary(
@@ -421,7 +423,7 @@ def _(mo, selected_quality_records):
                 "## SNP QUAL filter\n"
                 "This filter is applied only to SNP calls. It recomputes "
                 "**Accuracy summary**, **Precision vs recall**, "
-                "**Caller output vs GIAB truth**, **Coverage robustness**, "
+                "**Errors against GIAB truth**, **Coverage robustness**, "
                 "**Raw accuracy counts**, and **caller-overlap UpSet** from "
                 "`quality.tsv` using exact normalized alleles. The QUAL "
                 "distribution, QUAL sweep, GQ "
@@ -825,7 +827,7 @@ def _(mo):
     the maximum RSS observed at the telemetry interval recorded for each run.
     CPU percentages can exceed 100% when several cores are active.
 
-    For `join_per_sample (no DUST, no BAQ)`, wall time includes pileup,
+    For Pop_var_caller (no DUST, no BAQ), wall time includes pileup,
     variant calling, and the Rust release compilation performed by its wrapper.
     """)
     return
@@ -1027,10 +1029,12 @@ def _(
 @app.cell
 def _(mo):
     mo.md("""
-    ## Caller output vs GIAB truth
+    ## Errors against GIAB truth
 
-    Query TP and truth TP remain separate because hap.py can report different
-    counts from each perspective.
+    False negatives are truth variants the caller missed; false positives are
+    calls with no truth allele behind them. True positives are left out on
+    purpose: they outnumber the errors by roughly forty to one here, and
+    plotting them flattens the differences between callers to nothing.
     """)
     return
 
@@ -1053,7 +1057,7 @@ def _(
         ]
         _figure = plot_confusion_counts(
             summarize_confusion_counts(_records),
-            title=f"{_records[0].sample_id} {_variant_type}: caller and truth counts",
+            title=f"{_records[0].sample_id} {_variant_type}: errors against GIAB truth",
         )
         _count_panels.append(
             mo.vstack(

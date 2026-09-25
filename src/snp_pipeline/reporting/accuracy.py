@@ -27,10 +27,20 @@ CALLER_LABELS = {
     "freebayes": "FreeBayes",
     "gatk": "GATK",
     "deepvariant": "DeepVariant",
-    "join_per_sample": "join_per_sample",
-    "join_per_sample_no_dust": "join_per_sample (no DUST)",
-    "join_per_sample_no_dust_no_baq": "join_per_sample (no DUST, no BAQ)",
-    "join_per_sample_previous": "join_per_sample (previous version)",
+    "join_per_sample": "Pop_var_caller",
+    "join_per_sample_no_dust": "Pop_var_caller (no DUST)",
+    "join_per_sample_no_dust_no_baq": "Pop_var_caller (no DUST, no BAQ)",
+    "join_per_sample_previous": "Pop_var_caller (previous version)",
+}
+# The error-count chart compares callers on a shared axis, so colour there
+# encodes the *error type*, not caller identity: the caller is already the x
+# position. Slots 1 and 2 of the validated categorical palette; the pair
+# measures OKLab delta-E 33.6 unsimulated and 24.7 under the worst of simulated
+# protanopia/deuteranopia, and 4.42:1 / 3.20:1 contrast on the white figure
+# surface.
+ERROR_TYPE_COLORS = {
+    "fn": "#2A78D6",
+    "fp": "#EB6834",
 }
 METRICS = ("precision", "recall", "f1")
 
@@ -688,68 +698,104 @@ def plot_confusion_counts(
     *,
     title: str,
 ) -> Figure:
+    """Draw grouped FN/FP columns per caller.
+
+    True positives are deliberately absent: they outnumber the errors by orders
+    of magnitude, and plotting them flattens the differences this chart exists
+    to show.
+    """
     if not count_rows:
         raise ReportingError("At least one confusion-count row is required.")
+
+    labels = [str(row["caller_label"]) for row in count_rows]
+    fn_values = [float(row["fn_mean"]) for row in count_rows]
+    fp_values = [float(row["fp_mean"]) for row in count_rows]
+    highest = max([*fn_values, *fp_values])
 
     with plt.rc_context(
         {
             "font.family": "sans-serif",
             "font.size": 9,
-            "axes.titlesize": 10,
+            "axes.titlesize": 11,
+            "axes.labelsize": 9,
             "axes.spines.top": False,
             "axes.spines.right": False,
+            "axes.edgecolor": "#C3C2B7",
             "svg.fonttype": "none",
             "figure.dpi": 150,
             "savefig.dpi": 300,
         }
     ):
-        fig, axes = plt.subplots(
-            len(count_rows),
-            1,
-            figsize=(9.0, max(2.2, 1.7 * len(count_rows))),
-            sharex=True,
-            squeeze=False,
+        fig, axis = plt.subplots(
+            figsize=(max(5.0, 1.15 * len(count_rows) + 2.2), 4.2)
         )
-        for axis, row in zip(axes[:, 0], count_rows, strict=True):
-            query_tp = float(row["query_tp_mean"])
-            fp = float(row["fp_mean"])
-            truth_tp = float(row["truth_tp_mean"])
-            fn = float(row["fn_mean"])
-            caller_color = CALLER_COLORS[str(row["caller"])]
-
-            axis.barh("Caller output", query_tp, color=caller_color, alpha=0.78)
-            axis.barh("Caller output", fp, left=query_tp, color="#D55E00", alpha=0.9)
-            axis.barh("GIAB truth", truth_tp, color="#7F7F7F", alpha=0.78)
-            axis.barh("GIAB truth", fn, left=truth_tp, color="#E69F00", alpha=0.9)
-            axis.text(
-                query_tp / 2,
-                0,
-                f"query TP\n{query_tp:,.1f}",
-                ha="center",
-                va="center",
-                color="white",
-                fontsize=8,
-                fontweight="bold",
+        positions = list(range(len(count_rows)))
+        # Thin columns with a hairline of surface between the pair, so the two
+        # error types read as neighbours rather than as one segmented bar.
+        bar_width = 0.2
+        gap = 0.02
+        bar_groups = (
+            (
+                [position - bar_width / 2 - gap / 2 for position in positions],
+                fn_values,
+                ERROR_TYPE_COLORS["fn"],
+                "False negatives (truth variants missed)",
+            ),
+            (
+                [position + bar_width / 2 + gap / 2 for position in positions],
+                fp_values,
+                ERROR_TYPE_COLORS["fp"],
+                "False positives (calls absent from truth)",
+            ),
+        )
+        for offsets, values, color, legend_label in bar_groups:
+            bars = axis.bar(
+                offsets,
+                values,
+                width=bar_width,
+                color=color,
+                label=legend_label,
+                zorder=2,
             )
-            axis.text(
-                truth_tp / 2,
-                1,
-                f"truth TP\n{truth_tp:,.1f}",
-                ha="center",
-                va="center",
-                color="white",
+            axis.bar_label(
+                bars,
+                labels=[_format_count(value) for value in values],
+                padding=3,
                 fontsize=8,
-                fontweight="bold",
+                color="#52514E",
             )
-            if fp > 0:
-                axis.text(query_tp + fp / 2, 0, f"FP\n{fp:,.1f}", ha="center", va="center")
-            if fn > 0:
-                axis.text(truth_tp + fn / 2, 1, f"FN\n{fn:,.1f}", ha="center", va="center")
-            axis.set_title(str(row["caller_label"]), loc="left", color=caller_color)
-            axis.grid(axis="x", color="#D9D9D9", linewidth=0.6)
-            axis.set_axisbelow(True)
 
-        axes[-1, 0].set_xlabel("Mean variant count across replicates")
-        fig.suptitle(title, fontsize=12)
+        axis.set_xticks(positions)
+        # Rotate only when the labels would otherwise collide: the ablation
+        # arms carry long parenthesised names.
+        rotated = len(count_rows) > 4 or max(len(label) for label in labels) > 16
+        axis.set_xticklabels(
+            labels,
+            rotation=25 if rotated else 0,
+            ha="right" if rotated else "center",
+            rotation_mode="anchor" if rotated else None,
+        )
+        axis.set_xlim(-0.6, len(count_rows) - 0.4)
+        axis.set_ylabel("Mean error count across replicates")
+        axis.set_ylim(0, highest * 1.2 if highest > 0 else 1.0)
+        axis.grid(axis="y", color="#E1E0D9", linewidth=0.8)
+        axis.tick_params(axis="both", color="#C3C2B7", labelcolor="#52514E")
+        axis.set_axisbelow(True)
+        # Above the plot, not below it: long ablation labels rotate into the
+        # space under the axis and would run through a footer legend.
+        axis.legend(
+            frameon=False,
+            loc="lower left",
+            bbox_to_anchor=(0.0, 1.01),
+            ncols=2,
+            handlelength=1.2,
+            columnspacing=1.6,
+        )
+        axis.set_title(title, loc="left", color="#0B0B0B", pad=26)
         fig.tight_layout()
         return fig
+
+
+def _format_count(value: float) -> str:
+    """Render a mean count without a trailing .0 when it happens to be whole."""
+    return f"{value:,.0f}" if float(value).is_integer() else f"{value:,.1f}"

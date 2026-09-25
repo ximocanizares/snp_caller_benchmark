@@ -138,8 +138,8 @@ def _(csv, io, json, Path):
             "gatk_combinegvcfs_by_chrom": "GATK CombineGVCFs by chrom",
             "gatk_combinegvcfs_single_bed": "GATK CombineGVCFs single BED",
             "gatk_genomicsdb_single_bed": "GATK GenomicsDB single BED",
-            "join_per_sample_high_fidelity": "join_per_sample high",
-            "join_per_sample_low_fidelity": "join_per_sample low",
+            "join_per_sample_high_fidelity": "Pop_var_caller high",
+            "join_per_sample_low_fidelity": "Pop_var_caller low",
         }
         return labels.get(value, value)
 
@@ -1994,8 +1994,8 @@ def _(empty_figure_note, plt):
             "GATK CombineGVCFs by chrom": "GATK CombineGVCFs\nby chrom",
             "GATK CombineGVCFs single BED": "GATK CombineGVCFs\nsingle BED",
             "GATK GenomicsDB single BED": "GATK GenomicsDB\nsingle BED",
-            "join_per_sample high": "join_per_sample\nhigh",
-            "join_per_sample low": "join_per_sample\nlow",
+            "Pop_var_caller high": "Pop_var_caller\nhigh",
+            "Pop_var_caller low": "Pop_var_caller\nlow",
         }
         return labels.get(value, value)
 

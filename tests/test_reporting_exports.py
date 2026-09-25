@@ -118,8 +118,59 @@ def test_comparison_plots_render_expected_panels() -> None:
 
     assert len(precision_recall.axes) == 1
     assert precision_recall.axes[0].get_xlabel() == "Recall"
-    assert len(confusion.axes) == 2
-    assert confusion.axes[-1].get_xlabel() == "Mean variant count across replicates"
+    assert len(confusion.axes) == 1
+    assert confusion.axes[0].get_ylabel() == "Mean error count across replicates"
+
+
+def test_confusion_counts_plot_shows_only_fn_and_fp_per_caller() -> None:
+    records = [
+        make_record("freebayes", 1, 773, 19, 8),
+        make_record("gatk", 1, 773, 13, 8),
+        make_record("join_per_sample", 1, 764, 18, 17),
+    ]
+    rows = summarize_confusion_counts(records)
+
+    figure = plot_confusion_counts(rows, title="Errors against GIAB truth")
+
+    (axis,) = figure.axes
+    assert [label.get_text() for label in axis.get_xticklabels()] == [
+        "FreeBayes",
+        "GATK",
+        "Pop_var_caller",
+    ]
+
+    containers = axis.containers
+    assert len(containers) == 2
+    fn_heights = [bar.get_height() for bar in containers[0]]
+    fp_heights = [bar.get_height() for bar in containers[1]]
+    assert fn_heights == [8, 8, 17]
+    assert fp_heights == [19, 13, 18]
+
+    # True positives must not reach the canvas at all: they are three orders of
+    # magnitude larger and would flatten the errors this chart exists to show.
+    assert all(height < 100 for height in (*fn_heights, *fp_heights))
+    drawn_text = {text.get_text() for text in axis.texts}
+    assert drawn_text == {"8", "17", "19", "13", "18"}
+    assert not any("TP" in text for text in drawn_text)
+
+    # The two series sit side by side at each caller, not stacked.
+    assert all(bar.get_y() == 0 for bar in (*containers[0], *containers[1]))
+    assert containers[0][0].get_x() < containers[1][0].get_x()
+
+    # Colour encodes the error type, one hue per series across every caller.
+    assert len({bar.get_facecolor() for bar in containers[0]}) == 1
+    assert containers[0][0].get_facecolor() != containers[1][0].get_facecolor()
+
+    legend_labels = [text.get_text() for text in axis.get_legend().get_texts()]
+    assert legend_labels == [
+        "False negatives (truth variants missed)",
+        "False positives (calls absent from truth)",
+    ]
+
+
+def test_confusion_counts_plot_rejects_empty_rows() -> None:
+    with pytest.raises(ReportingError):
+        plot_confusion_counts([], title="Errors against GIAB truth")
 
 
 def test_coverage_and_stratification_summaries_render() -> None:

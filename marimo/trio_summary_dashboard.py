@@ -64,7 +64,7 @@ def _(mo):
     # GIAB trio joint summary
 
     Combined view of HG002, HG003, and HG004 for FreeBayes, GATK,
-    DeepVariant, and `join_per_sample` without DUST or BAQ and without an
+    DeepVariant, and Pop_var_caller without DUST or BAQ and without an
     additional QUAL filter.
 
     [Back to the per-sample dashboard](http://{_dashboard_host}:2718)

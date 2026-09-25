@@ -95,9 +95,9 @@ def _(mo):
 
     What the old reading did was not shift the rates: it shrank three of the
     four denominators until no violation survived in them. freebayes, gatk and
-    join_per_sample each scored exactly 0.0000, and only DeepVariant, at
+    Pop_var_caller each scored exactly 0.0000, and only DeepVariant, at
     0.0142, had a rate to report at all. Under the standard reading every
-    caller has one — DeepVariant 0.0070, join_per_sample 0.0040, gatk 0.0013,
+    caller has one — DeepVariant 0.0070, Pop_var_caller 0.0040, gatk 0.0013,
     freebayes 0.0006.
 
     The ranking does not reverse; DeepVariant is the highest under both
