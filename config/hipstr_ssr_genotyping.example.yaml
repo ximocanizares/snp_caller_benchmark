@@ -1,0 +1,108 @@
+# HipSTR SSR genotyping over the loci Pop_var_caller types itself.
+#
+# Example only. A study copies this into its own config/ and pins the values
+# that define its experiment. No path to data appears here: samples, BEDs,
+# alignments and the reference come from the machine configuration
+# (config/machine.local.yaml) by the dataset, field and template names below,
+# and the directories this stage writes are relative to that machine's data
+# and results roots. Nothing has a default -- a missing value is an error.
+#
+#   build the loci:  python -m snp_pipeline.hipstr_loci --run-config <this file>
+#   run the matrix:  python -m snp_pipeline.hipstr_matrix --run-config <this file>
+
+schema_version: hipstr-ssr-genotyping-config-v1
+
+study:
+  id: example_hipstr_ssr
+  description: >-
+    HipSTR genotypes of Pop_var_caller's ssr_locus rows over each sample's
+    benchmark BED, at full coverage and at each downsampled coverage.
+
+# The machine-configuration dataset whose samples are genotyped.
+dataset: giab_trio
+samples: [HG002, HG003, HG004]
+# The per-sample field naming the BED the loci are typed over.
+regions_field: confident_bed
+
+# The undownsampled alignment. `coverage` must be benchmark.run_paths
+# FULL_COVERAGE (300): that is the number the results layout files under
+# <sample>_selected_100/ rather than coverage_<label>.seed<seed>/.
+full_coverage:
+  coverage: 300
+  seed: 42
+  alignment_field: source_alignment
+
+downsampled:
+  coverages: [5, 10, 15, 20, 30, 50]
+  seeds: [42, 43, 44]
+  # A dataset template taking {sample}, {label} and {seed}.
+  alignment_template: coverage_alignment
+
+loci:
+  # Under the machine's data root: <directory>/<SAMPLE>/...
+  directory: hipstr_loci
+  # Under the machine's data root. `type-regions` has no --catalog flag and
+  # opens <fasta>.repeats.parquet; this directory holds links giving the
+  # reference FASTA that sibling without writing into source/.
+  typed_regions_reference_directory: repeat_catalogs/typed_regions
+  pop_var_caller:
+    # type-regions runs inside the development container, as every other
+    # pop_var_caller invocation in this toolkit does.
+    container_name: snp-pipeline-dev
+    container_workspace: /workspace
+    container_binary: /opt/join_per_sample_vcfs/target/release/pop_var_caller
+  # Every threshold, passed explicitly and checked against the header of the
+  # file type-regions writes. These are Pop_var_caller's short-read defaults.
+  type_regions:
+    min_period: 1
+    max_period: 6
+    max_str_len: 100
+    flank_bp: 15
+    min_purity: 0.8
+    min_score: 0
+    min_copies: "8,6,6,6,5,4"
+    scan_match_reward: 2
+    scan_mismatch_penalty: 7
+    scan_min_copies: 2
+
+hipstr:
+  image:
+    repository: quay.io/biocontainers/hipstr
+    tag: 0.7--hcf09f9e_1
+    # The run refuses an image whose digest, measured on the host, differs.
+    digest: sha256:bda9297d1bd56e653964cb460643acbd1199f46dfa6591e85212b32f75375407
+    expected_version: v0.7
+  # Every HipSTR option that can change a genotype. None is left to HipSTR's
+  # default; the values not discussed below ARE HipSTR v0.7's defaults, stated.
+  params:
+    # One stutter policy for every run: a single sample cannot train HipSTR's
+    # per-locus stutter EM, least of all at 5x.
+    def_stutter_model: true
+    # HipSTR's 100 is a floor for stutter training across a cohort. With the
+    # default model there is no training, and a per-sample floor would only
+    # remove low-coverage loci before either tool is compared; depth filters
+    # belong to the comparison, applied to both tools alike.
+    min_reads: 1
+    max_reads: 1000000
+    # Must equal loci.type_regions.max_str_len.
+    max_str_len: 100
+    max_flank_indel: 0.15
+    max_haps: 1000
+    max_hap_flanks: 4
+    min_flank_freq: 0.01
+    max_mate_dist: 1000
+    no_rmdup: false
+    use_unpaired: false
+    # Records why a genotype was filtered (FORMAT/FILTER); changes no call.
+    output_filters: true
+    # Chromosomes to genotype as haploid. Empty: all diploid.
+    haploid_chrs: []
+  resources:
+    cpus: 1
+    memory_gb: 4
+  runtime:
+    telemetry_sampling_interval_seconds: 1
+
+outputs:
+  # Under the machine's results root: the matrix log directory and run table.
+  matrix_directory: hipstr_ssr_genotyping

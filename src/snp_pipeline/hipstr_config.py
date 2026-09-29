@@ -1,0 +1,302 @@
+"""A study's HipSTR SSR-genotyping configuration: the matrix and its settings.
+
+The configuration names no data path. Samples, BEDs, alignments and the
+reference come from the machine's own configuration (`project_config`), by the
+dataset, field and template names declared here; the directories this stage
+writes are named relative to the machine's data and results roots. What the
+file does pin is what makes one experiment comparable to another: the pinned
+HipSTR image, every HipSTR option, and every type-regions threshold the loci
+are built under. Nothing has a default: a missing value is an error naming it.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+
+from snp_pipeline.benchmark.run_paths import FULL_COVERAGE
+from snp_pipeline.errors import InputValidationError
+from snp_pipeline.hipstr import DIGEST_PATTERN, validate_hipstr_params
+from snp_pipeline.hipstr_loci import TYPE_REGIONS_THRESHOLD_FLAGS
+
+CONFIG_SCHEMA_VERSION = "hipstr-ssr-genotyping-config-v1"
+TOP_LEVEL_KEYS = (
+    "schema_version",
+    "study",
+    "dataset",
+    "samples",
+    "regions_field",
+    "full_coverage",
+    "downsampled",
+    "loci",
+    "hipstr",
+    "outputs",
+)
+
+
+@dataclass(frozen=True)
+class HipstrImage:
+    repository: str
+    tag: str
+    digest: str
+    expected_version: str
+
+    @property
+    def pinned_reference(self) -> str:
+        return f"{self.repository}@{self.digest}"
+
+    @property
+    def tagged_reference(self) -> str:
+        return f"{self.repository}:{self.tag}"
+
+    def as_manifest(self) -> dict[str, str]:
+        return {
+            "repository": self.repository,
+            "tag": self.tag,
+            "digest": self.digest,
+            "expected_version": self.expected_version,
+        }
+
+
+@dataclass(frozen=True)
+class FullCoverage:
+    coverage: float
+    seed: int
+    alignment_field: str
+
+
+@dataclass(frozen=True)
+class Downsampled:
+    coverages: tuple[float, ...]
+    seeds: tuple[int, ...]
+    alignment_template: str
+
+
+@dataclass(frozen=True)
+class PopVarCallerSettings:
+    container_name: str
+    container_workspace: str
+    container_binary: str
+
+
+@dataclass(frozen=True)
+class HipstrStudyConfig:
+    path: Path
+    study_id: str
+    description: str
+    dataset: str
+    samples: tuple[str, ...]
+    regions_field: str
+    full_coverage: FullCoverage
+    downsampled: Downsampled
+    loci_directory: Path
+    typed_regions_reference_directory: Path
+    pop_var_caller: PopVarCallerSettings
+    type_regions_thresholds: dict[str, object]
+    image: HipstrImage
+    hipstr_params: dict[str, object]
+    resources: dict[str, object]
+    runtime: dict[str, object]
+    matrix_directory: Path
+
+
+def _fail(path: Path, message: str, field: str) -> InputValidationError:
+    return InputValidationError(
+        f"{path}: {message}",
+        code="HIPSTR_CONFIG_INVALID",
+        context={"path": str(path), "field": field},
+    )
+
+
+def _get(mapping: object, key: str, *, path: Path, prefix: str) -> object:
+    field = f"{prefix}.{key}" if prefix else key
+    if not isinstance(mapping, dict) or key not in mapping or mapping[key] is None:
+        raise _fail(path, f"{field} is required and has no default.", field)
+    return mapping[key]
+
+
+def _text(mapping: object, key: str, *, path: Path, prefix: str) -> str:
+    value = _get(mapping, key, path=path, prefix=prefix)
+    if not isinstance(value, str) or not value.strip():
+        field = f"{prefix}.{key}" if prefix else key
+        raise _fail(path, f"{field} must be a non-empty string.", field)
+    return value
+
+
+def _relative_directory(mapping: object, key: str, *, path: Path, prefix: str) -> Path:
+    value = Path(_text(mapping, key, path=path, prefix=prefix))
+    if value.is_absolute() or ".." in value.parts:
+        field = f"{prefix}.{key}"
+        raise _fail(path, f"{field} must be relative to a machine root, without '..'.", field)
+    return value
+
+
+def _integers(values: object, *, path: Path, field: str) -> tuple[int, ...]:
+    if (
+        not isinstance(values, list)
+        or not values
+        or not all(isinstance(v, int) and not isinstance(v, bool) for v in values)
+    ):
+        raise _fail(path, f"{field} must be a non-empty list of integers.", field)
+    if len(set(values)) != len(values):
+        raise _fail(path, f"{field} lists a value twice.", field)
+    return tuple(values)
+
+
+def _coverages(values: object, *, path: Path, field: str) -> tuple[float, ...]:
+    if (
+        not isinstance(values, list)
+        or not values
+        or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 for v in values)
+    ):
+        raise _fail(path, f"{field} must be a non-empty list of positive numbers.", field)
+    coverages = tuple(float(v) for v in values)
+    if len(set(coverages)) != len(coverages):
+        raise _fail(path, f"{field} lists a coverage twice.", field)
+    if FULL_COVERAGE in coverages:
+        raise _fail(path, f"{field} must not include the full coverage {FULL_COVERAGE:g}.", field)
+    return coverages
+
+
+def load_hipstr_study_config(path: Path) -> HipstrStudyConfig:
+    path = Path(path)
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise InputValidationError(
+            f"Unable to read the HipSTR configuration {path}: {exc}",
+            code="HIPSTR_CONFIG_INVALID",
+            context={"path": str(path)},
+        ) from exc
+    if not isinstance(raw, dict):
+        raise _fail(path, "the configuration must be a mapping.", "")
+    unknown = sorted(set(raw) - set(TOP_LEVEL_KEYS))
+    if unknown:
+        raise _fail(
+            path,
+            f"unknown top-level keys {unknown}; expected only {list(TOP_LEVEL_KEYS)}.",
+            ",".join(unknown),
+        )
+    if raw.get("schema_version") != CONFIG_SCHEMA_VERSION:
+        raise _fail(path, f"schema_version must be {CONFIG_SCHEMA_VERSION}.", "schema_version")
+
+    study = _get(raw, "study", path=path, prefix="")
+    samples = _get(raw, "samples", path=path, prefix="")
+    if (
+        not isinstance(samples, list)
+        or not samples
+        or not all(isinstance(s, str) and s for s in samples)
+        or len(set(samples)) != len(samples)
+    ):
+        raise _fail(path, "samples must be a non-empty list of distinct sample ids.", "samples")
+
+    full = _get(raw, "full_coverage", path=path, prefix="")
+    full_coverage_value = _get(full, "coverage", path=path, prefix="full_coverage")
+    if full_coverage_value != FULL_COVERAGE:
+        raise _fail(
+            path,
+            f"full_coverage.coverage must be {FULL_COVERAGE:g}, the coverage the results "
+            "layout (benchmark.run_paths) files under <sample>_selected_100/.",
+            "full_coverage.coverage",
+        )
+    full_seed = _get(full, "seed", path=path, prefix="full_coverage")
+    if not isinstance(full_seed, int) or isinstance(full_seed, bool):
+        raise _fail(path, "full_coverage.seed must be an integer.", "full_coverage.seed")
+
+    downsampled = _get(raw, "downsampled", path=path, prefix="")
+    loci = _get(raw, "loci", path=path, prefix="")
+    pop_var_caller = _get(loci, "pop_var_caller", path=path, prefix="loci")
+    thresholds = _get(loci, "type_regions", path=path, prefix="loci")
+    if not isinstance(thresholds, dict) or set(thresholds) != set(TYPE_REGIONS_THRESHOLD_FLAGS):
+        present = sorted(thresholds) if isinstance(thresholds, dict) else []
+        raise _fail(
+            path,
+            "loci.type_regions must declare exactly the type-regions thresholds "
+            f"{list(TYPE_REGIONS_THRESHOLD_FLAGS)}; found {present}.",
+            "loci.type_regions",
+        )
+
+    hipstr = _get(raw, "hipstr", path=path, prefix="")
+    image = _get(hipstr, "image", path=path, prefix="hipstr")
+    digest = _text(image, "digest", path=path, prefix="hipstr.image")
+    if not DIGEST_PATTERN.fullmatch(digest):
+        raise _fail(path, f"hipstr.image.digest must be sha256:<64 hex>, not {digest!r}.",
+                    "hipstr.image.digest")
+    params = _get(hipstr, "params", path=path, prefix="hipstr")
+    try:
+        validated_params = validate_hipstr_params(params)
+    except InputValidationError as exc:
+        raise _fail(path, f"hipstr.params: {exc}", "hipstr.params") from exc
+    if validated_params["max_str_len"] != thresholds["max_str_len"]:
+        raise _fail(
+            path,
+            f"hipstr.params.max_str_len ({validated_params['max_str_len']}) must equal "
+            f"loci.type_regions.max_str_len ({thresholds['max_str_len']}): one ceiling for "
+            "what counts as a microsatellite, in both tools.",
+            "hipstr.params.max_str_len",
+        )
+    resources = _get(hipstr, "resources", path=path, prefix="hipstr")
+    runtime = _get(hipstr, "runtime", path=path, prefix="hipstr")
+    for key in ("cpus", "memory_gb"):
+        _get(resources, key, path=path, prefix="hipstr.resources")
+    _get(runtime, "telemetry_sampling_interval_seconds", path=path, prefix="hipstr.runtime")
+    outputs = _get(raw, "outputs", path=path, prefix="")
+
+    return HipstrStudyConfig(
+        path=path,
+        study_id=_text(study, "id", path=path, prefix="study"),
+        description=_text(study, "description", path=path, prefix="study"),
+        dataset=_text(raw, "dataset", path=path, prefix=""),
+        samples=tuple(samples),
+        regions_field=_text(raw, "regions_field", path=path, prefix=""),
+        full_coverage=FullCoverage(
+            coverage=float(full_coverage_value),
+            seed=full_seed,
+            alignment_field=_text(full, "alignment_field", path=path, prefix="full_coverage"),
+        ),
+        downsampled=Downsampled(
+            coverages=_coverages(
+                _get(downsampled, "coverages", path=path, prefix="downsampled"),
+                path=path,
+                field="downsampled.coverages",
+            ),
+            seeds=_integers(
+                _get(downsampled, "seeds", path=path, prefix="downsampled"),
+                path=path,
+                field="downsampled.seeds",
+            ),
+            alignment_template=_text(
+                downsampled, "alignment_template", path=path, prefix="downsampled"
+            ),
+        ),
+        loci_directory=_relative_directory(loci, "directory", path=path, prefix="loci"),
+        typed_regions_reference_directory=_relative_directory(
+            loci, "typed_regions_reference_directory", path=path, prefix="loci"
+        ),
+        pop_var_caller=PopVarCallerSettings(
+            container_name=_text(
+                pop_var_caller, "container_name", path=path, prefix="loci.pop_var_caller"
+            ),
+            container_workspace=_text(
+                pop_var_caller, "container_workspace", path=path, prefix="loci.pop_var_caller"
+            ),
+            container_binary=_text(
+                pop_var_caller, "container_binary", path=path, prefix="loci.pop_var_caller"
+            ),
+        ),
+        type_regions_thresholds={key: thresholds[key] for key in TYPE_REGIONS_THRESHOLD_FLAGS},
+        image=HipstrImage(
+            repository=_text(image, "repository", path=path, prefix="hipstr.image"),
+            tag=_text(image, "tag", path=path, prefix="hipstr.image"),
+            digest=digest,
+            expected_version=_text(image, "expected_version", path=path, prefix="hipstr.image"),
+        ),
+        hipstr_params=validated_params,
+        resources=dict(resources),  # type: ignore[arg-type]
+        runtime=dict(runtime),  # type: ignore[arg-type]
+        matrix_directory=_relative_directory(
+            outputs, "matrix_directory", path=path, prefix="outputs"
+        ),
+    )

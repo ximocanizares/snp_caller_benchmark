@@ -20,6 +20,11 @@ own project and imports this one.
   robustness, and cohort concordance where there is no absolute truth.
 - **Canonical tables**, versioned and with machine-readable sidecars.
   Dashboards read those tables and nothing else.
+- **SSR genotyping with HipSTR** (`snp_pipeline.hipstr_loci`, `.hipstr`,
+  `.hipstr_matrix`) over the loci Pop_var_caller types itself, from HipSTR's
+  own image pinned by digest, for a locus-by-locus SSR comparison. HipSTR is
+  not a SNP caller: it stays out of the caller interface and the SNP tables.
+  `config/hipstr_ssr_genotyping.example.yaml` documents every setting.
 
 ## Using it from an analysis project
 
