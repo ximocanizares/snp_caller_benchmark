@@ -36,6 +36,7 @@ import argparse
 import gzip
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -108,10 +109,11 @@ REQUIRED_INPUTS = (
     "hipstr_regions",
     "loci_manifest",
 )
-# Inputs hashed on every run: all but the reference FASTA, which at ~3 GB is
-# hashed once by the loci build and carried forward from the loci manifest
-# after checking it is the same file (reference_checksum_from_loci_manifest).
+# Inputs hashed by every run, so that each checksum recorded is of the file
+# that run read. The FASTA too (about 3 s for 3 GB): a same-size in-place edit
+# keeps its size and its .fai, and only its content says it changed.
 HASHED_INPUTS = (
+    "reference_fasta",
     "reference_fasta_fai",
     "alignment",
     "alignment_index",
@@ -121,6 +123,28 @@ HASHED_INPUTS = (
 # Recorded for provenance but not fingerprinted: the loci manifest describes
 # where the loci came from, and rewriting it does not change what HipSTR reads.
 UNFINGERPRINTED_INPUTS = ("loci_manifest",)
+# The fields of an input record that identify the file. Anything else in a
+# record describes how it was looked at, and does not enter the fingerprint.
+FINGERPRINTED_INPUT_FIELDS = (
+    "path",
+    "resolved_path",
+    "size_bytes",
+    "mtime_ns",
+    "sha256",
+    "read_groups",
+)
+# Ranges of the numeric HipSTR options: (minimum, maximum), inclusive, None
+# for unbounded. A count below its minimum is a typo, not a policy.
+HIPSTR_PARAMETER_RANGES: dict[str, tuple[float | None, float | None]] = {
+    "min_reads": (1, None),
+    "max_reads": (1, None),
+    "max_str_len": (1, None),
+    "max_flank_indel": (0.0, 1.0),
+    "max_haps": (1, None),
+    "max_hap_flanks": (0, None),
+    "min_flank_freq": (0.0, 1.0),
+    "max_mate_dist": (0, None),
+}
 
 # Every HipSTR v0.7 option that can change a genotype, in the order it is
 # passed. "switch" options are passed when true and absent when false, "list"
@@ -173,13 +197,15 @@ def validate_hipstr_params(params: object) -> dict[str, object]:
     invalid = [
         name
         for name, _flag, kind in HIPSTR_PARAMETERS
-        if name in params and not _has_kind(params[name], kind)
+        if name in params
+        and not (_has_kind(params[name], kind) and _in_range(name, params[name]))
     ]
     if missing or unknown or invalid:
         raise InputValidationError(
             "hipstr parameters must declare every HipSTR option this runner "
             f"passes, each with a value of its kind: missing {missing or 'none'}, "
-            f"unknown {unknown or 'none'}, wrong type {invalid or 'none'}. An "
+            f"unknown {unknown or 'none'}, wrong type or out of range "
+            f"{invalid or 'none'} (ranges: {HIPSTR_PARAMETER_RANGES}). An "
             "undeclared option is one HipSTR's default decides, and the command "
             "recorded would not be the whole configuration.",
             code="HIPSTR_PARAMS_INVALID",
@@ -194,12 +220,23 @@ def _has_kind(value: object, kind: str) -> bool:
     if kind == "int":
         return isinstance(value, int) and not isinstance(value, bool)
     if kind == "float":
-        return isinstance(value, (int, float)) and not isinstance(value, bool)
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+        )
     if kind == "list":
         return isinstance(value, list) and all(
             isinstance(item, str) and item and "," not in item for item in value
         )
     raise AssertionError(f"unknown parameter kind {kind}")
+
+
+def _in_range(name: str, value: object) -> bool:
+    low, high = HIPSTR_PARAMETER_RANGES.get(name, (None, None))
+    if not isinstance(value, (int, float)):
+        return True
+    return (low is None or value >= low) and (high is None or value <= high)
 
 
 def hipstr_param_arguments(params: Mapping[str, object]) -> list[str]:
@@ -440,25 +477,21 @@ def verify_loci_manifest(
         )
 
 
-def reference_checksum_from_loci_manifest(
+def verify_reference_matches_loci_manifest(
     loci_manifest: Mapping[str, object],
     *,
     fasta_as_given: str,
-    fasta_size_bytes: int,
+    fasta_sha256: str,
     fai_sha256: str,
-) -> dict[str, str]:
-    """The FASTA's SHA-256 as the loci build measured it, if it is the same FASTA.
-
-    The loci were typed on one reference; HipSTR must read that one. Path as
-    configured, size and index checksum must all agree, or the run is refused.
-    """
+) -> None:
+    """The FASTA this run read, by content, must be the one the loci were typed on."""
     provenance = loci_manifest.get("provenance")
     recorded = provenance.get("reference") if isinstance(provenance, Mapping) else None
     if not isinstance(recorded, Mapping):
         recorded = {}
     found = {
         "fasta": fasta_as_given,
-        "fasta_size_bytes": fasta_size_bytes,
+        "fasta_sha256": fasta_sha256,
         "fai_sha256": fai_sha256,
     }
     differing = {
@@ -466,14 +499,14 @@ def reference_checksum_from_loci_manifest(
         for key, value in found.items()
         if recorded.get(key) != value
     }
-    if differing or not recorded.get("fasta_sha256"):
+    if differing:
         raise InputValidationError(
             "HipSTR would read another reference than the one its loci were typed on: "
-            f"{differing or 'the loci manifest records no FASTA checksum'}.",
+            f"{differing}. Rebuild the loci against this reference, or point the run at "
+            "the reference they were built from.",
             code="REFERENCE_NOT_THE_LOCI_REFERENCE",
             context={"differing": differing},
         )
-    return {"sha256": str(recorded["fasta_sha256"]), "sha256_source": "loci_manifest"}
 
 
 # -- the command ---------------------------------------------------------------------
@@ -540,10 +573,18 @@ def build_execution_fingerprint(
     tool_version: str,
     command: Sequence[str],
 ) -> str:
-    """SHA-256 over everything that decides the genotypes, and nothing else.
+    """SHA-256 identifying one run's inputs, settings, image and command.
 
-    Telemetry sampling and the container's CPU and memory caps are left out:
-    HipSTR is single-threaded, and neither changes a call.
+    It covers the manifest (less `runtime` and `resources`: telemetry sampling
+    and the container's CPU and memory caps change no call of a single-threaded
+    tool), each input's identity -- path as given, resolved path, size, mtime,
+    SHA-256 and read groups (`FINGERPRINTED_INPUT_FIELDS`), all inputs but the
+    loci manifest -- the image's ID and digest, HipSTR's measured version, and
+    HipSTR's argv inside the container.
+
+    It is deliberately conservative: a moved study, a touched file or a
+    rewritten identical one changes it although no genotype would, and the
+    run is then reported stale rather than silently reused.
     """
     effective = deepcopy(dict(manifest))
     effective.pop("runtime", None)
@@ -552,8 +593,12 @@ def build_execution_fingerprint(
         "schema_version": RUN_SCHEMA_VERSION,
         "manifest": effective,
         "inputs": {
-            key: value
-            for key, value in input_provenance.items()
+            key: {
+                field: record[field]
+                for field in FINGERPRINTED_INPUT_FIELDS
+                if isinstance(record, Mapping) and field in record
+            }
+            for key, record in input_provenance.items()
             if key not in UNFINGERPRINTED_INPUTS
         },
         "image": dict(image_identity),
@@ -799,16 +844,38 @@ def decide_run_action(
 # -- running it ----------------------------------------------------------------------
 
 
+def engine_unavailable(engine: str, exc: OSError) -> InputValidationError:
+    return InputValidationError(
+        f"The container engine {engine!r} cannot be started ({exc}); is podman installed "
+        "and on PATH?",
+        code="CONTAINER_ENGINE_UNAVAILABLE",
+        context={"engine": engine},
+    )
+
+
 def inspect_image(engine: str, reference: str) -> dict[str, str]:
     """The image's immutable identity, as the engine on this host reports it."""
+    command = [engine, "image", "inspect", "--format", "{{json .}}", reference]
     try:
         result = subprocess.run(
-            [engine, "image", "inspect", "--format", "{{json .}}", reference],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=INSPECT_TIMEOUT_SECONDS,
+            command, check=True, capture_output=True, text=True, timeout=INSPECT_TIMEOUT_SECONDS
         )
+    except OSError as exc:
+        raise engine_unavailable(engine, exc) from exc
+    except subprocess.CalledProcessError as exc:
+        raise InputValidationError(
+            f"{engine} has no image {reference} ({(exc.stderr or '').strip()[:300]}). "
+            f"Pull it first: {engine} pull {reference}",
+            code="CONTAINER_IMAGE_UNAVAILABLE",
+            context={"container_image": reference, "engine": engine},
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise InputValidationError(
+            f"{engine} did not answer about {reference} within {INSPECT_TIMEOUT_SECONDS}s.",
+            code="CONTAINER_IMAGE_PROVENANCE_UNAVAILABLE",
+            context={"container_image": reference, "engine": engine},
+        ) from exc
+    try:
         payload = json.loads(result.stdout)
         if isinstance(payload, list):
             payload = payload[0]
@@ -816,19 +883,11 @@ def inspect_image(engine: str, reference: str) -> dict[str, str]:
             "container_image_id": str(payload["Id"]).strip(),
             "container_image_digest": str(payload["Digest"]).strip(),
         }
-    except (
-        OSError,
-        KeyError,
-        IndexError,
-        ValueError,
-        subprocess.CalledProcessError,
-        subprocess.TimeoutExpired,
-    ) as exc:
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
         raise InputValidationError(
-            f"Unable to inspect the HipSTR image {reference}: {exc}. Pull it first: "
-            f"podman pull {reference}",
+            f"{engine} described {reference} in a form this runner cannot read: {exc}",
             code="CONTAINER_IMAGE_PROVENANCE_UNAVAILABLE",
-            context={"container_image": reference},
+            context={"container_image": reference, "engine": engine},
         ) from exc
     if not identity["container_image_id"] or not identity["container_image_digest"]:
         raise InputValidationError(
@@ -848,7 +907,9 @@ def measure_tool_version(engine: str, reference: str) -> str:
             text=True,
             timeout=VERSION_TIMEOUT_SECONDS,
         )
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+    except OSError as exc:
+        raise engine_unavailable(engine, exc) from exc
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         raise InputValidationError(
             f"Unable to ask {reference} for its HipSTR version: {exc}",
             code="HIPSTR_VERSION_UNAVAILABLE",
@@ -857,7 +918,13 @@ def measure_tool_version(engine: str, reference: str) -> str:
     return parse_hipstr_version(result.stdout + result.stderr)
 
 
-def _file_record(path_as_given: str, resolved: Path, *, hashed: bool) -> dict[str, object]:
+def _file_record(
+    path_as_given: str,
+    resolved: Path,
+    *,
+    hashed: bool,
+    hash_cache: dict[tuple[object, ...], str] | None = None,
+) -> dict[str, object]:
     stat = resolved.stat()
     record: dict[str, object] = {
         "path": path_as_given,
@@ -866,7 +933,13 @@ def _file_record(path_as_given: str, resolved: Path, *, hashed: bool) -> dict[st
         "mtime_ns": stat.st_mtime_ns,
     }
     if hashed:
-        record["sha256"] = sha256_of(resolved)
+        key = (str(resolved), stat.st_size, stat.st_mtime_ns, stat.st_ino)
+        if hash_cache is not None and key in hash_cache:
+            record["sha256"] = hash_cache[key]
+        else:
+            record["sha256"] = sha256_of(resolved)
+            if hash_cache is not None:
+                hash_cache[key] = record["sha256"]
     return record
 
 
@@ -875,6 +948,7 @@ def collect_input_provenance(
     inputs: ResolvedInputs,
     *,
     read_groups: list[dict[str, str]],
+    hash_cache: dict[tuple[object, ...], str] | None = None,
 ) -> dict[str, dict[str, object]]:
     given = _section(manifest, "inputs")
     resolved = {
@@ -886,7 +960,9 @@ def collect_input_provenance(
         "loci_manifest": inputs.loci_manifest,
     }
     provenance = {
-        key: _file_record(str(given[key]), path, hashed=key in HASHED_INPUTS)
+        key: _file_record(
+            str(given[key]), path, hashed=key in HASHED_INPUTS, hash_cache=hash_cache
+        )
         for key, path in resolved.items()
     }
     provenance["alignment"]["read_groups"] = read_groups
@@ -1070,6 +1146,24 @@ class PreparedRun:
     fingerprint: str
 
 
+def read_loci_manifest(path: Path) -> dict[str, object]:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise InputValidationError(
+            f"The loci manifest {path} is not readable JSON: {exc}",
+            code="LOCI_MANIFEST_INVALID",
+            context={"path": str(path)},
+        ) from exc
+    if not isinstance(payload, dict):
+        raise InputValidationError(
+            f"The loci manifest {path} is a JSON {type(payload).__name__}, not an object.",
+            code="LOCI_MANIFEST_INVALID",
+            context={"path": str(path)},
+        )
+    return payload
+
+
 def prepare_run(
     *,
     manifest_path: Path,
@@ -1078,12 +1172,15 @@ def prepare_run(
     engine: str = "podman",
     read_alignment_header: Callable[[Path], str] = _read_alignment_header,
     measured_image: tuple[dict[str, str], str] | None = None,
+    hash_cache: dict[tuple[object, ...], str] | None = None,
 ) -> PreparedRun:
     """Everything up to the point of running: validated, measured, fingerprinted.
 
     `measured_image` is an (identity, tool version) pair a caller already
     measured for this manifest's pinned image -- the matrix launcher measures
-    it once to decide what to rerun. A run itself always measures its own.
+    it once to decide what to rerun. `hash_cache` lets that launcher hash the
+    reference once per invocation rather than once per cell. A run itself
+    always measures its own of both.
     """
     absolute_manifest = manifest_path if manifest_path.is_absolute() else project_root / manifest_path
     try:
@@ -1106,7 +1203,7 @@ def prepare_run(
 
     regions_text = inputs.hipstr_regions.read_text(encoding="utf-8")
     loci = parse_hipstr_regions(regions_text, source=str(inputs.hipstr_regions))
-    loci_manifest = json.loads(inputs.loci_manifest.read_text(encoding="utf-8"))
+    loci_manifest = read_loci_manifest(inputs.loci_manifest)
     verify_loci_manifest(
         loci_manifest,
         sample_id=sample_id,
@@ -1140,14 +1237,14 @@ def prepare_run(
             context={"found": tool_version, "expected": expected_version},
         )
 
-    provenance = collect_input_provenance(manifest, inputs, read_groups=read_groups)
-    provenance["reference_fasta"].update(
-        reference_checksum_from_loci_manifest(
-            loci_manifest,
-            fasta_as_given=str(manifest["inputs"]["reference_fasta"]),
-            fasta_size_bytes=int(provenance["reference_fasta"]["size_bytes"]),
-            fai_sha256=str(provenance["reference_fasta_fai"]["sha256"]),
-        )
+    provenance = collect_input_provenance(
+        manifest, inputs, read_groups=read_groups, hash_cache=hash_cache
+    )
+    verify_reference_matches_loci_manifest(
+        loci_manifest,
+        fasta_as_given=str(manifest["inputs"]["reference_fasta"]),
+        fasta_sha256=str(provenance["reference_fasta"]["sha256"]),
+        fai_sha256=str(provenance["reference_fasta_fai"]["sha256"]),
     )
     absolute_output = Path(os.path.abspath(project_root / output_dir))
     command = build_hipstr_command(
@@ -1186,6 +1283,7 @@ def run_hipstr(
 ) -> int:
     """Run one HipSTR job end to end; return its exit code."""
     lock, lock_path, lock_wait = acquire_caller_execution_lock(project_root)
+    state = {"claimed": False}
     try:
         return _run_locked(
             manifest_path=manifest_path,
@@ -1194,7 +1292,22 @@ def run_hipstr(
             engine=engine,
             read_alignment_header=read_alignment_header,
             lock_record={"path": str(lock_path), "wait_seconds": lock_wait},
+            state=state,
         )
+    except Exception as exc:  # noqa: BLE001 - the entry point: record, never escape
+        # Whatever was not anticipated still ends in a recorded failure, so the
+        # matrix sees a failed run and not a directory with no status at all.
+        # Before the run claimed its directory, an earlier run's record in it is
+        # left alone.
+        error = CallerExecutionError(
+            f"The HipSTR runner failed unexpectedly: {type(exc).__name__}: {exc}",
+            code="RUNNER_UNEXPECTED_ERROR",
+            context={"exception_type": type(exc).__name__, "message": str(exc)},
+        )
+        absolute_output = Path(os.path.abspath(project_root / output_dir))
+        _write_failure(absolute_output, error, preserve_existing=not state["claimed"])
+        print(f"FAIL {absolute_output}: {error}", file=sys.stderr, flush=True)
+        return error.exit_code
     finally:
         lock.close()
 
@@ -1207,6 +1320,7 @@ def _run_locked(
     engine: str,
     read_alignment_header: Callable[[Path], str],
     lock_record: dict[str, object],
+    state: dict[str, bool],
 ) -> int:
     absolute_output = Path(os.path.abspath(project_root / output_dir))
     try:
@@ -1253,6 +1367,7 @@ def _run_locked(
     manifest = prepared.manifest
     run = manifest["run"]
     absolute_output.mkdir(parents=True, exist_ok=True)
+    state["claimed"] = True
     (absolute_output / "effective_config.yaml").write_text(
         yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8"
     )
@@ -1287,6 +1402,9 @@ def _run_locked(
         "toolkit": toolkit_revision(),
         "execution_lock": lock_record,
         "inputs": prepared.input_provenance,
+        # Checked before the run: the FASTA read, by SHA-256, is the one the loci
+        # manifest says the loci were typed on.
+        "reference_matches_loci_manifest": True,
     }
     try:
         execution = _execute_with_telemetry(

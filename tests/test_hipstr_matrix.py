@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
+import sys
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import pytest
@@ -174,15 +178,18 @@ class FakeRunner:
 
 
 def execute(cells, runner, *, force: bool = False, running: set[str] = frozenset(),
-            fingerprint: str = "current", results_root: Path):
+            fingerprint: str = "current", results_root: Path, clear_lock=nullcontext,
+            fingerprint_of=None, remove_tree=shutil.rmtree):
     return hipstr_matrix.execute_matrix(
         cells,
-        fingerprint_of=lambda cell: fingerprint,
+        fingerprint_of=fingerprint_of or (lambda cell: fingerprint),
         run_cell=runner,
         container_running=lambda cell: cell.run_id in running,
         force=force,
         check_only=False,
         results_root=results_root,
+        clear_lock=clear_lock,
+        remove_tree=remove_tree,
     )
 
 
@@ -240,13 +247,17 @@ def test_a_run_whose_container_is_still_running_is_left_alone(machine, config) -
 
 
 def test_a_directory_outside_the_results_root_is_never_cleared(machine, config, tmp_path) -> None:
-    cells = hipstr_matrix.plan_matrix(config, machine)[:1]
+    """Refused, recorded as that cell's failure, and the next cell still runs."""
+    cells = hipstr_matrix.plan_matrix(config, machine)[:2]
     write_bundle(cells[0], success=False, fingerprint="current")
+    runner = FakeRunner(set())
 
-    with pytest.raises(InputValidationError) as raised:
-        execute(cells, FakeRunner(set()), results_root=tmp_path / "somewhere_else")
+    outcomes = execute(cells, runner, results_root=tmp_path / "somewhere_else")
 
-    assert raised.value.code == "OUTPUT_OUTSIDE_RESULTS_ROOT"
+    assert [outcome.status for outcome in outcomes] == ["failed", "succeeded"]
+    assert outcomes[0].error_code == "OUTPUT_OUTSIDE_RESULTS_ROOT"
+    assert (cells[0].output_dir / "exit_status.json").exists()
+    assert runner.calls == [cells[1].run_id]
 
 
 def test_check_only_decides_without_running_or_clearing(machine, config) -> None:
@@ -262,6 +273,7 @@ def test_check_only_decides_without_running_or_clearing(machine, config) -> None
         force=False,
         check_only=True,
         results_root=machine.results_root,
+        clear_lock=nullcontext,
     )
 
     assert runner.calls == []
@@ -300,3 +312,336 @@ def test_no_data_path_is_written_into_the_matrix_module() -> None:
     ]
 
     assert offenders == []
+
+
+# -- review follow-up: one cell's error is that cell's failure -------------------------
+
+
+def test_a_cell_that_cannot_be_prepared_fails_alone(machine, config) -> None:
+    cells = hipstr_matrix.plan_matrix(config, machine)[:3]
+
+    def fingerprint_of(cell):
+        if cell is cells[0]:
+            raise InputValidationError("corrupt loci manifest", code="LOCI_MANIFEST_INVALID")
+        return "current"
+
+    runner = FakeRunner(set())
+    outcomes = execute(cells, runner, results_root=machine.results_root,
+                       fingerprint_of=fingerprint_of)
+
+    assert [outcome.status for outcome in outcomes] == ["failed", "succeeded", "succeeded"]
+    assert outcomes[0].error_code == "LOCI_MANIFEST_INVALID"
+    assert runner.calls == [cells[1].run_id, cells[2].run_id]
+
+
+def test_a_symlinked_run_directory_is_refused_and_left_alone(machine, config, tmp_path) -> None:
+    cells = hipstr_matrix.plan_matrix(config, machine)[:2]
+    elsewhere = tmp_path / "elsewhere"
+    write_bundle(
+        hipstr_matrix.HipstrCell(**{**cells[0].__dict__, "output_dir": elsewhere}),
+        success=False,
+        fingerprint="current",
+    )
+    cells[0].output_dir.parent.mkdir(parents=True, exist_ok=True)
+    cells[0].output_dir.symlink_to(elsewhere)
+
+    outcomes = execute(cells, FakeRunner(set()), results_root=machine.results_root)
+
+    assert outcomes[0].status == "failed"
+    assert outcomes[0].error_code == "OUTPUT_DIRECTORY_UNSAFE"
+    assert (elsewhere / "exit_status.json").exists()
+    assert outcomes[1].status == "succeeded"
+
+
+def test_a_directory_that_cannot_be_removed_fails_that_cell(machine, config) -> None:
+    cells = hipstr_matrix.plan_matrix(config, machine)[:2]
+    write_bundle(cells[0], success=False, fingerprint="current")
+
+    def refuse(_path):
+        raise PermissionError("read-only file system")
+
+    outcomes = execute(cells, FakeRunner(set()), results_root=machine.results_root,
+                       remove_tree=refuse)
+
+    assert outcomes[0].error_code == "OUTPUT_CLEAR_FAILED"
+    assert outcomes[1].status == "succeeded"
+
+
+def test_the_results_root_itself_is_never_cleared(machine) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        hipstr_matrix.clear_run_directory(
+            machine.results_root, results_root=machine.results_root, remove_tree=shutil.rmtree
+        )
+
+    assert raised.value.code == "OUTPUT_OUTSIDE_RESULTS_ROOT"
+
+
+def test_a_nonzero_exit_is_a_failure_even_beside_a_success_record(machine, config) -> None:
+    cells = hipstr_matrix.plan_matrix(config, machine)[:1]
+
+    def succeeds_but_exits_three(cell):
+        write_bundle(cell, success=True, fingerprint="current")
+        return 3
+
+    outcomes = execute(cells, succeeds_but_exits_three, results_root=machine.results_root)
+
+    assert outcomes[0].status == "failed"
+    assert outcomes[0].exit_code == 3
+
+
+# -- review follow-up: clearing under the lock every run holds ----------------------------
+
+
+def test_a_directory_is_cleared_only_while_holding_the_caller_lock(machine, config) -> None:
+    cells = hipstr_matrix.plan_matrix(config, machine)[:1]
+    write_bundle(cells[0], success=False, fingerprint="current")
+    events: list[str] = []
+
+    @contextmanager
+    def lock():
+        events.append("lock")
+        yield
+        events.append("unlock")
+
+    def remove(path):
+        events.append("clear")
+        shutil.rmtree(path)
+
+    def runner(cell):
+        events.append("run")
+        write_bundle(cell, success=True, fingerprint="current")
+        return 0
+
+    execute(cells, runner, results_root=machine.results_root, clear_lock=lock,
+            remove_tree=remove)
+
+    # The run itself takes the lock in its own process; the launcher only
+    # holds it around the decision to clear and the clearing.
+    assert events == ["lock", "clear", "unlock", "run"]
+
+
+def test_a_run_that_finished_while_the_launcher_waited_for_the_lock_is_kept(
+    machine, config
+) -> None:
+    """A run still writing its directory holds the lock. When the launcher
+    gets it, the run may have finished; the decision is taken again then."""
+    cells = hipstr_matrix.plan_matrix(config, machine)[:1]
+    write_bundle(cells[0], success=False, fingerprint="current")
+
+    @contextmanager
+    def lock_released_by_a_finished_run():
+        write_bundle(cells[0], success=True, fingerprint="current")
+        yield
+
+    runner = FakeRunner(set())
+    outcomes = execute(cells, runner, results_root=machine.results_root,
+                       clear_lock=lock_released_by_a_finished_run)
+
+    assert runner.calls == []
+    assert outcomes[0].status == "skipped"
+    assert (cells[0].output_dir / "raw.vcf.gz").exists()
+
+
+# -- review follow-up: a leftover container is not a running one ---------------------
+
+
+@pytest.mark.parametrize(
+    ("status", "verdict"),
+    [
+        (None, "absent"),
+        ("running", "busy"),
+        ("paused", "busy"),
+        ("stopping", "busy"),
+        ("exited", "leftover"),
+        ("stopped", "leftover"),
+        ("created", "leftover"),
+        ("something new", "busy"),
+    ],
+)
+def test_a_container_s_state_is_read_for_what_it_means(status, verdict) -> None:
+    assert hipstr_matrix.classify_container_status(status) == verdict
+
+
+# -- review follow-up: main, end to end with a stand-in engine ---------------------------
+
+MATRIX_FAKE_ENGINE = r'''#!{python}
+"""A stand-in for podman: image identity, HipSTR runs, and container states."""
+import gzip, json, sys
+from pathlib import Path
+
+state_path = Path({state!r})
+state = json.loads(state_path.read_text())
+args = sys.argv[1:]
+state["calls"].append(args)
+state_path.write_text(json.dumps(state))
+if args[:2] == ["image", "inspect"]:
+    print(json.dumps({{"Id": "img" * 8, "Digest": state["digest"]}}))
+    sys.exit(0)
+if args[:2] == ["container", "inspect"]:
+    status = state["containers"].get(args[-1])
+    if status is None:
+        sys.exit(125)
+    print(status)
+    sys.exit(0)
+if args[:1] == ["rm"]:
+    state["containers"].pop(args[-1], None)
+    state_path.write_text(json.dumps(state))
+    sys.exit(0)
+if args[:1] == ["stats"]:
+    sys.exit(1)
+if args[:1] == ["run"]:
+    if "--version" in args:
+        print("HipSTR version v0.7")
+        sys.exit(0)
+    Path(args[args.index("--log") + 1]).write_text("Genotyping succeeded for 1/1 loci\n")
+    with gzip.open(args[args.index("--str-vcf") + 1], "wt") as handle:
+        handle.write(state["vcf"])
+    sys.exit(0)
+sys.exit(2)
+'''
+
+MATRIX_VCF = (
+    "##fileformat=VCFv4.1\n"
+    "##command=HipSTR-v0.7 --bams r.bam\n"
+    "##contig=<ID=chr1,length=400>\n"
+    '##INFO=<ID=START,Number=1,Type=Integer,Description="s">\n'
+    '##INFO=<ID=END,Number=1,Type=Integer,Description="e">\n'
+    '##INFO=<ID=PERIOD,Number=1,Type=Integer,Description="p">\n'
+    '##FORMAT=<ID=GT,Number=1,Type=String,Description="g">\n'
+    "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG002\n"
+    "chr1\t101\tchr1:101-109:T\tTTTTTTTTT\t.\t.\t.\tSTART=101;END=109;PERIOD=1\tGT\t0|0\n"
+)
+
+needs_tools = pytest.mark.skipif(
+    any(shutil.which(tool) is None for tool in ("samtools", "bcftools", "tabix")),
+    reason="samtools, bcftools and tabix are needed to build and index the fixtures",
+)
+
+
+def build_matrix_study(tmp_path: Path) -> dict[str, Path]:
+    import hashlib
+
+    import yaml
+
+    from snp_pipeline import hipstr_loci
+
+    study = tmp_path / "study"
+    (study / "src" / "coverage").mkdir(parents=True)
+    sequence = "GATC" * 25 + "T" * 9 + "GATC" * 72 + "GAT"
+    fasta = study / "src" / "ref.fa"
+    fasta.write_text(">chr1\n" + sequence + "\n")
+    Path(f"{fasta}.fai").write_text(f"chr1\t{len(sequence)}\t6\t{len(sequence)}\t{len(sequence) + 1}\n")
+    sam = tmp_path / "empty.sam"
+    sam.write_text(
+        f"@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:{len(sequence)}\n"
+        "@RG\tID:HG002\tSM:HG002\tLB:lib1\tPL:ILLUMINA\n"
+    )
+    for bam in (study / "src" / "HG002.full.bam",
+                study / "src" / "coverage" / "HG002.5x.seed42.bam"):
+        subprocess.run(["samtools", "view", "-b", "-o", str(bam), str(sam)], check=True)
+        subprocess.run(["samtools", "index", str(bam)], check=True)
+    (study / "src" / "HG002.bed").write_text("chr1\t50\t300\n")
+
+    loci_dir = study / "data" / "hipstr_loci" / "HG002"
+    loci_dir.mkdir(parents=True)
+    regions = loci_dir / "HG002.hipstr_regions.tsv"
+    regions.write_text("chr1\t101\t109\t1\t9.0\tchr1:101-109:T\n")
+    (loci_dir / "HG002.loci_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": hipstr_loci.LOCI_SCHEMA_VERSION,
+                "sample_id": "HG002",
+                "files": {"hipstr_regions": {
+                    "sha256": hashlib.sha256(regions.read_bytes()).hexdigest()}},
+                "provenance": {"reference": {
+                    "fasta": "src/ref.fa",
+                    "fasta_sha256": hashlib.sha256(fasta.read_bytes()).hexdigest(),
+                    "fai_sha256": hashlib.sha256(Path(f"{fasta}.fai").read_bytes()).hexdigest(),
+                }},
+            }
+        )
+    )
+    (study / "machine.yaml").write_text(
+        "roots: {source: src, data: data, results: results}\n"
+        "references:\n  grch38_giab:\n    fasta: ${source}/ref.fa\n"
+        "    repeat_catalog: ${data}/ref.repeats.parquet\n"
+        "datasets:\n  giab_trio:\n    reference: grch38_giab\n    samples:\n"
+        "      HG002:\n"
+        '        confident_bed: "${source}/HG002.bed"\n'
+        '        source_alignment: "${source}/HG002.full.bam"\n'
+        "    templates:\n"
+        '      coverage_alignment: "${source}/coverage/{sample}.{label}.seed{seed}.bam"\n'
+    )
+    run_config = yaml.safe_load(EXAMPLE.read_text())
+    run_config["samples"] = ["HG002"]
+    run_config["downsampled"]["coverages"] = [5]
+    run_config["downsampled"]["seeds"] = [42]
+    (study / "run.yaml").write_text(yaml.safe_dump(run_config))
+
+    state = tmp_path / "engine_state.json"
+    state.write_text(
+        json.dumps(
+            {
+                "digest": run_config["hipstr"]["image"]["digest"],
+                "vcf": MATRIX_VCF,
+                # An interrupted earlier sitting left this run's container behind.
+                "containers": {"hipstr_coverage_hg002_5x_seed42_hipstr": "exited"},
+                "calls": [],
+            }
+        )
+    )
+    engine = tmp_path / "fake_podman"
+    engine.write_text(MATRIX_FAKE_ENGINE.format(python=sys.executable, state=str(state)))
+    engine.chmod(0o755)
+    return {"study": study, "engine": engine, "state": state}
+
+
+def run_matrix_main(study: dict[str, Path], *extra: str) -> int:
+    return hipstr_matrix.main(
+        ["--run-config", "run.yaml", "--config", "machine.yaml",
+         "--engine", str(study["engine"]), *extra]
+    )
+
+
+def read_run_table(study: dict[str, Path]) -> list[dict[str, str]]:
+    text = (study["study"] / "results" / "hipstr_ssr_genotyping" / "runs.tsv").read_text()
+    header, *rows = text.splitlines()
+    return [dict(zip(header.split("\t"), row.split("\t"), strict=True)) for row in rows]
+
+
+@needs_tools
+def test_main_runs_every_cell_then_resumes_by_skipping_them(tmp_path, monkeypatch) -> None:
+    study = build_matrix_study(tmp_path)
+    monkeypatch.chdir(study["study"])
+
+    assert run_matrix_main(study) == 0
+
+    rows = read_run_table(study)
+    assert [(row["run_id"], row["status"]) for row in rows] == [
+        ("coverage_hg002_5x_seed42_hipstr", "succeeded"),
+        ("coverage_hg002_300x_seed42_hipstr", "succeeded"),
+    ]
+    assert all(row["loci_genotyped"] == "1" for row in rows)
+    state = json.loads(study["state"].read_text())
+    assert ["rm", "hipstr_coverage_hg002_5x_seed42_hipstr"] in state["calls"]
+    for directory in ("results/coverage_5x.seed42/hipstr/HG002",
+                      "results/hg002_selected_100/hipstr/HG002"):
+        assert (study["study"] / directory / "raw.vcf.gz.tbi").is_file()
+
+    assert run_matrix_main(study) == 0
+    assert [row["action"] for row in read_run_table(study)] == ["skip", "skip"]
+
+
+@needs_tools
+def test_main_records_a_broken_cell_and_finishes_the_others(tmp_path, monkeypatch) -> None:
+    study = build_matrix_study(tmp_path)
+    monkeypatch.chdir(study["study"])
+    (study["study"] / "data" / "hipstr_loci" / "HG002" / "HG002.loci_manifest.json").write_text(
+        "{ not json"
+    )
+
+    assert run_matrix_main(study) == 1
+
+    rows = read_run_table(study)
+    assert {row["status"] for row in rows} == {"failed"}
+    assert {row["error_code"] for row in rows} == {"LOCI_MANIFEST_INVALID"}

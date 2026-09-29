@@ -32,6 +32,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -41,10 +42,16 @@ import yaml
 from snp_pipeline import hipstr
 from snp_pipeline.benchmark.run_paths import RunPaths
 from snp_pipeline.coverage import coverage_label
-from snp_pipeline.errors import InputValidationError, PipelineError
+from snp_pipeline.errors import (
+    CallerExecutionError,
+    InputValidationError,
+    OutputValidationError,
+    PipelineError,
+)
 from snp_pipeline.hipstr_config import HipstrStudyConfig, load_hipstr_study_config
 from snp_pipeline.hipstr_loci import sample_loci_paths, sha256_of, toolkit_revision
 from snp_pipeline.project_config import MachineConfig, load_machine_config
+from snp_pipeline.run_caller import acquire_caller_execution_lock
 
 RUN_TABLE_SCHEMA_VERSION = "hipstr-ssr-matrix-runs-v1"
 RUN_TABLE_NAME = "runs.tsv"
@@ -269,7 +276,13 @@ def missing_inputs(
 # -- running the matrix ----------------------------------------------------------
 
 
-def _assert_inside(results_root: Path, path: Path) -> None:
+def clear_run_directory(
+    path: Path,
+    *,
+    results_root: Path,
+    remove_tree: Callable[[Path], None],
+) -> None:
+    """Remove one run's directory: never a link, never outside the results root."""
     root = Path(os.path.abspath(results_root))
     target = Path(os.path.abspath(path))
     if target == root or not target.is_relative_to(root):
@@ -278,6 +291,21 @@ def _assert_inside(results_root: Path, path: Path) -> None:
             code="OUTPUT_OUTSIDE_RESULTS_ROOT",
             context={"path": str(target), "results_root": str(root)},
         )
+    if path.is_symlink():
+        raise InputValidationError(
+            f"Refusing to clear {path}: it is a symbolic link (to {os.readlink(path)}), and "
+            "what it points at is not this run's to delete. Replace it with a directory.",
+            code="OUTPUT_DIRECTORY_UNSAFE",
+            context={"path": str(path)},
+        )
+    try:
+        remove_tree(path)
+    except OSError as exc:
+        raise OutputValidationError(
+            f"Unable to clear {path} before retrying its run: {exc}",
+            code="OUTPUT_CLEAR_FAILED",
+            context={"path": str(path)},
+        ) from exc
 
 
 def outcome_from_records(
@@ -326,74 +354,140 @@ def execute_matrix(
     force: bool,
     check_only: bool,
     results_root: Path,
+    clear_lock: Callable[[], AbstractContextManager[object]],
+    remove_tree: Callable[[Path], None] = shutil.rmtree,
     log_of: Callable[[HipstrCell], Path | None] = lambda cell: None,
     report: Callable[[str], None] = lambda line: None,
 ) -> list[CellOutcome]:
-    """Decide and run each cell in order; a failure is recorded, never raised."""
+    """Decide and run each cell in order; a cell's error is that cell's failure.
+
+    `clear_lock` is the lock every HipSTR run holds while it writes its
+    directory. A directory is cleared only while holding it, and the decision
+    to clear is taken again once it is held: a run that was still writing when
+    the launcher looked may have finished by then.
+    """
     outcomes: list[CellOutcome] = []
     for index, cell in enumerate(cells, start=1):
         label = f"[{index}/{len(cells)}] {cell.run_id}"
-        decision = hipstr.decide_run_action(
-            hipstr.inspect_existing_run(cell.output_dir),
-            fingerprint=fingerprint_of(cell),
-            force=force,
-            container_running=container_running(cell),
-        )
-        if check_only:
-            report(f"{label}: would {decision.action} ({decision.reason})")
-            outcomes.append(
-                CellOutcome(cell=cell, action=decision.action, reason=decision.reason,
-                            status="planned")
+        try:
+            outcome = _execute_cell(
+                cell,
+                label=label,
+                fingerprint_of=fingerprint_of,
+                run_cell=run_cell,
+                container_running=container_running,
+                force=force,
+                check_only=check_only,
+                results_root=results_root,
+                clear_lock=clear_lock,
+                remove_tree=remove_tree,
+                log_of=log_of,
+                report=report,
             )
-            continue
-        if decision.action == "skip":
-            report(f"{label}: SKIP ({decision.reason})")
-            outcomes.append(
-                outcome_from_records(
-                    cell, action="skip", reason=decision.reason, status_override="skipped"
-                )
+        except PipelineError as error:
+            report(f"{label}: FAILED ({error.code}) {error}")
+            outcome = CellOutcome(
+                cell=cell,
+                action="none",
+                reason=str(error),
+                status="failed",
+                error_code=error.code,
+                log=log_of(cell),
             )
-            continue
-        if decision.action in {"stale", "busy"}:
-            report(f"{label}: {decision.action.upper()} ({decision.reason})")
-            outcomes.append(
-                outcome_from_records(
-                    cell,
-                    action=decision.action,
-                    reason=decision.reason,
-                    status_override=decision.action,
-                )
-            )
-            continue
-        if decision.action in {"retry", "replace"}:
-            _assert_inside(results_root, cell.output_dir)
-            report(f"{label}: clearing {cell.output_dir} ({decision.reason})")
-            shutil.rmtree(cell.output_dir)
-        report(f"{label}: START")
-        started = time.monotonic()
-        exit_code = run_cell(cell)
-        wall = round(time.monotonic() - started, 3)
-        outcome = outcome_from_records(
-            cell,
-            action=decision.action,
-            reason=decision.reason,
-            exit_code=exit_code,
-            launcher_wall_seconds=wall,
-            log=log_of(cell),
-        )
-        if outcome.status == "succeeded" and exit_code != 0:
-            outcome = replace(outcome, status="failed")
-        report(
-            f"{label}: {outcome.status.upper()} in {wall}s"
-            + (f" ({outcome.error_code})" if outcome.error_code else "")
-            + (
-                f" genotyped {outcome.loci_genotyped}/{outcome.loci_in_regions_file}"
-                if outcome.loci_genotyped is not None
-                else ""
-            )
-        )
         outcomes.append(outcome)
     return outcomes
+
+
+def _decide(
+    cell: HipstrCell,
+    *,
+    fingerprint: str,
+    force: bool,
+    container_running: Callable[[HipstrCell], bool],
+) -> hipstr.RunDecision:
+    return hipstr.decide_run_action(
+        hipstr.inspect_existing_run(cell.output_dir),
+        fingerprint=fingerprint,
+        force=force,
+        container_running=container_running(cell),
+    )
+
+
+def _execute_cell(
+    cell: HipstrCell,
+    *,
+    label: str,
+    fingerprint_of: Callable[[HipstrCell], str],
+    run_cell: Callable[[HipstrCell], int],
+    container_running: Callable[[HipstrCell], bool],
+    force: bool,
+    check_only: bool,
+    results_root: Path,
+    clear_lock: Callable[[], AbstractContextManager[object]],
+    remove_tree: Callable[[Path], None],
+    log_of: Callable[[HipstrCell], Path | None],
+    report: Callable[[str], None],
+) -> CellOutcome:
+    fingerprint = fingerprint_of(cell)
+    decision = _decide(
+        cell, fingerprint=fingerprint, force=force, container_running=container_running
+    )
+    if check_only:
+        report(f"{label}: would {decision.action} ({decision.reason})")
+        return CellOutcome(
+            cell=cell, action=decision.action, reason=decision.reason, status="planned"
+        )
+    if decision.action in {"retry", "replace"}:
+        with clear_lock():
+            decision = _decide(
+                cell, fingerprint=fingerprint, force=force, container_running=container_running
+            )
+            if decision.action in {"retry", "replace"}:
+                report(f"{label}: clearing {cell.output_dir} ({decision.reason})")
+                clear_run_directory(
+                    cell.output_dir, results_root=results_root, remove_tree=remove_tree
+                )
+    if decision.action == "skip":
+        report(f"{label}: SKIP ({decision.reason})")
+        return outcome_from_records(
+            cell, action="skip", reason=decision.reason, status_override="skipped"
+        )
+    if decision.action in {"stale", "busy"}:
+        report(f"{label}: {decision.action.upper()} ({decision.reason})")
+        return outcome_from_records(
+            cell, action=decision.action, reason=decision.reason, status_override=decision.action
+        )
+    report(f"{label}: START")
+    started = time.monotonic()
+    try:
+        exit_code = run_cell(cell)
+    except OSError as exc:
+        raise CallerExecutionError(
+            f"Unable to start the HipSTR run: {exc}",
+            code="CALLER_START_FAILED",
+            context={"run_id": cell.run_id},
+        ) from exc
+    wall = round(time.monotonic() - started, 3)
+    outcome = outcome_from_records(
+        cell,
+        action=decision.action,
+        reason=decision.reason,
+        exit_code=exit_code,
+        launcher_wall_seconds=wall,
+        log=log_of(cell),
+    )
+    if outcome.status == "succeeded" and exit_code != 0:
+        outcome = replace(outcome, status="failed")
+    report(
+        f"{label}: {outcome.status.upper()} in {wall}s"
+        + (f" ({outcome.error_code})" if outcome.error_code else "")
+        + (
+            f" genotyped {outcome.loci_genotyped}/{outcome.loci_in_regions_file}"
+            if outcome.loci_genotyped is not None
+            else ""
+        )
+    )
+    return outcome
 
 
 def _cell_text(value: object) -> str:
@@ -430,18 +524,86 @@ def format_run_table(outcomes: Sequence[CellOutcome]) -> str:
 # -- the real engine -------------------------------------------------------------
 
 
-def _container_exists(engine: str, name: str) -> bool:
+# Container states, as `podman container inspect --format {{.State.Status}}`
+# reports them. A container in one of these may still write its directory.
+BUSY_CONTAINER_STATES = frozenset({"running", "paused", "stopping", "removing", "restarting"})
+# One in these never will again: what an interrupted `podman run --rm` leaves.
+LEFTOVER_CONTAINER_STATES = frozenset({"exited", "stopped", "created", "configured", "dead"})
+
+
+def classify_container_status(status: str | None) -> str:
+    """absent | busy | leftover. A state this code does not know is busy: a
+    directory is only ever cleared when nothing could still be writing it."""
+    if status is None:
+        return "absent"
+    if status in LEFTOVER_CONTAINER_STATES:
+        return "leftover"
+    return "busy"
+
+
+def container_status(engine: str, name: str) -> str | None:
     try:
         result = subprocess.run(
-            [engine, "container", "exists", name], capture_output=True, text=True, timeout=30
+            [engine, "container", "inspect", "--format", "{{.State.Status}}", name],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except OSError as exc:
+        raise hipstr.engine_unavailable(engine, exc) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise InputValidationError(
+            f"{engine} did not say within 30s whether container {name} exists.",
+            code="CONTAINER_ENGINE_UNAVAILABLE",
+            context={"engine": engine, "container": name},
+        ) from exc
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip() or None
+
+
+def container_blocks_run(engine: str, name: str, *, report: Callable[[str], None]) -> bool:
+    """Whether a container of this run could still be writing its directory.
+
+    A leftover (exited) container is removed: its work is already in the
+    mounted directory or nowhere, and the run is then decided on what it left.
+    """
+    status = container_status(engine, name)
+    verdict = classify_container_status(status)
+    if verdict == "absent":
+        return False
+    if verdict == "busy":
+        return True
+    try:
+        result = subprocess.run(
+            [engine, "rm", name], capture_output=True, text=True, timeout=60
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
+        result = None
+        detail = str(exc)
+    else:
+        detail = (result.stderr or result.stdout).strip()
+    if result is None or result.returncode != 0:
         raise InputValidationError(
-            f"Unable to ask {engine} whether container {name} exists: {exc}",
-            code="CONTAINER_ENGINE_UNAVAILABLE",
-            context={"engine": engine},
-        ) from exc
-    return result.returncode == 0
+            f"Container {name} is left over from an interrupted run ({status}) and could "
+            f"not be removed: {detail}. Remove it with `{engine} rm {name}` and rerun.",
+            code="CONTAINER_LEFTOVER_NOT_REMOVED",
+            context={"container": name, "status": status},
+        )
+    report(f"removed leftover container {name} ({status})")
+    return False
+
+
+def child_environment() -> dict[str, str]:
+    """This process's environment, with this toolkit first on PYTHONPATH, so
+    each run's child process imports the same code that planned it."""
+    environment = os.environ.copy()
+    package_root = str(Path(hipstr.__file__).resolve().parents[1])
+    existing = environment.get("PYTHONPATH")
+    environment["PYTHONPATH"] = (
+        package_root if not existing else os.pathsep.join([package_root, existing])
+    )
+    return environment
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -514,6 +676,10 @@ def main(argv: list[str] | None = None) -> int:
         log_dir = matrix_root / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
 
+        # The reference is hashed once per invocation here, for deciding; each
+        # run hashes it again for what it records.
+        hash_cache: dict[tuple[object, ...], str] = {}
+
         def fingerprint_of(cell: HipstrCell) -> str:
             try:
                 return hipstr.prepare_run(
@@ -522,11 +688,26 @@ def main(argv: list[str] | None = None) -> int:
                     project_root=project_root,
                     engine=args.engine,
                     measured_image=(identity, version),
+                    hash_cache=hash_cache,
                 ).fingerprint
-            except PipelineError as error:
-                # The run itself will fail on the same problem and record it;
-                # here it only means nothing earlier can match.
-                return f"unpreparable:{error.code}"
+            except PipelineError:
+                # Already typed; PipelineError is a ValueError, so it would
+                # otherwise be caught and renamed below.
+                raise
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise InputValidationError(
+                    f"Unable to prepare {cell.run_id}: {type(exc).__name__}: {exc}",
+                    code="RUN_PREPARATION_FAILED",
+                    context={"run_id": cell.run_id},
+                ) from exc
+
+        @contextmanager
+        def clear_lock():
+            lock, _path, _wait = acquire_caller_execution_lock(project_root)
+            try:
+                yield
+            finally:
+                lock.close()
 
         def log_of(cell: HipstrCell) -> Path:
             return log_dir / f"{cell.run_id}.log"
@@ -550,6 +731,7 @@ def main(argv: list[str] | None = None) -> int:
                     stdout=log,
                     stderr=subprocess.STDOUT,
                     cwd=project_root,
+                    env=child_environment(),
                 )
             return completed.returncode
 
@@ -557,12 +739,15 @@ def main(argv: list[str] | None = None) -> int:
             cells,
             fingerprint_of=fingerprint_of,
             run_cell=run_cell,
-            container_running=lambda cell: _container_exists(
-                args.engine, hipstr.container_name_for(cell.run_id)
+            container_running=lambda cell: container_blocks_run(
+                args.engine,
+                hipstr.container_name_for(cell.run_id),
+                report=lambda line: print(f"{cell.run_id}: {line}", flush=True),
             ),
             force=args.force,
             check_only=args.check_only,
             results_root=machine.results_root,
+            clear_lock=clear_lock,
             log_of=log_of,
             report=lambda line: print(line, flush=True),
         )

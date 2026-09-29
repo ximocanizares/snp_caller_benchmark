@@ -73,7 +73,9 @@ hipstr:
     digest: sha256:bda9297d1bd56e653964cb460643acbd1199f46dfa6591e85212b32f75375407
     expected_version: v0.7
   # Every HipSTR option that can change a genotype. None is left to HipSTR's
-  # default; the values not discussed below ARE HipSTR v0.7's defaults, stated.
+  # default. Three differ from HipSTR v0.7's defaults -- def_stutter_model,
+  # min_reads and output_filters, each explained below; every other value IS
+  # the v0.7 default, stated.
   params:
     # One stutter policy for every run: a single sample cannot train HipSTR's
     # per-locus stutter EM, least of all at 5x.
@@ -93,7 +95,8 @@ hipstr:
     max_mate_dist: 1000
     no_rmdup: false
     use_unpaired: false
-    # Records why a genotype was filtered (FORMAT/FILTER); changes no call.
+    # Not HipSTR's default (false). Records why a genotype was filtered
+    # (FORMAT/FILTER); it changes no call.
     output_filters: true
     # Chromosomes to genotype as haploid. Empty: all diploid.
     haploid_chrs: []

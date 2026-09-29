@@ -182,3 +182,48 @@ def test_the_example_config_shipped_with_the_toolkit_loads() -> None:
     config = hipstr_config.load_hipstr_study_config(example)
 
     assert config.image.digest.startswith("sha256:")
+
+
+@pytest.mark.parametrize(
+    ("section", "key"),
+    [("loci", "directory"), ("loci", "typed_regions_reference_directory"),
+     ("outputs", "matrix_directory")],
+)
+@pytest.mark.parametrize("value", ["../elsewhere", "/abs/path", "a/../../b"])
+def test_a_directory_that_climbs_out_of_its_root_is_refused(
+    tmp_path: Path, section: str, key: str, value: str
+) -> None:
+    mapping = config_mapping()
+    mapping[section][key] = value
+
+    with pytest.raises(InputValidationError) as raised:
+        hipstr_config.load_hipstr_study_config(write(tmp_path, mapping))
+
+    assert raised.value.code == "HIPSTR_CONFIG_INVALID"
+    assert f"{section}.{key}" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("samples", ["HG002", "HG002"]), ("downsampled.seeds", [42, 42]),
+     ("downsampled.coverages", [5, 5.0])],
+)
+def test_a_value_listed_twice_is_refused(tmp_path: Path, field: str, value: list) -> None:
+    mapping = config_mapping()
+    section, _, key = field.rpartition(".")
+    (mapping[section] if section else mapping)[key] = value
+
+    with pytest.raises(InputValidationError) as raised:
+        hipstr_config.load_hipstr_study_config(write(tmp_path, mapping))
+
+    assert raised.value.code == "HIPSTR_CONFIG_INVALID"
+
+
+def test_a_read_floor_below_one_is_refused(tmp_path: Path) -> None:
+    mapping = config_mapping()
+    mapping["hipstr"]["params"]["min_reads"] = 0
+
+    with pytest.raises(InputValidationError) as raised:
+        hipstr_config.load_hipstr_study_config(write(tmp_path, mapping))
+
+    assert "min_reads" in str(raised.value)

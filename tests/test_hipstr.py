@@ -288,15 +288,18 @@ FORMAT = "GT:GB:Q:DP:FILTER"
 
 
 def vcf_record(locus: loci.HipstrLocus, genotype: str, *, pos: int | None = None,
-               filter_reason: str = "PASS", start: int | None = None) -> str:
+               filter_reason: str = "PASS", start: int | None = None,
+               end: int | None = None, period: int | None = None,
+               chrom: str | None = None) -> str:
     position = pos or locus.start
     info = (
-        f"START={start or locus.start};END={locus.end};PERIOD={locus.period};DP=5"
+        f"START={start or locus.start};END={end or locus.end};"
+        f"PERIOD={period or locus.period};DP=5"
     )
     reference = "A" * (locus.end - position + 1)
     return (
-        f"{locus.chrom}\t{position}\t{locus.name}\t{reference}\t.\t.\t.\t{info}\t{FORMAT}\t"
-        f"{genotype}:0|0:0.9:5:{filter_reason}\n"
+        f"{chrom or locus.chrom}\t{position}\t{locus.name}\t{reference}\t.\t.\t.\t{info}\t"
+        f"{FORMAT}\t{genotype}:0|0:0.9:5:{filter_reason}\n"
     )
 
 
@@ -573,16 +576,22 @@ needs_htslib_tools = pytest.mark.skipif(
 )
 
 
-def run(root: Path, manifest_path: Path, engine: Path) -> tuple[int, Path]:
+def run(root: Path, manifest_path: Path, engine: Path, header=read_header) -> tuple[int, Path]:
     output_dir = root / "results" / "coverage_5x.seed42" / "hipstr" / "HG002"
     code = hipstr.run_hipstr(
         manifest_path=manifest_path.relative_to(root),
         output_dir=output_dir.relative_to(root),
         project_root=root,
         engine=str(engine),
-        read_alignment_header=read_header,
+        read_alignment_header=header,
     )
     return code, output_dir
+
+
+def failure_code(output_dir: Path) -> str:
+    status = json.loads((output_dir / "exit_status.json").read_text())
+    assert status["success"] is False
+    return status["error_code"]
 
 
 @needs_htslib_tools
@@ -619,12 +628,14 @@ def test_a_successful_run_leaves_an_indexed_vcf_and_a_complete_record(tmp_path: 
         bam.read_bytes()
     ).hexdigest()
     assert metadata["inputs"]["alignment_index"]["sha256"]
-    # The reference is hashed once, by the loci build, and carried forward.
+    # The reference is hashed by the run that reads it, and must be the one the
+    # loci were typed on.
     reference = metadata["inputs"]["reference_fasta"]
     assert reference["sha256"] == hashlib.sha256(
         (root / "src" / "ref.fa").read_bytes()
     ).hexdigest()
-    assert reference["sha256_source"] == "loci_manifest"
+    assert "sha256_source" not in reference
+    assert metadata["reference_matches_loci_manifest"] is True
     assert metadata["inputs"]["alignment"]["read_groups"][0]["LB"] == "lib1"
     assert metadata["execution_fingerprint"]
     # Which toolkit code ran, beside which tool ran; None only outside a checkout.
@@ -693,31 +704,218 @@ def test_hipstr_reads_the_reference_the_loci_were_typed_on(tmp_path: Path) -> No
     fasta.write_text(">chr1\nACGT\n")
     Path(f"{fasta}.fai").write_text("chr1\t4\t6\t4\t5\n")
     record = loci_reference_record(fasta)
+    manifest = {"provenance": {"reference": record}}
+    same = {
+        "fasta_as_given": "src/ref.fa",
+        "fasta_sha256": record["fasta_sha256"],
+        "fai_sha256": record["fai_sha256"],
+    }
 
-    checksum = hipstr.reference_checksum_from_loci_manifest(
-        {"provenance": {"reference": record}},
-        fasta_as_given="src/ref.fa",
-        fasta_size_bytes=fasta.stat().st_size,
-        fai_sha256=record["fai_sha256"],
-    )
-    assert checksum == {"sha256": record["fasta_sha256"], "sha256_source": "loci_manifest"}
+    hipstr.verify_reference_matches_loci_manifest(manifest, **same)
 
     for changed in (
         {"fasta_as_given": "src/other.fa"},
-        {"fasta_size_bytes": 999},
+        {"fasta_sha256": "0" * 64},
         {"fai_sha256": "0" * 64},
     ):
-        arguments = {
-            "fasta_as_given": "src/ref.fa",
-            "fasta_size_bytes": fasta.stat().st_size,
-            "fai_sha256": record["fai_sha256"],
-            **changed,
-        }
         with pytest.raises(InputValidationError) as raised:
-            hipstr.reference_checksum_from_loci_manifest(
-                {"provenance": {"reference": record}}, **arguments
-            )
+            hipstr.verify_reference_matches_loci_manifest(manifest, **{**same, **changed})
         assert raised.value.code == "REFERENCE_NOT_THE_LOCI_REFERENCE"
+
+
+@needs_htslib_tools
+def test_a_same_size_edit_of_the_reference_is_measured_not_trusted(tmp_path: Path) -> None:
+    """A re-masked FASTA keeps its size and its .fai. Trusting the loci
+    manifest's checksum then recorded a checksum of a file nobody read."""
+    root, manifest_path, engine = build_project(tmp_path, vcf=GOOD_VCF)
+    fasta = root / "src" / "ref.fa"
+    fasta.write_text(fasta.read_text().replace("ACGT", "ACGN"))
+
+    code, output_dir = run(root, manifest_path, engine)
+
+    assert code != 0
+    assert failure_code(output_dir) == "REFERENCE_NOT_THE_LOCI_REFERENCE"
+    assert '"--str-vcf"' not in (tmp_path / "calls.jsonl").read_text()
+
+
+# -- review follow-up: what the fingerprint covers ----------------------------------
+
+BASE_FINGERPRINT_ARGUMENTS = {
+    "input_provenance": {
+        "alignment": {"path": "a.bam", "size_bytes": 1, "mtime_ns": 5, "sha256": "aa"}
+    },
+    "image_identity": {"container_image_id": "id", "container_image_digest": DIGEST},
+    "tool_version": "v0.7",
+    "command": ["HipSTR", "--bams", "a.bam"],
+}
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("input_provenance", {"alignment": {"path": "a.bam", "size_bytes": 2, "mtime_ns": 5,
+                                            "sha256": "aa"}}),
+        ("input_provenance", {"alignment": {"path": "a.bam", "size_bytes": 1, "mtime_ns": 6,
+                                            "sha256": "aa"}}),
+        ("input_provenance", {"alignment": {"path": "a.bam", "size_bytes": 1, "mtime_ns": 5,
+                                            "sha256": "bb"}}),
+        ("input_provenance", {"alignment": {"path": "b.bam", "size_bytes": 1, "mtime_ns": 5,
+                                            "sha256": "aa"}}),
+        ("image_identity", {"container_image_id": "other", "container_image_digest": DIGEST}),
+        ("image_identity", {"container_image_id": "id", "container_image_digest": "sha256:x"}),
+        ("tool_version", "v0.6.2"),
+        ("command", ["HipSTR", "--bams", "a.bam", "--min-reads", "15"]),
+    ],
+)
+def test_every_part_of_what_decides_the_genotypes_moves_the_fingerprint(
+    field: str, value: object
+) -> None:
+    base = hipstr.build_execution_fingerprint(manifest=run_manifest(), **BASE_FINGERPRINT_ARGUMENTS)
+    changed = hipstr.build_execution_fingerprint(
+        manifest=run_manifest(), **{**BASE_FINGERPRINT_ARGUMENTS, field: value}
+    )
+
+    assert changed != base
+
+
+def test_a_note_about_how_an_input_was_measured_does_not_move_the_fingerprint() -> None:
+    noted = dict(BASE_FINGERPRINT_ARGUMENTS)
+    noted["input_provenance"] = {
+        "alignment": {**BASE_FINGERPRINT_ARGUMENTS["input_provenance"]["alignment"],
+                      "note": "measured on the host"}
+    }
+
+    assert hipstr.build_execution_fingerprint(
+        manifest=run_manifest(), **noted
+    ) == hipstr.build_execution_fingerprint(manifest=run_manifest(), **BASE_FINGERPRINT_ARGUMENTS)
+
+
+# -- review follow-up: every coordinate of a record is compared -----------------------
+
+
+@pytest.mark.parametrize(
+    "mismatch", [{"chrom": "chr2"}, {"end": LOCI[0].end + 1}, {"period": 2}]
+)
+def test_a_record_on_another_chrom_end_or_period_is_refused(mismatch: dict) -> None:
+    text = VCF_HEADER + vcf_record(LOCI[0], "0|0", **mismatch)
+
+    with pytest.raises(OutputValidationError) as raised:
+        hipstr.summarize_hipstr_vcf(text.splitlines(), sample_id="HG002", loci=LOCI)
+
+    assert raised.value.code == "OUTPUT_VCF_LOCUS_MISMATCH"
+
+
+@pytest.mark.parametrize("missing", ["raw.vcf.gz", "raw.vcf.gz.tbi", "run_metadata.json",
+                                     "exit_status.json"])
+def test_a_run_missing_any_file_of_its_bundle_is_not_complete(
+    tmp_path: Path, missing: str
+) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    for name in ("raw.vcf.gz", "raw.vcf.gz.tbi"):
+        (run_dir / name).write_text("x")
+    (run_dir / "run_metadata.json").write_text('{"execution_fingerprint": "f"}')
+    (run_dir / "exit_status.json").write_text('{"success": true}')
+    assert hipstr.inspect_existing_run(run_dir).bundle_complete
+
+    (run_dir / missing).unlink()
+
+    assert not hipstr.inspect_existing_run(run_dir).bundle_complete
+
+
+# -- review follow-up: the run's own checks are wired in ------------------------------
+
+
+def test_a_read_group_without_a_library_stops_the_run(tmp_path: Path) -> None:
+    root, manifest_path, engine = build_project(tmp_path, vcf=GOOD_VCF)
+
+    code, output_dir = run(
+        root, manifest_path, engine, header=lambda _path: "@RG\tID:HG002\tSM:HG002\n"
+    )
+
+    assert code != 0
+    assert failure_code(output_dir) == "READ_GROUP_LIBRARY_MISSING"
+
+
+def test_the_sample_is_the_manifest_s_not_whatever_the_alignment_says(tmp_path: Path) -> None:
+    root, manifest_path, engine = build_project(tmp_path, vcf=GOOD_VCF)
+
+    code, output_dir = run(
+        root, manifest_path, engine,
+        header=lambda _path: "@RG\tID:HG003\tSM:HG003\tLB:lib\n",
+    )
+
+    assert code != 0
+    assert failure_code(output_dir) == "SAMPLE_ID_MISMATCH"
+
+
+# -- review follow-up: no untyped error escapes a run ---------------------------------
+
+
+@pytest.mark.parametrize("content", ["not json at all", "[1, 2, 3]"])
+def test_a_loci_manifest_that_is_not_a_json_object_is_a_recorded_failure(
+    tmp_path: Path, content: str
+) -> None:
+    root, manifest_path, engine = build_project(tmp_path, vcf=GOOD_VCF)
+    (root / "data" / "loci" / "HG002" / "HG002.loci_manifest.json").write_text(content)
+
+    code, output_dir = run(root, manifest_path, engine)
+
+    assert code != 0
+    assert failure_code(output_dir) == "LOCI_MANIFEST_INVALID"
+
+
+def test_an_unexpected_error_is_recorded_not_raised(tmp_path: Path, monkeypatch) -> None:
+    root, manifest_path, engine = build_project(tmp_path, vcf=GOOD_VCF)
+
+    def explode(*_args, **_kwargs):
+        raise RuntimeError("something nobody anticipated")
+
+    monkeypatch.setattr(hipstr, "summarize_hipstr_log", explode)
+    monkeypatch.setattr(hipstr, "sort_and_index_vcf", lambda output_dir: None)
+    monkeypatch.setattr(hipstr, "summarize_hipstr_vcf", explode)
+
+    code, output_dir = run(root, manifest_path, engine)
+
+    assert code != 0
+    assert failure_code(output_dir) == "RUNNER_UNEXPECTED_ERROR"
+
+
+def test_a_missing_container_engine_is_named_as_such(tmp_path: Path) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        hipstr.inspect_image(str(tmp_path / "no_such_podman"), "quay.io/x@" + DIGEST)
+
+    assert raised.value.code == "CONTAINER_ENGINE_UNAVAILABLE"
+    assert "pull" not in str(raised.value).lower()
+
+
+def test_an_image_the_engine_does_not_have_is_named_with_the_pull_to_run(tmp_path: Path) -> None:
+    engine = tmp_path / "podman"
+    engine.write_text("#!/bin/sh\necho 'image not known' >&2\nexit 125\n")
+    engine.chmod(0o755)
+
+    with pytest.raises(InputValidationError) as raised:
+        hipstr.inspect_image(str(engine), "quay.io/x@" + DIGEST)
+
+    assert raised.value.code == "CONTAINER_IMAGE_UNAVAILABLE"
+    assert "pull" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {**PARAMS, "min_reads": 0},
+        {**PARAMS, "max_reads": 0},
+        {**PARAMS, "max_flank_indel": float("nan")},
+        {**PARAMS, "min_flank_freq": 1.5},
+        {**PARAMS, "max_mate_dist": -1},
+    ],
+)
+def test_a_parameter_outside_its_range_is_refused(params: dict) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        hipstr.validate_hipstr_params(params)
+
+    assert raised.value.code == "HIPSTR_PARAMS_INVALID"
 
 
 def test_no_data_path_is_written_into_the_runner() -> None:
