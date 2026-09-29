@@ -422,7 +422,17 @@ def _expected_callers(raw: dict[str, Any]) -> tuple[str, ...]:
             field="callers.deepvariant_glnexus.label",
         )
         expected.append("deepvariant_glnexus")
-    for caller in ("join_per_sample_high_fidelity", "join_per_sample_low_fidelity"):
+    # `join_per_sample` is the arm current runs configure, and the only key the
+    # join_per_sample runner accepts. The fidelity pair configured the caller it
+    # replaced; they stay recognised because archived configurations still
+    # declare them, and a bundle rebuilt from one has to expect the callers that
+    # run actually had. Each key is a caller of its own, as it is in
+    # CANONICAL_POP_CALLERS.
+    for caller in (
+        "join_per_sample",
+        "join_per_sample_high_fidelity",
+        "join_per_sample_low_fidelity",
+    ):
         if isinstance(callers.get(caller), dict):
             validate_configured_pop_caller_label(
                 callers[caller].get("label"),

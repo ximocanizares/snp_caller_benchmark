@@ -4,8 +4,10 @@ import csv
 import json
 from pathlib import Path
 
+import pytest
 import yaml
 
+from snp_pipeline.errors import InputValidationError
 from snp_pipeline.pop_bundle import (
     POP_BUNDLE_SCHEMA_VERSION,
     POP_EFFECTIVE_CONFIG_SCHEMA_VERSION,
@@ -139,7 +141,21 @@ def test_build_pop_experiment_bundle_writes_header_only_runtime_when_no_callers(
     )
 
 
-def _write_population_config(tmp_path: Path) -> Path:
+# The two keys a join_per_sample arm was configured under before the caller was
+# rewritten. Archived configurations still carry them.
+LEGACY_JOIN_PER_SAMPLE_BLOCKS = (
+    "  join_per_sample_high_fidelity:\n"
+    "    label: join_per_sample_high_fidelity\n"
+    "  join_per_sample_low_fidelity:\n"
+    "    label: join_per_sample_low_fidelity\n"
+)
+
+
+def _write_population_config(
+    tmp_path: Path,
+    *,
+    join_per_sample_blocks: str = LEGACY_JOIN_PER_SAMPLE_BLOCKS,
+) -> Path:
     reference = tmp_path / "ref.fa"
     reference.write_text(">chr1\nAAAA\n>chr2\nAAAA\n", encoding="ascii")
     fai = tmp_path / "ref.fa.fai"
@@ -188,10 +204,7 @@ def _write_population_config(tmp_path: Path) -> Path:
         "      strategy: chromosome_from_bed\n"
         "  deepvariant_glnexus:\n"
         "    label: deepvariant_glnexus\n"
-        "  join_per_sample_high_fidelity:\n"
-        "    label: join_per_sample_high_fidelity\n"
-        "  join_per_sample_low_fidelity:\n"
-        "    label: join_per_sample_low_fidelity\n"
+        f"{join_per_sample_blocks}"
         "outputs:\n"
         "  root: results/ibs_population_benchmark\n",
         encoding="utf-8",
@@ -285,3 +298,83 @@ def test_the_global_runtime_table_says_which_rows_came_from_a_dry_run(
     by_caller = {row["caller"]: row for row in rows}
     assert by_caller["freebayes"]["dry_run"] == "false"
     assert by_caller["gatk_joint_genotyping"]["dry_run"] == "true"
+
+
+def test_the_bundle_expects_the_join_per_sample_arm_a_current_config_declares(
+    tmp_path: Path,
+) -> None:
+    """``callers.join_per_sample`` is how a run configures the rewritten caller.
+
+    The bundle only recognised the two fidelity keys of the caller it
+    replaced, so a configuration naming the current arm recorded three
+    expected callers beside four caller runs, and the dashboard's overview --
+    which lists ``expected_callers`` -- showed three callers for a run of four.
+    """
+    config_path = _write_population_config(
+        tmp_path,
+        join_per_sample_blocks="  join_per_sample:\n    label: join_per_sample\n",
+    )
+    output_root = tmp_path / "results" / "ibs_population_benchmark"
+    _write_caller_bundle(
+        output_root,
+        caller="join_per_sample",
+        caller_engine="join_per_sample",
+        mode="population_repeat_catalog_cohort",
+        runtime_rows=[
+            {
+                "caller": "join_per_sample",
+                "caller_engine": "join_per_sample",
+                "stage": "call",
+                "runtime_seconds": "2.0",
+                "exit_code": "0",
+                "skipped": "false",
+            }
+        ],
+    )
+
+    result = build_pop_experiment_bundle(
+        load_population_config(config_path, project_root=tmp_path),
+        output_root=output_root,
+        created_at="2026-07-07T00:00:00Z",
+    )
+
+    manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+    assert manifest["expected_callers"] == [
+        "freebayes",
+        "gatk_combinegvcfs_by_chrom",
+        "deepvariant_glnexus",
+        "join_per_sample",
+    ]
+    assert manifest["summary"]["expected_caller_count"] == 4
+    assert "join_per_sample" not in manifest["missing_callers"]
+    assert result.missing_callers == (
+        "freebayes",
+        "gatk_combinegvcfs_by_chrom",
+        "deepvariant_glnexus",
+    )
+
+
+def test_a_join_per_sample_block_carrying_another_callers_label_is_refused(
+    tmp_path: Path,
+) -> None:
+    """Recognised the way the other callers are: by key, with its label checked.
+
+    A block whose label names another arm would otherwise put a caller into
+    ``expected_callers`` that no run under that key can produce.
+    """
+    config_path = _write_population_config(
+        tmp_path,
+        join_per_sample_blocks=(
+            "  join_per_sample:\n    label: join_per_sample_high_fidelity\n"
+        ),
+    )
+
+    with pytest.raises(InputValidationError) as exc_info:
+        build_pop_experiment_bundle(
+            load_population_config(config_path, project_root=tmp_path),
+            output_root=tmp_path / "results" / "ibs_population_benchmark",
+            created_at="2026-07-07T00:00:00Z",
+        )
+
+    assert exc_info.value.code == "IBS_CANONICAL_CALLER_LABEL_MISMATCH"
+    assert exc_info.value.context["field"] == "callers.join_per_sample.label"
