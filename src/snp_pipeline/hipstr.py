@@ -54,7 +54,12 @@ from snp_pipeline.errors import (
     OutputValidationError,
     PipelineError,
 )
-from snp_pipeline.hipstr_loci import HipstrLocus, parse_hipstr_regions, sha256_of
+from snp_pipeline.hipstr_loci import (
+    HipstrLocus,
+    parse_hipstr_regions,
+    sha256_of,
+    toolkit_revision,
+)
 from snp_pipeline.run_caller import (
     _parse_alignment_read_groups,
     _parse_podman_stats,
@@ -1223,6 +1228,9 @@ def _run_locked(
         "executed_command": prepared.command,
         "resources": dict(manifest["resources"]),
         "host_tools": host_tools,
+        # Recorded, not fingerprinted: what decides the genotypes is the
+        # image, the inputs and the arguments, all of which are.
+        "toolkit": toolkit_revision(),
         "execution_lock": lock_record,
         "inputs": prepared.input_provenance,
     }

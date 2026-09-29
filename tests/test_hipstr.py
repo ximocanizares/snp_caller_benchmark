@@ -601,6 +601,8 @@ def test_a_successful_run_leaves_an_indexed_vcf_and_a_complete_record(tmp_path: 
     assert metadata["inputs"]["hipstr_regions"]["sha256"]
     assert metadata["inputs"]["alignment"]["read_groups"][0]["LB"] == "lib1"
     assert metadata["execution_fingerprint"]
+    # Which toolkit code ran, beside which tool ran; None only outside a checkout.
+    assert "toolkit" in metadata
     assert metadata["duration_seconds"] >= 0
     assert (output_dir / "command.sh").read_text().startswith("#!/usr/bin/env bash")
     assert yaml.safe_load((output_dir / "effective_config.yaml").read_text())["hipstr"] == PARAMS
