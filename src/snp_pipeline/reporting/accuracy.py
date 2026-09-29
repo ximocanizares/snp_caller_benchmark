@@ -22,6 +22,12 @@ CALLER_COLORS = {
     "join_per_sample_no_dust_no_baq": "#E69F00",
     # The caller before it was rewritten, replayed from the archived bundles.
     "join_per_sample_previous": "#999999",
+    # HipSTR is an STR genotyper, not a caller of this interface: it appears
+    # only on the SSR dashboard, beside the four callers above. Dark crimson,
+    # chosen with the dataviz palette validator against those four on the white
+    # figure surface: every HipSTR pair is at least 18.1 OKLab delta-E under
+    # simulated protan/deutan vision and 19.3 unsimulated, 8.6:1 contrast.
+    "hipstr": "#991111",
 }
 CALLER_LABELS = {
     "freebayes": "FreeBayes",
@@ -31,6 +37,7 @@ CALLER_LABELS = {
     "join_per_sample_no_dust": "Pop_var_caller (no DUST)",
     "join_per_sample_no_dust_no_baq": "Pop_var_caller (no DUST, no BAQ)",
     "join_per_sample_previous": "Pop_var_caller (previous version)",
+    "hipstr": "HipSTR",
 }
 # The error-count chart compares callers on a shared axis, so colour there
 # encodes the *error type*, not caller identity: the caller is already the x
