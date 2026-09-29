@@ -1382,7 +1382,6 @@ def test_the_trio_dashboard_finds_a_run_where_its_writer_put_it(
     for caller, values in expected.items():
         assert shown[caller]["duration_seconds"] == values["duration_seconds"]
         assert shown[caller]["max_rss_mb"] == values["max_rss_mb"]
-# Appended by the QUAL threshold sweep fix: what the sweep panel shows.
 
 
 def _qual_sweep_rows(page: str) -> list[dict]:
@@ -1395,42 +1394,142 @@ def _qual_sweep_rows(page: str) -> list[dict]:
     ]
 
 
-def test_the_ibs_qual_sweep_shows_the_alleles_its_table_counts(tmp_path: Path) -> None:
+QUAL_SWEEP_HEADING = "QUAL Threshold Sweep"
+
+
+def _qual_sweep_figure(page: str) -> list[str]:
+    """The images drawn by the one cell headed "QUAL Threshold Sweep"."""
+    drawn = [
+        images
+        for cell, images in zip(session_cells(page), cell_images(page), strict=True)
+        if images
+        and QUAL_SWEEP_HEADING
+        in json.dumps([output.get("data") for output in cell.get("outputs") or []])
+    ]
+    assert len(drawn) == 1, len(drawn)
+    return drawn[0]
+
+
+def test_the_ibs_qual_sweep_shows_the_calls_its_table_counts(tmp_path: Path) -> None:
     """The sweep panel draws the builder's counts, or says why it cannot.
 
     The page used to sum rows the builder never wrote and show a reference
     recall of 0 for every caller at every threshold -- a panel of plausible
-    zeros. Both renders here read a table the builder itself wrote. The second
-    has the status x QUAL-bin rollup taken out, which is the shape every table
-    written before the fix has, and must show no sweep rows and the reason.
+    zeros. All three renders here read a table the builder itself wrote:
+
+      * as written, the panel shows the calls it counts, the same at ``any``
+        and ``>=0`` because every call in the fixture has a QUAL, and no
+        value where a ratio has nothing under it;
+      * with the status x QUAL-bin rollup taken out -- the shape of every
+        table written before it existed -- no sweep rows and the reason, in
+        the table's callout and inside the figure;
+      * with every per-status row taken out, no sweep rows and the ordinary
+        empty state. The figure is PNG, so its note cannot be read back; that
+        this render's figure differs from the one before is what shows the
+        figure says the reason and not only the callout beside it.
     """
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from test_pop_comparison_summary import _build_rollup_summary  # noqa: PLC0415
     from test_pop_dashboard_tables import _drop_rows, _is_status_rollup  # noqa: PLC0415
 
-    (tmp_path / "fixed").mkdir()
-    (tmp_path / "stale").mkdir()
-    fixed_tables = _build_rollup_summary(tmp_path / "fixed").output_dir
-    stale_tables = _build_rollup_summary(tmp_path / "stale").output_dir
-    _drop_rows(stale_tables / "quality_filter_summary.tsv", _is_status_rollup)
-
-    fixed = _population_page(fixed_tables.parent, tmp_path, "qual_sweep_fixed")
-    stale = _population_page(stale_tables.parent, tmp_path, "qual_sweep_stale")
-
-    assert failed_cells(fixed) == [], failed_cells(fixed)
-    assert failed_cells(stale) == [], failed_cells(stale)
+    tables = {}
+    for name in ("fixed", "stale", "empty"):
+        (tmp_path / name).mkdir()
+        tables[name] = _build_rollup_summary(tmp_path / name).output_dir
+    _drop_rows(tables["stale"] / "quality_filter_summary.tsv", _is_status_rollup)
+    _drop_rows(
+        tables["empty"] / "quality_filter_summary.tsv",
+        lambda row: row["truth_af_bin"] == "ALL"
+        and row["filter_category"] == "ALL"
+        and row["allele_status"] != "ALL",
+    )
+    pages = {
+        name: _population_page(path.parent, tmp_path, f"qual_sweep_{name}")
+        for name, path in tables.items()
+    }
+    for name, page in pages.items():
+        assert failed_cells(page) == [], (name, failed_cells(page))
 
     shown = {
         (row["caller"], row["variant_type"], row["threshold"]): row
-        for row in _qual_sweep_rows(fixed)
+        for row in _qual_sweep_rows(pages["fixed"])
     }
     everything = shown[("FreeBayes", "SNP", "any")]
-    assert everything["retained"] == "5"
-    assert everything["reference_recall"] == round(2 / 3, 4)
-    assert shown[("FreeBayes", "SNP", ">=20")]["reference_recall"] == round(2 / 3, 4)
-    assert shown[("FreeBayes", "SNP", ">=20")]["query_only_fraction"] == 0.0
+    assert everything["retained_calls"] == "5"
+    assert everything["retained_fraction"] == 1.0
+    assert everything["reference_recall"] == 0.75
+    assert everything["query_only_fraction"] == 0.4
+    # The reference-only allele is not a call, so dropping calls without a
+    # QUAL -- there are none here -- retains exactly what `any` does.
+    assert {**shown[("FreeBayes", "SNP", ">=0")], "threshold": "any"} == everything
+    at_twenty = shown[("FreeBayes", "SNP", ">=20")]
+    assert at_twenty["retained_calls"] == "3"
+    assert at_twenty["retained_fraction"] == 0.6
+    assert at_twenty["query_only_fraction"] == 0.0
+    # Nothing retained: a fraction of it has no value, and is not shown as 0.
+    at_hundred = shown[("FreeBayes", "SNP", ">=100")]
+    assert at_hundred["retained_calls"] == "0"
+    assert at_hundred["query_only_fraction"] is None
 
-    assert _qual_sweep_rows(stale) == []
-    stale_text = _population_page_text(stale)
+    assert _qual_sweep_rows(pages["stale"]) == []
+    stale_text = _population_page_text(pages["stale"])
     assert "status x QUAL-bin rollup" in stale_text
     assert "freebayes SNP shared" in stale_text
+
+    assert _qual_sweep_rows(pages["empty"]) == []
+    assert "status x QUAL-bin rollup" not in _population_page_text(pages["empty"])
+    assert _qual_sweep_figure(pages["stale"]) != _qual_sweep_figure(pages["empty"])
+
+
+def test_the_ibs_qual_sweep_figure_plots_the_series_the_module_computes() -> None:
+    """The figure draws ``pop_qual_sweep_series`` over the module's thresholds.
+
+    A figure reaches the page as PNG, so a line drawn at 0.0 where a ratio has
+    no value cannot be read back out of a render. That the series is NaN there
+    is tested in test_pop_dashboard_tables; what this pins is that the figure
+    plots that series and those thresholds, not a copy of either.
+    """
+    from snp_pipeline.reporting.pop_dashboard_tables import (  # noqa: PLC0415
+        POP_QUAL_SWEEP_THRESHOLDS,
+    )
+
+    notebook = Path(__file__).resolve().parents[1] / "marimo" / "population_dashboard.py"
+    tree = ast.parse(notebook.read_text(encoding="utf-8"))
+    figure_cells = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and any(
+            isinstance(child, ast.Constant) and child.value == f"### {QUAL_SWEEP_HEADING}"
+            for child in ast.walk(node)
+        )
+    ]
+    assert len(figure_cells) == 1, len(figure_cells)
+    cell = figure_cells[0]
+
+    plots = [
+        node
+        for node in ast.walk(cell)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "plot"
+    ]
+    assert plots
+    for call in plots:
+        series = call.args[1]
+        assert isinstance(series, ast.Call), ast.unparse(series)
+        assert isinstance(series.func, ast.Name), ast.unparse(series)
+        assert series.func.id == "pop_qual_sweep_series"
+        column = next(keyword.value for keyword in series.keywords if keyword.arg == "column")
+        assert isinstance(column, ast.Constant) and column.value == "reference_recall"
+
+    assert "POP_QUAL_SWEEP_THRESHOLDS" in {
+        node.id for node in ast.walk(cell) if isinstance(node, ast.Name)
+    }
+    labels = {threshold for threshold, _ in POP_QUAL_SWEEP_THRESHOLDS}
+    literals = {
+        node.value
+        for node in ast.walk(cell)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+    assert not labels & literals, sorted(labels & literals)

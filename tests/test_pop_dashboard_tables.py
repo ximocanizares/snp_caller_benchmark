@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import csv
 import itertools
+import math
 from pathlib import Path
 from typing import Mapping
 
@@ -47,6 +48,7 @@ from snp_pipeline.reporting.pop_dashboard_tables import (
     POP_DISTANCE_PLOTTED_METRIC,
     POP_DASHBOARD_REFUSAL_PREAMBLE,
     POP_DASHBOARD_TABLES,
+    POP_QUAL_SWEEP_THRESHOLDS,
     PopDashboardEmptyReason,
     PopDistanceBound,
     load_pop_dashboard_table,
@@ -55,6 +57,7 @@ from snp_pipeline.reporting.pop_dashboard_tables import (
     pop_dashboard_empty_reason,
     pop_dashboard_partial_reads,
     pop_dashboard_schema_problems,
+    pop_qual_sweep_series,
     pop_qual_threshold_sweep,
     sample_pop_distance_pairs,
 )
@@ -1754,8 +1757,8 @@ def test_a_cap_the_files_do_not_reach_says_nothing(tmp_path: Path) -> None:
 # The QUAL threshold sweep, which is computed here rather than in a cell.
 # ---------------------------------------------------------------------------
 
-# The version the study's own tables/quality_filter_summary.tsv carries: written
-# before the builder emitted the allele_status x qual_bin rollup the sweep reads.
+# The version written before the builder emitted the allele_status x qual_bin
+# rollup the sweep reads.
 PRE_ROLLUP_QUALITY_FILTER_SUMMARY_SCHEMA_VERSION = "ibs-quality-filter-summary-v1"
 
 
@@ -1813,9 +1816,8 @@ def test_the_qual_sweep_counts_the_alleles_the_builder_published(tmp_path: Path)
 
     The sweep used to sum rows that did not exist and draw a reference recall
     of zero for every caller at every threshold. At the ``any`` threshold it
-    must count every allele of each status, so its shared count is checked
-    against ``allele_concordance_summary.tsv``, the other table that counts
-    them.
+    must count every call of each status, so its counts are checked against
+    ``allele_concordance_summary.tsv``, the other table that counts them.
     """
     reads = _load_summary_tables(_rollup_summary_root(tmp_path))
     assert reads["quality_summary"].problem is None
@@ -1830,31 +1832,259 @@ def test_the_qual_sweep_counts_the_alleles_the_builder_published(tmp_path: Path)
         and row["variant_type"] == "SNP"
         and row["truth_af_bin"] == "ALL"
     )
+    shared = int(allele_totals["shared_allele_count"])
+    query_only = int(allele_totals["query_only_allele_count"])
+    reference_only = int(allele_totals["reference_only_allele_count"])
+    assert (shared, query_only, reference_only) == (3, 2, 1)
     everything = _sweep_row(sweep, "freebayes", "SNP", "any")
-    assert everything["shared_alleles"] == int(allele_totals["shared_allele_count"]) == 2
-    assert everything["reference_only_alleles"] == int(
-        allele_totals["reference_only_allele_count"]
-    )
-    assert everything["query_only_alleles"] == int(allele_totals["query_only_allele_count"])
-    assert everything["retained_alleles"] == int(allele_totals["allele_count"]) == 5
+    assert everything["shared_calls"] == shared
+    assert everything["query_only_calls"] == query_only
+    assert everything["called_alleles"] == everything["retained_calls"] == shared + query_only
+    assert everything["reference_alleles"] == shared + reference_only
     assert everything["retained_fraction"] == 1.0
-    assert everything["reference_recall"] == pytest.approx(2 / 3)
+    assert everything["reference_recall"] == pytest.approx(3 / 4)
+    assert everything["query_only_fraction"] == pytest.approx(2 / 5)
 
-    # The reference-only allele has no QUAL, so any numeric threshold drops it;
-    # both shared alleles are at QUAL 50 or above, both query-only ones below 20.
-    at_ten = _sweep_row(sweep, "freebayes", "SNP", ">=10")
-    assert (at_ten["shared_alleles"], at_ten["query_only_alleles"]) == (2, 2)
-    assert at_ten["reference_only_alleles"] == 0
-    assert at_ten["reference_recall"] == pytest.approx(2 / 3)
+    # Every call in this fixture has a QUAL, so the thresholds that only drop
+    # calls without one -- or below 10 -- drop nothing. The reference-only
+    # allele is not a call: it has no QUAL because the caller emitted nothing
+    # for it, and it is neither kept by ``any`` nor dropped by ``>=0``.
+    swept = ("retained_calls", "retained_fraction", "reference_recall", "query_only_fraction")
+    for threshold in (">=0", ">=1", ">=10"):
+        row = _sweep_row(sweep, "freebayes", "SNP", threshold)
+        assert {key: row[key] for key in swept} == {key: everything[key] for key in swept}
     at_twenty = _sweep_row(sweep, "freebayes", "SNP", ">=20")
-    assert (at_twenty["shared_alleles"], at_twenty["query_only_alleles"]) == (2, 0)
+    assert (at_twenty["shared_calls"], at_twenty["query_only_calls"]) == (3, 0)
+    assert at_twenty["retained_fraction"] == pytest.approx(3 / 5)
+    assert at_twenty["reference_recall"] == pytest.approx(3 / 4)
     assert at_twenty["query_only_fraction"] == 0.0
     # A threshold that keeps nothing keeps nothing, and a fraction of nothing
     # is not zero: it has no value.
     at_hundred = _sweep_row(sweep, "freebayes", "SNP", ">=100")
-    assert at_hundred["retained_alleles"] == 0
+    assert at_hundred["retained_calls"] == 0
+    assert at_hundred["retained_fraction"] == 0.0
     assert at_hundred["reference_recall"] == 0.0
     assert at_hundred["query_only_fraction"] is None
+
+
+def _quality_rows(
+    caller: str,
+    variant_type: str,
+    counts: Mapping[str, Mapping[str, int]],
+    *,
+    totals: bool = True,
+) -> list[dict[str, object]]:
+    """Status x QUAL-bin rollup rows, and each status's total unless told not to."""
+    rows = []
+    for status, bins in counts.items():
+        scoped = {
+            "schema_version": POP_QUALITY_FILTER_SUMMARY_SCHEMA_VERSION,
+            "caller": caller,
+            "variant_type": variant_type,
+            "truth_af_bin": "ALL",
+            "allele_status": status,
+            "filter_category": "ALL",
+        }
+        for qual_bin, count in bins.items():
+            rows.append(
+                _filled(
+                    QUALITY_SUMMARY_FIELDNAMES,
+                    {**scoped, "qual_bin": qual_bin, "allele_count": str(count)},
+                )
+            )
+        if totals:
+            rows.append(
+                _filled(
+                    QUALITY_SUMMARY_FIELDNAMES,
+                    {**scoped, "qual_bin": "ALL", "allele_count": str(sum(bins.values()))},
+                )
+            )
+    return rows
+
+
+# A count in every QUAL bin, so every threshold keeps a different number of
+# calls and moving any threshold by one bin changes what it keeps. SNP calls
+# all carry a QUAL; INDEL has calls without one, so ``any`` and ``>=0`` differ.
+SWEEP_FIXTURE = {
+    "SNP": {
+        "shared": {
+            "0": 1, "1-9": 2, "10-19": 4, "20-29": 8, "30-49": 16, "50-99": 32, "100+": 64,
+        },
+        "query_only": {
+            "0": 64, "1-9": 32, "10-19": 16, "20-29": 8, "30-49": 4, "50-99": 2, "100+": 1,
+        },
+        "reference_only": {"missing": 73},
+    },
+    "INDEL": {
+        "shared": {"missing": 1, "30-49": 2},
+        "query_only": {"missing": 4, "0": 8},
+        "reference_only": {"missing": 16},
+    },
+}
+# (shared calls, query-only calls) kept at each threshold, written out rather
+# than derived, so a test of the sweep's slicing does not reuse it.
+SWEEP_FIXTURE_KEPT = {
+    "SNP": {
+        "any": (127, 127),
+        ">=0": (127, 127),
+        ">=1": (126, 63),
+        ">=10": (124, 31),
+        ">=20": (120, 15),
+        ">=30": (112, 7),
+        ">=50": (96, 3),
+        ">=100": (64, 1),
+    },
+    "INDEL": {
+        "any": (3, 12),
+        ">=0": (2, 8),
+        ">=1": (2, 0),
+        ">=10": (2, 0),
+        ">=20": (2, 0),
+        ">=30": (2, 0),
+        ">=50": (0, 0),
+        ">=100": (0, 0),
+    },
+}
+
+
+def test_every_qual_threshold_keeps_exactly_the_calls_at_or_above_it() -> None:
+    """Each threshold pinned, over calls in every bin.
+
+    Reference-only alleles sit in the ``missing`` bin, because a caller that
+    emitted nothing gave them no QUAL. They are kept out of what a threshold
+    retains -- counting them made ``any`` retain more than ``>=0`` over calls
+    that all had a QUAL -- and stay in recall's denominator, where a threshold
+    that drops a shared call turns it into a missed reference allele.
+    """
+    rows = [
+        row
+        for variant_type, counts in SWEEP_FIXTURE.items()
+        for row in _quality_rows("freebayes", variant_type, counts)
+    ]
+
+    sweep = pop_qual_threshold_sweep(rows)
+
+    assert sweep.problem is None
+    assert [row["threshold"] for row in sweep.rows if row["variant_type"] == "SNP"] == list(
+        SWEEP_FIXTURE_KEPT["SNP"]
+    )
+    for variant_type, kept in SWEEP_FIXTURE_KEPT.items():
+        counts = SWEEP_FIXTURE[variant_type]
+        called = sum(counts["shared"].values()) + sum(counts["query_only"].values())
+        reference = sum(counts["shared"].values()) + sum(counts["reference_only"].values())
+        for threshold, (shared, query_only) in kept.items():
+            row = _sweep_row(sweep, "freebayes", variant_type, threshold)
+            retained = shared + query_only
+            context = (variant_type, threshold)
+            assert (row["shared_calls"], row["query_only_calls"]) == (shared, query_only), context
+            assert row["retained_calls"] == retained, context
+            assert row["called_alleles"] == called, context
+            assert row["reference_alleles"] == reference, context
+            assert row["retained_fraction"] == pytest.approx(retained / called), context
+            assert row["reference_recall"] == pytest.approx(shared / reference), context
+            assert row["query_only_fraction"] == (
+                pytest.approx(query_only / retained) if retained else None
+            ), context
+    snp_any = _sweep_row(sweep, "freebayes", "SNP", "any")
+    snp_zero = _sweep_row(sweep, "freebayes", "SNP", ">=0")
+    assert snp_any["retained_calls"] == snp_zero["retained_calls"] == 254
+    assert snp_any["retained_fraction"] == snp_zero["retained_fraction"] == 1.0
+
+
+def test_a_sweep_ratio_with_nothing_under_it_has_no_value() -> None:
+    """None, not zero, for a denominator of zero -- per ratio.
+
+    A caller whose alleles here are all query-only has no reference allele to
+    recall; one whose alleles are all reference-only made no call to retain.
+    A recall of 0.0 for the first would be drawn as a caller that missed
+    everything, which is not what happened. The second one's recall is a real
+    zero: there were reference alleles, and it called none of them.
+    """
+    rows = [
+        *_quality_rows("only_query", "SNP", {"query_only": {"20-29": 5}}),
+        *_quality_rows("only_reference", "SNP", {"reference_only": {"missing": 7}}),
+    ]
+
+    sweep = pop_qual_threshold_sweep(rows)
+
+    assert sweep.problem is None
+    for threshold, _ in POP_QUAL_SWEEP_THRESHOLDS:
+        no_reference = _sweep_row(sweep, "only_query", "SNP", threshold)
+        assert no_reference["reference_recall"] is None, threshold
+        assert no_reference["retained_fraction"] is not None, threshold
+        no_calls = _sweep_row(sweep, "only_reference", "SNP", threshold)
+        assert no_calls["retained_fraction"] is None, threshold
+        assert no_calls["query_only_fraction"] is None, threshold
+        assert no_calls["reference_recall"] == 0.0, threshold
+    assert _sweep_row(sweep, "only_query", "SNP", ">=20")["retained_fraction"] == 1.0
+    assert _sweep_row(sweep, "only_query", "SNP", ">=30")["retained_fraction"] == 0.0
+
+
+def test_the_plotted_series_is_a_gap_where_a_ratio_has_no_value() -> None:
+    """What the figure draws: one value per threshold, NaN rather than 0.0."""
+    rows = [
+        *_quality_rows("only_query", "SNP", {"query_only": {"20-29": 5}}),
+        *_quality_rows("freebayes", "SNP", SWEEP_FIXTURE["SNP"]),
+    ]
+    sweep = pop_qual_threshold_sweep(rows)
+
+    gaps = pop_qual_sweep_series(
+        sweep.rows, caller="only_query", variant_type="SNP", column="reference_recall"
+    )
+    recall = pop_qual_sweep_series(
+        sweep.rows, caller="freebayes", variant_type="SNP", column="reference_recall"
+    )
+
+    assert len(gaps) == len(recall) == len(POP_QUAL_SWEEP_THRESHOLDS)
+    assert all(math.isnan(value) for value in gaps)
+    assert recall == pytest.approx(
+        [shared / 200 for shared, _ in SWEEP_FIXTURE_KEPT["SNP"].values()]
+    )
+    # A caller or variant type the sweep has no row for draws no value either.
+    absent = pop_qual_sweep_series(
+        sweep.rows, caller="freebayes", variant_type="INDEL", column="reference_recall"
+    )
+    assert all(math.isnan(value) for value in absent)
+
+
+def test_a_status_with_qual_bins_and_no_total_is_a_problem() -> None:
+    """Bins without the total they must add up to are not bins over zero."""
+    rows = [
+        *_quality_rows("freebayes", "SNP", {"shared": {"50-99": 3}, "query_only": {"0": 2}}),
+        *_quality_rows("freebayes", "SNP", {"reference_only": {"missing": 1}}, totals=False),
+    ]
+
+    sweep = pop_qual_threshold_sweep(rows)
+
+    assert sweep.rows == ()
+    assert sweep.problem is not None
+    assert "freebayes SNP reference_only" in sweep.problem
+    assert "no total" in sweep.problem
+    assert "freebayes SNP shared" not in sweep.problem
+
+
+def test_a_qual_bin_the_sweep_does_not_know_is_named_rather_than_left_out() -> None:
+    """A bin outside QUAL_BINS is a reader that cannot place it.
+
+    Its count is in the status total, so summing every bin would add up and
+    the sweep would drop those calls from every threshold without saying so.
+    Rebuilding the table cannot fix it -- the writer and this reader disagree
+    on the bins -- so the sentence says what does rather than sending a reader
+    to rebuild.
+    """
+    rows = _quality_rows(
+        "freebayes", "SNP", {"shared": {"50-99": 3, "1000+": 2}, "query_only": {"0": 1}}
+    )
+
+    sweep = pop_qual_threshold_sweep(rows)
+
+    assert sweep.rows == ()
+    assert sweep.problem is not None
+    assert "'1000+'" in sweep.problem
+    assert "freebayes SNP shared" in sweep.problem
+    assert "QUAL_BINS" in sweep.problem
+    assert "rebuild" not in sweep.problem.lower()
+    assert "build_pop_comparison_summary" not in sweep.problem
 
 
 def test_a_qual_table_without_the_status_rollup_is_a_problem_not_a_zero_curve(

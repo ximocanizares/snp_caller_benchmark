@@ -695,34 +695,40 @@ def _write_rollup_reference_vcf(path: Path) -> None:
     path.write_text(
         "##fileformat=VCFv4.2\n"
         "##contig=<ID=chr1,length=100>\n"
+        "##contig=<ID=chr2,length=200>\n"
         "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n"
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n"
         "chr1\t1\t.\tA\tC\t50\tPASS\t.\tGT\t0/1\t1/1\n"
         "chr1\t2\t.\tA\tG\t50\tPASS\t.\tGT\t0/1\t0/0\n"
-        "chr1\t4\t.\tA\tT\t50\tPASS\t.\tGT\t0/1\t0/1\n",
+        "chr1\t4\t.\tA\tT\t50\tPASS\t.\tGT\t0/1\t0/1\n"
+        "chr2\t11\t.\tA\tC\t50\tPASS\t.\tGT\t0/1\t0/0\n",
         encoding="utf-8",
     )
 
 
 def _write_rollup_caller_vcf(path: Path) -> None:
-    """Two alleles of one status in one QUAL bin, under two FILTER categories.
+    """Alleles of one status in one QUAL bin, under more than one FILTER category.
 
-    chr1:1 and chr1:4 are both shared and both in the 50-99 bin, one PASS and
-    one filtered; chr1:3 and chr1:5 are both query-only in the 10-19 bin, one
-    with no FILTER and one PASS. chr1:2 is the reference-only allele, which has
-    no caller QUAL at all. A rollup that summed nothing -- or only one filter
-    category -- cannot produce the counts asserted on below.
+    chr1:1, chr2:11 and chr1:4 are shared and in the 50-99 bin: two PASS (QUAL
+    50 and 52) and one filtered (QUAL 60). The split is uneven on purpose, so a
+    mean weighted by alleles (54) is not the mean of the two categories' means
+    (55.5). chr1:3 and chr1:5 are query-only in the 10-19 bin, one with no
+    FILTER and one PASS. chr1:2 is the reference-only allele, which has no
+    caller QUAL at all. Every call carries a QUAL. A rollup that summed nothing
+    -- or only one filter category -- cannot produce the counts asserted on.
     """
     path.write_text(
         "##fileformat=VCFv4.2\n"
         "##contig=<ID=chr1,length=100>\n"
+        "##contig=<ID=chr2,length=200>\n"
         "##FILTER=<ID=lowQ,Description=\"Low quality\">\n"
         "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n"
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n"
         "chr1\t1\t.\tA\tC\t50\tPASS\t.\tGT\t0/1\t1/1\n"
         "chr1\t3\t.\tA\tG\t12\t.\t.\tGT\t0/1\t0/0\n"
         "chr1\t4\t.\tA\tT\t60\tlowQ\t.\tGT\t0/1\t0/1\n"
-        "chr1\t5\t.\tA\tC\t15\tPASS\t.\tGT\t0/0\t0/1\n",
+        "chr1\t5\t.\tA\tC\t15\tPASS\t.\tGT\t0/0\t0/1\n"
+        "chr2\t11\t.\tA\tC\t52\tPASS\t.\tGT\t0/1\t0/0\n",
         encoding="utf-8",
     )
 
@@ -793,8 +799,12 @@ def test_quality_summary_rolls_each_allele_status_up_over_filter_categories(
 
     shared = ("freebayes", "SNP", "shared", "50-99")
     assert {row["filter_category"] for row in per_category[shared]} == {"PASS", "FILTERED"}
-    assert rollup[shared]["allele_count"] == "2"
-    assert rollup[shared]["mean_qual"] == "55"
+    assert sorted(
+        (row["filter_category"], row["allele_count"]) for row in per_category[shared]
+    ) == [("FILTERED", "1"), ("PASS", "2")]
+    assert rollup[shared]["allele_count"] == "3"
+    # Weighted by alleles, (50 + 52 + 60) / 3, and not (51 + 60) / 2.
+    assert rollup[shared]["mean_qual"] == "54"
     assert rollup[shared]["min_qual"] == "50"
     assert rollup[shared]["max_qual"] == "60"
     query_only = ("freebayes", "SNP", "query_only", "10-19")

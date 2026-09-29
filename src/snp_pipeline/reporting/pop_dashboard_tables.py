@@ -28,6 +28,7 @@ reader will see it.
 from __future__ import annotations
 
 import csv
+import math
 import random
 import textwrap
 from dataclasses import dataclass
@@ -981,12 +982,18 @@ def _read_validated(
 # summing them, because a zero it cannot tell from an absent row is the defect.
 # ---------------------------------------------------------------------------
 
-# The statuses a sweep counts, and the order its QUAL bins rise in.
+# The statuses a sweep reads, and the two of them that are the caller's calls.
+# A reference-only allele is not a call: the caller emitted nothing for it, so
+# it has no QUAL and sits in the ``missing`` bin. No threshold keeps or drops
+# it. It counts in exactly one place, reference recall's denominator, where a
+# threshold that drops a shared call turns that call into a missed allele.
 POP_QUAL_SWEEP_STATUSES = ("shared", "reference_only", "query_only")
+POP_QUAL_SWEEP_CALL_STATUSES = ("shared", "query_only")
 
-# Each threshold and the bins it keeps. ``any`` keeps the ``missing`` bin --
-# every reference-only allele is there, having no caller QUAL -- and every
-# numeric threshold drops it. The bins are discrete, so the sweep is too.
+# Each threshold and the bins a call has to be in to be kept. ``any`` keeps
+# every call, including one the caller gave no QUAL (the ``missing`` bin); every
+# numeric threshold drops that bin. So over calls that all carry a QUAL, ``any``
+# and ``>=0`` keep the same calls. The bins are discrete, so the sweep is too.
 POP_QUAL_SWEEP_THRESHOLDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("any", QUAL_BINS),
     (">=0", QUAL_BINS[1:]),
@@ -1007,8 +1014,9 @@ POP_QUAL_SWEEP_MAX_NAMED = 6
 class PopQualThresholdSweep:
     """The sweep's rows, or why there are none.
 
-    ``problem`` is set when the table carries a status total whose QUAL-bin
-    rollup is absent or does not add up to it. ``rows`` is then empty: a sweep
+    ``problem`` is set when a status's QUAL-bin rollup and its total do not
+    agree -- either is absent, or they do not add up -- or when the table has
+    a QUAL bin the sweep does not know. ``rows`` is then empty: a sweep
     over part of a rollup is not a smaller sweep but a wrong one, and a panel
     with no rows says why through the same empty state as a missing table.
     """
@@ -1020,13 +1028,21 @@ class PopQualThresholdSweep:
 def pop_qual_threshold_sweep(
     quality_rows: Iterable[Mapping[str, str]],
 ) -> PopQualThresholdSweep:
-    """Alleles kept, and reference recall, at each minimum QUAL.
+    """Calls kept, and reference recall, at each minimum QUAL.
 
     Read from ``quality_filter_summary.tsv`` at ``truth_af_bin=ALL`` and
     ``filter_category=ALL``: per status, its total (``qual_bin=ALL``) and its
-    count in each QUAL bin. Reference recall keeps the whole reference as its
-    denominator, so an allele a threshold drops counts as missed. A ratio whose
-    denominator is zero is ``None`` rather than ``0.0``.
+    count in each QUAL bin. Per threshold:
+
+    * ``retained_calls`` -- shared and query-only calls in the kept bins, and
+      ``retained_fraction`` that over all the caller's calls
+      (``called_alleles``);
+    * ``reference_recall`` -- shared calls kept over every reference allele
+      (``reference_alleles``: shared plus reference-only), so a call a
+      threshold drops counts as missed;
+    * ``query_only_fraction`` -- query-only calls kept over calls kept.
+
+    A ratio whose denominator is zero is ``None`` rather than ``0.0``.
     """
     totals: dict[tuple[str, str, str], int] = {}
     by_bin: dict[tuple[str, str, str], dict[str, int]] = {}
@@ -1070,7 +1086,7 @@ def pop_qual_threshold_sweep(
             status: totals.get((caller, variant_type, status), 0)
             for status in POP_QUAL_SWEEP_STATUSES
         }
-        allele_total = sum(status_totals.values())
+        called_total = sum(status_totals[status] for status in POP_QUAL_SWEEP_CALL_STATUSES)
         reference_total = status_totals["shared"] + status_totals["reference_only"]
         for threshold, kept_bins in POP_QUAL_SWEEP_THRESHOLDS:
             kept = {
@@ -1078,7 +1094,7 @@ def pop_qual_threshold_sweep(
                     by_bin.get((caller, variant_type, status), {}).get(qual_bin, 0)
                     for qual_bin in kept_bins
                 )
-                for status in POP_QUAL_SWEEP_STATUSES
+                for status in POP_QUAL_SWEEP_CALL_STATUSES
             }
             retained = sum(kept.values())
             rows.append(
@@ -1086,16 +1102,41 @@ def pop_qual_threshold_sweep(
                     "caller_key": caller,
                     "variant_type": variant_type,
                     "threshold": threshold,
-                    "retained_alleles": retained,
-                    "retained_fraction": _ratio(retained, allele_total),
+                    "retained_calls": retained,
+                    "retained_fraction": _ratio(retained, called_total),
                     "reference_recall": _ratio(kept["shared"], reference_total),
                     "query_only_fraction": _ratio(kept["query_only"], retained),
-                    "shared_alleles": kept["shared"],
-                    "reference_only_alleles": kept["reference_only"],
-                    "query_only_alleles": kept["query_only"],
+                    "shared_calls": kept["shared"],
+                    "query_only_calls": kept["query_only"],
+                    "called_alleles": called_total,
+                    "reference_alleles": reference_total,
                 }
             )
     return PopQualThresholdSweep(rows=tuple(rows), problem=None)
+
+
+def pop_qual_sweep_series(
+    rows: Iterable[Mapping[str, object]],
+    *,
+    caller: str,
+    variant_type: str,
+    column: str,
+) -> tuple[float, ...]:
+    """One caller's ``column`` at each threshold, in threshold order.
+
+    NaN where the sweep has no value -- a ratio with nothing under it, or no
+    row at all -- so the figure leaves a gap. Drawn as 0.0 it would be a caller
+    that recalled nothing, which is the claim this panel used to make falsely.
+    """
+    values = {
+        row["threshold"]: row.get(column)
+        for row in rows
+        if row.get("caller_key") == caller and row.get("variant_type") == variant_type
+    }
+    return tuple(
+        math.nan if values.get(threshold) is None else float(values[threshold])
+        for threshold, _ in POP_QUAL_SWEEP_THRESHOLDS
+    )
 
 
 def _ratio(numerator: int, denominator: int) -> float | None:
@@ -1108,33 +1149,61 @@ def _qual_sweep_rollup_problem(
 ) -> str | None:
     """Why these rows cannot be swept, or ``None`` when every total is covered.
 
-    A status's QUAL-bin rows must add up to its total, over the bins the sweep
-    knows. That one check covers every way the sum goes wrong: a table from
-    before the rollup (bins absent, totals present), part of a rollup, and a
-    bin the builder writes that the sweep does not know.
+    Two checks, in the order a reader can act on them. A QUAL bin outside
+    ``QUAL_BINS`` comes first, because no threshold can place it and because
+    rebuilding the table will not remove it: the writer and this reader
+    disagree on the bins. Then every status seen -- with a total, with bins,
+    or both -- must have QUAL-bin rows adding up to its total. That covers a
+    table from before the rollup (bins absent), part of a rollup, and bins
+    whose total is missing.
     """
-    uncovered = sorted(
-        key
-        for key in {*totals, *by_bin}
-        if sum(by_bin.get(key, {}).get(qual_bin, 0) for qual_bin in QUAL_BINS)
-        != totals.get(key, 0)
-    )
+    known = frozenset(QUAL_BINS)
+    unknown = {
+        key: sorted(set(bins) - known)
+        for key, bins in by_bin.items()
+        if set(bins) - known
+    }
+    if unknown:
+        named = ", ".join(
+            f"{' '.join(key)} ({', '.join(repr(qual_bin) for qual_bin in bins)})"
+            for key, bins in sorted(unknown.items())[:POP_QUAL_SWEEP_MAX_NAMED]
+        )
+        elided = len(unknown) - POP_QUAL_SWEEP_MAX_NAMED
+        return (
+            "IBS quality_filter_summary has QUAL bins the threshold sweep does not "
+            f"know, for {named}{f', and {elided} more' if elided > 0 else ''}. "
+            f"The sweep places calls by QUAL_BINS ({', '.join(QUAL_BINS)}), so it "
+            "cannot say which thresholds keep these calls, and it is not drawn "
+            "rather than drawn without them. The table's writer and this reader "
+            "disagree on the bins; that is settled in "
+            "snp_pipeline.pop_comparison_summary.QUAL_BINS, not in the table."
+        )
+
+    def described(key: tuple[str, str, str]) -> str | None:
+        binned = sum(by_bin.get(key, {}).values())
+        if key not in totals:
+            return f"{' '.join(key)} ({binned} in QUAL bins, no total row)"
+        if key not in by_bin:
+            return f"{' '.join(key)} (no QUAL-bin rows, total {totals[key]})"
+        if binned != totals[key]:
+            return f"{' '.join(key)} ({binned} in QUAL bins of total {totals[key]})"
+        return None
+
+    uncovered = [
+        description
+        for description in (described(key) for key in sorted({*totals, *by_bin}))
+        if description is not None
+    ]
     if not uncovered:
         return None
-    named = ", ".join(
-        f"{caller} {variant_type} {status} "
-        f"({sum(by_bin.get((caller, variant_type, status), {}).values())} of "
-        f"{totals.get((caller, variant_type, status), 0)})"
-        for caller, variant_type, status in uncovered[:POP_QUAL_SWEEP_MAX_NAMED]
-    )
+    named = ", ".join(uncovered[:POP_QUAL_SWEEP_MAX_NAMED])
     elided = len(uncovered) - POP_QUAL_SWEEP_MAX_NAMED
     return (
         "IBS quality_filter_summary: the status x QUAL-bin rollup "
         "(truth_af_bin=ALL, filter_category=ALL) does not add up to the status "
-        f"total for {named}{f', and {elided} more' if elided > 0 else ''} "
-        "(alleles in QUAL bins of total). The QUAL threshold sweep sums those "
-        "rows, so it is not drawn rather than drawn as zeros. Rebuild the table "
-        "with build_pop_comparison_summary.py."
+        f"total for {named}{f', and {elided} more' if elided > 0 else ''}. The "
+        "QUAL threshold sweep sums those rows, so it is not drawn rather than "
+        "drawn as zeros. Rebuild the table with build_pop_comparison_summary.py."
     )
 
 

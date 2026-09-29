@@ -22,12 +22,14 @@ def _():
         POP_DASHBOARD_DISTANCE_MAX_CALLERS,
         POP_DASHBOARD_DISTANCE_MAX_PAIRS,
         POP_DASHBOARD_DISTANCE_PAIR_SEED,
+        POP_QUAL_SWEEP_THRESHOLDS,
         PopDistanceBound,
         load_pop_dashboard_tables,
         load_pop_ploidy_quarantine,
         pop_dashboard_empty_reason,
         pop_dashboard_partial_reads,
         pop_dashboard_schema_problems,
+        pop_qual_sweep_series,
         pop_qual_threshold_sweep,
     )
 
@@ -46,11 +48,13 @@ def _():
         pop_dashboard_empty_reason,
         pop_dashboard_partial_reads,
         pop_dashboard_schema_problems,
+        pop_qual_sweep_series,
         pop_qual_threshold_sweep,
         textwrap,
         POP_DASHBOARD_DISTANCE_MAX_CALLERS,
         POP_DASHBOARD_DISTANCE_MAX_PAIRS,
         POP_DASHBOARD_DISTANCE_PAIR_SEED,
+        POP_QUAL_SWEEP_THRESHOLDS,
         PopDistanceBound,
     )
 
@@ -3075,7 +3079,7 @@ def _(
             "caller": row["caller"],
             "variant_type": row["variant_type"],
             "threshold": row["threshold"],
-            "retained": fmt_count(row["retained_alleles"]),
+            "retained_calls": fmt_count(row["retained_calls"]),
             "retained_fraction": _rounded(row["retained_fraction"]),
             "reference_recall": _rounded(row["reference_recall"]),
             "query_only_fraction": _rounded(row["query_only_fraction"]),
@@ -3102,7 +3106,12 @@ def _(
                 mo.md(
                     "Sweeps are computed from pre-binned summary tables, so thresholds are "
                     "discrete and approximate. `any` includes missing quality/depth bins; "
-                    "numeric thresholds exclude missing values."
+                    "numeric thresholds exclude missing values.\n\n"
+                    "For QUAL, `retained_calls` counts the caller's calls -- shared and "
+                    "query-only -- in the kept bins, and `retained_fraction` is that over "
+                    "all of its calls. Reference-only alleles are not calls and have no "
+                    "QUAL: no threshold keeps or drops them, and they count only in the "
+                    "denominator of `reference_recall`. An empty ratio has no value."
                 ),
                 kind="info",
             ),
@@ -3123,12 +3132,14 @@ def _(
     empty_figure_note,
     mo,
     plt,
+    pop_qual_sweep_series,
+    POP_QUAL_SWEEP_THRESHOLDS,
     quality_threshold_problem,
     quality_threshold_rows,
     short_label,
     variant_type_order,
 ):
-    _threshold_order = ("any", ">=0", ">=1", ">=10", ">=20", ">=30", ">=50", ">=100")
+    _threshold_order = [_threshold for _threshold, _ in POP_QUAL_SWEEP_THRESHOLDS]
     fig_qual_sweep, axes_qual_sweep = plt.subplots(
         1,
         len(variant_type_order),
@@ -3142,22 +3153,18 @@ def _(
             _rows = [row for row in quality_threshold_rows if row["variant_type"] == _variant_type]
             _x = list(range(len(_threshold_order)))
             for _caller in caller_order:
-                _values_by_threshold = {
-                    row["threshold"]: row["reference_recall"]
-                    for row in _rows
-                    if row["caller_key"] == _caller
-                }
-                if not _values_by_threshold:
+                if not any(row["caller_key"] == _caller for row in _rows):
                     continue
-                # A threshold with no value is a gap in the line, not a zero.
+                # NaN where a threshold has no value, which is a gap in the
+                # line rather than a caller that recalled nothing.
                 _ax.plot(
                     _x,
-                    [
-                        float("nan")
-                        if _values_by_threshold.get(_threshold) is None
-                        else _values_by_threshold[_threshold]
-                        for _threshold in _threshold_order
-                    ],
+                    pop_qual_sweep_series(
+                        _rows,
+                        caller=_caller,
+                        variant_type=_variant_type,
+                        column="reference_recall",
+                    ),
                     marker="o",
                     linewidth=1.5,
                     label=short_label(_caller),
