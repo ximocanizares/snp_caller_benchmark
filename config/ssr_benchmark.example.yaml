@@ -1,0 +1,68 @@
+# SSR benchmark: length genotypes of Pop_var_caller's SSR loci, by HipSTR and
+# by the small-variant callers, against a small-variant truth set; and the
+# callers' own hap.py accuracy split by the typed-regions stratum a variant
+# falls in. Tables for marimo/ssr_dashboard.py.
+#
+# The file names no data path. Samples, their BEDs and truth VCFs, and the
+# reference come from the machine's configuration (config/machine.local.yaml)
+# through the dataset and field names below; the loci and the output are
+# named relative to the machine's data and results roots. Every value is
+# required: nothing here has a default. Build from the study root:
+#
+#   python -m snp_pipeline.ssr_benchmark --run-config <this file>
+#   python scripts/build_ssr_benchmark_tables.py --run-config <this file>
+#
+# A run that is missing, incomplete or did not succeed stops the build; pass
+# --allow-partial to build from the runs there are, and the manifest, the
+# tables and the dashboard say the build is partial.
+
+schema_version: ssr-benchmark-config-v1
+
+study:
+  id: giab_trio_ssr_benchmark
+  description: >-
+    Length genotypes of the GIAB trio's SSR loci (Pop_var_caller type-regions
+    ssr_locus rows inside each sample's BED) by HipSTR and four small-variant
+    callers, against GIAB v4.2.1, at full coverage and downsampled.
+
+# A dataset of the machine config, and the per-sample fields read from it.
+dataset: giab_trio
+samples: [HG002, HG003, HG004]
+# The BED the callers ran over and the loci were typed over; every caller
+# run and every hap.py run must name this same file.
+regions_field: confident_bed
+truth:
+  vcf_field: truth_vcf
+  # How the truth set is named in the tables and on the dashboard.
+  label: GIAB v4.2.1
+
+# The coverage cells. Full coverage is the undownsampled alignment, which the
+# results layout (snp_pipeline.benchmark.run_paths) files under
+# results/<sample>_selected_100/ and labels 300x with this seed.
+full_coverage:
+  coverage: 300
+  seed: 42
+downsampled:
+  coverages: [5, 10, 15, 20, 30, 50]
+  seeds: [42, 43, 44]
+
+tools:
+  # Its runs are results/<cell>/hipstr/<SAMPLE>/ (snp_pipeline.hipstr_matrix).
+  str_genotyper: hipstr
+  # Runs through the common caller interface; each needs raw.vcf.gz,
+  # normalized.vcf.gz and a hap.py run. join_per_sample is Pop_var_caller.
+  small_variant_callers: [join_per_sample, freebayes, gatk, deepvariant]
+
+loci:
+  # <data root>/<directory>/<SAMPLE>/, as snp_pipeline.hipstr_loci writes it.
+  directory: hipstr_loci
+
+genotypes:
+  # A small-variant record whose FILTER is not one of these contributes no
+  # allele to a locus (and is counted). A record with a missing genotype makes
+  # the locus a no-call whatever its FILTER. "." is an unfiltered record.
+  pass_filters: ["PASS", "."]
+
+outputs:
+  # Tables and their build manifest go to <results root>/<directory>/tables/.
+  directory: ssr_benchmark

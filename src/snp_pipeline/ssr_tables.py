@@ -261,6 +261,68 @@ SSR_TABLES: dict[str, SsrTableSpec] = {
 }
 
 
+LENGTH_ONLY_CAVEAT = (
+    "Genotypes are compared by allele length only: two alleles of equal length and "
+    "different sequence -- a compensating substitution, an interruption that moved -- "
+    "count as a match."
+)
+
+# What each count and rate means, written into every sidecar and shown on the
+# dashboard beside the numbers, from this one place.
+TABLE_DEFINITIONS: dict[str, dict[str, str]] = {
+    "genotypes": {
+        "status": "called | no_call | ambiguous",
+        "allele_1, allele_2": "Per-haplotype bp difference from the reference tract, sorted",
+        "reason": "Why a locus is a no-call or ambiguous",
+        "candidates": "For an ambiguous locus, every genotype the phase groups allow",
+        "filtered_records": "Records at the locus that carried an ALT allele and were "
+        "left out because their FILTER is not a pass value",
+        "extends_beyond_locus": "An allele counted crosses a locus edge (or HipSTR's "
+        "record extends into the flanks)",
+        "matching": LENGTH_ONLY_CAVEAT,
+    },
+    "truth_concordance": {
+        "loci": "Loci of the sample(s) in this period class",
+        "evaluable": "Loci whose truth genotype is called (not ambiguous, not missing)",
+        "evaluated": "Evaluable loci the tool called (not a no-call, not ambiguous)",
+        "no_call_rate": "tool_no_call / evaluable",
+        "exact_match_rate": "exact_matches / evaluated",
+        "exact_match_rate_all_loci": "exact_matches / evaluable: a no-call or an ambiguous "
+        "call counts as not matching",
+        "allele_match_rate": "(2 * alleles_matched_2 + alleles_matched_1) / (2 * evaluated)",
+        "mean_abs_length_error_bp": "abs_length_error_bp_sum / (2 * evaluated), per allele, "
+        "alleles paired in sorted order (the pairing that minimizes the error)",
+        "het_called_hom": "Truth heterozygous, call homozygous (allele dropout)",
+        "hom_called_het": "Truth homozygous, call heterozygous",
+        "overestimate": "Same zygosity; no paired allele called shorter, one called longer",
+        "underestimate": "Same zygosity; no paired allele called longer, one called shorter",
+        "mixed": "Same zygosity; one paired allele called longer and one shorter",
+        "matching": LENGTH_ONLY_CAVEAT,
+    },
+    "coverage_consistency": {
+        "reference_called": "Loci the same tool called at full coverage",
+        "both_called": "Loci called both at full coverage and in this cell",
+        "agreement_rate": "agree / both_called",
+        "agreement_rate_of_reference_called": "agree / reference_called: a no-call here "
+        "counts as a disagreement",
+        "matching": LENGTH_ONLY_CAVEAT,
+    },
+    "tool_concordance": {
+        "both_called": "Loci both tools called in this cell",
+        "agreement_rate": "agree / both_called",
+        "matching": LENGTH_ONLY_CAVEAT,
+    },
+    "small_variant_strata": {
+        "truth_tp, truth_fn": "hap.py truth-side decisions, by the truth's variant type",
+        "query_tp, query_fp, query_unk": "hap.py query-side decisions, by the query's type",
+        "precision": "query_tp / (query_tp + query_fp)",
+        "recall": "truth_tp / (truth_tp + truth_fn)",
+        "f1": "2 * precision * recall / (precision + recall); blank when either is",
+        "filter_mode": "ALL: every query record, as hap.py's ALL rows count them",
+    },
+}
+
+
 def format_rate(numerator: float, denominator: float) -> str:
     """A ratio to fixed decimals, or blank when there is nothing to divide by."""
     if not denominator:

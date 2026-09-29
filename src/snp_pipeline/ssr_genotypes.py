@@ -64,7 +64,8 @@ No-calls
 A record at the locus whose genotype has a missing allele makes the locus a
 no-call, whatever its FILTER: the caller has said it did not genotype those
 bases (DeepVariant writes these as ``./.`` with FILTER=NoCall). A record whose
-FILTER is not a pass value contributes no allele and is counted. A locus no
+FILTER is not a pass value contributes no allele, and is counted when it
+carried one (``filtered_records``). A locus no
 record touches is the reference, ``(0, 0)``: every locus lies inside the BED
 the caller was run over, and a VCF without reference blocks states only its
 variants.
@@ -444,7 +445,14 @@ def small_variant_length_genotype(
         )
 
     passing = [record for record in touching if record.filter_value in pass_filters]
-    filtered = len(touching) - len(passing)
+    # Only a filtered record that carried an allele changed anything by being
+    # left out; a filtered reference call (DeepVariant's RefCall 0/0) did not.
+    filtered = sum(
+        1
+        for record in touching
+        if record.filter_value not in pass_filters
+        and any(index not in (None, 0) for index in record.alleles)
+    )
     groups: dict[tuple[str, ...], list[int]] = {}
     crosses = False
     for record in passing:

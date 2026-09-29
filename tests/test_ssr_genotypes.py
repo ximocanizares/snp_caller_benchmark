@@ -225,6 +225,13 @@ def test_a_filtered_record_contributes_no_allele_and_is_counted() -> None:
     assert genotype.filtered_records == 1
 
 
+def test_a_filtered_reference_call_is_not_counted_as_a_dropped_allele() -> None:
+    # DeepVariant's RefCall: FILTER=RefCall, GT 0/0. Excluding it drops nothing.
+    genotype = derive(record(ANCHOR_POS, "CGT", "C", "0/0", filter_value="RefCall"))
+    assert genotype.alleles == (0, 0)
+    assert genotype.filtered_records == 0
+
+
 def test_a_deletion_crossing_into_the_locus_counts_whole_and_is_flagged() -> None:
     # Deletes 0-based 4916056..4916059: two flank bases and two locus bases.
     genotype = derive(record(4916056, "AACGT", "A", "0/1"))
