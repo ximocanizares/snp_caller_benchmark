@@ -18,9 +18,12 @@ tables. What it shares with the callers is the discipline around a run:
   `effective_config.yaml`, `command.sh`, `stdout.log`, `stderr.log`,
   `resource_usage.jsonl` and `exit_status.json`.
 * Exit code 0 is not success. The VCF must name this sample, and every record
-  must be one of the loci it was given, with HipSTR's INFO START/END/PERIOD
-  equal to that locus's -- the check that the region file's 1-based
-  coordinates and the output describe the same bases.
+  must be one of the loci it was given, with HipSTR's INFO chrom, START, END
+  and PERIOD equal to that locus's. That proves HipSTR genotyped the regions
+  it was handed, unrenamed and unmoved -- not that those regions are the
+  right bases: HipSTR echoes whatever coordinates the region file states. The
+  conversion itself is checked when the loci are built, against the
+  reference's own bases (`hipstr_loci.verify_loci_against_reference`).
 
 Inputs are mounted read-only at their own absolute paths, and the output
 directory read-write at its own, so the command recorded is the command that

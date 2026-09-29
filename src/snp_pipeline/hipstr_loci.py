@@ -22,18 +22,35 @@ base) or skip at run time (longer than --max-str-len) is an error here, not a
 silent drop: Pop_var_caller's own criteria (period <= 6, satellites above
 max_str_len) should never produce one, so seeing one means the two tools'
 thresholds have drifted apart.
+
+Three checks tie the loci to what they claim to be:
+
+* **Inside the BED.** type-regions emits a locus whole even where it crosses
+  the edge of the BED it was asked about. Such a locus is excluded -- clipping
+  it would genotype a different repeat -- and listed under
+  `straddles_bed_boundary`. The typed rows must also cover every BED base, and
+  any typed base outside the BED is counted and attributed.
+* **On its own bases.** Every converted locus is read back from the reference
+  at the 1-based coordinates HipSTR will use: the span must begin with the
+  row's motif and reproduce the row's purity (see
+  `REFERENCE_CHECK_CRITERION`). This is what catches an off-by-one in the
+  conversion; HipSTR itself echoes whatever coordinates it is given.
+* **All or nothing.** Every file of a sample's build is staged and published
+  only once every check has passed, so a refused rebuild changes nothing.
 """
 
 from __future__ import annotations
 
 import argparse
+import bisect
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -41,7 +58,8 @@ from pathlib import Path
 from snp_pipeline.errors import CallerExecutionError, InputValidationError, PipelineError
 from snp_pipeline.project_config import load_machine_config
 
-LOCI_SCHEMA_VERSION = "hipstr-loci-v1"
+# v2: the straddles_bed_boundary exclusion, bed_coverage and reference_check.
+LOCI_SCHEMA_VERSION = "hipstr-loci-v2"
 
 # The column header `type-regions` writes (src/cli/typed_regions.rs COLUMNS).
 TYPED_REGIONS_COLUMNS = (
@@ -60,6 +78,8 @@ SSR_BUNDLE = "ssr_bundle"
 GENERIC = "generic"
 SATELLITE = "satellite"
 TYPED_REGION_KINDS = (SSR_LOCUS, SSR_BUNDLE, GENERIC, SATELLITE)
+# An ssr_locus excluded because it does not lie inside one BED interval.
+STRADDLES_BED_BOUNDARY = "straddles_bed_boundary"
 
 # Why each kind other than ssr_locus is not a HipSTR locus. Written into the
 # loci manifest beside the count, so an excluded row always carries its reason.
@@ -76,7 +96,27 @@ EXCLUSION_REASONS = {
         "which HipSTR would skip at run time."
     ),
     GENERIC: "Sequence with no repeat locus; nothing for an STR genotyper to type.",
+    STRADDLES_BED_BOUNDARY: (
+        "An ssr_locus not contained in a single interval of the sample's BED. "
+        "type-regions emits a locus whole even where it crosses the edge of the "
+        "regions it was asked about; clipping it to the BED would genotype a "
+        "different repeat, and keeping it would genotype bases outside the "
+        "benchmark regions, so it is excluded and listed."
+    ),
 }
+
+# The reference check a converted locus must pass, stated as it is applied.
+# It is Pop_var_caller's own definition of the row's motif and purity
+# (production_post_filter.rs / segment_criteria.rs recompute_purity), read at
+# the coordinates HipSTR is given, so a correct conversion reproduces it and a
+# shifted one does not.
+REFERENCE_CHECK_CRITERION = (
+    "reference[START-1:END] (HipSTR's 1-based inclusive START..END, uppercased) is "
+    "exactly as long as the locus, begins with the row's motif, and its fraction of "
+    "bases matching the motif tiled from phase 0 equals the row's purity within "
+    "1e-6 (the precision of the f32 type-regions writes)"
+)
+PURITY_TOLERANCE = 1e-6
 
 # HipSTR v0.7 limits (src/region.cpp readRegions; src/bam_processor.cpp).
 HIPSTR_MIN_PERIOD = 1
@@ -168,14 +208,42 @@ class HipstrLocus:
 
 
 @dataclass(frozen=True)
+class StraddlingLocus:
+    """An ssr_locus excluded for crossing the edge of the BED it was typed over."""
+
+    locus: HipstrLocus
+    bed_overlap: tuple[tuple[str, int, int], ...]
+    bases_outside_bed: int
+
+    def as_record(self) -> dict[str, object]:
+        return {
+            "name": self.locus.name,
+            "bed_overlap": [
+                {"chrom": chrom, "start": start, "end": end}
+                for chrom, start, end in self.bed_overlap
+            ],
+            "bases_outside_bed": self.bases_outside_bed,
+        }
+
+
+@dataclass(frozen=True)
 class LociSelection:
+    """The kept loci, what was excluded, and every converted locus with its row.
+
+    `rows_by_kind` and `bases_by_kind` are what type-regions typed, so they
+    still agree with its own summary; the loci excluded for straddling the BED
+    are counted under `excluded()` on top of them.
+    """
+
     loci: tuple[HipstrLocus, ...]
     rows_by_kind: dict[str, int]
     bases_by_kind: dict[str, int]
     kept_by_period: dict[int, int] = field(default_factory=dict)
+    straddling: tuple[StraddlingLocus, ...] = ()
+    converted: tuple[tuple[HipstrLocus, TypedRegion], ...] = ()
 
     def excluded(self) -> dict[str, dict[str, object]]:
-        return {
+        excluded: dict[str, dict[str, object]] = {
             kind: {
                 "rows": self.rows_by_kind[kind],
                 "bases": self.bases_by_kind[kind],
@@ -184,6 +252,17 @@ class LociSelection:
             for kind in TYPED_REGION_KINDS
             if kind != SSR_LOCUS
         }
+        excluded[STRADDLES_BED_BOUNDARY] = {
+            "rows": len(self.straddling),
+            "bases": sum(entry.locus.length for entry in self.straddling),
+            "reason": EXCLUSION_REASONS[STRADDLES_BED_BOUNDARY],
+            "loci": [entry.as_record() for entry in self.straddling],
+        }
+        return excluded
+
+    @property
+    def kept_bases(self) -> int:
+        return sum(locus.length for locus in self.loci)
 
 
 # -- parsing -------------------------------------------------------------------
@@ -263,13 +342,20 @@ def _parse_typed_region(line: str, *, source: str, line_number: int) -> TypedReg
         raise _row_error(
             source, line_number, line, "an ssr_locus needs integer period and numeric copies"
         ) from exc
-    if period < 1 or len(motif) != period or copies_value <= 0 or not 0 <= purity_value <= 1:
+    if (
+        period < 1
+        or len(motif) != period
+        or not math.isfinite(copies_value)
+        or copies_value <= 0
+        or not math.isfinite(purity_value)
+        or not 0 <= purity_value <= 1
+    ):
         raise _row_error(
             source,
             line_number,
             line,
-            "an ssr_locus needs a motif as long as its period, positive copies and "
-            "a purity in [0, 1]",
+            "an ssr_locus needs a motif as long as its period, finite positive copies "
+            "and a finite purity in [0, 1]",
         )
     return TypedRegion(chrom, start, end, kind, motif, period, copies, purity, line_number)
 
@@ -336,11 +422,20 @@ def hipstr_locus_from_typed_region(region: TypedRegion, *, max_str_len: int) -> 
     )
 
 
-def select_hipstr_loci(table: TypedRegionsTable, *, max_str_len: int) -> LociSelection:
-    """Keep the ssr_locus rows as HipSTR loci and count every other kind."""
+def select_hipstr_loci(
+    table: TypedRegionsTable, *, max_str_len: int, bed: BedIntervals
+) -> LociSelection:
+    """Keep the ssr_locus rows inside the BED as HipSTR loci; count the rest.
+
+    Every ssr_locus is converted (and so checked against HipSTR's limits)
+    before its containment is looked at, so a locus outside HipSTR's limits is
+    an error even when it would also have been excluded for straddling.
+    """
     rows_by_kind = dict.fromkeys(TYPED_REGION_KINDS, 0)
     bases_by_kind = dict.fromkeys(TYPED_REGION_KINDS, 0)
     kept: list[HipstrLocus] = []
+    straddling: list[StraddlingLocus] = []
+    converted: list[tuple[HipstrLocus, TypedRegion]] = []
     names: set[str] = set()
     for region in table.regions:
         rows_by_kind[region.kind] += 1
@@ -355,7 +450,19 @@ def select_hipstr_loci(table: TypedRegionsTable, *, max_str_len: int) -> LociSel
                 context={"path": table.source, "name": locus.name},
             )
         names.add(locus.name)
-        kept.append(locus)
+        converted.append((locus, region))
+        if bed.containing(region.chrom, region.start, region.end) is not None:
+            kept.append(locus)
+            continue
+        overlap = bed.overlapping(region.chrom, region.start, region.end)
+        straddling.append(
+            StraddlingLocus(
+                locus=locus,
+                bed_overlap=tuple((region.chrom, start, end) for start, end in overlap),
+                bases_outside_bed=region.length
+                - bed.intersection_length(region.chrom, region.start, region.end),
+            )
+        )
     by_period: dict[int, int] = {}
     for locus in kept:
         by_period[locus.period] = by_period.get(locus.period, 0) + 1
@@ -364,7 +471,132 @@ def select_hipstr_loci(table: TypedRegionsTable, *, max_str_len: int) -> LociSel
         rows_by_kind=rows_by_kind,
         bases_by_kind=bases_by_kind,
         kept_by_period=dict(sorted(by_period.items())),
+        straddling=tuple(straddling),
+        converted=tuple(converted),
     )
+
+
+# -- the BED the loci were typed over --------------------------------------------
+
+
+@dataclass(frozen=True)
+class BedIntervals:
+    """A BED as a set of bases: per contig, sorted intervals with overlapping
+    or abutting ones merged, which is how type-regions' region set reads it."""
+
+    intervals: dict[str, tuple[tuple[int, int], ...]]
+    records: int
+    source: str
+
+    @property
+    def total_bases(self) -> int:
+        return sum(end - start for spans in self.intervals.values() for start, end in spans)
+
+    @property
+    def merged_intervals(self) -> int:
+        return sum(len(spans) for spans in self.intervals.values())
+
+    def containing(self, chrom: str, start: int, end: int) -> tuple[int, int] | None:
+        """The interval holding all of [start, end), or None."""
+        spans = self.intervals.get(chrom, ())
+        index = bisect.bisect_right(spans, (start, math.inf)) - 1
+        if index >= 0 and spans[index][0] <= start and end <= spans[index][1]:
+            return spans[index]
+        return None
+
+    def overlapping(self, chrom: str, start: int, end: int) -> list[tuple[int, int]]:
+        return [
+            (span_start, span_end)
+            for span_start, span_end in self.intervals.get(chrom, ())
+            if span_start < end and start < span_end
+        ]
+
+    def intersection_length(self, chrom: str, start: int, end: int) -> int:
+        return sum(
+            min(end, span_end) - max(start, span_start)
+            for span_start, span_end in self.overlapping(chrom, start, end)
+        )
+
+
+def parse_bed_intervals(text: str, *, source: str) -> BedIntervals:
+    by_contig: dict[str, list[tuple[int, int]]] = {}
+    records = 0
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        if not line.strip() or line.startswith(("#", "track", "browser")):
+            continue
+        fields = line.split("\t")
+        try:
+            chrom, start, end = fields[0], int(fields[1]), int(fields[2])
+        except (IndexError, ValueError):
+            start, end, chrom = -1, -1, ""
+        if not chrom or start < 0 or end <= start:
+            raise InputValidationError(
+                f"{source}:{line_number} is not a BED interval (0 <= start < end): {line!r}",
+                code="BED_INVALID",
+                context={"path": source, "line": line_number},
+            )
+        by_contig.setdefault(chrom, []).append((start, end))
+        records += 1
+    merged: dict[str, tuple[tuple[int, int], ...]] = {}
+    for chrom, spans in by_contig.items():
+        out: list[list[int]] = []
+        for start, end in sorted(spans):
+            if out and start <= out[-1][1]:
+                out[-1][1] = max(out[-1][1], end)
+            else:
+                out.append([start, end])
+        merged[chrom] = tuple((start, end) for start, end in out)
+    return BedIntervals(intervals=merged, records=records, source=source)
+
+
+def bed_coverage(
+    table: TypedRegionsTable, bed: BedIntervals, *, selection: LociSelection
+) -> dict[str, object]:
+    """How the typed rows cover the BED, with any difference attributed.
+
+    The rows must partition a superset of the BED: no two overlap, and every
+    BED base is typed. Typed bases outside the BED are allowed only as far as
+    type-regions emits loci whole, and are reported, split into those the
+    straddling loci account for and any others.
+    """
+    ordered = sorted(table.regions, key=lambda region: (region.chrom, region.start))
+    for previous, current in zip(ordered, ordered[1:], strict=False):
+        if previous.chrom == current.chrom and current.start < previous.end:
+            raise InputValidationError(
+                f"{table.source} lines {previous.line_number} and {current.line_number} "
+                f"overlap ({previous.chrom}:{previous.start}-{previous.end} and "
+                f"{current.start}-{current.end}); typed regions must partition the BED.",
+                code="TYPED_REGIONS_OVERLAP",
+                context={"lines": [previous.line_number, current.line_number]},
+            )
+    outside_by_kind = dict.fromkeys(TYPED_REGION_KINDS, 0)
+    inside = 0
+    for region in table.regions:
+        covered = bed.intersection_length(region.chrom, region.start, region.end)
+        inside += covered
+        outside_by_kind[region.kind] += region.length - covered
+    typed = sum(region.length for region in table.regions)
+    not_typed = bed.total_bases - inside
+    if not_typed:
+        raise InputValidationError(
+            f"{table.source} leaves {not_typed} of the {bed.total_bases} bases of "
+            f"{bed.source} untyped; the typed regions must cover the whole BED.",
+            code="TYPED_REGIONS_DO_NOT_COVER_BED",
+            context={"bed_bases_not_typed": not_typed, "bed": bed.source},
+        )
+    outside = typed - inside
+    explained = sum(entry.bases_outside_bed for entry in selection.straddling)
+    return {
+        "bed_intervals": bed.merged_intervals,
+        "bed_bases": bed.total_bases,
+        "typed_bases": typed,
+        "typed_bases_inside_bed": inside,
+        "bed_bases_not_typed": not_typed,
+        "typed_bases_outside_bed": outside,
+        "typed_bases_outside_bed_by_kind": outside_by_kind,
+        "outside_bases_in_straddling_loci": explained,
+        "outside_bases_not_in_straddling_loci": outside - explained,
+    }
 
 
 def format_hipstr_regions(loci: Sequence[HipstrLocus]) -> str:
@@ -618,6 +850,118 @@ def compute_reference_digests(fasta: Path) -> ReferenceDigests:
     return ReferenceDigests(file_digest.hexdigest(), whole.hexdigest(), tuple(contigs))
 
 
+# -- each locus on its own bases ------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _FaiEntry:
+    length: int
+    offset: int
+    line_bases: int
+    line_width: int
+
+
+class IndexedFasta:
+    """Random access to a FASTA through its `.fai`, as samtools faidx reads it."""
+
+    def __init__(self, fasta: Path) -> None:
+        self.path = Path(fasta)
+        self._index: dict[str, _FaiEntry] = {}
+        index_path = Path(f"{self.path}.fai")
+        try:
+            lines = index_path.read_text(encoding="ascii").splitlines()
+        except OSError as exc:
+            raise InputValidationError(
+                f"Unable to read the FASTA index {index_path}: {exc}",
+                code="REFERENCE_INDEX_UNREADABLE",
+                context={"path": str(index_path)},
+            ) from exc
+        for line in lines:
+            fields = line.split("\t")
+            try:
+                self._index[fields[0]] = _FaiEntry(*(int(value) for value in fields[1:5]))
+            except (IndexError, ValueError, TypeError) as exc:
+                raise InputValidationError(
+                    f"{index_path} has a malformed line: {line!r}",
+                    code="REFERENCE_INDEX_UNREADABLE",
+                    context={"path": str(index_path)},
+                ) from exc
+
+    def fetch(self, chrom: str, start: int, end: int) -> str:
+        """Bases [start, end), 0-based, uppercased."""
+        entry = self._index.get(chrom)
+        if entry is None or not 0 <= start < end <= entry.length:
+            raise InputValidationError(
+                f"{chrom}:{start}-{end} is not inside {self.path}"
+                + ("" if entry is None else f" ({chrom} has {entry.length} bases)"),
+                code="REFERENCE_FETCH_OUT_OF_RANGE",
+                context={"chrom": chrom, "start": start, "end": end},
+            )
+
+        def offset_of(position: int) -> int:
+            return (
+                entry.offset
+                + (position // entry.line_bases) * entry.line_width
+                + position % entry.line_bases
+            )
+
+        first, last = offset_of(start), offset_of(end - 1)
+        with self.path.open("rb") as handle:
+            handle.seek(first)
+            raw = handle.read(last - first + 1)
+        return raw.replace(b"\n", b"").replace(b"\r", b"").decode("ascii").upper()
+
+
+def motif_purity(span: str, motif: str) -> float:
+    """Fraction of `span` matching `motif` tiled from phase 0 (Pop_var_caller's)."""
+    if not span or not motif:
+        return 0.0
+    matches = sum(1 for index, base in enumerate(span) if base == motif[index % len(motif)])
+    return matches / len(span)
+
+
+def reference_check_failure(
+    locus: HipstrLocus, *, motif: str, purity: str, span: str
+) -> str | None:
+    """Why `span` -- the bases at the locus's coordinates -- is not the row's repeat."""
+    if len(span) != locus.length:
+        return f"length: read {len(span)} bases for a {locus.length}-base locus"
+    motif = motif.upper()
+    if span[: len(motif)] != motif:
+        return f"motif: the bases start {span[: len(motif)]!r}, the row's motif is {motif!r}"
+    found = motif_purity(span, motif)
+    if abs(found - float(purity)) > PURITY_TOLERANCE:
+        return f"purity: the bases match the motif at {found:.7f}, the row says {purity}"
+    return None
+
+
+def verify_loci_against_reference(
+    converted: Sequence[tuple[HipstrLocus, TypedRegion]], reference: IndexedFasta
+) -> dict[str, object]:
+    """Read every converted locus back from the reference; refuse any that differs."""
+    failures: list[dict[str, str]] = []
+    for locus, region in converted:
+        span = reference.fetch(locus.chrom, locus.start - 1, locus.end)
+        problem = reference_check_failure(
+            locus, motif=str(region.motif), purity=str(region.purity), span=span
+        )
+        if problem is not None:
+            failures.append({"name": locus.name, "line": str(region.line_number), "problem": problem})
+    if failures:
+        raise InputValidationError(
+            f"{len(failures)} converted loci do not sit on their own bases in "
+            f"{reference.path} (first: {failures[0]['name']}: {failures[0]['problem']}). "
+            "The conversion or the reference is wrong; HipSTR would genotype other bases.",
+            code="HIPSTR_LOCUS_REFERENCE_MISMATCH",
+            context={"failures": failures[:50], "count": len(failures)},
+        )
+    return {
+        "loci_checked": len(converted),
+        "criterion": REFERENCE_CHECK_CRITERION,
+        "reference": str(reference.path),
+    }
+
+
 def read_catalog_header(catalog: Path) -> str:
     """The catalog header stored in the parquet footer."""
     import pyarrow.parquet as parquet
@@ -757,6 +1101,8 @@ def build_loci_manifest(
     hipstr_max_str_len: int,
     files: Mapping[str, object],
     provenance: Mapping[str, object],
+    bed_coverage: Mapping[str, object],
+    reference_check: Mapping[str, object],
 ) -> dict[str, object]:
     """What was typed, what was kept, what was not and why, and from what."""
     return {
@@ -764,8 +1110,8 @@ def build_loci_manifest(
         "sample_id": sample_id,
         "kept": {
             "kind": SSR_LOCUS,
-            "rows": selection.rows_by_kind[SSR_LOCUS],
-            "bases": selection.bases_by_kind[SSR_LOCUS],
+            "rows": len(selection.loci),
+            "bases": selection.kept_bases,
             "by_period": {str(period): count for period, count in selection.kept_by_period.items()},
         },
         "excluded": selection.excluded(),
@@ -795,6 +1141,8 @@ def build_loci_manifest(
             "header": dict(table.header),
             "summary": dict(type_regions_summary),
         },
+        "bed_coverage": dict(bed_coverage),
+        "reference_check": dict(reference_check),
         "files": dict(files),
         "provenance": dict(provenance),
     }
@@ -818,6 +1166,9 @@ class SampleLociPlan:
     hipstr_regions: Path
     loci_manifest: Path
     command: tuple[str, ...]
+    # Where each artifact is written before every check has passed; the
+    # type-regions command writes its TSV here, not over the published one.
+    staging: dict[str, Path] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -884,11 +1235,12 @@ def plan_loci_build(config, machine, *, workspace: Path) -> LociBuildPlan:
             )
         regions_bed = fields[config.regions_field]
         paths = sample_loci_paths(machine.data_root, config.loci_directory, sample_id)
+        staging = {key: staging_path(paths[key]) for key in STAGED_ARTIFACTS}
         command = build_type_regions_command(
             binary=config.pop_var_caller.container_binary,
             reference_fasta=workspace_relative(linked_fasta, workspace),
             regions_bed=workspace_relative(regions_bed, workspace),
-            output=workspace_relative(paths["typed_regions_tsv"], workspace),
+            output=workspace_relative(staging["typed_regions_tsv"], workspace),
             thresholds=config.type_regions_thresholds,
         )
         samples.append(
@@ -901,6 +1253,7 @@ def plan_loci_build(config, machine, *, workspace: Path) -> LociBuildPlan:
                 hipstr_regions=paths["hipstr_regions"],
                 loci_manifest=paths["loci_manifest"],
                 command=tuple(command),
+                staging=staging,
             )
         )
     return LociBuildPlan(
@@ -956,31 +1309,47 @@ def host_path_of_container_file(
     return source / target.relative_to(destination)
 
 
-def write_regions_if_unchanged(path: Path, text: str, *, force: bool) -> str:
-    """Write the regions file; never change an existing one without --force.
+STAGED_ARTIFACTS = ("typed_regions_tsv", "type_regions_stderr", "hipstr_regions", "loci_manifest")
+STAGING_SUFFIX = ".staging"
+
+
+def staging_path(path: Path) -> Path:
+    return path.with_name(f"{path.name}{STAGING_SUFFIX}")
+
+
+def decide_regions_write(path: Path, text: str, *, force: bool) -> str:
+    """written | unchanged | replaced; never a changed file without --force.
 
     A regions file HipSTR runs have already used is part of their definition:
     new content is a different experiment, so it is refused unless asked for.
+    Only decides; nothing is written until every check of the build has passed.
     """
-    if path.is_file():
-        if path.read_text(encoding="utf-8") == text:
-            return "unchanged"
-        if not force:
-            raise InputValidationError(
-                f"{path} exists with other loci. Rebuilding would change the loci every "
-                "HipSTR run over it measured; pass --force to replace it (the runs "
-                "over the old loci then report as stale).",
-                code="HIPSTR_REGIONS_WOULD_CHANGE",
-                context={"path": str(path)},
-            )
-        outcome = "replaced"
-    else:
-        outcome = "written"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f"{path.name}.partial")
-    temporary.write_text(text, encoding="utf-8")
-    temporary.replace(path)
-    return outcome
+    if not path.is_file():
+        return "written"
+    if path.read_text(encoding="utf-8") == text:
+        return "unchanged"
+    if not force:
+        raise InputValidationError(
+            f"{path} exists with other loci. Rebuilding would change the loci every "
+            "HipSTR run over it measured; pass --force to replace it (the runs "
+            "over the old loci then report as stale). Nothing was changed.",
+            code="HIPSTR_REGIONS_WOULD_CHANGE",
+            context={"path": str(path)},
+        )
+    return "replaced"
+
+
+def publish_staged(staged: Mapping[Path, Path]) -> None:
+    """Move every staged file over its published name, in the order given."""
+    for staging, final in staged.items():
+        staging.replace(final)
+
+
+def discard_staged(staged: Iterable[Path]) -> None:
+    for staging in staged:
+        staging.unlink(missing_ok=True)
+        # type-regions builds its output under `<output>.tmp` before renaming it.
+        staging.with_name(f"{staging.name}.tmp").unlink(missing_ok=True)
 
 
 # -- running the build -----------------------------------------------------------
@@ -1011,8 +1380,9 @@ def _inspect_development_container(engine: str, name: str) -> dict[str, object]:
     record = payload[0] if isinstance(payload, list) else payload
     if not record.get("State", {}).get("Running"):
         raise InputValidationError(
-            f"Container {name} is not running. Start it with the toolkit helper: "
-            'SNP_PIPELINE_WORKSPACE_ROOT="$PWD" ../snp_caller_benchmark/scripts/container.sh up',
+            f"Container {name} is not running. Start it with "
+            "the toolkit's scripts/container.sh up, with SNP_PIPELINE_WORKSPACE_ROOT set "
+            "to the study root.",
             code="DEVELOPMENT_CONTAINER_NOT_RUNNING",
             context={"container": name},
         )
@@ -1129,8 +1499,9 @@ def main(argv: list[str] | None = None) -> int:
             raise InputValidationError(
                 f"Container {settings.container_name} mounts {mounted_workspace} at "
                 f"{settings.container_workspace}, not {workspace}; every path type-regions "
-                "is handed would name a file that does not exist. Recreate it with "
-                'SNP_PIPELINE_WORKSPACE_ROOT="$PWD" ../snp_caller_benchmark/scripts/container.sh up',
+                "is handed would name a file that does not exist. Recreate it with the "
+                "toolkit's scripts/container.sh down and up, with "
+                "SNP_PIPELINE_WORKSPACE_ROOT set to the study root.",
                 code="DEVELOPMENT_CONTAINER_WORKSPACE_MISMATCH",
                 context={"mounted": mounted_workspace, "workspace": str(workspace)},
             )
@@ -1253,92 +1624,155 @@ def main(argv: list[str] | None = None) -> int:
             },
         }
 
+        reference = IndexedFasta(plan.reference_fasta)
         for sample in plan.samples:
             if sample.sample_id not in selected:
                 continue
-            sample.directory.mkdir(parents=True, exist_ok=True)
-            executed = in_container(
-                sample.command,
-                container=settings.container_name,
-                workdir=settings.container_workspace,
+            _build_sample_loci(
+                sample,
+                config=config,
+                settings=settings,
                 engine=args.engine,
-            )
-            print(f"[{sample.sample_id}] {' '.join(executed)}", flush=True)
-            completed = subprocess.run(executed, capture_output=True, text=True)
-            sample.type_regions_stderr.write_text(completed.stderr, encoding="utf-8")
-            if completed.returncode != 0:
-                raise CallerExecutionError(
-                    f"type-regions failed for {sample.sample_id} (exit "
-                    f"{completed.returncode}); see {sample.type_regions_stderr}.",
-                    code="TYPE_REGIONS_FAILED",
-                    context={"sample_id": sample.sample_id, "command": executed},
-                )
-            summary = parse_type_regions_summary(completed.stderr)
-            table = parse_typed_regions(
-                sample.typed_regions_tsv.read_text(encoding="utf-8"),
-                source=str(sample.typed_regions_tsv),
-            )
-            verify_typed_regions_thresholds(table, config.type_regions_thresholds)
-            selection = select_hipstr_loci(
-                table, max_str_len=int(config.hipstr_params["max_str_len"])
-            )
-            verify_counts_against_summary(selection, summary)
-            regions_text = format_hipstr_regions(selection.loci)
-            outcome = write_regions_if_unchanged(
-                sample.hipstr_regions, regions_text, force=args.force
-            )
-            bed_text = sample.regions_bed.read_text(encoding="utf-8")
-            manifest = build_loci_manifest(
-                sample_id=sample.sample_id,
-                selection=selection,
-                table=table,
-                thresholds=config.type_regions_thresholds,
-                type_regions_command=sample.command,
-                executed_command=executed,
-                type_regions_summary=summary,
-                hipstr_max_str_len=int(config.hipstr_params["max_str_len"]),
-                files={
-                    "typed_regions": {
-                        "path": str(sample.typed_regions_tsv),
-                        "sha256": sha256_of(sample.typed_regions_tsv),
-                    },
-                    "type_regions_stderr": {"path": str(sample.type_regions_stderr)},
-                    "hipstr_regions": {
-                        "path": str(sample.hipstr_regions),
-                        "sha256": hashlib.sha256(regions_text.encode("utf-8")).hexdigest(),
-                        "rows": len(selection.loci),
-                        "write": outcome,
-                    },
-                },
+                force=args.force,
+                reference=reference,
                 provenance={
                     **shared_provenance,
-                    "generated_utc": _utc_now(),
                     "run_config": {
                         "path": str(args.run_config),
                         "sha256": sha256_of(args.run_config),
                     },
-                    "regions_bed": {
-                        "path": str(sample.regions_bed),
-                        "sha256": sha256_of(sample.regions_bed),
-                        **bed_extent(bed_text, source=str(sample.regions_bed)),
-                    },
                 },
-            )
-            partial = sample.loci_manifest.with_name(f"{sample.loci_manifest.name}.partial")
-            partial.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-            partial.replace(sample.loci_manifest)
-            print(
-                f"[{sample.sample_id}] {len(selection.loci)} loci ({outcome}); by period "
-                f"{manifest['kept']['by_period']}; excluded "
-                + ", ".join(
-                    f"{kind}={record['rows']}" for kind, record in manifest["excluded"].items()
-                ),
-                flush=True,
             )
     except PipelineError as error:
         print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)
         return error.exit_code
     return 0
+
+
+def _build_sample_loci(
+    sample: SampleLociPlan,
+    *,
+    config,
+    settings,
+    engine: str,
+    force: bool,
+    reference: IndexedFasta,
+    provenance: Mapping[str, object],
+) -> None:
+    """One sample's loci: staged, checked, and published only if every check passes."""
+    staging = sample.staging
+    finals = {
+        "typed_regions_tsv": sample.typed_regions_tsv,
+        "type_regions_stderr": sample.type_regions_stderr,
+        "hipstr_regions": sample.hipstr_regions,
+        "loci_manifest": sample.loci_manifest,
+    }
+    sample.directory.mkdir(parents=True, exist_ok=True)
+    discard_staged(staging.values())
+    try:
+        executed = in_container(
+            sample.command,
+            container=settings.container_name,
+            workdir=settings.container_workspace,
+            engine=engine,
+        )
+        print(f"[{sample.sample_id}] {' '.join(executed)}", flush=True)
+        completed = subprocess.run(executed, capture_output=True, text=True)
+        staging["type_regions_stderr"].write_text(completed.stderr, encoding="utf-8")
+        if completed.returncode != 0:
+            raise CallerExecutionError(
+                f"type-regions failed for {sample.sample_id} (exit {completed.returncode}): "
+                f"{completed.stderr.strip()[-2000:]}",
+                code="TYPE_REGIONS_FAILED",
+                context={"sample_id": sample.sample_id, "command": executed},
+            )
+        summary = parse_type_regions_summary(completed.stderr)
+        typed_text = staging["typed_regions_tsv"].read_text(encoding="utf-8")
+        table = parse_typed_regions(typed_text, source=str(sample.typed_regions_tsv))
+        verify_typed_regions_thresholds(table, config.type_regions_thresholds)
+        max_str_len = int(config.hipstr_params["max_str_len"])
+        bed_text = sample.regions_bed.read_text(encoding="utf-8")
+        bed = parse_bed_intervals(bed_text, source=str(sample.regions_bed))
+        selection = select_hipstr_loci(table, max_str_len=max_str_len, bed=bed)
+        verify_counts_against_summary(selection, summary)
+        coverage = bed_coverage(table, bed, selection=selection)
+        reference_check = verify_loci_against_reference(selection.converted, reference)
+        regions_text = format_hipstr_regions(selection.loci)
+        outcome = decide_regions_write(sample.hipstr_regions, regions_text, force=force)
+
+        manifest = build_loci_manifest(
+            sample_id=sample.sample_id,
+            selection=selection,
+            table=table,
+            thresholds=config.type_regions_thresholds,
+            type_regions_command=sample.command,
+            executed_command=executed,
+            type_regions_summary=summary,
+            hipstr_max_str_len=max_str_len,
+            bed_coverage=coverage,
+            reference_check=reference_check,
+            files={
+                "typed_regions": {
+                    "path": str(sample.typed_regions_tsv),
+                    "sha256": hashlib.sha256(typed_text.encode("utf-8")).hexdigest(),
+                    "written_by_type_regions_as": str(staging["typed_regions_tsv"]),
+                },
+                "type_regions_stderr": {"path": str(sample.type_regions_stderr)},
+                "hipstr_regions": {
+                    "path": str(sample.hipstr_regions),
+                    "sha256": hashlib.sha256(regions_text.encode("utf-8")).hexdigest(),
+                    "rows": len(selection.loci),
+                    "write": outcome,
+                },
+            },
+            provenance={
+                **provenance,
+                "generated_utc": _utc_now(),
+                "regions_bed": {
+                    "path": str(sample.regions_bed),
+                    "sha256": sha256_of(sample.regions_bed),
+                    **bed_extent(bed_text, source=str(sample.regions_bed)),
+                },
+            },
+        )
+        publish = {
+            staging["typed_regions_tsv"]: finals["typed_regions_tsv"],
+            staging["type_regions_stderr"]: finals["type_regions_stderr"],
+        }
+        if outcome != "unchanged":
+            staging["hipstr_regions"].write_text(regions_text, encoding="utf-8")
+            publish[staging["hipstr_regions"]] = finals["hipstr_regions"]
+        staging["loci_manifest"].write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        # The manifest last: it describes the files published before it.
+        publish[staging["loci_manifest"]] = finals["loci_manifest"]
+    except BaseException:
+        discard_staged(staging.values())
+        raise
+    publish_staged(publish)
+
+    excluded = manifest["excluded"]
+    print(
+        f"[{sample.sample_id}] {len(selection.loci)} loci ({outcome}); by period "
+        f"{manifest['kept']['by_period']}; excluded "
+        + ", ".join(f"{kind}={record['rows']}" for kind, record in excluded.items()),
+        flush=True,
+    )
+    for entry in excluded[STRADDLES_BED_BOUNDARY]["loci"]:
+        print(
+            f"[{sample.sample_id}]   straddles the BED: {entry['name']} "
+            f"({entry['bases_outside_bed']} bases outside)",
+            flush=True,
+        )
+    print(
+        f"[{sample.sample_id}] BED {coverage['bed_bases']} bases in "
+        f"{coverage['bed_intervals']} intervals; typed {coverage['typed_bases']} "
+        f"({coverage['typed_bases_outside_bed']} outside the BED, "
+        f"{coverage['outside_bases_in_straddling_loci']} of them in excluded straddling "
+        f"loci, {coverage['outside_bases_not_in_straddling_loci']} elsewhere: "
+        f"{coverage['typed_bases_outside_bed_by_kind']}); "
+        f"{reference_check['loci_checked']} loci checked against the reference",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":
