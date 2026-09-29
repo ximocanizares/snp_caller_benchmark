@@ -351,6 +351,15 @@ class LengthGenotype:
             raise ComparisonError(f"Unknown genotype status {self.status!r}.")
         if (self.status == CALLED) != (self.alleles is not None):
             raise ComparisonError("A genotype carries alleles exactly when it is called.")
+        # Unordered by definition, so held sorted: two equal genotypes compare
+        # equal however their producer happened to order them.
+        if self.alleles is not None:
+            object.__setattr__(self, "alleles", tuple(sorted(self.alleles)))
+        object.__setattr__(
+            self,
+            "candidates",
+            tuple(sorted(tuple(sorted(candidate)) for candidate in self.candidates)),
+        )
 
     @property
     def called(self) -> bool:
