@@ -496,6 +496,17 @@ sys.exit(2)
 '''
 
 
+def loci_reference_record(fasta: Path) -> dict:
+    fai = Path(f"{fasta}.fai")
+    return {
+        "fasta": "src/ref.fa",
+        "fasta_size_bytes": fasta.stat().st_size,
+        "fasta_sha256": hashlib.sha256(fasta.read_bytes()).hexdigest(),
+        "fai": "src/ref.fa.fai",
+        "fai_sha256": hashlib.sha256(fai.read_bytes()).hexdigest(),
+    }
+
+
 def build_project(tmp_path: Path, *, vcf: str, exit_code: int = 0,
                   digest: str = DIGEST, version: str = "v0.7") -> tuple[Path, Path, Path]:
     root = tmp_path / "study"
@@ -507,6 +518,7 @@ def build_project(tmp_path: Path, *, vcf: str, exit_code: int = 0,
     (root / "src" / "coverage" / "HG002.5x.seed42.bam.bai").write_bytes(b"BAI")
     regions = root / "data" / "loci" / "HG002" / "HG002.hipstr_regions.tsv"
     regions.write_text(loci.format_hipstr_regions(LOCI))
+    fasta = root / "src" / "ref.fa"
     (root / "data" / "loci" / "HG002" / "HG002.loci_manifest.json").write_text(
         json.dumps(
             {
@@ -516,6 +528,9 @@ def build_project(tmp_path: Path, *, vcf: str, exit_code: int = 0,
                     "hipstr_regions": {
                         "sha256": hashlib.sha256(regions.read_bytes()).hexdigest()
                     }
+                },
+                "provenance": {
+                    "reference": loci_reference_record(fasta),
                 },
             }
         )
@@ -599,6 +614,17 @@ def test_a_successful_run_leaves_an_indexed_vcf_and_a_complete_record(tmp_path: 
     assert metadata["loci"]["loci_not_emitted"] == 1
     assert metadata["hipstr_log"]["genotyping_succeeded"] == 1
     assert metadata["inputs"]["hipstr_regions"]["sha256"]
+    bam = root / "src" / "coverage" / "HG002.5x.seed42.bam"
+    assert metadata["inputs"]["alignment"]["sha256"] == hashlib.sha256(
+        bam.read_bytes()
+    ).hexdigest()
+    assert metadata["inputs"]["alignment_index"]["sha256"]
+    # The reference is hashed once, by the loci build, and carried forward.
+    reference = metadata["inputs"]["reference_fasta"]
+    assert reference["sha256"] == hashlib.sha256(
+        (root / "src" / "ref.fa").read_bytes()
+    ).hexdigest()
+    assert reference["sha256_source"] == "loci_manifest"
     assert metadata["inputs"]["alignment"]["read_groups"][0]["LB"] == "lib1"
     assert metadata["execution_fingerprint"]
     # Which toolkit code ran, beside which tool ran; None only outside a checkout.
@@ -660,6 +686,38 @@ def test_a_loci_manifest_for_other_regions_is_refused(tmp_path: Path) -> None:
     assert code != 0
     status = json.loads((output_dir / "exit_status.json").read_text())
     assert status["error_code"] == "LOCI_MANIFEST_MISMATCH"
+
+
+def test_hipstr_reads_the_reference_the_loci_were_typed_on(tmp_path: Path) -> None:
+    fasta = tmp_path / "ref.fa"
+    fasta.write_text(">chr1\nACGT\n")
+    Path(f"{fasta}.fai").write_text("chr1\t4\t6\t4\t5\n")
+    record = loci_reference_record(fasta)
+
+    checksum = hipstr.reference_checksum_from_loci_manifest(
+        {"provenance": {"reference": record}},
+        fasta_as_given="src/ref.fa",
+        fasta_size_bytes=fasta.stat().st_size,
+        fai_sha256=record["fai_sha256"],
+    )
+    assert checksum == {"sha256": record["fasta_sha256"], "sha256_source": "loci_manifest"}
+
+    for changed in (
+        {"fasta_as_given": "src/other.fa"},
+        {"fasta_size_bytes": 999},
+        {"fai_sha256": "0" * 64},
+    ):
+        arguments = {
+            "fasta_as_given": "src/ref.fa",
+            "fasta_size_bytes": fasta.stat().st_size,
+            "fai_sha256": record["fai_sha256"],
+            **changed,
+        }
+        with pytest.raises(InputValidationError) as raised:
+            hipstr.reference_checksum_from_loci_manifest(
+                {"provenance": {"reference": record}}, **arguments
+            )
+        assert raised.value.code == "REFERENCE_NOT_THE_LOCI_REFERENCE"
 
 
 def test_no_data_path_is_written_into_the_runner() -> None:

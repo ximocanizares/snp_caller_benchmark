@@ -105,9 +105,16 @@ REQUIRED_INPUTS = (
     "hipstr_regions",
     "loci_manifest",
 )
-# Inputs whose content is small enough to hash on every run. The alignment and
-# reference are identified by size and mtime, as the callers' inputs are.
-HASHED_INPUTS = ("hipstr_regions", "loci_manifest")
+# Inputs hashed on every run: all but the reference FASTA, which at ~3 GB is
+# hashed once by the loci build and carried forward from the loci manifest
+# after checking it is the same file (reference_checksum_from_loci_manifest).
+HASHED_INPUTS = (
+    "reference_fasta_fai",
+    "alignment",
+    "alignment_index",
+    "hipstr_regions",
+    "loci_manifest",
+)
 # Recorded for provenance but not fingerprinted: the loci manifest describes
 # where the loci came from, and rewriting it does not change what HipSTR reads.
 UNFINGERPRINTED_INPUTS = ("loci_manifest",)
@@ -428,6 +435,42 @@ def verify_loci_manifest(
                 "regions_sha256": regions_sha256,
             },
         )
+
+
+def reference_checksum_from_loci_manifest(
+    loci_manifest: Mapping[str, object],
+    *,
+    fasta_as_given: str,
+    fasta_size_bytes: int,
+    fai_sha256: str,
+) -> dict[str, str]:
+    """The FASTA's SHA-256 as the loci build measured it, if it is the same FASTA.
+
+    The loci were typed on one reference; HipSTR must read that one. Path as
+    configured, size and index checksum must all agree, or the run is refused.
+    """
+    provenance = loci_manifest.get("provenance")
+    recorded = provenance.get("reference") if isinstance(provenance, Mapping) else None
+    if not isinstance(recorded, Mapping):
+        recorded = {}
+    found = {
+        "fasta": fasta_as_given,
+        "fasta_size_bytes": fasta_size_bytes,
+        "fai_sha256": fai_sha256,
+    }
+    differing = {
+        key: {"loci_manifest": recorded.get(key), "this_run": value}
+        for key, value in found.items()
+        if recorded.get(key) != value
+    }
+    if differing or not recorded.get("fasta_sha256"):
+        raise InputValidationError(
+            "HipSTR would read another reference than the one its loci were typed on: "
+            f"{differing or 'the loci manifest records no FASTA checksum'}.",
+            code="REFERENCE_NOT_THE_LOCI_REFERENCE",
+            context={"differing": differing},
+        )
+    return {"sha256": str(recorded["fasta_sha256"]), "sha256_source": "loci_manifest"}
 
 
 # -- the command ---------------------------------------------------------------------
@@ -1095,6 +1138,14 @@ def prepare_run(
         )
 
     provenance = collect_input_provenance(manifest, inputs, read_groups=read_groups)
+    provenance["reference_fasta"].update(
+        reference_checksum_from_loci_manifest(
+            loci_manifest,
+            fasta_as_given=str(manifest["inputs"]["reference_fasta"]),
+            fasta_size_bytes=int(provenance["reference_fasta"]["size_bytes"]),
+            fai_sha256=str(provenance["reference_fasta_fai"]["sha256"]),
+        )
+    )
     absolute_output = Path(os.path.abspath(project_root / output_dir))
     command = build_hipstr_command(
         manifest=manifest, inputs=inputs, output_dir=absolute_output, engine=engine
