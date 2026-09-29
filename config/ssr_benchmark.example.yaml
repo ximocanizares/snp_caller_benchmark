@@ -33,6 +33,10 @@ samples: [HG002, HG003, HG004]
 regions_field: confident_bed
 truth:
   vcf_field: truth_vcf
+  # The truth's own confident regions. Every interval of regions_field must lie
+  # inside them: a locus no truth record touches reads as the reference only
+  # where the truth set vouches for the reference.
+  confident_bed_field: noinconsistent_bed
   # How the truth set is named in the tables and on the dashboard.
   label: GIAB v4.2.1
 

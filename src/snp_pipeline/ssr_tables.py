@@ -14,6 +14,12 @@ Per-sample rows are accompanied by rows for ``ALL_SAMPLES``, which pool the
 counts of every sample that has that cell and name them in ``samples``: in a
 partial build a pooled row can cover fewer samples than a complete one, and
 it says so.
+
+Each genotype summary is written for two locus sets. ``all`` is every locus;
+``unflagged`` leaves out the loci where a genotype being compared leans on a
+locus edge (``placement_crosses_boundary`` or ``extends_beyond_locus``), so
+the dashboard can show how much a headline depends on them without computing
+anything itself.
 """
 
 from __future__ import annotations
@@ -34,6 +40,7 @@ from snp_pipeline.ssr_genotypes import (
     OUTSIDE_TYPED_REGIONS,
     PERIOD_CLASSES,
     SMALL_VARIANT_STRATA,
+    EventPlacer,
     LengthGenotype,
     SsrLocus,
     StratumIndex,
@@ -56,6 +63,10 @@ PERIOD_CLASS_VALUES = (*PERIOD_CLASSES, ALL_PERIODS)
 STRATUM_VALUES = (*SMALL_VARIANT_STRATA, OUTSIDE_TYPED_REGIONS, ALL_STRATA)
 RATE_DECIMALS = 6
 
+LOCUS_SET_ALL = "all"
+LOCUS_SET_UNFLAGGED = "unflagged"
+LOCUS_SETS = (LOCUS_SET_ALL, LOCUS_SET_UNFLAGGED)
+
 GENOTYPE_COLUMNS = (
     "status",
     "allele_1",
@@ -65,7 +76,16 @@ GENOTYPE_COLUMNS = (
     "n_records",
     "filtered_records",
     "extends_beyond_locus",
+    "placement_crosses_boundary",
+    "decomposed_alleles",
     "source_records",
+)
+FLAG_COUNT_COLUMNS = (
+    "flagged_loci",
+    "truth_crosses_boundary",
+    "truth_extends_beyond",
+    "tool_crosses_boundary",
+    "tool_extends_beyond",
 )
 
 
@@ -84,6 +104,10 @@ def _spec(key: str, filename: str, version: str, columns: Sequence[str], descrip
     return SsrTableSpec(key, filename, version, ("schema_version", *columns), description)
 
 
+# v2 (genotypes, truth genotypes, the three genotype summaries): the placement
+# rule, its two flags and decomposed_alleles; the locus_set variants; error
+# types split by alleles kept. v2 (strata): each hap.py side assigned by its
+# own alleles, F1 in count form.
 SSR_TABLES: dict[str, SsrTableSpec] = {
     spec.key: spec
     for spec in (
@@ -139,14 +163,14 @@ SSR_TABLES: dict[str, SsrTableSpec] = {
         _spec(
             "truth_genotypes",
             "ssr_truth_genotypes.tsv",
-            "ssr-truth-genotypes-v1",
+            "ssr-truth-genotypes-v2",
             ("sample_id", "truth_set", "locus_id", "period", "period_class", *GENOTYPE_COLUMNS),
             "Each locus's length genotype in the truth set.",
         ),
         _spec(
             "genotypes",
             "ssr_locus_genotypes.tsv",
-            "ssr-locus-genotypes-v1",
+            "ssr-locus-genotypes-v2",
             (
                 "sample_id",
                 "coverage",
@@ -162,7 +186,7 @@ SSR_TABLES: dict[str, SsrTableSpec] = {
         _spec(
             "truth_concordance",
             "ssr_truth_concordance_summary.tsv",
-            "ssr-truth-concordance-summary-v1",
+            "ssr-truth-concordance-summary-v2",
             (
                 "sample_id",
                 "samples",
@@ -170,7 +194,9 @@ SSR_TABLES: dict[str, SsrTableSpec] = {
                 "seed",
                 "tool",
                 "period_class",
+                "locus_set",
                 "loci",
+                *FLAG_COUNT_COLUMNS,
                 "truth_ambiguous",
                 "truth_no_call",
                 "evaluable",
@@ -189,12 +215,12 @@ SSR_TABLES: dict[str, SsrTableSpec] = {
                 "allele_match_rate",
                 "mean_abs_length_error_bp",
             ),
-            "Length genotypes against the truth, per tool, cell and period class.",
+            "Length genotypes against the truth, per tool, cell, period class and locus set.",
         ),
         _spec(
             "coverage_consistency",
             "ssr_coverage_consistency_summary.tsv",
-            "ssr-coverage-consistency-summary-v1",
+            "ssr-coverage-consistency-summary-v2",
             (
                 "sample_id",
                 "samples",
@@ -202,9 +228,11 @@ SSR_TABLES: dict[str, SsrTableSpec] = {
                 "seed",
                 "tool",
                 "period_class",
+                "locus_set",
                 "reference_coverage",
                 "reference_seed",
                 "loci",
+                "flagged_loci",
                 "reference_called",
                 "cell_called",
                 "both_called",
@@ -217,7 +245,7 @@ SSR_TABLES: dict[str, SsrTableSpec] = {
         _spec(
             "tool_concordance",
             "ssr_tool_concordance_summary.tsv",
-            "ssr-tool-concordance-summary-v1",
+            "ssr-tool-concordance-summary-v2",
             (
                 "sample_id",
                 "samples",
@@ -226,7 +254,9 @@ SSR_TABLES: dict[str, SsrTableSpec] = {
                 "tool_a",
                 "tool_b",
                 "period_class",
+                "locus_set",
                 "loci",
+                "flagged_loci",
                 "both_called",
                 "agree",
                 "agreement_rate",
@@ -236,7 +266,7 @@ SSR_TABLES: dict[str, SsrTableSpec] = {
         _spec(
             "small_variant_strata",
             "ssr_small_variant_accuracy_by_stratum.tsv",
-            "ssr-small-variant-accuracy-by-stratum-v1",
+            "ssr-small-variant-accuracy-by-stratum-v2",
             (
                 "sample_id",
                 "samples",
@@ -266,6 +296,15 @@ LENGTH_ONLY_CAVEAT = (
     "different sequence -- a compensating substitution, an interruption that moved -- "
     "count as a match."
 )
+STRATUM_ASSIGNMENT_RULE = (
+    "Each side of a hap.py record is assigned by its own alleles: a truth decision (TP, "
+    "FN) by the alleles the TRUTH genotype carries, a query FP or UNK by the alleles "
+    "the QUERY genotype carries, and a query TP by the truth's alleles of the same "
+    "record (by its own when the record's truth side is not a TP). An allele's events "
+    "touch a typed region when any placement does; an event touching two takes the "
+    "first of ssr_locus_homopolymer, ssr_locus_period_2_6, ssr_bundle, satellite, "
+    "generic."
+)
 
 # What each count and rate means, written into every sidecar and shown on the
 # dashboard beside the numbers, from this one place.
@@ -274,15 +313,22 @@ TABLE_DEFINITIONS: dict[str, dict[str, str]] = {
         "status": "called | no_call | ambiguous",
         "allele_1, allele_2": "Per-haplotype bp difference from the reference tract, sorted",
         "reason": "Why a locus is a no-call or ambiguous",
-        "candidates": "For an ambiguous locus, every genotype the phase groups allow",
+        "candidates": "For an ambiguous locus, every genotype a possible phasing allows",
         "filtered_records": "Records at the locus that carried an ALT allele and were "
         "left out because their FILTER is not a pass value",
-        "extends_beyond_locus": "An allele counted crosses a locus edge (or HipSTR's "
-        "record extends into the flanks)",
+        "placement_crosses_boundary": "A counted indel whose placement range straddles a "
+        "locus edge: under a single placement convention it could have fallen outside",
+        "extends_beyond_locus": "A counted event with no placement wholly inside the locus",
+        "decomposed_alleles": "Alleles (0-2) that were not one event and were split into "
+        "their events by global alignment",
         "matching": LENGTH_ONLY_CAVEAT,
     },
     "truth_concordance": {
-        "loci": "Loci of the sample(s) in this period class",
+        "locus_set": "all: every locus; unflagged: without the loci where the truth or "
+        "the tool genotype is flagged (placement_crosses_boundary or extends_beyond_locus)",
+        "loci": "Loci of the sample(s) in this period class and locus set",
+        "flagged_loci": "Loci in this period class where the truth or the tool genotype "
+        "is flagged; the same in both locus sets",
         "evaluable": "Loci whose truth genotype is called (not ambiguous, not missing)",
         "evaluated": "Evaluable loci the tool called (not a no-call, not ambiguous)",
         "no_call_rate": "tool_no_call / evaluable",
@@ -292,14 +338,24 @@ TABLE_DEFINITIONS: dict[str, dict[str, str]] = {
         "allele_match_rate": "(2 * alleles_matched_2 + alleles_matched_1) / (2 * evaluated)",
         "mean_abs_length_error_bp": "abs_length_error_bp_sum / (2 * evaluated), per allele, "
         "alleles paired in sorted order (the pairing that minimizes the error)",
-        "het_called_hom": "Truth heterozygous, call homozygous (allele dropout)",
-        "hom_called_het": "Truth homozygous, call heterozygous",
-        "overestimate": "Same zygosity; no paired allele called shorter, one called longer",
-        "underestimate": "Same zygosity; no paired allele called longer, one called shorter",
-        "mixed": "Same zygosity; one paired allele called longer and one shorter",
+        "allele_dropout": "Truth heterozygous, call homozygous for one of its alleles",
+        "het_called_hom_both_wrong": "Truth heterozygous, call homozygous for neither allele",
+        "hom_called_het_one_right": "Truth homozygous, call heterozygous keeping its allele",
+        "hom_called_het_both_wrong": "Truth homozygous, call heterozygous without its allele",
+        "overestimate_one_right": "Same zygosity; no allele called shorter, one called "
+        "longer, one truth allele kept",
+        "overestimate_both_wrong": "Same zygosity; no allele called shorter, no truth "
+        "allele kept",
+        "underestimate_one_right": "Same zygosity; no allele called longer, one called "
+        "shorter, one truth allele kept",
+        "underestimate_both_wrong": "Same zygosity; no allele called longer, no truth "
+        "allele kept",
+        "mixed": "Same zygosity; one allele called longer and one shorter (keeps none)",
         "matching": LENGTH_ONLY_CAVEAT,
     },
     "coverage_consistency": {
+        "locus_set": "unflagged leaves out the loci where the tool's genotype is flagged "
+        "in this cell or at full coverage",
         "reference_called": "Loci the same tool called at full coverage",
         "both_called": "Loci called both at full coverage and in this cell",
         "agreement_rate": "agree / both_called",
@@ -308,17 +364,21 @@ TABLE_DEFINITIONS: dict[str, dict[str, str]] = {
         "matching": LENGTH_ONLY_CAVEAT,
     },
     "tool_concordance": {
+        "locus_set": "unflagged leaves out the loci where either tool's genotype is flagged",
         "both_called": "Loci both tools called in this cell",
         "agreement_rate": "agree / both_called",
         "matching": LENGTH_ONLY_CAVEAT,
     },
     "small_variant_strata": {
+        "stratum": STRATUM_ASSIGNMENT_RULE,
         "truth_tp, truth_fn": "hap.py truth-side decisions, by the truth's variant type",
         "query_tp, query_fp, query_unk": "hap.py query-side decisions, by the query's type",
         "precision": "query_tp / (query_tp + query_fp)",
         "recall": "truth_tp / (truth_tp + truth_fn)",
-        "f1": "2 * precision * recall / (precision + recall); 0 when the stratum has truth "
-        "variants or calls but no true positive; blank only when it has neither",
+        "f1": "2 * precision * recall / (precision + recall), which is the count form "
+        "2TP / (2TP + FP + FN) where hap.py's truth and query TP counts agree; with only "
+        "one of precision and recall defined, the count form over that side. Defined "
+        "exactly when 2TP + FP + FN > 0",
         "filter_mode": "ALL: every query record, as hap.py's ALL rows count them",
     },
 }
@@ -329,6 +389,10 @@ def format_rate(numerator: float, denominator: float) -> str:
     if not denominator:
         return ""
     return f"{numerator / denominator:.{RATE_DECIMALS}f}"
+
+
+def format_optional(value: float | None) -> str:
+    return "" if value is None else f"{value:.{RATE_DECIMALS}f}"
 
 
 def tool_rank(tool: str) -> int:
@@ -342,7 +406,7 @@ def tool_rank(tool: str) -> int:
         ) from None
 
 
-# -- genotype rows ------------------------------------------------------------------
+# -- genotype rows ----------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -361,6 +425,10 @@ class CallGenotype:
         return (self.sample_id, self.coverage, self.seed)
 
 
+def _flag(value: bool) -> str:
+    return "true" if value else "false"
+
+
 def _genotype_columns(genotype: LengthGenotype) -> dict[str, object]:
     first, second = genotype.alleles if genotype.alleles is not None else ("", "")
     return {
@@ -371,7 +439,9 @@ def _genotype_columns(genotype: LengthGenotype) -> dict[str, object]:
         "candidates": "|".join(f"{a},{b}" for a, b in genotype.candidates),
         "n_records": len(genotype.source_records),
         "filtered_records": genotype.filtered_records,
-        "extends_beyond_locus": "true" if genotype.extends_beyond_locus else "false",
+        "extends_beyond_locus": _flag(genotype.extends_beyond_locus),
+        "placement_crosses_boundary": _flag(genotype.placement_crosses_boundary),
+        "decomposed_alleles": genotype.decomposed_alleles,
         "source_records": ";".join(genotype.source_records),
     }
 
@@ -459,12 +529,25 @@ def _cell_order(key: tuple[str, float, int, str]) -> tuple[str, float, int, int]
     return (key[0], key[1], key[2], tool_rank(key[3]))
 
 
-# -- truth concordance ---------------------------------------------------------------
+def _buckets(new_counts) -> dict[tuple[str, str], object]:
+    return {
+        (name, locus_set): new_counts()
+        for name in PERIOD_CLASS_VALUES
+        for locus_set in LOCUS_SETS
+    }
+
+
+# -- truth concordance -------------------------------------------------------------------
 
 
 @dataclass
 class _TruthCounts:
     loci: int = 0
+    flagged_loci: int = 0
+    truth_crosses_boundary: int = 0
+    truth_extends_beyond: int = 0
+    tool_crosses_boundary: int = 0
+    tool_extends_beyond: int = 0
     truth_ambiguous: int = 0
     truth_no_call: int = 0
     evaluable: int = 0
@@ -485,6 +568,13 @@ class _TruthCounts:
                     self.errors[key] += value
             else:
                 setattr(self, item.name, getattr(self, item.name) + getattr(other, item.name))
+
+    def note_flags(self, truth: LengthGenotype, call: LengthGenotype) -> None:
+        self.flagged_loci += truth.flagged or call.flagged
+        self.truth_crosses_boundary += truth.placement_crosses_boundary
+        self.truth_extends_beyond += truth.extends_beyond_locus
+        self.tool_crosses_boundary += call.placement_crosses_boundary
+        self.tool_extends_beyond += call.extends_beyond_locus
 
     def count(self, truth: LengthGenotype, call: LengthGenotype) -> None:
         self.loci += 1
@@ -513,6 +603,11 @@ class _TruthCounts:
     def row(self) -> dict[str, object]:
         return {
             "loci": self.loci,
+            "flagged_loci": self.flagged_loci,
+            "truth_crosses_boundary": self.truth_crosses_boundary,
+            "truth_extends_beyond": self.truth_extends_beyond,
+            "tool_crosses_boundary": self.tool_crosses_boundary,
+            "tool_extends_beyond": self.tool_extends_beyond,
             "truth_ambiguous": self.truth_ambiguous,
             "truth_no_call": self.truth_no_call,
             "evaluable": self.evaluable,
@@ -582,7 +677,7 @@ def summarize_truth_concordance(
     calls: Iterable[CallGenotype],
     loci_by_sample: Mapping[str, Sequence[SsrLocus]],
 ) -> list[dict[str, object]]:
-    """Per (sample, coverage, seed, tool, period class): counts and rates."""
+    """Per (sample, coverage, seed, tool, period class, locus set): counts and rates."""
     indexed = _index_calls(calls)
     per_sample: dict[tuple, _TruthCounts] = {}
     for key in sorted(indexed, key=_cell_order):
@@ -590,7 +685,7 @@ def summarize_truth_concordance(
         loci = loci_by_sample[sample_id]
         cell = indexed[key]
         _require_every_locus(cell, loci, f"{tool} {sample_id} {coverage:g}x seed {seed}")
-        counts = {name: _TruthCounts() for name in PERIOD_CLASS_VALUES}
+        counts = _buckets(_TruthCounts)
         for locus in loci:
             truth_genotype = truth.get((sample_id, locus.locus_id))
             if truth_genotype is None:
@@ -599,23 +694,32 @@ def summarize_truth_concordance(
                     code="SSR_TRUTH_GENOTYPE_MISSING",
                     context={"sample_id": sample_id, "locus": locus.locus_id},
                 )
+            genotype = cell[locus.locus_id].genotype
+            flagged = truth_genotype.flagged or genotype.flagged
             for name in _classes_of(locus):
-                counts[name].count(truth_genotype, cell[locus.locus_id].genotype)
-        for name in PERIOD_CLASS_VALUES:
-            per_sample[(sample_id, coverage, seed, tool, name)] = counts[name]
+                for locus_set in LOCUS_SETS:
+                    bucket = counts[(name, locus_set)]
+                    bucket.note_flags(truth_genotype, genotype)  # type: ignore[attr-defined]
+                    if locus_set == LOCUS_SET_UNFLAGGED and flagged:
+                        continue
+                    bucket.count(truth_genotype, genotype)  # type: ignore[attr-defined]
+        for (name, locus_set), bucket in counts.items():
+            key = (sample_id, coverage, seed, tool, name, locus_set)
+            per_sample[key] = bucket  # type: ignore[assignment]
     return _pooled_rows(
         per_sample,
         new_counts=_TruthCounts,
-        identity=("coverage", "seed", "tool", "period_class"),
+        identity=("coverage", "seed", "tool", "period_class", "locus_set"),
     )
 
 
-# -- agreement between two genotype sets ------------------------------------------------
+# -- agreement between two genotype sets --------------------------------------------------
 
 
 @dataclass
 class _AgreementCounts:
     loci: int = 0
+    flagged_loci: int = 0
     reference_called: int = 0
     cell_called: int = 0
     both_called: int = 0
@@ -639,6 +743,7 @@ class _ConsistencyCounts(_AgreementCounts):
     def row(self) -> dict[str, object]:
         return {
             "loci": self.loci,
+            "flagged_loci": self.flagged_loci,
             "reference_called": self.reference_called,
             "cell_called": self.cell_called,
             "both_called": self.both_called,
@@ -653,10 +758,22 @@ class _PairCounts(_AgreementCounts):
     def row(self) -> dict[str, object]:
         return {
             "loci": self.loci,
+            "flagged_loci": self.flagged_loci,
             "both_called": self.both_called,
             "agree": self.agree,
             "agreement_rate": format_rate(self.agree, self.both_called),
         }
+
+
+def _count_agreement(counts, locus, first: LengthGenotype, second: LengthGenotype) -> None:
+    flagged = first.flagged or second.flagged
+    for name in _classes_of(locus):
+        for locus_set in LOCUS_SETS:
+            bucket = counts[(name, locus_set)]
+            bucket.flagged_loci += flagged
+            if locus_set == LOCUS_SET_UNFLAGGED and flagged:
+                continue
+            bucket.count(first, second)
 
 
 def summarize_coverage_consistency(
@@ -672,7 +789,7 @@ def summarize_coverage_consistency(
     to be consistent with, and a partial build says which cells it lacks.
     """
     indexed = _index_calls(calls)
-    per_sample: dict[tuple, _ConsistencyCounts] = {}
+    per_sample: dict[tuple, object] = {}
     for key in sorted(indexed, key=_cell_order):
         sample_id, coverage, seed, tool = key
         if coverage == reference_coverage:
@@ -684,18 +801,17 @@ def summarize_coverage_consistency(
         cell = indexed[key]
         _require_every_locus(cell, loci, f"{tool} {sample_id} {coverage:g}x seed {seed}")
         _require_every_locus(reference, loci, f"{tool} {sample_id} {reference_coverage:g}x")
-        counts = {name: _ConsistencyCounts() for name in PERIOD_CLASS_VALUES}
+        counts = _buckets(_ConsistencyCounts)
         for locus in loci:
-            for name in _classes_of(locus):
-                counts[name].count(
-                    reference[locus.locus_id].genotype, cell[locus.locus_id].genotype
-                )
-        for name in PERIOD_CLASS_VALUES:
-            per_sample[(sample_id, coverage, seed, tool, name)] = counts[name]
+            _count_agreement(
+                counts, locus, reference[locus.locus_id].genotype, cell[locus.locus_id].genotype
+            )
+        for (name, locus_set), bucket in counts.items():
+            per_sample[(sample_id, coverage, seed, tool, name, locus_set)] = bucket
     rows = _pooled_rows(
         per_sample,
         new_counts=_ConsistencyCounts,
-        identity=("coverage", "seed", "tool", "period_class"),
+        identity=("coverage", "seed", "tool", "period_class", "locus_set"),
     )
     for row in rows:
         row["reference_coverage"] = reference_coverage
@@ -713,7 +829,7 @@ def summarize_tool_concordance(
     cells: dict[tuple[str, float, int], list[str]] = {}
     for sample_id, coverage, seed, tool in indexed:
         cells.setdefault((sample_id, coverage, seed), []).append(tool)
-    per_sample: dict[tuple, _PairCounts] = {}
+    per_sample: dict[tuple, object] = {}
     for cell_key in sorted(cells):
         sample_id, coverage, seed = cell_key
         loci = loci_by_sample[sample_id]
@@ -726,40 +842,73 @@ def summarize_tool_concordance(
                 _require_every_locus(
                     second, loci, f"{tool_b} {sample_id} {coverage:g}x seed {seed}"
                 )
-                counts = {name: _PairCounts() for name in PERIOD_CLASS_VALUES}
+                counts = _buckets(_PairCounts)
                 for locus in loci:
-                    for name in _classes_of(locus):
-                        counts[name].count(
-                            first[locus.locus_id].genotype, second[locus.locus_id].genotype
-                        )
-                for name in PERIOD_CLASS_VALUES:
-                    per_sample[(sample_id, coverage, seed, tool_a, tool_b, name)] = counts[name]
+                    _count_agreement(
+                        counts,
+                        locus,
+                        first[locus.locus_id].genotype,
+                        second[locus.locus_id].genotype,
+                    )
+                for (name, locus_set), bucket in counts.items():
+                    key = (sample_id, coverage, seed, tool_a, tool_b, name, locus_set)
+                    per_sample[key] = bucket
     return _pooled_rows(
         per_sample,
         new_counts=_PairCounts,
-        identity=("coverage", "seed", "tool_a", "tool_b", "period_class"),
+        identity=("coverage", "seed", "tool_a", "tool_b", "period_class", "locus_set"),
     )
 
 
-# -- small variants by stratum ----------------------------------------------------------
+# -- small variants by stratum --------------------------------------------------------------
 
 TRUTH_DECISIONS = ("TP", "FN")
-_COUNT_COLUMNS = ("truth_tp", "truth_fn", "query_tp", "query_fp", "query_unk")
 QUERY_DECISIONS = ("TP", "FP", "UNK")
+_COUNT_COLUMNS = ("truth_tp", "truth_fn", "query_tp", "query_fp", "query_unk")
 
 
 @dataclass(frozen=True)
 class HappyRecord:
-    """One record of hap.py's per-variant VCF: its alleles and both decisions."""
+    """One record of hap.py's per-variant VCF: each side's decision, type and alleles.
+
+    ``truth_alleles`` and ``query_alleles`` are the ALT alleles each side's
+    genotype carries -- the line's ALT list holds both sides' alleles, and a
+    side is assigned a stratum by its own.
+    """
 
     chrom: str
     pos: int
     ref: str
-    alts: tuple[str, ...]
     truth_decision: str
     truth_type: str
     query_decision: str
     query_type: str
+    truth_alleles: tuple[str, ...]
+    query_alleles: tuple[str, ...]
+
+
+def f1_score(
+    *, truth_tp: int, truth_fn: int, query_tp: int, query_fp: int
+) -> float | None:
+    """F1 of one stratum, defined exactly when 2TP + FP + FN > 0.
+
+    With precision and recall both defined it is their harmonic mean, which is
+    the count form 2TP / (2TP + FP + FN) wherever hap.py's truth and query TP
+    counts agree. With only one defined it is the count form over that side:
+    every truth variant found and no query record in the stratum is 1, every
+    one missed is 0. Neither truth variants nor calls: undefined.
+    """
+    has_calls = query_tp + query_fp > 0
+    has_truth = truth_tp + truth_fn > 0
+    if not has_calls and not has_truth:
+        return None
+    if has_calls and has_truth:
+        precision = query_tp / (query_tp + query_fp)
+        recall = truth_tp / (truth_tp + truth_fn)
+        return 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    if has_truth:
+        return 2 * truth_tp / (2 * truth_tp + truth_fn)
+    return 2 * query_tp / (2 * query_tp + query_fp)
 
 
 @dataclass
@@ -775,42 +924,23 @@ class HappySummaryCounts:
             setattr(self, item.name, getattr(self, item.name) + getattr(other, item.name))
 
     def row(self) -> dict[str, object]:
-        precision = format_rate(self.query_tp, self.query_tp + self.query_fp)
-        recall = format_rate(self.truth_tp, self.truth_tp + self.truth_fn)
-        f1 = f1_text(precision, recall)
         return {
             "truth_tp": self.truth_tp,
             "truth_fn": self.truth_fn,
             "query_tp": self.query_tp,
             "query_fp": self.query_fp,
             "query_unk": self.query_unk,
-            "precision": precision,
-            "recall": recall,
-            "f1": f1,
+            "precision": format_rate(self.query_tp, self.query_tp + self.query_fp),
+            "recall": format_rate(self.truth_tp, self.truth_tp + self.truth_fn),
+            "f1": format_optional(
+                f1_score(
+                    truth_tp=self.truth_tp,
+                    truth_fn=self.truth_fn,
+                    query_tp=self.query_tp,
+                    query_fp=self.query_fp,
+                )
+            ),
         }
-
-
-def f1_score(precision: float | None, recall: float | None) -> float | None:
-    """The harmonic mean where both exist; zero where one exists and the stratum
-    has no true positive; undefined only when it has neither truth nor calls.
-
-    A stratum whose every truth variant was missed and where the caller made no
-    call has no precision (nothing to divide) and a recall of zero; its F1 is
-    zero, as the count form 2TP / (2TP + FP + FN) says. Leaving it blank would
-    read as "nothing to measure" over a stratum where everything was missed.
-    """
-    if precision is None and recall is None:
-        return None
-    if precision is None or recall is None:
-        return 0.0
-    return 2 * precision * recall / (precision + recall) if precision + recall else 0.0
-
-
-def f1_text(precision: str, recall: str) -> str:
-    value = f1_score(
-        float(precision) if precision else None, float(recall) if recall else None
-    )
-    return "" if value is None else f"{value:.{RATE_DECIMALS}f}"
 
 
 def _variant_type(decision: str, variant_type: str, record: HappyRecord) -> str:
@@ -824,28 +954,50 @@ def _variant_type(decision: str, variant_type: str, record: HappyRecord) -> str:
     return variant_type
 
 
+def _side_stratum(
+    record: HappyRecord, alleles: tuple[str, ...], side: str, strata: StratumIndex,
+    placer: EventPlacer,
+) -> str:
+    if not alleles:
+        raise ComparisonError(
+            f"hap.py's {side} side at {record.chrom}:{record.pos} has a decision and carries "
+            "no ALT allele to place it by.",
+            code="SSR_HAPPY_RECORD_INVALID",
+            context={"chrom": record.chrom, "pos": record.pos, "side": side},
+        )
+    return strata.stratum(record.chrom, record.pos, record.ref, alleles, placer)
+
+
 def count_happy_records_by_stratum(
-    records: Iterable[HappyRecord], strata: StratumIndex
+    records: Iterable[HappyRecord], strata: StratumIndex, placer: EventPlacer
 ) -> dict[tuple[str, str], HappySummaryCounts]:
     """hap.py's decisions per (variant type, stratum), as its summary counts them.
 
     A truth decision (TP, FN) counts under the truth's variant type, a query
     decision (TP, FP, UNK) under the query's: the two sides of one record can
-    differ, and hap.py's own summary counts them apart.
+    differ, and hap.py's own summary counts them apart. Strata follow
+    ``STRATUM_ASSIGNMENT_RULE``.
     """
     counts: dict[tuple[str, str], HappySummaryCounts] = {}
     for record in records:
-        stratum = strata.stratum(record.chrom, record.pos, record.ref, record.alts)
+        truth_stratum = None
         if record.truth_decision in TRUTH_DECISIONS:
             variant_type = _variant_type(record.truth_decision, record.truth_type, record)
-            bucket = counts.setdefault((variant_type, stratum), HappySummaryCounts())
+            truth_stratum = _side_stratum(record, record.truth_alleles, "truth", strata, placer)
+            bucket = counts.setdefault((variant_type, truth_stratum), HappySummaryCounts())
             if record.truth_decision == "TP":
                 bucket.truth_tp += 1
             else:
                 bucket.truth_fn += 1
         if record.query_decision in QUERY_DECISIONS:
             variant_type = _variant_type(record.query_decision, record.query_type, record)
-            bucket = counts.setdefault((variant_type, stratum), HappySummaryCounts())
+            if record.query_decision == "TP" and record.truth_decision == "TP":
+                stratum = truth_stratum
+            else:
+                stratum = _side_stratum(record, record.query_alleles, "query", strata, placer)
+            bucket = counts.setdefault(
+                (variant_type, stratum), HappySummaryCounts()  # type: ignore[arg-type]
+            )
             if record.query_decision == "TP":
                 bucket.query_tp += 1
             elif record.query_decision == "FP":
@@ -865,8 +1017,13 @@ def small_variant_stratum_rows(
     caller: str,
 ) -> list[dict[str, object]]:
     """One run's rows for every (variant type, stratum), refused unless they sum
-    to hap.py's own summary -- the check that the per-variant VCF was read the
-    way hap.py counted it."""
+    to hap.py's own summary.
+
+    What the sum proves is that the per-variant VCF was read the way hap.py
+    counted it -- no record lost, none counted twice. It cannot prove the
+    strata are right: moving a decision between strata keeps the sum.
+    ``verify_truth_strata_invariant`` is the check that can.
+    """
     rows: list[dict[str, object]] = []
     for variant_type in VARIANT_TYPES:
         total = HappySummaryCounts()
@@ -889,6 +1046,38 @@ def small_variant_stratum_rows(
             _stratum_row(total, sample_id, coverage, seed, caller, variant_type, ALL_STRATA)
         )
     return rows
+
+
+def verify_truth_strata_invariant(rows: Iterable[Mapping[str, object]]) -> None:
+    """Refuse unless each stratum holds the same truth variants for every run.
+
+    A truth decision is assigned by the truth's own alleles, and every hap.py
+    run of a sample compares against the same truth over the same BED, so a
+    stratum's TP + FN cannot depend on the caller or the coverage. If it does,
+    the assignment is reading something other than the truth: this is the
+    check the sum to hap.py's summary cannot make.
+    """
+    seen: dict[tuple[str, str, str], dict[int, list[str]]] = {}
+    for row in rows:
+        if row["sample_id"] == ALL_SAMPLES or row["stratum"] == ALL_STRATA:
+            continue
+        key = (str(row["sample_id"]), str(row["variant_type"]), str(row["stratum"]))
+        total = int(row["truth_tp"]) + int(row["truth_fn"])  # type: ignore[arg-type]
+        seen.setdefault(key, {}).setdefault(total, []).append(
+            f"{row['caller']} {float(str(row['coverage'])):g}x seed {row['seed']}"
+        )
+    for (sample_id, variant_type, stratum), totals in sorted(seen.items()):
+        if len(totals) > 1:
+            listing = "; ".join(
+                f"{total} in {', '.join(runs[:3])}{'...' if len(runs) > 3 else ''}"
+                for total, runs in sorted(totals.items())
+            )
+            raise ComparisonError(
+                f"The {variant_type} truth variants hap.py places in {sample_id}'s "
+                f"{stratum} stratum differ between runs: {listing}.",
+                code="SSR_STRATA_TRUTH_NOT_INVARIANT",
+                context={"sample_id": sample_id, "variant_type": variant_type, "stratum": stratum},
+            )
 
 
 def _stratum_row(
@@ -921,7 +1110,7 @@ def pool_small_variant_stratum_rows(
     for row in rows:
         key = (row["coverage"], row["seed"], row["caller"], row["variant_type"], row["stratum"])
         total, samples = pooled.setdefault(key, (HappySummaryCounts(), []))
-        total.add(HappySummaryCounts(**{name: int(row[name]) for name in _COUNT_COLUMNS}))
+        total.add(HappySummaryCounts(**{name: int(str(row[name])) for name in _COUNT_COLUMNS}))
         samples.append(str(row["sample_id"]))
     output = []
     for (coverage, seed, caller, variant_type, stratum), (total, samples) in pooled.items():
@@ -939,7 +1128,7 @@ def pool_small_variant_stratum_rows(
     return output
 
 
-# -- writing ------------------------------------------------------------------------------
+# -- writing -----------------------------------------------------------------------------
 
 
 def _tsv_text(spec: SsrTableSpec, rows: Iterable[Mapping[str, object]]) -> tuple[str, int]:

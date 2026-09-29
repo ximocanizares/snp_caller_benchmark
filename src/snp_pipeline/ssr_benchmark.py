@@ -67,6 +67,8 @@ from snp_pipeline.hipstr_loci import (
     LOCI_SCHEMA_VERSION,
     SSR_LOCUS,
     TYPED_REGION_KINDS,
+    IndexedFasta,
+    parse_bed_intervals,
     parse_hipstr_regions,
     parse_typed_regions,
     sample_loci_paths,
@@ -77,6 +79,8 @@ from snp_pipeline.ssr_genotypes import (
     HIPSTR_GENOTYPE_RULE,
     LENGTH_GENOTYPE_RULE,
     LENGTH_GENOTYPE_RULE_VERSION,
+    STAR_ALLELE,
+    EventPlacer,
     GenotypedRecord,
     HipstrCall,
     LengthGenotype,
@@ -90,6 +94,7 @@ from snp_pipeline.ssr_tables import (
     HIPSTR,
     SMALL_VARIANT_CALLERS,
     SSR_TABLES,
+    STRATUM_ASSIGNMENT_RULE,
     TABLE_DEFINITIONS,
     CallGenotype,
     HappyRecord,
@@ -104,6 +109,7 @@ from snp_pipeline.ssr_tables import (
     summarize_truth_concordance,
     tool_rank,
     truth_genotype_row,
+    verify_truth_strata_invariant,
     write_ssr_table,
 )
 
@@ -133,16 +139,39 @@ READABLE_LOCI_MANIFEST_SCHEMA_VERSIONS = (LOCI_SCHEMA_VERSION,)
 ORIGIN_TAG = "SSR_ORIGINAL_RECORD"
 ORIGIN_FIELDS = 4  # CHROM|POS|REF|ALT of the record a split one came from
 
-STRATA_RULE = (
-    "A hap.py record's stratum is the typed-regions row its ALT alleles' events "
-    "touch, by the same overlap rule as the loci (an indel left-aligned onto the "
-    "base before a repeat is the repeat's); an event touching two rows takes the "
-    "first of ssr_locus_homopolymer, ssr_locus_period_2_6, ssr_bundle, satellite, "
-    "generic. Truth decisions (TP, FN) are counted under the truth's variant "
-    "type and query decisions (TP, FP, UNK) under the query's, as hap.py's own "
-    "summary counts them, and the strata of each run must sum to that summary's "
-    "ALL rows."
-)
+# What each consistency check the build makes does and does not prove, written
+# into the manifest so a reader does not have to infer it from the code.
+CHECKS = {
+    "renormalization_equals_published": (
+        "Re-normalizing each caller's raw.vcf.gz with run_caller's command plus "
+        "--old-rec-tag gives normalized.vcf.gz's records in CHROM, POS, REF, ALT, FILTER "
+        "and GT: the genotypes are those of the VCF hap.py read."
+    ),
+    "happy_inputs": (
+        "hap.py's runinfo names the sample's truth VCF, this run's normalized.vcf.gz and "
+        "the sample's BED."
+    ),
+    "happy_not_stale": (
+        "normalized.vcf.gz has the size its caller run recorded, and hap.py's VCF and "
+        "summary are no older than it. hap.py records no checksum of what it read, so a "
+        "same-size replacement older than hap.py's outputs would pass."
+    ),
+    "strata_sum_to_happy_summary": (
+        "Each run's strata sum to hap.py's own summary ALL rows: the per-variant VCF was "
+        "read as hap.py counted it. It does not prove the strata are right; moving a "
+        "decision between strata keeps the sum."
+    ),
+    "strata_truth_invariant": (
+        "Each stratum holds the same number of truth variants (TP + FN) in every run of a "
+        "sample: truth decisions are assigned by the truth's alleles, and every run "
+        "compares with the same truth over the same BED."
+    ),
+    "regions_inside_truth_confident": (
+        "Every interval of a sample's BED lies inside one interval of the truth's "
+        "confident regions, which is what lets an untouched locus read as the reference "
+        "in the truth."
+    ),
+}
 
 # Statuses of a planned run. Only "used" runs contribute rows.
 USED = "used"
@@ -169,6 +198,7 @@ class SsrBenchmarkConfig:
     samples: tuple[str, ...]
     regions_field: str
     truth_vcf_field: str
+    truth_confident_bed_field: str
     truth_label: str
     full_coverage: float
     full_seed: int
@@ -344,6 +374,7 @@ def load_ssr_benchmark_config(path: Path) -> SsrBenchmarkConfig:
         samples=tuple(samples),
         regions_field=_text(raw, "regions_field", path=path),
         truth_vcf_field=_text(truth, "vcf_field", path=path, prefix="truth"),
+        truth_confident_bed_field=_text(truth, "confident_bed_field", path=path, prefix="truth"),
         truth_label=_text(truth, "label", path=path, prefix="truth"),
         full_coverage=float(full_coverage),
         full_seed=full_seed,
@@ -564,24 +595,53 @@ def parse_hipstr_vcf(text: str, *, sample_id: str, source: str) -> dict[str, Hip
     return calls
 
 
+def _carried(genotype: str, alts: Sequence[str]) -> tuple[str, ...]:
+    """The distinct ALT alleles a genotype carries, in GT order."""
+    carried: list[str] = []
+    for token in genotype.replace("|", "/").split("/"):
+        if token in (".", "0", ""):
+            continue
+        allele = alts[int(token) - 1]
+        if allele not in carried:
+            carried.append(allele)
+    return tuple(carried)
+
+
 def parse_happy_vcf(text: str, *, source: str) -> list[HappyRecord]:
-    """hap.py's per-variant VCF: each record's alleles and both sides' decisions."""
+    """hap.py's per-variant VCF: each side's decision, variant type and alleles.
+
+    The line's ALT list holds the alleles of both sides; each side's are the
+    ones its own GT carries.
+    """
     records = []
-    for _line_number, fields in _vcf_body(text, source=source, expected_samples=("TRUTH", "QUERY")):
+    for line_number, fields in _vcf_body(
+        text, source=source, expected_samples=("TRUTH", "QUERY")
+    ):
         chrom, pos, _id, ref, alt, _qual, _filter, _info_text, keys, truth, query = fields
         names = keys.split(":")
         truth_values = dict(zip(names, truth.split(":"), strict=False))
         query_values = dict(zip(names, query.split(":"), strict=False))
+        alts = _alts(alt)
+        try:
+            truth_alleles = _carried(truth_values.get("GT", "."), alts)
+            query_alleles = _carried(query_values.get("GT", "."), alts)
+        except (ValueError, IndexError) as exc:
+            raise InputValidationError(
+                f"{source}:{line_number} has a genotype naming an allele the line lacks.",
+                code="SSR_VCF_INVALID",
+                context={"path": source, "line": line_number},
+            ) from exc
         records.append(
             HappyRecord(
                 chrom=chrom,
                 pos=int(pos),
                 ref=ref,
-                alts=_alts(alt),
                 truth_decision=truth_values.get("BD", "."),
                 truth_type=truth_values.get("BVT", "."),
                 query_decision=query_values.get("BD", "."),
                 query_type=query_values.get("BVT", "."),
+                truth_alleles=truth_alleles,
+                query_alleles=query_alleles,
             )
         )
     return records
@@ -715,26 +775,77 @@ def measure_bcftools_version(bcftools: str = "bcftools") -> str:
     return " / ".join(result.stdout.splitlines()[:2])
 
 
-class RecordIndex:
-    """A call set by contig and position, asked which records could touch a locus."""
+class FastaReference:
+    """Reference bases from an indexed FASTA, read a chunk at a time and kept.
 
-    def __init__(self, records: Iterable[GenotypedRecord]) -> None:
-        grouped: dict[str, list[GenotypedRecord]] = {}
+    A position past either end of a contig is None, where an indel's placement
+    walk stops; a contig the index does not name is refused.
+    """
+
+    CHUNK_BASES = 1 << 16
+
+    def __init__(self, fasta: Path) -> None:
+        self._fasta = IndexedFasta(Path(fasta))
+        index_path = Path(f"{fasta}.fai")
+        self._lengths: dict[str, int] = {}
+        for line in index_path.read_text(encoding="ascii").splitlines():
+            fields = line.split("\t")
+            self._lengths[fields[0]] = int(fields[1])
+        self._chunks: dict[tuple[str, int], str] = {}
+
+    def base(self, chrom: str, position: int) -> str | None:
+        length = self._lengths.get(chrom)
+        if length is None:
+            raise InputValidationError(
+                f"The reference has no contig {chrom!r}.",
+                code="REFERENCE_CONTIG_UNKNOWN",
+                context={"chrom": chrom},
+            )
+        if not 0 <= position < length:
+            return None
+        chunk_index = position // self.CHUNK_BASES
+        chunk = self._chunks.get((chrom, chunk_index))
+        if chunk is None:
+            start = chunk_index * self.CHUNK_BASES
+            chunk = self._fasta.fetch(chrom, start, min(length, start + self.CHUNK_BASES))
+            self._chunks[(chrom, chunk_index)] = chunk
+        return chunk[position % self.CHUNK_BASES]
+
+
+class RecordIndex:
+    """A call set by contig, asked which records could touch a locus.
+
+    A record is indexed by the span its alleles can be placed over (and a star
+    record by its REF), so an indel written far from a locus that can be placed
+    into it is still found.
+    """
+
+    def __init__(self, records: Iterable[GenotypedRecord], placer: EventPlacer) -> None:
+        grouped: dict[str, list[tuple[int, int, GenotypedRecord]]] = {}
         for record in records:
-            grouped.setdefault(record.chrom, []).append(record)
+            first, last = record.reference_span
+            for alt in record.alts:
+                if alt == STAR_ALLELE or alt.startswith("<") or "[" in alt or "]" in alt:
+                    continue
+                for event in placer.events(record.chrom, record.pos, record.ref, alt):
+                    start, end = event.span()
+                    first, last = min(first, start), max(last, end)
+            grouped.setdefault(record.chrom, []).append((first, last, record))
         self._by_chrom = {}
         for chrom, items in grouped.items():
-            items.sort(key=lambda record: record.pos)
-            longest = max(len(record.ref) for record in items)
-            self._by_chrom[chrom] = ([record.pos for record in items], items, longest)
+            items.sort(key=lambda item: item[0])
+            longest = max(last - first for first, last, _record in items)
+            self._by_chrom[chrom] = ([item[0] for item in items], items, longest)
 
     def near(self, locus: SsrLocus) -> list[GenotypedRecord]:
-        positions, items, longest = self._by_chrom.get(locus.chrom, ([], [], 0))
-        # A record reaches the locus only if its 0-based start is at most the
-        # locus end and its REF could reach the base before the locus start.
-        low = bisect.bisect_left(positions, locus.start - longest + 1)
-        high = bisect.bisect_right(positions, locus.end + 1)
-        return items[low:high]
+        starts, items, longest = self._by_chrom.get(locus.chrom, ([], [], 0))
+        low = bisect.bisect_left(starts, locus.start - longest - 1)
+        high = bisect.bisect_right(starts, locus.end + 1)
+        return [
+            record
+            for first, last, record in items[low:high]
+            if first <= locus.end and last >= locus.start
+        ]
 
 
 # -- the loci ------------------------------------------------------------------------------
@@ -1052,8 +1163,17 @@ def refuse_unavailable(checks: Sequence[RunCheck]) -> None:
     )
 
 
+def _naming(error: ComparisonError, label: str, path: Path) -> ComparisonError:
+    """The same refusal, saying which run and which VCF it came from."""
+    return ComparisonError(
+        f"{label} ({path}): {error}",
+        code=error.code,
+        context={**error.context, "run": label, "vcf": str(path)},
+    )
+
+
 def _hipstr_genotypes(
-    check: RunCheck, loci: SampleLoci, ledger: InputLedger
+    check: RunCheck, loci: SampleLoci, placer: EventPlacer, ledger: InputLedger
 ) -> list[CallGenotype]:
     run = check.run
     recorded = ((check.metadata.get("inputs") or {}).get("hipstr_regions") or {}).get("sha256")
@@ -1077,17 +1197,20 @@ def _hipstr_genotypes(
             code="SSR_HIPSTR_UNKNOWN_LOCUS",
             context={"run": run.label, "loci": unknown[:10]},
         )
-    return [
-        CallGenotype(
-            run.sample_id,
-            run.coverage,
-            run.seed,
-            run.tool,
-            locus,
-            hipstr_length_genotype(locus, calls.get(locus.locus_id)),
-        )
-        for locus in loci.loci
-    ]
+    try:
+        return [
+            CallGenotype(
+                run.sample_id,
+                run.coverage,
+                run.seed,
+                run.tool,
+                locus,
+                hipstr_length_genotype(locus, calls.get(locus.locus_id), placer=placer),
+            )
+            for locus in loci.loci
+        ]
+    except ComparisonError as error:
+        raise _naming(error, run.label, run.raw_vcf) from error
 
 
 def small_variant_genotypes(
@@ -1095,14 +1218,20 @@ def small_variant_genotypes(
     loci: Sequence[SsrLocus],
     *,
     pass_filters: frozenset[str],
+    placer: EventPlacer,
+    label: str,
+    path: Path,
 ) -> dict[str, LengthGenotype]:
-    index = RecordIndex(records)
-    return {
-        locus.locus_id: small_variant_length_genotype(
-            locus, index.near(locus), pass_filters=pass_filters
-        )
-        for locus in loci
-    }
+    try:
+        index = RecordIndex(records, placer)
+        return {
+            locus.locus_id: small_variant_length_genotype(
+                locus, index.near(locus), pass_filters=pass_filters, placer=placer
+            )
+            for locus in loci
+        }
+    except ComparisonError as error:
+        raise _naming(error, label, path) from error
 
 
 def _check_caller_run(check: RunCheck, loci: SampleLoci, truth_vcf: Path) -> None:
@@ -1142,6 +1271,32 @@ def _check_caller_run(check: RunCheck, loci: SampleLoci, truth_vcf: Path) -> Non
             code="SSR_HAPPY_INPUTS_MISMATCH",
             context={"run": run.label},
         )
+    _check_happy_not_stale(check)
+
+
+def _check_happy_not_stale(check: RunCheck) -> None:
+    """``CHECKS["happy_not_stale"]``: the VCF is the run's, and hap.py ran after it."""
+    run = check.run
+    recorded = ((check.metadata.get("outputs") or {}).get("normalized.vcf.gz") or {}).get(
+        "size_bytes"
+    )
+    on_disk = run.genotype_vcf.stat()
+    if recorded is None or int(recorded) != on_disk.st_size:
+        raise InputValidationError(
+            f"{run.genotype_vcf} is {on_disk.st_size} bytes; its caller run recorded "
+            f"{recorded!r}. It is not the VCF that run wrote, and hap.py may have read either.",
+            code="SSR_CALLER_OUTPUT_CHANGED",
+            context={"run": run.label, "recorded": recorded, "on_disk": on_disk.st_size},
+        )
+    for suffix in (".vcf.gz", ".summary.csv"):
+        output = run.happy(suffix)
+        if output.stat().st_mtime_ns < on_disk.st_mtime_ns:
+            raise InputValidationError(
+                f"{output} is older than {run.genotype_vcf}: hap.py ran before this VCF "
+                "was written, so its decisions are about an earlier one. Re-run hap.py.",
+                code="SSR_HAPPY_STALE",
+                context={"run": run.label, "happy_output": str(output)},
+            )
 
 
 @dataclass
@@ -1157,6 +1312,7 @@ def _caller_results(
     truth_vcf: Path,
     normalize: Callable[[Path], str],
     pass_filters: frozenset[str],
+    placer: EventPlacer,
     ledger: InputLedger,
 ) -> CallerResult:
     run = check.run
@@ -1170,7 +1326,14 @@ def _caller_results(
         read_text(run.genotype_vcf), sample_id=run.sample_id, source=str(run.genotype_vcf)
     )
     verify_same_records(renormalized, published, label=run.label)
-    by_locus = small_variant_genotypes(renormalized, loci.loci, pass_filters=pass_filters)
+    by_locus = small_variant_genotypes(
+        renormalized,
+        loci.loci,
+        pass_filters=pass_filters,
+        placer=placer,
+        label=run.label,
+        path=run.raw_vcf,
+    )
     genotypes = [
         CallGenotype(
             run.sample_id, run.coverage, run.seed, run.tool, locus, by_locus[locus.locus_id]
@@ -1186,8 +1349,12 @@ def _caller_results(
     summary = parse_happy_summary(
         read_text(run.happy(".summary.csv")), source=str(run.happy(".summary.csv"))
     )
+    try:
+        counts = count_happy_records_by_stratum(happy_records, loci.strata, placer)
+    except ComparisonError as error:
+        raise _naming(error, run.label, run.happy(".vcf.gz")) from error
     rows = small_variant_stratum_rows(
-        count_happy_records_by_stratum(happy_records, loci.strata),
+        counts,
         summary=summary,
         sample_id=run.sample_id,
         coverage=run.coverage,
@@ -1254,6 +1421,37 @@ def _sample_input(
     return path
 
 
+def check_regions_inside_truth_confident(
+    sample_id: str, *, regions_bed: Path, confident_bed: Path, ledger: InputLedger
+) -> dict[str, object]:
+    """``CHECKS["regions_inside_truth_confident"]``, recorded for the manifest."""
+    regions = parse_bed_intervals(read_text(regions_bed), source=str(regions_bed))
+    confident = parse_bed_intervals(read_text(confident_bed), source=str(confident_bed))
+    outside = [
+        f"{chrom}:{start}-{end}"
+        for chrom, spans in sorted(regions.intervals.items())
+        for start, end in spans
+        if confident.containing(chrom, start, end) is None
+    ]
+    if outside:
+        raise InputValidationError(
+            f"{len(outside)} interval(s) of {sample_id}'s BED {regions_bed} are not inside "
+            f"the truth's confident regions {confident_bed}, e.g. {outside[0]}: a locus "
+            "there that no truth record touches is not known to be the reference.",
+            code="SSR_BED_OUTSIDE_TRUTH_CONFIDENT",
+            context={"sample_id": sample_id, "outside": outside[:10]},
+        )
+    return {
+        "confident_bed": {
+            "path": str(confident_bed),
+            "sha256": ledger.record(confident_bed, "truth_confident_bed"),
+        },
+        "regions_bed": str(regions_bed),
+        "intervals_checked": regions.merged_intervals,
+        "regions_bed_inside": True,
+    }
+
+
 def build_ssr_benchmark(
     config: SsrBenchmarkConfig,
     machine: MachineConfig,
@@ -1271,11 +1469,21 @@ def build_ssr_benchmark(
     ledger = InputLedger()
     dataset = machine.dataset(config.dataset)
     reference = machine.reference(dataset.reference)
+    placer = EventPlacer(FastaReference(reference.fasta))
     loci_by_sample: dict[str, SampleLoci] = {}
     truth_vcfs: dict[str, Path] = {}
+    confident_regions: dict[str, dict[str, object]] = {}
     for sample_id in config.samples:
         regions_bed = _sample_input(machine, config, sample_id, config.regions_field)
         truth_vcfs[sample_id] = _sample_input(machine, config, sample_id, config.truth_vcf_field)
+        confident_regions[sample_id] = check_regions_inside_truth_confident(
+            sample_id,
+            regions_bed=regions_bed,
+            confident_bed=_sample_input(
+                machine, config, sample_id, config.truth_confident_bed_field
+            ),
+            ledger=ledger,
+        )
         loci_by_sample[sample_id] = read_sample_loci(
             sample_id,
             data_root=machine.data_root,
@@ -1300,7 +1508,14 @@ def build_ssr_benchmark(
         records = parse_vcf_records(
             normalize(path), sample_id=sample_id, source=f"{path} (normalized)"
         )
-        genotypes = small_variant_genotypes(records, loci.loci, pass_filters=config.pass_filters)
+        genotypes = small_variant_genotypes(
+            records,
+            loci.loci,
+            pass_filters=config.pass_filters,
+            placer=placer,
+            label=f"truth {sample_id}",
+            path=path,
+        )
         for locus in loci.loci:
             truth[(sample_id, locus.locus_id)] = genotypes[locus.locus_id]
             truth_rows.append(
@@ -1318,7 +1533,7 @@ def build_ssr_benchmark(
             continue
         loci = loci_by_sample[check.run.sample_id]
         if check.run.tool == HIPSTR:
-            calls.extend(_hipstr_genotypes(check, loci, ledger))
+            calls.extend(_hipstr_genotypes(check, loci, placer, ledger))
         else:
             result = _caller_results(
                 check,
@@ -1326,11 +1541,13 @@ def build_ssr_benchmark(
                 truth_vcf=truth_vcfs[check.run.sample_id],
                 normalize=normalize,
                 pass_filters=config.pass_filters,
+                placer=placer,
                 ledger=ledger,
             )
             calls.extend(result.genotypes)
             strata_rows.extend(result.strata_rows)
     report(f"{sum(check.status == USED for check in checks)} runs read, {len(calls)} genotypes")
+    verify_truth_strata_invariant(strata_rows)
 
     loci_lists = {sample_id: loci.loci for sample_id, loci in loci_by_sample.items()}
     calls.sort(
@@ -1430,7 +1647,7 @@ def build_ssr_benchmark(
                 "small_variant": LENGTH_GENOTYPE_RULE,
                 "hipstr": HIPSTR_GENOTYPE_RULE,
             },
-            "strata": STRATA_RULE,
+            "strata": STRATUM_ASSIGNMENT_RULE,
             "pass_filters": sorted(config.pass_filters),
             "normalization": {
                 "command": normalization_command(
@@ -1441,8 +1658,10 @@ def build_ssr_benchmark(
             },
         },
         "tool_versions": dict(tool_versions),
+        "checks": CHECKS,
         "truth": {
             "label": config.truth_label,
+            "confident_regions": confident_regions,
             "vcfs": {
                 sample_id: {"path": str(path), "sha256": ledger.record(path, "truth_vcf")}
                 for sample_id, path in truth_vcfs.items()

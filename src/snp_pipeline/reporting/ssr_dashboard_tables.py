@@ -9,6 +9,11 @@ arrives as empty rows plus the reason, exactly as on the population page
 (``reporting.pop_dashboard_tables``): the panels reading it say why they are
 empty, every other panel is untouched, and nothing raises into the page.
 
+A table is in one of four states: ``read``; ``absent`` (no file: a table to
+build); ``empty`` (the file exists and holds no rows: built, with nothing in
+it); ``refused`` (the file is there and cannot be trusted). The page says
+which.
+
 The rest of the module is the arithmetic the panels need over those rows --
 seed means and ranges, pooled concordance, the locus explorer -- kept here so
 it is tested, and so a blank rate stays blank: nothing here turns "nothing to
@@ -26,20 +31,31 @@ from dataclasses import dataclass
 from pathlib import Path
 from statistics import mean
 
+from snp_pipeline.benchmark.run_paths import FULL_COVERAGE
 from snp_pipeline.errors import InputValidationError
 from snp_pipeline.reporting.accuracy import CALLER_LABELS
 from snp_pipeline.reporting.pop_dashboard_tables import PopDashboardEmptyReason
-from snp_pipeline.ssr_genotypes import ERROR_TYPES, OUTSIDE_TYPED_REGIONS, SMALL_VARIANT_STRATA
-from snp_pipeline.ssr_tables import ALL_STRATA, SSR_TABLES, TOOL_ORDER, SsrTableSpec, f1_score
+from snp_pipeline.ssr_genotypes import (
+    ERROR_TYPES,
+    OUTSIDE_TYPED_REGIONS,
+    SMALL_VARIANT_STRATA,
+)
+from snp_pipeline.ssr_tables import (
+    ALL_STRATA,
+    SSR_TABLES,
+    TOOL_ORDER,
+    SsrTableSpec,
+    f1_score,
+)
 
 SSR_DASHBOARD_ROOT_ENV = "SSR_DASHBOARD_ROOT"
 DEFAULT_SSR_DASHBOARD_ROOT = Path("results/ssr_benchmark")
 TABLES_SUBDIRECTORY = "tables"
 BUILD_MANIFEST_NAME = "ssr_build_manifest.json"
 READABLE_BUILD_MANIFEST_SCHEMA_VERSIONS = ("ssr-build-manifest-v1",)
-BUILD_COMMAND = (
-    "python -m snp_pipeline.ssr_benchmark --run-config config/ssr_benchmark.run.yaml"
-)
+BUILD_COMMAND = "python -m snp_pipeline.ssr_benchmark --run-config <run config>"
+
+READ, ABSENT, EMPTY, REFUSED = "read", "absent", "empty", "refused"
 
 # The versions whose columns this page's panels were written for. One each
 # today; an older one a reader is shown to still understand can be listed.
@@ -49,8 +65,8 @@ READABLE_SSR_SCHEMA_VERSIONS: dict[str, tuple[str, ...]] = {
 
 # The one table that grows with loci x cells x tools. Read whole or refused:
 # the locus explorer is a view of every locus, and a trimmed read would
-# silently drop some. 500,000 rows is six times what the trio's 100-region
-# BEDs produce (79,515) and a few hundred MB of dicts at most.
+# silently drop some. The bound is a volume ceiling -- a few hundred MB of
+# dicts -- not a claim about any study.
 GENOTYPE_TABLE_KEY = "genotypes"
 MAX_GENOTYPE_ROWS_ENV = "SSR_DASHBOARD_MAX_GENOTYPE_ROWS"
 DEFAULT_MAX_GENOTYPE_ROWS = 500_000
@@ -82,12 +98,27 @@ STRATUM_LABELS = {
     OUTSIDE_TYPED_REGIONS: "Outside typed regions",
     ALL_STRATA: "All strata",
 }
-ERROR_TYPE_LABELS = {
-    "het_called_hom": "Heterozygote called homozygote (allele dropout)",
+ERROR_FAMILY_LABELS = {
+    "het_called_hom": "Heterozygote called homozygote",
     "hom_called_het": "Homozygote called heterozygote",
     "overestimate": "Over-estimate (longer)",
     "underestimate": "Under-estimate (shorter)",
     "mixed": "One allele longer, one shorter",
+}
+ERROR_TYPE_LABELS = {
+    "allele_dropout": "Allele dropout (het called hom, one allele kept)",
+    "het_called_hom_both_wrong": "Het called hom, no truth allele",
+    "hom_called_het_one_right": "Hom called het, truth allele kept",
+    "hom_called_het_both_wrong": "Hom called het, no truth allele",
+    "overestimate_one_right": "Over-estimate, one allele right",
+    "overestimate_both_wrong": "Over-estimate, both wrong",
+    "underestimate_one_right": "Under-estimate, one allele right",
+    "underestimate_both_wrong": "Under-estimate, both wrong",
+    "mixed": "One longer, one shorter",
+}
+EDGE_FLAG_LABELS = {
+    "placement_crosses_boundary": "placement crosses edge",
+    "extends_beyond_locus": "extends beyond locus",
 }
 
 
@@ -100,16 +131,15 @@ def tool_label(tool: str) -> str:
 
 
 def coverage_text(coverage: float) -> str:
-    return f"{coverage:g}x (full)" if coverage >= 300 else f"{coverage:g}x"
+    return f"{coverage:g}x (full)" if coverage >= FULL_COVERAGE else f"{coverage:g}x"
 
 
-# -- reading ----------------------------------------------------------------------------
+# -- reading ---------------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class SsrTableRead:
-    """What the page got for one table. ``problem`` is None for an absent table
-    (one to build) and the refusal otherwise; ``rows`` is empty in both."""
+    """What the page got for one table: its state, its rows, and why when refused."""
 
     key: str
     path: Path
@@ -117,6 +147,7 @@ class SsrTableRead:
     schema_version: str
     problem: str | None
     sidecar: dict | None = None
+    state: str = ABSENT
 
 
 @dataclass(frozen=True)
@@ -165,6 +196,10 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _refused(spec: SsrTableSpec, path: Path, version: str, problem: str, sidecar) -> SsrTableRead:
+    return SsrTableRead(spec.key, path, [], version, problem, sidecar, REFUSED)
+
+
 def _read_table(
     spec: SsrTableSpec,
     path: Path,
@@ -173,7 +208,7 @@ def _read_table(
     max_rows: int | None,
 ) -> SsrTableRead:
     if not path.is_file():
-        return SsrTableRead(spec.key, path, [], "", None)
+        return SsrTableRead(spec.key, path, [], "", None, None, ABSENT)
     sidecar_path = Path(f"{path}.metadata.json")
     sidecar = None
     if sidecar_path.is_file():
@@ -196,14 +231,13 @@ def _read_table(
                     readable=READABLE_SSR_SCHEMA_VERSIONS[spec.key],
                 )
             except InputValidationError as exc:
-                return SsrTableRead(spec.key, path, [], version, str(exc), sidecar)
+                return _refused(spec, path, version, str(exc), sidecar)
             found_version = version
             rows.append(row)
             if max_rows is not None and len(rows) > max_rows:
-                return SsrTableRead(
-                    spec.key,
+                return _refused(
+                    spec,
                     path,
-                    [],
                     found_version,
                     f"{path.name} has more than {max_rows:,} rows, the bound this page reads "
                     f"whole ({MAX_GENOTYPE_ROWS_ENV}). It is refused rather than trimmed: "
@@ -212,27 +246,25 @@ def _read_table(
                     sidecar,
                 )
     if columns != spec.columns:
-        return SsrTableRead(
-            spec.key,
+        return _refused(
+            spec,
             path,
-            [],
             found_version,
             f"{path.name} has columns {list(columns)}; this reader expects "
             f"{list(spec.columns)}. Rebuild with `{BUILD_COMMAND}`.",
             sidecar,
         )
     if recorded_sha256 is not None and _sha256(path) != recorded_sha256:
-        return SsrTableRead(
-            spec.key,
+        return _refused(
+            spec,
             path,
-            [],
             found_version,
             f"{path.name} is not the one {BUILD_MANIFEST_NAME} recorded (sha256 "
             f"{recorded_sha256[:12]}...): the directory mixes tables from two builds, or the "
             f"file was edited. Rebuild with `{BUILD_COMMAND}`.",
             sidecar,
         )
-    return SsrTableRead(spec.key, path, rows, found_version, None, sidecar)
+    return SsrTableRead(spec.key, path, rows, found_version, None, sidecar, READ if rows else EMPTY)
 
 
 def load_ssr_dashboard_tables(
@@ -240,7 +272,11 @@ def load_ssr_dashboard_tables(
     *,
     max_genotype_rows: int | None = None,
 ) -> dict[str, SsrTableRead]:
-    """Every table the page reads, by the key it knows it by, each checked."""
+    """Every table the page reads, by the key it knows it by, each checked.
+
+    Checksums are compared with the build manifest's only when the manifest
+    was read; a refused manifest leaves them unchecked, and the page says so.
+    """
     tables_root = Path(tables_root)
     if max_genotype_rows is None:
         max_genotype_rows = int(
@@ -266,9 +302,18 @@ def load_ssr_dashboard_tables(
 def ssr_empty_reason(
     reads: Mapping[str, SsrTableRead], missing_message: str, *table_keys: str
 ) -> PopDashboardEmptyReason:
-    """Why a panel drawn from ``table_keys`` is empty: not built, or refused."""
+    """Why a panel drawn from ``table_keys`` is empty: not built, empty, or refused."""
+    empty = [
+        reads[key].path.name for key in table_keys if key in reads and reads[key].state == EMPTY
+    ]
+    message = missing_message
+    if empty:
+        message = (
+            f"{missing_message} ({', '.join(empty)} "
+            f"{'exists and has' if len(empty) == 1 else 'exist and have'} no rows.)"
+        )
     return PopDashboardEmptyReason(
-        missing_message=missing_message,
+        missing_message=message,
         problems=tuple(
             reads[key].problem
             for key in table_keys
@@ -282,9 +327,14 @@ def ssr_build_status(
 ) -> list[tuple[str, str]]:
     """The page's first lines: (callout kind, markdown), most serious first."""
     banners: list[tuple[str, str]] = []
-    refused = [read for read in reads.values() if read.problem is not None]
-    present = [read for read in reads.values() if read.rows]
-    if not present and not refused and manifest.manifest is None and manifest.problem is None:
+    by_state: dict[str, list[SsrTableRead]] = {}
+    for read in reads.values():
+        by_state.setdefault(read.state, []).append(read)
+    if (
+        len(by_state.get(ABSENT, [])) == len(reads)
+        and manifest.manifest is None
+        and manifest.problem is None
+    ):
         root = next(iter(reads.values())).path.parent if reads else Path(".")
         return [
             (
@@ -296,7 +346,15 @@ def ssr_build_status(
             )
         ]
     if manifest.problem is not None:
-        banners.append(("danger", f"### Build manifest refused\n\n{manifest.problem}"))
+        banners.append(
+            (
+                "danger",
+                f"### Build manifest refused\n\n{manifest.problem}\n\nWithout it the tables' "
+                "checksums were not checked against the build that wrote them, and "
+                "provenance cannot be shown.",
+            )
+        )
+    refused = by_state.get(REFUSED, [])
     if refused:
         banners.append(
             (
@@ -306,14 +364,24 @@ def ssr_build_status(
                 + "\n".join(f"- {read.problem}" for read in refused),
             )
         )
-    absent = [read.path.name for read in reads.values() if not read.rows and read.problem is None]
+    absent = by_state.get(ABSENT, [])
     if absent:
         banners.append(
             (
                 "warn",
                 "### Tables not found\n\nThe panels reading these are empty because the "
-                f"files are absent: {', '.join(f'`{name}`' for name in absent)}. Rebuild with "
-                f"`{BUILD_COMMAND}`.",
+                f"files are absent: {', '.join(f'`{read.path.name}`' for read in absent)}. "
+                f"Rebuild with `{BUILD_COMMAND}`.",
+            )
+        )
+    empty = by_state.get(EMPTY, [])
+    if empty:
+        banners.append(
+            (
+                "warn",
+                "### Tables that exist and have no rows\n\nThese were built and hold nothing; "
+                "the panels reading them are empty for that reason: "
+                f"{', '.join(f'`{read.path.name}`' for read in empty)}.",
             )
         )
     if manifest.manifest is None and manifest.problem is None:
@@ -343,7 +411,7 @@ def ssr_build_status(
     return banners
 
 
-# -- the rows the panels draw --------------------------------------------------------------
+# -- the rows the panels draw ------------------------------------------------------------------
 
 
 def to_float(value: object) -> float | None:
@@ -361,9 +429,21 @@ def _tools_in(rows: Iterable[Mapping[str, str]], field: str = "tool") -> list[st
     return [tool for tool in TOOL_ORDER if tool in present]
 
 
+def _selected(
+    rows: Iterable[Mapping[str, str]], *, sample_id: str, period_class: str, locus_set: str
+) -> list[Mapping[str, str]]:
+    return [
+        row
+        for row in rows
+        if row["sample_id"] == sample_id
+        and row["period_class"] == period_class
+        and row["locus_set"] == locus_set
+    ]
+
+
 @dataclass(frozen=True)
 class CoveragePoint:
-    """One tool at one coverage: the mean over the seeds that have a value."""
+    """One series at one coverage: the mean over the seeds that have a value."""
 
     coverage: float
     mean: float
@@ -373,39 +453,11 @@ class CoveragePoint:
     seeds_without_value: int
 
 
-def coverage_series(
-    rows: Iterable[Mapping[str, str]],
-    *,
-    value: str,
-    sample_id: str,
-    period_class: str,
-    tool_field: str = "tool",
-) -> dict[str, list[CoveragePoint]]:
-    """Per tool, ``value`` by coverage: mean, min and max over seeds.
-
-    A seed whose rate is blank (nothing to measure) is counted in
-    ``seeds_without_value`` and left out of the mean; a coverage where every
-    seed is blank has no point at all.
-    """
-    selected = [
-        row
-        for row in rows
-        if row["sample_id"] == sample_id and row["period_class"] == period_class
-    ]
-    grouped: dict[tuple[str, float], list[float | None]] = {}
-    for row in selected:
-        grouped.setdefault((row[tool_field], float(row["coverage"])), []).append(
-            to_float(row[value])
-        )
-    series: dict[str, list[CoveragePoint]] = {}
-    for tool in _tools_in(selected, tool_field):
-        points = []
-        for (grouped_tool, coverage), values in sorted(grouped.items()):
-            if grouped_tool != tool:
-                continue
-            present = [item for item in values if item is not None]
-            if not present:
-                continue
+def _points(values_by_coverage: Mapping[float, list[float | None]]) -> list[CoveragePoint]:
+    points = []
+    for coverage, values in sorted(values_by_coverage.items()):
+        present = [value for value in values if value is not None]
+        if present:
             points.append(
                 CoveragePoint(
                     coverage=coverage,
@@ -416,50 +468,45 @@ def coverage_series(
                     seeds_without_value=len(values) - len(present),
                 )
             )
-        series[tool] = points
-    return series
+    return points
+
+
+def coverage_series(
+    rows: Iterable[Mapping[str, str]],
+    *,
+    value: str,
+    sample_id: str,
+    period_class: str,
+    locus_set: str,
+    tool_field: str = "tool",
+) -> dict[str, list[CoveragePoint]]:
+    """Per tool, ``value`` by coverage: mean, min and max over seeds.
+
+    A seed whose rate is blank (nothing to measure) is counted in
+    ``seeds_without_value`` and left out of the mean; a coverage where every
+    seed is blank has no point at all.
+    """
+    selected = _selected(rows, sample_id=sample_id, period_class=period_class, locus_set=locus_set)
+    grouped: dict[str, dict[float, list[float | None]]] = {}
+    for row in selected:
+        grouped.setdefault(row[tool_field], {}).setdefault(float(row["coverage"]), []).append(
+            to_float(row[value])
+        )
+    return {tool: _points(grouped[tool]) for tool in _tools_in(selected, tool_field)}
 
 
 def pair_agreement_series(
-    rows: Iterable[Mapping[str, str]], *, sample_id: str, period_class: str
+    rows: Iterable[Mapping[str, str]], *, sample_id: str, period_class: str, locus_set: str
 ) -> dict[tuple[str, str], list[CoveragePoint]]:
     """Per tool pair, its agreement rate by coverage: mean, min and max over seeds."""
-    keyed = [
-        {**row, "tool": f"{row['tool_a']}|{row['tool_b']}"}
-        for row in rows
-        if row["sample_id"] == sample_id and row["period_class"] == period_class
-    ]
-    pairs = sorted(
-        {(row["tool_a"], row["tool_b"]) for row in keyed},
-        key=lambda pair: (TOOL_ORDER.index(pair[0]), TOOL_ORDER.index(pair[1])),
-    )
-    grouped: dict[str, list[Mapping[str, str]]] = {}
-    for row in keyed:
-        grouped.setdefault(row["tool"], []).append(row)
-    output: dict[tuple[str, str], list[CoveragePoint]] = {}
-    for first, second in pairs:
-        pair_rows = grouped[f"{first}|{second}"]
-        by_coverage: dict[float, list[float | None]] = {}
-        for row in pair_rows:
-            by_coverage.setdefault(float(row["coverage"]), []).append(
-                to_float(row["agreement_rate"])
-            )
-        points = []
-        for coverage, values in sorted(by_coverage.items()):
-            present = [value for value in values if value is not None]
-            if present:
-                points.append(
-                    CoveragePoint(
-                        coverage=coverage,
-                        mean=mean(present),
-                        low=min(present),
-                        high=max(present),
-                        seeds=len(present),
-                        seeds_without_value=len(values) - len(present),
-                    )
-                )
-        output[(first, second)] = points
-    return output
+    selected = _selected(rows, sample_id=sample_id, period_class=period_class, locus_set=locus_set)
+    grouped: dict[tuple[str, str], dict[float, list[float | None]]] = {}
+    for row in selected:
+        grouped.setdefault((row["tool_a"], row["tool_b"]), {}).setdefault(
+            float(row["coverage"]), []
+        ).append(to_float(row["agreement_rate"]))
+    pairs = sorted(grouped, key=lambda pair: (TOOL_ORDER.index(pair[0]), TOOL_ORDER.index(pair[1])))
+    return {pair: _points(grouped[pair]) for pair in pairs}
 
 
 def coverage_series_rows(
@@ -507,18 +554,15 @@ def tool_concordance_matrix(
     rows: Iterable[Mapping[str, str]],
     *,
     sample_id: str,
-    coverage: float,
+    coverage: float | None,
     period_class: str,
+    locus_set: str,
 ) -> ConcordanceMatrix:
     """Pairwise agreement in one cell, counts pooled over its seeds."""
     totals: dict[tuple[str, str], list[int]] = {}
     tools: set[str] = set()
-    for row in rows:
-        if (
-            row["sample_id"] != sample_id
-            or float(row["coverage"]) != coverage
-            or row["period_class"] != period_class
-        ):
+    for row in _selected(rows, sample_id=sample_id, period_class=period_class, locus_set=locus_set):
+        if float(row["coverage"]) != coverage:
             continue
         key = (row["tool_a"], row["tool_b"])
         tools.update(key)
@@ -536,17 +580,14 @@ def error_type_breakdown(
     rows: Iterable[Mapping[str, str]],
     *,
     sample_id: str,
-    coverage: float,
+    coverage: float | None,
     period_class: str,
+    locus_set: str,
 ) -> list[dict[str, object]]:
     """Per tool, the mean count of each error type per seed in one cell."""
     grouped: dict[str, list[Mapping[str, str]]] = {}
-    for row in rows:
-        if (
-            row["sample_id"] == sample_id
-            and float(row["coverage"]) == coverage
-            and row["period_class"] == period_class
-        ):
+    for row in _selected(rows, sample_id=sample_id, period_class=period_class, locus_set=locus_set):
+        if float(row["coverage"]) == coverage:
             grouped.setdefault(row["tool"], []).append(row)
     output = []
     for tool in TOOL_ORDER:
@@ -567,6 +608,42 @@ def error_type_breakdown(
     return output
 
 
+FLAG_COLUMNS = (
+    "flagged_loci",
+    "truth_crosses_boundary",
+    "truth_extends_beyond",
+    "tool_crosses_boundary",
+    "tool_extends_beyond",
+)
+
+
+def flag_count_rows(
+    rows: Iterable[Mapping[str, str]], *, sample_id: str, period_class: str
+) -> list[dict[str, object]]:
+    """Per tool and coverage, the edge-flag counts as means over seeds."""
+    grouped: dict[tuple[str, float], list[Mapping[str, str]]] = {}
+    for row in _selected(rows, sample_id=sample_id, period_class=period_class, locus_set="all"):
+        grouped.setdefault((row["tool"], float(row["coverage"])), []).append(row)
+    output = []
+    for tool in TOOL_ORDER:
+        for (grouped_tool, coverage), items in sorted(grouped.items()):
+            if grouped_tool != tool:
+                continue
+            output.append(
+                {
+                    "tool": tool_label(tool),
+                    "coverage": coverage_text(coverage),
+                    "seeds": len(items),
+                    "loci": mean(_int(item["loci"]) for item in items),
+                    **{
+                        column: mean(_int(item[column]) for item in items)
+                        for column in FLAG_COLUMNS
+                    },
+                }
+            )
+    return output
+
+
 _STRATUM_ORDER = (*SMALL_VARIANT_STRATA, OUTSIDE_TYPED_REGIONS, ALL_STRATA)
 _COUNTS = ("truth_tp", "truth_fn", "query_tp", "query_fp", "query_unk")
 
@@ -575,7 +652,7 @@ def stratum_accuracy_rows(
     rows: Iterable[Mapping[str, str]],
     *,
     sample_id: str,
-    coverage: float,
+    coverage: float | None,
     variant_type: str,
 ) -> list[dict[str, object]]:
     """Per (caller, stratum) in one cell: hap.py counts pooled over seeds, and the
@@ -601,9 +678,6 @@ def stratum_accuracy_rows(
             counts = dict(zip(_COUNTS, values[:-1], strict=True))
             called = counts["query_tp"] + counts["query_fp"]
             truth = counts["truth_tp"] + counts["truth_fn"]
-            precision = counts["query_tp"] / called if called else None
-            recall = counts["truth_tp"] / truth if truth else None
-            f1 = f1_score(precision, recall)
             output.append(
                 {
                     "caller": caller,
@@ -612,12 +686,38 @@ def stratum_accuracy_rows(
                     "stratum_label": STRATUM_LABELS.get(stratum, stratum),
                     "seeds": values[-1],
                     **counts,
-                    "precision": precision,
-                    "recall": recall,
-                    "f1": f1,
+                    "precision": counts["query_tp"] / called if called else None,
+                    "recall": counts["truth_tp"] / truth if truth else None,
+                    "f1": f1_score(
+                        truth_tp=counts["truth_tp"],
+                        truth_fn=counts["truth_fn"],
+                        query_tp=counts["query_tp"],
+                        query_fp=counts["query_fp"],
+                    ),
                 }
             )
     return output
+
+
+def stratum_truth_label(rows: Sequence[Mapping[str, object]], stratum: str) -> str:
+    """``n=`` truth variants per seed in a stratum, over every caller drawn.
+
+    The build refuses tables whose strata hold different truth for different
+    callers, so one number is expected; a spread is shown rather than one
+    caller's count standing for all.
+    """
+    per_seed = sorted(
+        {
+            (int(str(row["truth_tp"])) + int(str(row["truth_fn"]))) / int(str(row["seeds"]))
+            for row in rows
+            if row["stratum"] == stratum
+        }
+    )
+    if not per_seed:
+        return "n=0"
+    if per_seed[0] == per_seed[-1]:
+        return f"n={per_seed[0]:g}"
+    return f"n={per_seed[0]:g}-{per_seed[-1]:g}"
 
 
 def genotype_text(row: Mapping[str, str]) -> str:
@@ -641,6 +741,10 @@ def _called_pair(row: Mapping[str, str]) -> tuple[str, str] | None:
     return (row["allele_1"], row["allele_2"])
 
 
+def _edge_flags(row: Mapping[str, str]) -> list[str]:
+    return [label for column, label in EDGE_FLAG_LABELS.items() if row.get(column) == "true"]
+
+
 def locus_explorer_rows(
     genotypes: Iterable[Mapping[str, str]],
     truth: Iterable[Mapping[str, str]],
@@ -657,8 +761,8 @@ def locus_explorer_rows(
 
     Sorted by how many tools that called the locus disagree with a called
     truth, most first; loci whose truth is not called have no count and come
-    last. A tool with no genotype in the cell (a partial build) reads
-    "not in this build".
+    last. A tool with no genotype in the cell (a partial build) reads "not in
+    this build". ``edge_flags`` names who leans on a locus edge.
     """
     locus_info = {row["locus_id"]: row for row in loci if row["sample_id"] == sample_id}
     order = {locus_id: index for index, locus_id in enumerate(locus_info)}
@@ -690,6 +794,12 @@ def locus_explorer_rows(
         )
         if discordant_only and not discordant:
             continue
+        flags = [f"truth: {label}" for label in _edge_flags(truth_row)] + [
+            f"{tool_label(tool)}: {label}"
+            for tool in tools
+            if tool in calls
+            for label in _edge_flags(calls[tool])
+        ]
         info = locus_info.get(locus_id, {})
         output.append(
             {
@@ -708,6 +818,7 @@ def locus_explorer_rows(
                 "tools_not_called": sum(
                     1 for tool in tools if tool in calls and calls[tool]["status"] != "called"
                 ),
+                "edge_flags": "; ".join(flags),
             }
         )
     output.sort(
@@ -722,10 +833,17 @@ def locus_explorer_rows(
 
 
 def locus_overview_rows(
-    loci: Iterable[Mapping[str, str]], truth: Iterable[Mapping[str, str]]
+    loci: Iterable[Mapping[str, str]],
+    truth: Iterable[Mapping[str, str]],
+    *,
+    truth_available: bool,
 ) -> list[dict[str, object]]:
     """Per sample (and pooled) and period class: loci, their bases, and how many
-    the truth calls non-reference, leaves ambiguous or leaves uncalled."""
+    the truth calls non-reference, leaves ambiguous or leaves uncalled.
+
+    With no usable truth table the truth columns are blank, not zero: a zero
+    would say the truth calls every locus the reference.
+    """
     truth_by_locus = {(row["sample_id"], row["locus_id"]): row for row in truth}
     loci = list(loci)
     samples = sorted({row["sample_id"] for row in loci})
@@ -758,12 +876,16 @@ def locus_overview_rows(
                     bucket["truth_ambiguous"] += 1
                 elif status == "no_call":
                     bucket["truth_no_call"] += 1
+    truth_columns = ("truth_non_reference", "truth_ambiguous", "truth_no_call")
     return [
         {
             "sample_id": sample,
             "period_class": name,
             "period_class_label": PERIOD_CLASS_LABELS[name],
-            **values,
+            **{
+                key: (value if truth_available or key not in truth_columns else "")
+                for key, value in values.items()
+            },
         }
         for (sample, name), values in counts.items()
     ]

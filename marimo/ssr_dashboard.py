@@ -9,13 +9,14 @@ def _():
     import marimo as mo
     from matplotlib import pyplot as plt
     from matplotlib.colors import LinearSegmentedColormap
-    from matplotlib.lines import Line2D
     from matplotlib.patches import Rectangle
 
+    from snp_pipeline.benchmark.run_paths import FULL_COVERAGE
     from snp_pipeline.reporting.accuracy import CALLER_COLORS
     from snp_pipeline.reporting.export import figure_to_svg_bytes, rows_to_tsv_bytes
     from snp_pipeline.reporting.ssr_dashboard_tables import (
         BUILD_COMMAND,
+        ERROR_FAMILY_LABELS,
         ERROR_TYPE_LABELS,
         PERIOD_CLASS_LABELS,
         SSR_TOOL_MARKERS,
@@ -24,6 +25,7 @@ def _():
         coverage_series_rows,
         coverage_text,
         error_type_breakdown,
+        flag_count_rows,
         load_ssr_build_manifest,
         load_ssr_dashboard_tables,
         locus_explorer_rows,
@@ -33,25 +35,22 @@ def _():
         ssr_dashboard_root,
         ssr_empty_reason,
         stratum_accuracy_rows,
+        stratum_truth_label,
         tool_concordance_matrix,
         tool_label,
     )
-    from snp_pipeline.ssr_genotypes import (
-        ERROR_TYPES,
-        HIPSTR_GENOTYPE_RULE,
-        LENGTH_GENOTYPE_RULE,
-    )
+    from snp_pipeline.ssr_genotypes import ERROR_FAMILIES, ERROR_TYPES
     from snp_pipeline.ssr_tables import LENGTH_ONLY_CAVEAT, TABLE_DEFINITIONS
 
     return (
         BUILD_COMMAND,
         CALLER_COLORS,
+        ERROR_FAMILIES,
+        ERROR_FAMILY_LABELS,
         ERROR_TYPES,
         ERROR_TYPE_LABELS,
-        HIPSTR_GENOTYPE_RULE,
-        LENGTH_GENOTYPE_RULE,
+        FULL_COVERAGE,
         LENGTH_ONLY_CAVEAT,
-        Line2D,
         LinearSegmentedColormap,
         PERIOD_CLASS_LABELS,
         Rectangle,
@@ -63,6 +62,7 @@ def _():
         coverage_text,
         error_type_breakdown,
         figure_to_svg_bytes,
+        flag_count_rows,
         load_ssr_build_manifest,
         load_ssr_dashboard_tables,
         locus_explorer_rows,
@@ -75,6 +75,7 @@ def _():
         ssr_dashboard_root,
         ssr_empty_reason,
         stratum_accuracy_rows,
+        stratum_truth_label,
         tool_concordance_matrix,
         tool_label,
     )
@@ -119,20 +120,31 @@ def _(load_ssr_build_manifest, load_ssr_dashboard_tables, ssr_dashboard_root):
 @app.cell
 def _(LENGTH_ONLY_CAVEAT, build_manifest, dashboard_tables, mo, ssr_build_status, tables_root):
     _banners = ssr_build_status(dashboard_tables, build_manifest)
+    _manifest = build_manifest.manifest or {}
+    _study = (_manifest.get("study") or {}).get("id")
+    _truth = (_manifest.get("truth") or {}).get("label")
+    _subject = (
+        f"Study `{_study}`, against the truth set **{_truth}**."
+        if _study and _truth
+        else "No build manifest was read, so the study and its truth set are not named here."
+    )
     mo.vstack(
         [
             mo.md(
                 f"""
-    # SSR genotyping benchmark: GIAB trio
+    # SSR genotyping benchmark
+
+    {_subject}
 
     Short tandem repeat (SSR) loci are the `ssr_locus` rows Pop_var_caller's
-    `type-regions` finds in each sample's benchmark BED. At each locus the
-    genotype is the unordered pair of per-haplotype allele **length**
-    differences from the reference tract, in bp: HipSTR states it in
-    FORMAT/GB; for the small-variant callers and the GIAB v4.2.1 truth it is
-    the sum of the length changes of the variants overlapping the locus (the
-    rule is under *Provenance*). Downsampled coverages show the mean over
-    seeds, whiskers spanning the lowest and highest seed.
+    `type-regions` finds in each sample's BED. At each locus the genotype is
+    the unordered pair of per-haplotype allele **length** differences from the
+    reference tract, in bp, read by one rule for the truth, HipSTR and every
+    small-variant caller: each allele's events count for a locus where any of
+    their placements overlaps it, so an indel counts wherever it could have
+    been written (the rule, as the build applied it, is under *Provenance*).
+    Downsampled coverages show the mean over seeds, whiskers spanning the
+    lowest and highest seed.
 
     Tables: `{tables_root}`.
     """
@@ -155,7 +167,7 @@ def _(LENGTH_ONLY_CAVEAT, build_manifest, dashboard_tables, mo, ssr_build_status
 @app.cell
 def _(dashboard_tables, mo, ssr_empty_reason):
     def empty_panel_note(missing_message, *table_keys):
-        """Why a panel has no rows: the table is absent, or it was refused."""
+        """Why a panel has no rows: the table is absent, empty, or refused."""
         _reason = ssr_empty_reason(dashboard_tables, missing_message, *table_keys)
         return mo.callout(mo.md(_reason.markdown), kind="danger" if _reason.refused else "warn")
 
@@ -186,7 +198,7 @@ def _(dashboard_tables, mo, ssr_empty_reason):
 
 
 @app.cell
-def _(CALLER_COLORS, SSR_TOOL_MARKERS, tool_label):
+def _(CALLER_COLORS, FULL_COVERAGE, SSR_TOOL_MARKERS, tool_label):
     # One look for every figure: thin marks, hairline solid grid, text in ink
     # tokens rather than series colours, SVG text kept as text.
     FIGURE_STYLE = {
@@ -207,7 +219,6 @@ def _(CALLER_COLORS, SSR_TOOL_MARKERS, tool_label):
     GRID = {"color": "#E1E0D9", "linewidth": 0.8}
     INK = "#0B0B0B"
     SECONDARY_INK = "#52514E"
-
     # Log spacing keeps 5-50x readable beside the full-coverage arm; the
     # margin keeps the end markers off the frame.
     COVERAGE_MARGIN = 1.25
@@ -219,7 +230,10 @@ def _(CALLER_COLORS, SSR_TOOL_MARKERS, tool_label):
         axis.set_xlim(_ticks[0] / COVERAGE_MARGIN, _ticks[-1] * COVERAGE_MARGIN)
         axis.set_xticks(_ticks)
         axis.set_xticklabels(
-            [f"{_value:g}\n(full)" if _value >= 300 else f"{_value:g}" for _value in _ticks]
+            [
+                f"{_value:g}\n(full)" if _value >= FULL_COVERAGE else f"{_value:g}"
+                for _value in _ticks
+            ]
         )
         axis.minorticks_off()
         axis.grid(axis="y", **GRID)
@@ -268,7 +282,7 @@ def _(CALLER_COLORS, SSR_TOOL_MARKERS, tool_label):
 @app.cell
 def _(PERIOD_CLASS_LABELS, coverage_text, loci_rows, mo, truth_concordance_rows):
     _samples = sorted({_row["sample_id"] for _row in loci_rows})
-    _coverages = sorted({float(_row["coverage"]) for _row in truth_concordance_rows}) or [300.0]
+    _coverages = sorted({float(_row["coverage"]) for _row in truth_concordance_rows})
     sample_selector = mo.ui.dropdown(
         options={"All samples (pooled)": "ALL", **{_sample: _sample for _sample in _samples}},
         value="All samples (pooled)",
@@ -281,20 +295,32 @@ def _(PERIOD_CLASS_LABELS, coverage_text, loci_rows, mo, truth_concordance_rows)
     )
     coverage_selector = mo.ui.dropdown(
         options={coverage_text(_coverage): _coverage for _coverage in _coverages},
-        value=coverage_text(max(_coverages)),
+        value=coverage_text(max(_coverages)) if _coverages else None,
         label="Coverage (single-coverage panels)",
+    )
+    locus_set_switch = mo.ui.switch(
+        label="Leave out loci flagged at a locus edge (sensitivity)", value=False
     )
     mo.vstack(
         [
-            mo.md("These three filters scope every panel from *A* to *D*."),
-            mo.hstack([sample_selector, period_selector, coverage_selector], justify="start"),
+            mo.md(
+                "These filters scope every panel from *A* to *D*. The switch reads the "
+                "`unflagged` rows the build wrote beside the `all` ones: without the loci "
+                "where a genotype being compared has an indel whose placement range "
+                "crosses a locus edge, or an event that cannot fit inside the locus."
+            ),
+            mo.hstack(
+                [sample_selector, period_selector, coverage_selector, locus_set_switch],
+                justify="start",
+            ),
         ]
     )
-    return coverage_selector, period_selector, sample_selector
+    return coverage_selector, locus_set_switch, period_selector, sample_selector
 
 
 @app.cell
 def _(
+    dashboard_tables,
     empty_panel_note,
     locus_overview_rows,
     loci_rows,
@@ -303,7 +329,21 @@ def _(
     truth_genotype_rows,
     typed_region_rows,
 ):
-    _overview = locus_overview_rows(loci_rows, truth_genotype_rows) if loci_rows else []
+    _truth_available = dashboard_tables["truth_genotypes"].state == "read"
+    _overview = (
+        locus_overview_rows(loci_rows, truth_genotype_rows, truth_available=_truth_available)
+        if loci_rows
+        else []
+    )
+    _truth_note = (
+        mo.md("")
+        if _truth_available
+        else empty_panel_note(
+            "The truth columns are blank: the truth genotype table is not usable, so "
+            "nothing here says how the truth calls these loci.",
+            "truth_genotypes",
+        )
+    )
     _overview_view = (
         mo.vstack(
             [
@@ -313,6 +353,7 @@ def _(
                     "ambiguous, or leaves uncalled. A locus with a SNP but no length "
                     "change counts as reference length."
                 ),
+                _truth_note,
                 mo.ui.table(_overview, selection=None, page_size=25),
                 mo.download(
                     data=lambda: rows_to_tsv_bytes(_overview),
@@ -350,6 +391,7 @@ def _(
     coverage_series,
     draw_tool_series,
     empty_figure_note,
+    locus_set_switch,
     period_selector,
     plt,
     rate_limits,
@@ -363,11 +405,13 @@ def _(
         ("no_call_rate", "No-call rate", "from_zero"),
         ("mean_abs_length_error_bp", "Mean |length error| per allele (bp)", "from_zero"),
     )
+    selected_locus_set = "unflagged" if locus_set_switch.value else "all"
     _selected = [
         _row
         for _row in truth_concordance_rows
         if _row["sample_id"] == sample_selector.value
         and _row["period_class"] == period_selector.value
+        and _row["locus_set"] == selected_locus_set
     ]
     with plt.rc_context(FIGURE_STYLE):
         if _selected:
@@ -382,6 +426,7 @@ def _(
                     value=_metric,
                     sample_id=sample_selector.value,
                     period_class=period_selector.value,
+                    locus_set=selected_locus_set,
                 )
                 for _tool, _points in _series.items():
                     if _points:
@@ -400,7 +445,7 @@ def _(
                 list(_handles.values()),
                 list(_handles.keys()),
                 loc="upper center",
-                ncols=len(_handles),
+                ncols=max(1, len(_handles)),
                 frameon=False,
                 bbox_to_anchor=(0.5, 1.0),
             )
@@ -415,7 +460,7 @@ def _(
                 "truth_concordance",
                 "loci",
             )
-    return fig_truth_accuracy, truth_accuracy_metrics
+    return fig_truth_accuracy, selected_locus_set, truth_accuracy_metrics
 
 
 @app.cell
@@ -426,10 +471,12 @@ def _(
     empty_panel_note,
     fig_truth_accuracy,
     figure_to_svg_bytes,
+    flag_count_rows,
     mo,
     period_selector,
     rows_to_tsv_bytes,
     sample_selector,
+    selected_locus_set,
     tool_label,
     truth_accuracy_metrics,
     truth_concordance_rows,
@@ -439,6 +486,7 @@ def _(
         for _row in truth_concordance_rows
         if _row["sample_id"] == sample_selector.value
         and _row["period_class"] == period_selector.value
+        and _row["locus_set"] == selected_locus_set
     ]
     _table = [
         {
@@ -446,7 +494,9 @@ def _(
             "coverage": float(_row["coverage"]),
             "seed": int(_row["seed"]),
             "samples": _row["samples"],
+            "locus_set": _row["locus_set"],
             "loci": int(_row["loci"]),
+            "flagged_loci": int(_row["flagged_loci"]),
             "evaluable": int(_row["evaluable"]),
             "evaluated": int(_row["evaluated"]),
             "exact_matches": int(_row["exact_matches"]),
@@ -470,17 +520,24 @@ def _(
                 value=_metric,
                 sample_id=sample_selector.value,
                 period_class=period_selector.value,
+                locus_set=selected_locus_set,
             ),
             value=_metric,
         )
     ]
+    _flags = flag_count_rows(
+        truth_concordance_rows,
+        sample_id=sample_selector.value,
+        period_class=period_selector.value,
+    )
     _definitions = TABLE_DEFINITIONS["truth_concordance"]
+    _genotype_definitions = TABLE_DEFINITIONS["genotypes"]
     mo.vstack(
         [
             mo.md(
                 "## A. Genotyping accuracy against the truth\n\n"
-                f"Loci whose truth genotype is called are *evaluable*; of those, the "
-                "loci a tool called are *evaluated*. "
+                f"Showing locus set **{selected_locus_set}**. Loci whose truth genotype is "
+                "called are *evaluable*; of those, the loci a tool called are *evaluated*. "
                 f"`exact_match_rate` = {_definitions['exact_match_rate']}; "
                 f"`exact_match_rate_all_loci` = {_definitions['exact_match_rate_all_loci']}; "
                 f"`no_call_rate` = {_definitions['no_call_rate']}; "
@@ -492,13 +549,13 @@ def _(
                 [
                     mo.download(
                         data=lambda: figure_to_svg_bytes(fig_truth_accuracy),
-                        filename="ssr_truth_accuracy_by_coverage.svg",
+                        filename=f"ssr_truth_accuracy_by_coverage_{selected_locus_set}.svg",
                         mimetype="image/svg+xml",
                         label="Download figure SVG",
                     ),
                     mo.download(
                         data=lambda: rows_to_tsv_bytes(_table),
-                        filename="ssr_truth_concordance_selection.tsv",
+                        filename=f"ssr_truth_concordance_{selected_locus_set}.tsv",
                         mimetype="text/tab-separated-values",
                         label="Download per-seed rows TSV",
                     )
@@ -517,6 +574,27 @@ def _(
                     )
                     if _series_rows
                     else empty_panel_note("No truth concordance rows.", "truth_concordance"),
+                    "Loci flagged at a locus edge, per tool and coverage (seed means)": mo.vstack(
+                        [
+                            mo.md(
+                                "`placement_crosses_boundary`: "
+                                f"{_genotype_definitions['placement_crosses_boundary']}. "
+                                "`extends_beyond_locus`: "
+                                f"{_genotype_definitions['extends_beyond_locus']}. "
+                                "`flagged_loci` counts the loci where the truth or the tool "
+                                "has either flag: the ones the switch leaves out."
+                            ),
+                            mo.ui.table(_flags, selection=None, page_size=15),
+                            mo.download(
+                                data=lambda: rows_to_tsv_bytes(_flags),
+                                filename="ssr_edge_flags.tsv",
+                                mimetype="text/tab-separated-values",
+                                label="Download flag counts TSV",
+                            ),
+                        ]
+                    )
+                    if _flags
+                    else empty_panel_note("No truth concordance rows.", "truth_concordance"),
                 }
             ),
         ]
@@ -526,8 +604,8 @@ def _(
 
 @app.cell
 def _(
-    ERROR_TYPES,
-    ERROR_TYPE_LABELS,
+    ERROR_FAMILIES,
+    ERROR_FAMILY_LABELS,
     FIGURE_STYLE,
     GRID,
     INK,
@@ -539,74 +617,118 @@ def _(
     period_selector,
     plt,
     sample_selector,
+    selected_locus_set,
     truth_concordance_rows,
 ):
-    # Error types are their own categorical set, in the validated
-    # categorical slots 1-5; the tool is the bar's row, not its colour.
-    ERROR_TYPE_COLORS = dict(
-        zip(ERROR_TYPES, ("#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4"), strict=True)
+    # Error families are their own categorical set, in the validated
+    # categorical slots 1-5; the tool is the bar's row, not its colour. The two
+    # panels split each family by whether the call kept one truth allele.
+    ERROR_FAMILY_COLORS = dict(
+        zip(ERROR_FAMILIES, ("#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4"), strict=True)
     )
     error_rows = error_type_breakdown(
         truth_concordance_rows,
         sample_id=sample_selector.value,
         coverage=coverage_selector.value,
         period_class=period_selector.value,
+        locus_set=selected_locus_set,
     )
+    _panels = (("One truth allele kept", 0), ("No truth allele kept", 1))
     with plt.rc_context(FIGURE_STYLE):
-        fig_error_types, _axis = plt.subplots(figsize=(11.5, 0.55 * max(3, len(error_rows)) + 1.6))
+        fig_error_types, _axes = plt.subplots(
+            1, 2, figsize=(12.5, 0.55 * max(3, len(error_rows)) + 1.9), sharey=True
+        )
         if error_rows:
             _positions = list(range(len(error_rows)))
-            _left = [0.0] * len(error_rows)
-            for _error in ERROR_TYPES:
-                _values = [float(_row[_error]) for _row in error_rows]
-                _axis.barh(
-                    _positions,
-                    _values,
-                    left=_left,
-                    height=0.5,
-                    color=ERROR_TYPE_COLORS[_error],
-                    edgecolor="white",
-                    linewidth=1.5,
-                    label=ERROR_TYPE_LABELS[_error],
-                )
-                _left = [_a + _b for _a, _b in zip(_left, _values, strict=True)]
-            _highest = max(_left) if max(_left) > 0 else 1.0
-            for _position, _total, _row in zip(_positions, _left, error_rows, strict=True):
-                _axis.text(
-                    _total + _highest * 0.01,
-                    _position,
-                    f"{_total:g} of {float(_row['evaluated']):g} evaluated",
-                    va="center",
-                    fontsize=8,
-                    color=SECONDARY_INK,
-                )
-            _axis.set_yticks(_positions, [str(_row["tool_label"]) for _row in error_rows])
-            _axis.invert_yaxis()
-            _axis.set_xlim(0, _highest * 1.3)
-            _axis.set_xlabel("Discordant called loci, mean per seed")
-            _axis.grid(axis="x", **GRID)
-            _axis.set_axisbelow(True)
-            _axis.legend(frameon=False, loc="lower left", bbox_to_anchor=(0, 1.02), ncols=3)
-            _axis.set_title(
-                f"Error types at {coverage_text(coverage_selector.value)}",
-                loc="left",
-                color=INK,
-                pad=40,
+            _highest = max(
+                1.0,
+                *(
+                    sum(
+                        float(_row[_types[_index]])
+                        for _types in ERROR_FAMILIES.values()
+                        if _types[_index]
+                    )
+                    for _row in error_rows
+                    for _index in (0, 1)
+                ),
             )
+            for _axis, (_title, _index) in zip(_axes, _panels, strict=True):
+                _left = [0.0] * len(error_rows)
+                for _family, _types in ERROR_FAMILIES.items():
+                    _type = _types[_index]
+                    if _type is None:
+                        continue
+                    _values = [float(_row[_type]) for _row in error_rows]
+                    _axis.barh(
+                        _positions,
+                        _values,
+                        left=_left,
+                        height=0.5,
+                        color=ERROR_FAMILY_COLORS[_family],
+                        edgecolor="white",
+                        linewidth=1.5,
+                        label=ERROR_FAMILY_LABELS[_family],
+                    )
+                    _left = [_a + _b for _a, _b in zip(_left, _values, strict=True)]
+                for _position, _total in zip(_positions, _left, strict=True):
+                    _axis.text(
+                        _total + _highest * 0.01,
+                        _position,
+                        f"{_total:g}",
+                        va="center",
+                        fontsize=8,
+                        color=SECONDARY_INK,
+                    )
+                _axis.set_xlim(0, _highest * 1.2)
+                _axis.set_xlabel("Discordant called loci, mean per seed")
+                _axis.grid(axis="x", **GRID)
+                _axis.set_axisbelow(True)
+                _axis.set_title(_title, loc="left", color=INK)
+            _axes[0].set_yticks(
+                _positions,
+                [
+                    f"{_row['tool_label']} (of {float(_row['evaluated']):g} evaluated)"
+                    for _row in error_rows
+                ],
+            )
+            _axes[0].invert_yaxis()
+            _handles, _labels = _axes[1].get_legend_handles_labels()
+            fig_error_types.suptitle(
+                f"Error types at {coverage_text(coverage_selector.value)}",
+                x=0.01,
+                ha="left",
+                y=0.995,
+                fontsize=10,
+                color=INK,
+            )
+            # Below the title, not beside it: the title is left-aligned and the
+            # legend is wide.
+            fig_error_types.legend(
+                _handles,
+                _labels,
+                loc="upper center",
+                ncols=len(_labels),
+                frameon=False,
+                bbox_to_anchor=(0.5, 0.93),
+            )
+            fig_error_types.tight_layout(rect=(0, 0, 1, 0.8))
         else:
+            for _axis in _axes[1:]:
+                _axis.set_axis_off()
             empty_figure_note(
-                _axis,
+                _axes[0],
                 "No truth concordance rows for this coverage.",
                 "truth_concordance",
                 "loci",
             )
-        fig_error_types.tight_layout()
+            fig_error_types.tight_layout()
     return error_rows, fig_error_types
 
 
 @app.cell
 def _(
     ERROR_TYPES,
+    ERROR_TYPE_LABELS,
     TABLE_DEFINITIONS,
     empty_panel_note,
     error_rows,
@@ -621,7 +743,7 @@ def _(
             "tool": _row["tool_label"],
             "seeds": _row["seeds"],
             "evaluated_mean": round(float(_row["evaluated"]), 3),
-            **{_error: round(float(_row[_error]), 3) for _error in ERROR_TYPES},
+            **{ERROR_TYPE_LABELS[_error]: round(float(_row[_error]), 3) for _error in ERROR_TYPES},
         }
         for _row in error_rows
     ]
@@ -629,8 +751,10 @@ def _(
         [
             mo.md(
                 "### Error types of discordant called genotypes\n\n"
+                "Each discordant locus has exactly one type, split by whether the call "
+                "still has one of the truth's alleles. "
                 + "; ".join(f"**{_error}**: {_definitions[_error]}" for _error in ERROR_TYPES)
-                + ". Each discordant locus has exactly one type."
+                + "."
             ),
             fig_error_types,
             mo.hstack(
@@ -672,6 +796,7 @@ def _(
     plt,
     rate_limits,
     sample_selector,
+    selected_locus_set,
     style_coverage_axis,
 ):
     consistency_metrics = (
@@ -686,6 +811,7 @@ def _(
         for _row in coverage_consistency_rows
         if _row["sample_id"] == sample_selector.value
         and _row["period_class"] == period_selector.value
+        and _row["locus_set"] == selected_locus_set
     ]
     with plt.rc_context(FIGURE_STYLE):
         if _selected:
@@ -698,6 +824,7 @@ def _(
                     value=_metric,
                     sample_id=sample_selector.value,
                     period_class=period_selector.value,
+                    locus_set=selected_locus_set,
                 )
                 for _metric, _title in consistency_metrics
             ]
@@ -750,12 +877,14 @@ def _(
     period_selector,
     rows_to_tsv_bytes,
     sample_selector,
+    selected_locus_set,
 ):
     _selected = [
         _row
         for _row in coverage_consistency_rows
         if _row["sample_id"] == sample_selector.value
         and _row["period_class"] == period_selector.value
+        and _row["locus_set"] == selected_locus_set
     ]
     _series_rows = [
         _row
@@ -766,6 +895,7 @@ def _(
                 value=_metric,
                 sample_id=sample_selector.value,
                 period_class=period_selector.value,
+                locus_set=selected_locus_set,
             ),
             value=_metric,
         )
@@ -776,7 +906,7 @@ def _(
             mo.md(
                 "## B. Coverage robustness\n\n"
                 "Each downsampled cell against the *same tool* at full coverage, not "
-                "against the truth. "
+                f"against the truth; locus set **{selected_locus_set}**. "
                 f"`agreement_rate` = {_definitions['agreement_rate']}; "
                 "`agreement_rate_of_reference_called` = "
                 f"{_definitions['agreement_rate_of_reference_called']}."
@@ -786,13 +916,13 @@ def _(
                 [
                     mo.download(
                         data=lambda: figure_to_svg_bytes(fig_consistency),
-                        filename="ssr_coverage_consistency.svg",
+                        filename=f"ssr_coverage_consistency_{selected_locus_set}.svg",
                         mimetype="image/svg+xml",
                         label="Download figure SVG",
                     ),
                     mo.download(
                         data=lambda: rows_to_tsv_bytes(_selected),
-                        filename="ssr_coverage_consistency_selection.tsv",
+                        filename=f"ssr_coverage_consistency_{selected_locus_set}.tsv",
                         mimetype="text/tab-separated-values",
                         label="Download per-seed rows TSV",
                     )
@@ -821,6 +951,7 @@ def _(
 def _(
     CALLER_COLORS,
     FIGURE_STYLE,
+    GRID,
     INK,
     LinearSegmentedColormap,
     Rectangle,
@@ -832,12 +963,13 @@ def _(
     plt,
     rate_limits,
     sample_selector,
+    selected_locus_set,
     style_coverage_axis,
     tool_concordance_matrix,
     tool_concordance_rows,
     tool_label,
 ):
-    # One hue, light to dark, for a 0-1 agreement: the sequential blue ramp.
+    # One hue, light to dark, for an agreement rate: the sequential blue ramp.
     AGREEMENT_CMAP = LinearSegmentedColormap.from_list(
         "ssr_agreement", ["#cde2fb", "#6da7ec", "#2a78d6", "#184f95", "#0d366b"]
     )
@@ -847,11 +979,13 @@ def _(
         sample_id=sample_selector.value,
         coverage=coverage_selector.value,
         period_class=period_selector.value,
+        locus_set=selected_locus_set,
     )
     pair_series = pair_agreement_series(
         tool_concordance_rows,
         sample_id=sample_selector.value,
         period_class=period_selector.value,
+        locus_set=selected_locus_set,
     )
     with plt.rc_context(FIGURE_STYLE):
         fig_concordance, (_heat, _lines) = plt.subplots(
@@ -947,6 +1081,7 @@ def _(
             _lines.set_xlabel("Mean coverage (x)")
             _lines.set_ylabel("Agreement (both called)")
             _lines.set_title("Pair agreement by coverage", loc="left", color=INK)
+            _lines.grid(axis="y", **GRID)
             _lines.legend(frameon=False, loc="lower right")
         else:
             empty_figure_note(
@@ -956,7 +1091,7 @@ def _(
                 "loci",
             )
         fig_concordance.tight_layout()
-    return concordance_matrix, fig_concordance, pair_series
+    return concordance_matrix, fig_concordance
 
 
 @app.cell
@@ -968,6 +1103,7 @@ def _(
     figure_to_svg_bytes,
     mo,
     rows_to_tsv_bytes,
+    selected_locus_set,
     tool_label,
 ):
     _table = [
@@ -988,21 +1124,22 @@ def _(
                 "Length-genotype agreement between two tools in the same cell, over the "
                 "loci both called "
                 f"(`agreement_rate` = {TABLE_DEFINITIONS['tool_concordance']['agreement_rate']}); "
-                "counts pooled over seeds in the heatmap. HipSTR against Pop_var_caller is "
-                "outlined and drawn in colour; every other pair is grey."
+                f"counts pooled over seeds in the heatmap; locus set **{selected_locus_set}**. "
+                "HipSTR against Pop_var_caller is outlined and drawn in colour; every other "
+                "pair is grey."
             ),
             fig_concordance,
             mo.hstack(
                 [
                     mo.download(
                         data=lambda: figure_to_svg_bytes(fig_concordance),
-                        filename="ssr_tool_concordance.svg",
+                        filename=f"ssr_tool_concordance_{selected_locus_set}.svg",
                         mimetype="image/svg+xml",
                         label="Download figure SVG",
                     ),
                     mo.download(
                         data=lambda: rows_to_tsv_bytes(_table),
-                        filename="ssr_tool_concordance_selection.tsv",
+                        filename=f"ssr_tool_concordance_{selected_locus_set}.tsv",
                         mimetype="text/tab-separated-values",
                         label="Download heatmap TSV",
                     )
@@ -1046,6 +1183,7 @@ def _(
     small_variant_stratum_rows,
     stratum_accuracy_rows,
     stratum_metric_selector,
+    stratum_truth_label,
     tool_label,
 ):
     stratum_rows = {
@@ -1057,9 +1195,7 @@ def _(
         )
         for _variant in ("SNP", "INDEL")
     }
-    _strata = [
-        _key for _key in STRATUM_LABELS if _key != "outside_typed_regions"
-    ]
+    _strata = [_key for _key in STRATUM_LABELS if _key != "outside_typed_regions"]
     with plt.rc_context(FIGURE_STYLE):
         fig_strata, _axes = plt.subplots(1, 2, figsize=(12.5, 4.6), sharey=True)
         for _axis, (_variant, _rows) in zip(_axes, stratum_rows.items(), strict=True):
@@ -1100,19 +1236,12 @@ def _(
                     zorder=3,
                     label=tool_label(_caller),
                 )
-            _truth_counts = []
-            for _stratum in _strata:
-                _row = next((_item for _item in _rows if _item["stratum"] == _stratum), None)
-                _truth_counts.append(
-                    "n=0"
-                    if _row is None
-                    else f"n={(_row['truth_tp'] + _row['truth_fn']) / _row['seeds']:g}"
-                )
             _axis.set_xticks(
                 range(len(_strata)),
                 [
-                    f"{STRATUM_LABELS[_stratum].replace(', ', chr(10))}\n{_count}"
-                    for _stratum, _count in zip(_strata, _truth_counts, strict=True)
+                    f"{STRATUM_LABELS[_stratum].replace(', ', chr(10))}\n"
+                    f"{stratum_truth_label(_rows, _stratum)}"
+                    for _stratum in _strata
                 ],
                 rotation=0,
                 fontsize=7.5,
@@ -1137,8 +1266,9 @@ def _(
         fig_strata.text(
             0.01,
             0.01,
-            "n = truth variants per seed in the stratum (hap.py TP + FN). No marker: "
-            "undefined -- precision with no calls, recall with no truth variants, F1 with neither.",
+            "n = truth variants per seed in the stratum (hap.py TP + FN), the same for every "
+            "caller. No marker: undefined -- precision with no calls, recall with no truth "
+            "variants, F1 with neither.",
             fontsize=7.5,
             color=SECONDARY_INK,
         )
@@ -1175,17 +1305,48 @@ def _(
         for _variant, _rows in stratum_rows.items()
         for _row in _rows
     ]
+    # Pop_var_caller's calls in the two strata it does not call in by design.
+    _out_of_scope = sum(
+        int(_row["query_tp"]) + int(_row["query_fp"])
+        for _rows in stratum_rows.values()
+        for _row in _rows
+        if _row["caller"] == "join_per_sample" and _row["stratum"] in ("ssr_bundle", "satellite")
+    )
+    _scope_rows = [
+        _row
+        for _rows in stratum_rows.values()
+        for _row in _rows
+        if _row["caller"] == "join_per_sample" and _row["stratum"] in ("ssr_bundle", "satellite")
+    ]
     _definitions = TABLE_DEFINITIONS["small_variant_strata"]
     mo.vstack(
         [
             mo.md(
                 "## D. Small-variant accuracy inside and outside SSRs\n\n"
                 "hap.py's own per-variant TP/FP/FN for the four small-variant callers, "
-                "split by the typed-regions row each variant's event touches (an indel "
-                "left-aligned onto the base before a repeat is the repeat's). Counts are "
-                "pooled over seeds and every stratum's counts sum to hap.py's summary. "
-                f"{_definitions['filter_mode']}. The SSR strata are small: read the counts "
-                "beside every rate."
+                f"split by typed-region stratum. {_definitions['stratum']} Counts are "
+                "pooled over seeds; every run's strata sum to hap.py's own summary, and "
+                "every stratum holds the same truth variants for every caller. "
+                f"{_definitions['filter_mode']}. F1: {_definitions['f1']}. The SSR strata "
+                "are small: read the counts beside every rate."
+            ),
+            mo.callout(
+                mo.md(
+                    "**Pop_var_caller makes no calls in `ssr_bundle` and `satellite` "
+                    "regions, by design** -- its zero there is scope, not error. A "
+                    "satellite region is recorded as out of scope when it begins "
+                    "(`GeneratorSet::begin_region`, `src/locus_generation/mod.rs`), and the "
+                    "bundle generator's slot is unfilled (`Unfilled(NotImplemented)`, "
+                    "`src/run/walker.rs`; the generator is deferred, `mod.rs` "
+                    "`ssr_bundle_counts`), as of Pop_var_caller commit 6bc8b807; the "
+                    "commit that ran is under *Provenance*. "
+                    + (
+                        f"In this cell it made {_out_of_scope} call(s) in those strata."
+                        if _scope_rows
+                        else "This cell has no Pop_var_caller rows for those strata."
+                    )
+                ),
+                kind="info",
             ),
             stratum_metric_selector,
             fig_strata,
@@ -1218,18 +1379,23 @@ def _(
 
 @app.cell
 def _(PERIOD_CLASS_LABELS, coverage_text, genotype_rows, loci_rows, mo):
-    _samples = sorted({_row["sample_id"] for _row in loci_rows}) or ["HG002"]
+    _samples = sorted({_row["sample_id"] for _row in loci_rows})
+    # Full coverage first, then the downsampled cells in order.
     _cells = sorted(
         {(float(_row["coverage"]), int(_row["seed"])) for _row in genotype_rows},
-        key=lambda _cell: (_cell[0] < 300, _cell),
-    ) or [(300.0, 42)]
-    explorer_sample = mo.ui.dropdown(options=_samples, value=_samples[0], label="Sample")
+        key=lambda _cell: (-_cell[0], _cell[1]),
+    )
+    _cells = _cells[:1] + sorted(_cells[1:])
+    _cell_options = {
+        f"{coverage_text(_coverage)}, seed {_seed}": (_coverage, _seed)
+        for _coverage, _seed in _cells
+    }
+    explorer_sample = mo.ui.dropdown(
+        options=_samples, value=_samples[0] if _samples else None, label="Sample"
+    )
     explorer_cell = mo.ui.dropdown(
-        options={
-            f"{coverage_text(_coverage)}, seed {_seed}": (_coverage, _seed)
-            for _coverage, _seed in _cells
-        },
-        value=f"{coverage_text(_cells[0][0])}, seed {_cells[0][1]}",
+        options=_cell_options,
+        value=next(iter(_cell_options), None),
         label="Cell",
     )
     explorer_period = mo.ui.dropdown(
@@ -1255,7 +1421,7 @@ def _(
     rows_to_tsv_bytes,
     truth_genotype_rows,
 ):
-    _coverage, _seed = explorer_cell.value
+    _coverage, _seed = explorer_cell.value if explorer_cell.value is not None else (None, None)
     explorer_rows = (
         locus_explorer_rows(
             genotype_rows,
@@ -1267,7 +1433,7 @@ def _(
             period_class=explorer_period.value,
             discordant_only=explorer_discordant.value,
         )
-        if genotype_rows and truth_genotype_rows
+        if genotype_rows and truth_genotype_rows and _coverage is not None
         else []
     )
     mo.vstack(
@@ -1278,7 +1444,8 @@ def _(
                 "as `allele_1/allele_2` bp from the reference tract. Loci where the most "
                 "tools that called them disagree with the truth come first; loci whose "
                 "truth is not called come last. A no-call names its reason; an ambiguous "
-                "genotype lists every candidate."
+                "genotype lists every candidate; `edge_flags` names who has an indel "
+                "whose placement crosses a locus edge, or an event reaching past one."
             ),
             mo.hstack(
                 [explorer_sample, explorer_cell, explorer_period, explorer_discordant],
@@ -1311,8 +1478,6 @@ def _(
 @app.cell
 def _(
     BUILD_COMMAND,
-    HIPSTR_GENOTYPE_RULE,
-    LENGTH_GENOTYPE_RULE,
     build_manifest,
     dashboard_tables,
     empty_panel_note,
@@ -1353,13 +1518,15 @@ def _(
     _table_audit = [
         {
             "table": _read.path.name,
+            "state": _read.state,
             "rows": len(_read.rows),
             "schema_version": _read.schema_version,
             "partial": (_read.sidecar or {}).get("partial", ""),
-            "notes": _read.problem or ("absent" if not _read.rows else ""),
+            "notes": _read.problem or "",
         }
         for _read in dashboard_tables.values()
     ]
+
     def _joined(values, empty="not in this build"):
         return ", ".join(str(_value) for _value in values) if values else empty
 
@@ -1370,6 +1537,7 @@ def _(
     _catalogs = sorted(
         {str((_entry.get("repeat_catalog") or {}).get("sha256")) for _entry in _loci.values()}
     )
+    _typed_by = sorted({str(_entry.get("pop_var_caller_commit")) for _entry in _loci.values()})
     _facts = [
         f"Generated: `{_manifest.get('generated_utc')}` on machine "
         f"`{(_manifest.get('machine') or {}).get('id')}`",
@@ -1382,9 +1550,7 @@ def _(
         f"HipSTR: {_joined(_hipstr.get('tool_versions'))}, image digest "
         f"`{_joined(_hipstr.get('image_digests'), '-')}`",
         f"Pop_var_caller: called at commit `{_joined(_pop.get('tool_versions'))}`; loci "
-        "typed at commit "
-        f"`{_joined(sorted({str(_e.get('pop_var_caller_commit')) for _e in _loci.values()}))}`; "
-        f"repeat catalog sha256 `{_joined(_catalogs)}`",
+        f"typed at commit `{_joined(_typed_by)}`; repeat catalog sha256 `{_joined(_catalogs)}`",
         f"Normalization: `{' '.join(_normalization.get('command') or [])}`, checked against "
         f"{_normalization.get('checked_against')}",
         "Tools measured: `"
@@ -1404,6 +1570,21 @@ def _(
             ),
             kind="warn",
         )
+    )
+    _length_rule = _rules.get("length_genotype") or {}
+    _checks = _manifest.get("checks") or {}
+    _rules_view = (
+        mo.md(
+            "### The rules this build applied\n\n"
+            f"Genotype rule version `{_length_rule.get('version')}`.\n\n"
+            f"**Small-variant VCFs and the truth**: {_length_rule.get('small_variant')}\n\n"
+            f"**HipSTR**: {_length_rule.get('hipstr')}\n\n"
+            f"**Strata**: {_rules.get('strata')}\n\n"
+            "### What the build checked\n\n"
+            + "\n".join(f"- **{_name}**: {_text}" for _name, _text in _checks.items())
+        )
+        if _manifest
+        else mo.md("_The rules are recorded in the build manifest, which was not read._")
     )
     mo.vstack(
         [
@@ -1433,12 +1614,7 @@ def _(
             else empty_panel_note("No input-run table.", "input_runs"),
             mo.md("### Tables this page read"),
             mo.ui.table(_table_audit, selection=None),
-            mo.md(
-                "### The genotype rules\n\n"
-                f"**Small-variant VCFs and the truth**: {LENGTH_GENOTYPE_RULE}\n\n"
-                f"**HipSTR**: {HIPSTR_GENOTYPE_RULE}\n\n"
-                f"**Strata**: {_rules.get('strata', 'recorded in the build manifest')}"
-            ),
+            _rules_view,
         ]
     )
     return
