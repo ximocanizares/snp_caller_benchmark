@@ -6,7 +6,6 @@ import gzip
 import hashlib
 import json
 import math
-import os
 import re
 import shutil
 import subprocess
@@ -22,6 +21,9 @@ from typing import Any, Iterable
 from snp_pipeline.benchmark.stratifications import load_bed
 from snp_pipeline.config_loader import load_config
 from snp_pipeline.errors import CallerExecutionError, InputValidationError
+from snp_pipeline.process_telemetry import (
+    read_process_tree_usage as _read_process_tree_usage,
+)
 
 
 REQUIRED_SAMPLE_COLUMNS = (
@@ -2321,61 +2323,6 @@ def _json_safe(value: Any) -> Any:
     if isinstance(value, str | int | float | bool) or value is None:
         return value
     return str(value)
-
-
-def _read_process_stat(pid: int) -> tuple[int, float, float] | None:
-    try:
-        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").strip()
-        close_paren = raw.rfind(")")
-        if close_paren == -1:
-            return None
-        fields = raw[close_paren + 2 :].split()
-        parent_pid = int(fields[1])
-        utime_ticks = int(fields[11])
-        stime_ticks = int(fields[12])
-        rss_pages = int(fields[21])
-        ticks_per_second = os.sysconf("SC_CLK_TCK")
-        page_size = os.sysconf("SC_PAGE_SIZE")
-        rss_mb = rss_pages * page_size / (1024.0 * 1024.0)
-        cpu_seconds = (utime_ticks + stime_ticks) / float(ticks_per_second)
-        return parent_pid, rss_mb, cpu_seconds
-    except (OSError, ValueError, IndexError, ProcessLookupError):
-        return None
-
-
-def _snapshot_processes() -> dict[int, tuple[int, float, float]]:
-    snapshot: dict[int, tuple[int, float, float]] = {}
-    try:
-        proc_entries = Path("/proc").iterdir()
-    except OSError:
-        return snapshot
-    for entry in proc_entries:
-        if not entry.name.isdigit():
-            continue
-        process_stat = _read_process_stat(int(entry.name))
-        if process_stat is not None:
-            snapshot[int(entry.name)] = process_stat
-    return snapshot
-
-
-def _read_process_tree_usage(root_pid: int) -> tuple[float | None, dict[int, float]]:
-    snapshot = _snapshot_processes()
-    if root_pid not in snapshot:
-        return None, {}
-    process_ids = {root_pid}
-    while True:
-        descendants = {
-            pid
-            for pid, (parent_pid, _rss_mb, _cpu_seconds) in snapshot.items()
-            if parent_pid in process_ids
-        }
-        expanded = process_ids | descendants
-        if expanded == process_ids:
-            break
-        process_ids = expanded
-    rss_mb = sum(snapshot[pid][1] for pid in process_ids)
-    cpu_seconds_by_pid = {pid: snapshot[pid][2] for pid in process_ids}
-    return round(rss_mb, 3), cpu_seconds_by_pid
 
 
 def _wait_for_process(proc: subprocess.Popen, *, timeout_seconds: float) -> bool:

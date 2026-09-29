@@ -25,7 +25,16 @@ from snp_pipeline.caller_interface import (
     validate_manifest,
     write_exit_status,
 )
+from snp_pipeline.alignment_header import (
+    parse_alignment_read_groups as _parse_alignment_read_groups,
+)
+from snp_pipeline.alignment_header import read_alignment_header as _read_alignment_header
 from snp_pipeline.config_loader import load_config
+from snp_pipeline.process_telemetry import parse_memory_mb as _parse_memory_mb  # noqa: F401
+from snp_pipeline.process_telemetry import parse_podman_stats as _parse_podman_stats
+from snp_pipeline.process_telemetry import (
+    read_process_tree_usage as _read_process_tree_usage,
+)
 from snp_pipeline.errors import (
     CallerExecutionError,
     InputValidationError,
@@ -40,7 +49,6 @@ DEVELOPMENT_CONTAINER_IMAGE = "localhost/snp-pipeline:py3.13.12"
 DEEPVARIANT_CONTAINER_IMAGE = "docker.io/google/deepvariant:1.10.0"
 DEFAULT_JOIN_REPO_DIR = "/opt/join_per_sample_vcfs"
 MD5_PATTERN = re.compile(r"^[0-9a-fA-F]{32}$")
-READ_GROUP_PROVENANCE_TAGS = ("ID", "SM", "PL", "LB", "PU")
 
 
 def _utc_now_iso() -> str:
@@ -79,107 +87,6 @@ def acquire_caller_execution_lock(
     )
     lock_file.flush()
     return lock_file, lock_path, wait_seconds
-
-
-def _read_process_stat(pid: int) -> tuple[int, float, float] | None:
-    """Return parent PID, RSS in MB, and CPU seconds from /proc."""
-    try:
-        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").strip()
-        close_paren = raw.rfind(")")
-        if close_paren == -1:
-            return None
-
-        # The remainder starts at field 3 (state).
-        fields = raw[close_paren + 2 :].split()
-        parent_pid = int(fields[1])
-        utime_ticks = int(fields[11])
-        stime_ticks = int(fields[12])
-        rss_pages = int(fields[21])
-        ticks_per_second = os.sysconf("SC_CLK_TCK")
-        page_size = os.sysconf("SC_PAGE_SIZE")
-        rss_mb = rss_pages * page_size / (1024.0 * 1024.0)
-        cpu_seconds = (utime_ticks + stime_ticks) / float(ticks_per_second)
-        return parent_pid, rss_mb, cpu_seconds
-    except (OSError, ValueError, IndexError, ProcessLookupError):
-        return None
-
-
-def _snapshot_processes() -> dict[int, tuple[int, float, float]]:
-    """Read the process table once, ignoring processes that exit mid-scan."""
-    snapshot: dict[int, tuple[int, float, float]] = {}
-    try:
-        proc_entries = Path("/proc").iterdir()
-    except OSError:
-        return snapshot
-
-    for entry in proc_entries:
-        if not entry.name.isdigit():
-            continue
-        pid = int(entry.name)
-        process_stat = _read_process_stat(pid)
-        if process_stat is not None:
-            snapshot[pid] = process_stat
-
-    return snapshot
-
-
-def _read_process_tree_usage(root_pid: int) -> tuple[float | None, dict[int, float]]:
-    """Aggregate RSS and CPU counters for a process and all descendants."""
-    snapshot = _snapshot_processes()
-    if root_pid not in snapshot:
-        return None, {}
-
-    process_ids = {root_pid}
-    while True:
-        descendants = {
-            pid
-            for pid, (parent_pid, _rss_mb, _cpu_seconds) in snapshot.items()
-            if parent_pid in process_ids
-        }
-        expanded_process_ids = process_ids | descendants
-        if expanded_process_ids == process_ids:
-            break
-        process_ids = expanded_process_ids
-
-    rss_mb = sum(snapshot[pid][1] for pid in process_ids)
-    cpu_seconds_by_pid = {pid: snapshot[pid][2] for pid in process_ids}
-    return round(rss_mb, 3), cpu_seconds_by_pid
-
-
-def _parse_memory_mb(value: str) -> float:
-    """Convert a Podman memory value such as 122.9kB or 1.2GiB to MiB."""
-    match = re.fullmatch(r"\s*([0-9]+(?:\.[0-9]+)?)\s*([kKMGT]?i?B)\s*", value)
-    if match is None:
-        raise ValueError(f"Unsupported memory value: {value}")
-
-    amount = float(match.group(1))
-    unit = match.group(2)
-    bytes_per_unit = {
-        "B": 1,
-        "kB": 1000,
-        "KB": 1000,
-        "MB": 1000**2,
-        "GB": 1000**3,
-        "TB": 1000**4,
-        "KiB": 1024,
-        "MiB": 1024**2,
-        "GiB": 1024**3,
-        "TiB": 1024**4,
-    }
-    return round(amount * bytes_per_unit[unit] / (1024**2), 3)
-
-
-def _parse_podman_stats(raw_stats: str) -> tuple[float, float, int]:
-    """Extract memory, CPU percentage, and PID count from Podman JSON stats."""
-    payload = json.loads(raw_stats)
-    if not isinstance(payload, list) or not payload or not isinstance(payload[0], dict):
-        raise ValueError("Podman stats did not return a container record.")
-
-    stats = payload[0]
-    memory_value = str(stats["mem_usage"]).partition("/")[0].strip()
-    cpu_percent = float(str(stats["cpu_percent"]).rstrip("%"))
-    process_count = int(stats["pids"])
-    return _parse_memory_mb(memory_value), cpu_percent, process_count
 
 
 def _read_podman_usage(container_id_path: Path) -> tuple[float, float, int] | None:
@@ -740,82 +647,6 @@ def normalize_raw_vcf(
     }
 
 
-def _parse_alignment_read_groups(
-    header: str,
-    *,
-    expected_sample_id: str,
-    alignment_path: Path,
-) -> list[dict[str, str]]:
-    """Validate and return selected tags from SAM read-group header records."""
-    read_groups: list[dict[str, str]] = []
-    for line in header.splitlines():
-        if not line.startswith("@RG\t"):
-            continue
-        tags: dict[str, str] = {}
-        for field in line.split("\t")[1:]:
-            tag, separator, value = field.partition(":")
-            if separator and tag:
-                tags[tag] = value
-
-        read_group_id = tags.get("ID", "").strip()
-        if not read_group_id:
-            raise InputValidationError(
-                f"Alignment read group has no ID: {alignment_path}",
-                code="READ_GROUP_ID_MISSING",
-                context={"path": str(alignment_path), "read_group": line},
-            )
-        sample_id = tags.get("SM", "").strip()
-        if not sample_id:
-            raise InputValidationError(
-                f"Alignment read group {read_group_id} has no sample name (SM): "
-                f"{alignment_path}",
-                code="READ_GROUP_SAMPLE_MISSING",
-                context={
-                    "path": str(alignment_path),
-                    "read_group_id": read_group_id,
-                },
-            )
-        read_groups.append(
-            {
-                tag: tags[tag]
-                for tag in READ_GROUP_PROVENANCE_TAGS
-                if tags.get(tag, "").strip()
-            }
-        )
-
-    if not read_groups:
-        raise InputValidationError(
-            f"Alignment header contains no read groups (@RG): {alignment_path}",
-            code="READ_GROUP_MISSING",
-            context={"path": str(alignment_path)},
-        )
-
-    observed_sample_ids = sorted({read_group["SM"] for read_group in read_groups})
-    if len(observed_sample_ids) > 1:
-        raise InputValidationError(
-            f"Alignment header contains multiple sample names: "
-            f"{', '.join(observed_sample_ids)}",
-            code="ALIGNMENT_MULTIPLE_SAMPLES",
-            context={
-                "path": str(alignment_path),
-                "expected_sample_id": expected_sample_id,
-                "observed_sample_ids": observed_sample_ids,
-            },
-        )
-    if observed_sample_ids[0] != expected_sample_id:
-        raise InputValidationError(
-            f"Manifest expects sample {expected_sample_id}, but alignment header "
-            f"contains {observed_sample_ids[0]}: {alignment_path}",
-            code="SAMPLE_ID_MISMATCH",
-            context={
-                "path": str(alignment_path),
-                "expected_sample_id": expected_sample_id,
-                "observed_sample_id": observed_sample_ids[0],
-            },
-        )
-    return read_groups
-
-
 def validate_alignment_header(
     alignment_path: Path,
     *,
@@ -874,35 +705,6 @@ def _parse_alignment_contigs(
             context={"path": str(alignment_path)},
         )
     return contigs
-
-
-def _read_alignment_header(alignment_path: Path) -> str:
-    command = ["samtools", "view", "-H", str(alignment_path)]
-    try:
-        result = subprocess.run(
-            command,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    except OSError as exc:
-        raise InputValidationError(
-            f"Unable to read alignment header for {alignment_path}: {exc}",
-            code="ALIGNMENT_HEADER_VALIDATION_UNAVAILABLE",
-            context={"path": str(alignment_path), "command": command},
-        ) from exc
-    except subprocess.CalledProcessError as exc:
-        detail = (exc.stderr or exc.stdout or str(exc)).strip()
-        raise InputValidationError(
-            f"Unable to read alignment header for {alignment_path}: {detail}",
-            code="ALIGNMENT_HEADER_INVALID",
-            context={
-                "path": str(alignment_path),
-                "command": command,
-                "detail": detail,
-            },
-        ) from exc
-    return result.stdout
 
 
 def _validate_contig_dictionary(

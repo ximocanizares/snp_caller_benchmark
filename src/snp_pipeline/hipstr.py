@@ -64,13 +64,9 @@ from snp_pipeline.hipstr_loci import (
     sha256_of,
     toolkit_revision,
 )
-from snp_pipeline.run_caller import (
-    _parse_alignment_read_groups,
-    _parse_podman_stats,
-    _read_alignment_header,
-    _read_process_tree_usage,
-    acquire_caller_execution_lock,
-)
+from snp_pipeline.alignment_header import parse_alignment_read_groups, read_alignment_header
+from snp_pipeline.process_telemetry import parse_podman_stats, read_process_tree_usage
+from snp_pipeline.run_caller import acquire_caller_execution_lock
 
 RUN_SCHEMA_VERSION = "hipstr-run-v1"
 RUN_METADATA_SCHEMA_VERSION = "hipstr-run-metadata-v1"
@@ -1045,7 +1041,7 @@ def _read_engine_usage(engine: str, cid_path: Path) -> tuple[float, float, int] 
         )
         if result.returncode != 0:
             return None
-        return _parse_podman_stats(result.stdout)
+        return parse_podman_stats(result.stdout)
     except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
         return None
 
@@ -1081,7 +1077,7 @@ def _execute_with_telemetry(
                 rss_mb, cpu_percent, process_count = engine_usage
                 source = "podman"
             else:
-                rss_mb, cpu_by_pid = _read_process_tree_usage(process.pid)
+                rss_mb, cpu_by_pid = read_process_tree_usage(process.pid)
                 cpu_percent, process_count, source = None, len(cpu_by_pid), "process_tree"
             sample = {
                 "timestamp_utc": _utc_now_iso(),
@@ -1170,7 +1166,7 @@ def prepare_run(
     output_dir: Path,
     project_root: Path,
     engine: str = "podman",
-    read_alignment_header: Callable[[Path], str] = _read_alignment_header,
+    read_alignment_header: Callable[[Path], str] = read_alignment_header,
     measured_image: tuple[dict[str, str], str] | None = None,
     hash_cache: dict[tuple[object, ...], str] | None = None,
 ) -> PreparedRun:
@@ -1211,7 +1207,7 @@ def prepare_run(
         path=str(inputs.loci_manifest),
     )
 
-    read_groups = _parse_alignment_read_groups(
+    read_groups = parse_alignment_read_groups(
         read_alignment_header(inputs.alignment),
         expected_sample_id=sample_id,
         alignment_path=inputs.alignment,
@@ -1279,7 +1275,7 @@ def run_hipstr(
     output_dir: Path,
     project_root: Path,
     engine: str = "podman",
-    read_alignment_header: Callable[[Path], str] = _read_alignment_header,
+    read_alignment_header: Callable[[Path], str] = read_alignment_header,
 ) -> int:
     """Run one HipSTR job end to end; return its exit code."""
     lock, lock_path, lock_wait = acquire_caller_execution_lock(project_root)
