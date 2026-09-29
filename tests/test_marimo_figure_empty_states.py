@@ -91,12 +91,19 @@ from pathlib import Path
 import pytest
 
 from snp_pipeline.reporting.pop_dashboard_tables import POP_DASHBOARD_TABLES
+from snp_pipeline.ssr_tables import SSR_TABLES
 from test_marimo_cell_outputs import cells, notebooks
 
-# The call that hands the page its checked tables. Nothing else is a seed: a
-# table read past it is a table nothing checked, and this module would be
-# wrong to claim a refusal for it.
+# The calls that hand a page its checked tables, each with the keys it answers
+# to. Nothing else is a seed: a table read past them is a table nothing
+# checked, and this module would be wrong to claim a refusal for it.
 TABLE_LOADER = "load_pop_dashboard_tables"
+TABLE_LOADERS = {
+    TABLE_LOADER: frozenset(spec.key for spec in POP_DASHBOARD_TABLES),
+    "load_ssr_dashboard_tables": frozenset(SSR_TABLES),
+}
+# The pages whose figures this check must find something to say about.
+CHECKED_PAGES = ("population_dashboard.py", "ssr_dashboard.py")
 
 # The notebook helper a figure draws its empty state through. Named rather
 # than sniffed out, and asserted to exist below, so renaming it fails loudly
@@ -120,7 +127,7 @@ EVERY_TABLE = "*"  # the loader's own result, before a subscript narrows it
 # three or four passes.
 FIXPOINT_PASSES = 32
 
-TABLE_KEYS = frozenset(spec.key for spec in POP_DASHBOARD_TABLES)
+TABLE_KEYS = frozenset().union(*TABLE_LOADERS.values())
 
 
 # --------------------------------------------------------------------------
@@ -248,7 +255,7 @@ def scope_taint(
             if (
                 isinstance(source, ast.Call)
                 and isinstance(source.func, ast.Name)
-                and source.func.id == TABLE_LOADER
+                and source.func.id in TABLE_LOADERS
             ):
                 for name in _assigned(node):
                     taint[name] = frozenset({EVERY_TABLE})
@@ -621,24 +628,40 @@ def test_a_figure_note_names_the_tables_it_is_fed_by(notebook: Path) -> None:
     )
 
 
+def page_table_keys(notebook: Path) -> frozenset[str]:
+    """The keys of the loaders this page actually calls, and no other page's."""
+    tree = ast.parse(notebook.read_text(encoding="utf-8"))
+    return frozenset().union(
+        *(
+            TABLE_LOADERS[node.func.id]
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in TABLE_LOADERS
+        )
+    )
+
+
 @pytest.mark.parametrize("notebook", notebooks(), ids=lambda path: path.name)
 def test_every_table_a_figure_names_is_one_the_page_checks(notebook: Path) -> None:
+    checked = page_table_keys(notebook)
     unknown = {
         key
         for state in figure_empty_states(notebook)
         for key in state.names
-        if key not in TABLE_KEYS
+        if key not in checked
     }
-    assert not unknown, f"no dashboard table answers to {sorted(unknown)}"
+    assert not unknown, f"no dashboard table this page reads answers to {sorted(unknown)}"
 
 
-def test_the_population_dashboard_has_figures_this_check_is_about() -> None:
+@pytest.mark.parametrize("page_name", CHECKED_PAGES)
+def test_the_checked_dashboards_have_figures_this_check_is_about(page_name: str) -> None:
     """The derivation is not passing by finding nothing.
 
     Every other test here is satisfied by an empty list, which is what a
     detector that has quietly stopped recognising the notebook returns.
     """
-    page = next(path for path in notebooks() if path.name == "population_dashboard.py")
+    page = next(path for path in notebooks() if path.name == page_name)
     states = figure_empty_states(page)
 
     assert [state for state in states if state.fed_by], "found no table-fed figure empty states"
@@ -647,12 +670,15 @@ def test_the_population_dashboard_has_figures_this_check_is_about() -> None:
         "everything, which would make the check meaningless in the other "
         "direction"
     )
-    assert {key for state in states for key in state.fed_by} <= TABLE_KEYS
+    assert {key for state in states for key in state.fed_by} <= page_table_keys(page)
 
 
-def test_the_population_dashboard_defines_the_helper_its_figures_draw_through() -> None:
+@pytest.mark.parametrize("page_name", CHECKED_PAGES)
+def test_the_checked_dashboards_define_the_helper_their_figures_draw_through(
+    page_name: str,
+) -> None:
     """Renaming the helper must fail here rather than disarm the check."""
-    page = next(path for path in notebooks() if path.name == "population_dashboard.py")
+    page = next(path for path in notebooks() if path.name == page_name)
     tree = ast.parse(page.read_text(encoding="utf-8"))
 
     helpers = cell_helpers(tree)

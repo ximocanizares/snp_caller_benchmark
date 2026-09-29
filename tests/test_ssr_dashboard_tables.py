@@ -27,6 +27,8 @@ from snp_pipeline.reporting.ssr_dashboard_tables import (  # noqa: E402
     load_ssr_build_manifest,
     load_ssr_dashboard_tables,
     locus_explorer_rows,
+    locus_overview_rows,
+    pair_agreement_series,
     ssr_build_status,
     ssr_empty_reason,
     stratum_accuracy_rows,
@@ -246,6 +248,14 @@ def test_a_stratum_with_nothing_to_measure_has_no_rate() -> None:
     assert (out["precision"], out["recall"], out["f1"]) == (None, None, None)
 
 
+def test_a_pooled_stratum_with_every_truth_variant_missed_scores_zero() -> None:
+    row = {"sample_id": "ALL", "coverage": "5.0", "seed": "42", "caller": "join_per_sample",
+           "variant_type": "SNP", "stratum": "ssr_bundle", "truth_tp": "0", "truth_fn": "4",
+           "query_tp": "0", "query_fp": "0", "query_unk": "0"}
+    (out,) = stratum_accuracy_rows([row], sample_id="ALL", coverage=5.0, variant_type="SNP")
+    assert (out["precision"], out["recall"], out["f1"]) == (None, 0.0, 0.0)
+
+
 def genotype(tool, locus, status="called", a1="0", a2="0", reason="", candidates=""):
     return {"sample_id": "HG002", "coverage": "5.0", "seed": "42", "tool": tool,
             "locus_id": locus, "period": "2", "period_class": "dinucleotide", "status": status,
@@ -300,3 +310,48 @@ def test_the_locus_explorer_puts_discordant_loci_first() -> None:
         discordant_only=True,
     )
     assert [row["locus_id"] for row in only] == ["b"]
+
+
+def test_the_locus_overview_counts_loci_and_truth_states_per_period_class() -> None:
+    loci = [
+        {"sample_id": "HG002", "locus_id": "a", "period_class": "homopolymer", "length_bp": "10"},
+        {"sample_id": "HG002", "locus_id": "b", "period_class": "dinucleotide", "length_bp": "20"},
+        {"sample_id": "HG003", "locus_id": "c", "period_class": "homopolymer", "length_bp": "8"},
+    ]
+    truth = [
+        {"sample_id": "HG002", "locus_id": "a", "status": "called", "allele_1": "0",
+         "allele_2": "1"},
+        {"sample_id": "HG002", "locus_id": "b", "status": "ambiguous", "allele_1": "",
+         "allele_2": ""},
+        {"sample_id": "HG003", "locus_id": "c", "status": "called", "allele_1": "0",
+         "allele_2": "0"},
+    ]
+    rows = {
+        (row["sample_id"], row["period_class"]): row
+        for row in locus_overview_rows(loci, truth)
+    }
+    assert rows[("HG002", "ALL")]["loci"] == 2
+    assert rows[("HG002", "ALL")]["bases"] == 30
+    assert rows[("HG002", "ALL")]["truth_non_reference"] == 1
+    assert rows[("HG002", "ALL")]["truth_ambiguous"] == 1
+    assert rows[("ALL", "homopolymer")]["loci"] == 2
+    assert rows[("HG003", "dinucleotide")]["loci"] == 0
+
+
+def test_a_pair_series_is_the_seed_mean_of_each_pairs_agreement_rate() -> None:
+    def row(seed, coverage, rate, pair=("hipstr", "join_per_sample")):
+        return {"sample_id": "ALL", "coverage": str(coverage), "seed": str(seed),
+                "tool_a": pair[0], "tool_b": pair[1], "period_class": "ALL",
+                "agreement_rate": rate}
+
+    rows = [
+        row(42, 5.0, "0.800000"),
+        row(43, 5.0, "0.600000"),
+        row(42, 300.0, "0.900000"),
+        row(42, 5.0, "", pair=("gatk", "deepvariant")),
+    ]
+    series = pair_agreement_series(rows, sample_id="ALL", period_class="ALL")
+    points = series[("hipstr", "join_per_sample")]
+    assert [point.coverage for point in points] == [5.0, 300.0]
+    assert points[0].mean == pytest.approx(0.7)
+    assert series[("gatk", "deepvariant")] == []

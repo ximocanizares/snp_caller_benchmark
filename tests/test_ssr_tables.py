@@ -361,3 +361,23 @@ def test_pooled_stratum_rows_sum_samples_and_recompute_their_rates() -> None:
     assert pooled[0]["samples"] == "HG002,HG003"
     assert (pooled[0]["query_tp"], pooled[0]["query_fp"]) == (1, 1)
     assert pooled[0]["precision"] == "0.500000"
+
+
+def test_a_stratum_whose_truth_was_all_missed_has_an_f1_of_zero_not_a_blank() -> None:
+    counts = count_happy_records_by_stratum(
+        [happy(105, "A", "G", query=(".", "NOCALL"), truth=("FN", "SNP"))], STRATA
+    )
+    rows = small_variant_stratum_rows(
+        counts,
+        summary={"SNP": HappySummaryCounts(truth_fn=1), "INDEL": HappySummaryCounts()},
+        sample_id="HG002",
+        coverage=300.0,
+        seed=42,
+        caller="join_per_sample",
+    )
+    missed = by(rows, variant_type="SNP", stratum="ssr_locus_homopolymer")[0]
+    # No calls: precision has nothing to divide. One truth variant, missed:
+    # recall and F1 are zero, and saying "blank" would hide the miss.
+    assert (missed["precision"], missed["recall"], missed["f1"]) == ("", "0.000000", "0.000000")
+    nothing = by(rows, variant_type="INDEL", stratum="satellite")[0]
+    assert nothing["f1"] == ""

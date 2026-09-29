@@ -30,7 +30,7 @@ from snp_pipeline.errors import InputValidationError
 from snp_pipeline.reporting.accuracy import CALLER_LABELS
 from snp_pipeline.reporting.pop_dashboard_tables import PopDashboardEmptyReason
 from snp_pipeline.ssr_genotypes import ERROR_TYPES, OUTSIDE_TYPED_REGIONS, SMALL_VARIANT_STRATA
-from snp_pipeline.ssr_tables import ALL_STRATA, SSR_TABLES, TOOL_ORDER, SsrTableSpec
+from snp_pipeline.ssr_tables import ALL_STRATA, SSR_TABLES, TOOL_ORDER, SsrTableSpec, f1_score
 
 SSR_DASHBOARD_ROOT_ENV = "SSR_DASHBOARD_ROOT"
 DEFAULT_SSR_DASHBOARD_ROOT = Path("results/ssr_benchmark")
@@ -420,6 +420,48 @@ def coverage_series(
     return series
 
 
+def pair_agreement_series(
+    rows: Iterable[Mapping[str, str]], *, sample_id: str, period_class: str
+) -> dict[tuple[str, str], list[CoveragePoint]]:
+    """Per tool pair, its agreement rate by coverage: mean, min and max over seeds."""
+    keyed = [
+        {**row, "tool": f"{row['tool_a']}|{row['tool_b']}"}
+        for row in rows
+        if row["sample_id"] == sample_id and row["period_class"] == period_class
+    ]
+    pairs = sorted(
+        {(row["tool_a"], row["tool_b"]) for row in keyed},
+        key=lambda pair: (TOOL_ORDER.index(pair[0]), TOOL_ORDER.index(pair[1])),
+    )
+    grouped: dict[str, list[Mapping[str, str]]] = {}
+    for row in keyed:
+        grouped.setdefault(row["tool"], []).append(row)
+    output: dict[tuple[str, str], list[CoveragePoint]] = {}
+    for first, second in pairs:
+        pair_rows = grouped[f"{first}|{second}"]
+        by_coverage: dict[float, list[float | None]] = {}
+        for row in pair_rows:
+            by_coverage.setdefault(float(row["coverage"]), []).append(
+                to_float(row["agreement_rate"])
+            )
+        points = []
+        for coverage, values in sorted(by_coverage.items()):
+            present = [value for value in values if value is not None]
+            if present:
+                points.append(
+                    CoveragePoint(
+                        coverage=coverage,
+                        mean=mean(present),
+                        low=min(present),
+                        high=max(present),
+                        seeds=len(present),
+                        seeds_without_value=len(values) - len(present),
+                    )
+                )
+        output[(first, second)] = points
+    return output
+
+
 def coverage_series_rows(
     series: Mapping[str, Sequence[CoveragePoint]], *, value: str
 ) -> list[dict[str, object]]:
@@ -561,11 +603,7 @@ def stratum_accuracy_rows(
             truth = counts["truth_tp"] + counts["truth_fn"]
             precision = counts["query_tp"] / called if called else None
             recall = counts["truth_tp"] / truth if truth else None
-            f1 = (
-                2 * precision * recall / (precision + recall)
-                if precision is not None and recall is not None and precision + recall
-                else (0.0 if precision == 0 and recall == 0 else None)
-            )
+            f1 = f1_score(precision, recall)
             output.append(
                 {
                     "caller": caller,
@@ -681,3 +719,51 @@ def locus_explorer_rows(
         )
     )
     return output
+
+
+def locus_overview_rows(
+    loci: Iterable[Mapping[str, str]], truth: Iterable[Mapping[str, str]]
+) -> list[dict[str, object]]:
+    """Per sample (and pooled) and period class: loci, their bases, and how many
+    the truth calls non-reference, leaves ambiguous or leaves uncalled."""
+    truth_by_locus = {(row["sample_id"], row["locus_id"]): row for row in truth}
+    loci = list(loci)
+    samples = sorted({row["sample_id"] for row in loci})
+    classes = [*(name for name in PERIOD_CLASS_LABELS if name != "ALL"), "ALL"]
+    counts: dict[tuple[str, str], dict[str, int]] = {
+        (sample, name): {
+            "loci": 0,
+            "bases": 0,
+            "truth_non_reference": 0,
+            "truth_ambiguous": 0,
+            "truth_no_call": 0,
+        }
+        for sample in (*samples, "ALL")
+        for name in classes
+    }
+    for row in loci:
+        truth_row = truth_by_locus.get((row["sample_id"], row["locus_id"]), {})
+        status = truth_row.get("status")
+        for sample in (row["sample_id"], "ALL"):
+            for name in (row["period_class"], "ALL"):
+                bucket = counts[(sample, name)]
+                bucket["loci"] += 1
+                bucket["bases"] += _int(row["length_bp"])
+                if status == "called" and (truth_row["allele_1"], truth_row["allele_2"]) != (
+                    "0",
+                    "0",
+                ):
+                    bucket["truth_non_reference"] += 1
+                elif status == "ambiguous":
+                    bucket["truth_ambiguous"] += 1
+                elif status == "no_call":
+                    bucket["truth_no_call"] += 1
+    return [
+        {
+            "sample_id": sample,
+            "period_class": name,
+            "period_class_label": PERIOD_CLASS_LABELS[name],
+            **values,
+        }
+        for (sample, name), values in counts.items()
+    ]

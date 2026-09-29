@@ -317,7 +317,8 @@ TABLE_DEFINITIONS: dict[str, dict[str, str]] = {
         "query_tp, query_fp, query_unk": "hap.py query-side decisions, by the query's type",
         "precision": "query_tp / (query_tp + query_fp)",
         "recall": "truth_tp / (truth_tp + truth_fn)",
-        "f1": "2 * precision * recall / (precision + recall); blank when either is",
+        "f1": "2 * precision * recall / (precision + recall); 0 when the stratum has truth "
+        "variants or calls but no true positive; blank only when it has neither",
         "filter_mode": "ALL: every query record, as hap.py's ALL rows count them",
     },
 }
@@ -776,11 +777,7 @@ class HappySummaryCounts:
     def row(self) -> dict[str, object]:
         precision = format_rate(self.query_tp, self.query_tp + self.query_fp)
         recall = format_rate(self.truth_tp, self.truth_tp + self.truth_fn)
-        if precision and recall:
-            p, r = float(precision), float(recall)
-            f1 = f"{2 * p * r / (p + r):.{RATE_DECIMALS}f}" if p + r else f"{0:.{RATE_DECIMALS}f}"
-        else:
-            f1 = ""
+        f1 = f1_text(precision, recall)
         return {
             "truth_tp": self.truth_tp,
             "truth_fn": self.truth_fn,
@@ -791,6 +788,29 @@ class HappySummaryCounts:
             "recall": recall,
             "f1": f1,
         }
+
+
+def f1_score(precision: float | None, recall: float | None) -> float | None:
+    """The harmonic mean where both exist; zero where one exists and the stratum
+    has no true positive; undefined only when it has neither truth nor calls.
+
+    A stratum whose every truth variant was missed and where the caller made no
+    call has no precision (nothing to divide) and a recall of zero; its F1 is
+    zero, as the count form 2TP / (2TP + FP + FN) says. Leaving it blank would
+    read as "nothing to measure" over a stratum where everything was missed.
+    """
+    if precision is None and recall is None:
+        return None
+    if precision is None or recall is None:
+        return 0.0
+    return 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+
+
+def f1_text(precision: str, recall: str) -> str:
+    value = f1_score(
+        float(precision) if precision else None, float(recall) if recall else None
+    )
+    return "" if value is None else f"{value:.{RATE_DECIMALS}f}"
 
 
 def _variant_type(decision: str, variant_type: str, record: HappyRecord) -> str:
