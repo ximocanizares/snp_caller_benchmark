@@ -25,6 +25,11 @@ own project and imports this one.
   own image pinned by digest, for a locus-by-locus SSR comparison. HipSTR is
   not a SNP caller: it stays out of the caller interface and the SNP tables.
   `config/hipstr_ssr_genotyping.example.yaml` documents every setting.
+- **An SSR benchmark** (`snp_pipeline.ssr_benchmark`, `marimo/ssr_dashboard.py`):
+  each locus's length genotype from HipSTR and from every small-variant
+  caller, by one stated overlap rule (`snp_pipeline.ssr_genotypes`), against
+  the truth, across coverages and between tools, plus hap.py accuracy split
+  by typed-region stratum. `config/ssr_benchmark.example.yaml` documents it.
 
 ## Using it from an analysis project
 
