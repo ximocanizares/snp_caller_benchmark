@@ -42,7 +42,14 @@ POP_ALLELE_CONCORDANCE_SUMMARY_SCHEMA_VERSION = "ibs-allele-concordance-summary-
 POP_GENOTYPE_CONCORDANCE_SUMMARY_SCHEMA_VERSION = "ibs-genotype-concordance-summary-v1"
 POP_ALLELE_FREQUENCY_SUMMARY_SCHEMA_VERSION = "ibs-allele-frequency-summary-v1"
 POP_SAMPLE_CONCORDANCE_SUMMARY_SCHEMA_VERSION = "ibs-sample-concordance-summary-v1"
-POP_QUALITY_FILTER_SUMMARY_SCHEMA_VERSION = "ibs-quality-filter-summary-v1"
+# v2: every allele_status x qual_bin row now has a rollup over FILTER
+# categories (truth_af_bin=ALL, filter_category=ALL), the row the dashboard's
+# QUAL threshold sweep sums. The columns are v1's; the row set is not, and a v1
+# table read by that sweep draws a reference recall of zero for every caller at
+# every threshold. The version is also what makes the summary stage rebuild:
+# its fingerprint hashes this string and never the output bytes, so without the
+# bump a rerun over unchanged comparisons reuses the table that drew zeros.
+POP_QUALITY_FILTER_SUMMARY_SCHEMA_VERSION = "ibs-quality-filter-summary-v2"
 POP_GENOTYPE_QUALITY_SUMMARY_SCHEMA_VERSION = "ibs-genotype-quality-summary-v3"
 # What a reader of these six published summaries accepts, following the tuples
 # pop_comparison.py keeps for the three tables this package reads back.
@@ -69,6 +76,8 @@ READABLE_POP_ALLELE_FREQUENCY_SUMMARY_SCHEMA_VERSIONS = (
 READABLE_POP_SAMPLE_CONCORDANCE_SUMMARY_SCHEMA_VERSIONS = (
     POP_SAMPLE_CONCORDANCE_SUMMARY_SCHEMA_VERSION,
 )
+# v1 is left out on purpose, although every column it has is v2's: the rows it
+# lacks are the ones the QUAL threshold sweep sums, so reading it is the defect.
 READABLE_POP_QUALITY_FILTER_SUMMARY_SCHEMA_VERSIONS = (
     POP_QUALITY_FILTER_SUMMARY_SCHEMA_VERSION,
 )
@@ -819,6 +828,15 @@ def _quality_summary_keys(
     return (
         (caller, variant_type, truth_af_bin, allele_status, filter_category, qual_bin),
         (caller, variant_type, "ALL", allele_status, filter_category, qual_bin),
+        # The status x QUAL-bin rollup over FILTER categories, which is what the
+        # dashboard's QUAL threshold sweep sums. It is this table's counterpart
+        # of the genotype quality table's ("ALL", gq_bin, "ALL"): the swept bin
+        # kept and the other dimension rolled up. The GQ sweep can take status
+        # ALL because concordant and discordant are columns there; here the
+        # allele status is a dimension, so the rollup has to keep it. Without
+        # it the sweep's shared, query-only and reference-only counts are sums
+        # over nothing.
+        (caller, variant_type, "ALL", allele_status, "ALL", qual_bin),
         (caller, variant_type, "ALL", allele_status, "ALL", "ALL"),
         (caller, variant_type, "ALL", "ALL", filter_category, "ALL"),
         (caller, variant_type, "ALL", "ALL", "ALL", qual_bin),
@@ -988,6 +1006,13 @@ def _filter_category(value: str) -> str:
     if value == "PASS":
         return "PASS"
     return "FILTERED"
+
+
+# Every label _qual_bin returns, lowest QUAL first. The dashboard's threshold
+# sweep is defined over these, and checks that a status's bins add up to its
+# total, so a bin added below and not here makes the sweep refuse rather than
+# silently leave the new bin out.
+QUAL_BINS = ("missing", "0", "1-9", "10-19", "20-29", "30-49", "50-99", "100+")
 
 
 def _qual_bin(value: str) -> str:

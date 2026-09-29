@@ -55,6 +55,7 @@ from snp_pipeline.reporting.pop_dashboard_tables import (
     pop_dashboard_empty_reason,
     pop_dashboard_partial_reads,
     pop_dashboard_schema_problems,
+    pop_qual_threshold_sweep,
     sample_pop_distance_pairs,
 )
 
@@ -1747,3 +1748,209 @@ def test_a_cap_the_files_do_not_reach_says_nothing(tmp_path: Path) -> None:
 
     assert reads["af_detail"].truncation is None
     assert pop_dashboard_partial_reads(reads.values()) == []
+
+
+# ---------------------------------------------------------------------------
+# The QUAL threshold sweep, which is computed here rather than in a cell.
+# ---------------------------------------------------------------------------
+
+# The version the study's own tables/quality_filter_summary.tsv carries: written
+# before the builder emitted the allele_status x qual_bin rollup the sweep reads.
+PRE_ROLLUP_QUALITY_FILTER_SUMMARY_SCHEMA_VERSION = "ibs-quality-filter-summary-v1"
+
+
+def _rollup_summary_root(tmp_path: Path) -> Path:
+    """The builder's own quality table over a fixture with known counts.
+
+    Built by ``build_pop_comparison_summary`` rather than written by hand, so
+    what the sweep is tested against is what the stage publishes -- the
+    defect was a row the sweep assumed and the builder never wrote, which a
+    hand-written fixture carrying that row would have hidden.
+    """
+    from test_pop_comparison_summary import _build_rollup_summary  # noqa: PLC0415
+
+    return _build_rollup_summary(tmp_path).output_dir
+
+
+def _load_summary_tables(tables: Path) -> dict:
+    return load_pop_dashboard_tables(
+        comparison_tables_root=tables,
+        summaries_root=tables / "absent_summaries",
+        population_structure_dir=tables / "absent_structure",
+    )
+
+
+def _sweep_row(sweep, caller: str, variant_type: str, threshold: str) -> dict:
+    return next(
+        row
+        for row in sweep.rows
+        if row["caller_key"] == caller
+        and row["variant_type"] == variant_type
+        and row["threshold"] == threshold
+    )
+
+
+def _drop_rows(path: Path, predicate) -> None:
+    with path.open(encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle, delimiter="\t")
+        fieldnames = tuple(reader.fieldnames or ())
+        kept = [row for row in reader if not predicate(row)]
+    write_tsv(path, fieldnames, kept)
+
+
+def _is_status_rollup(row: dict[str, str]) -> bool:
+    """The rows the builder did not write before the fix."""
+    return (
+        row["truth_af_bin"] == "ALL"
+        and row["filter_category"] == "ALL"
+        and row["allele_status"] != "ALL"
+        and row["qual_bin"] != "ALL"
+    )
+
+
+def test_the_qual_sweep_counts_the_alleles_the_builder_published(tmp_path: Path) -> None:
+    """Non-zero where the table has alleles, and equal to the table's own totals.
+
+    The sweep used to sum rows that did not exist and draw a reference recall
+    of zero for every caller at every threshold. At the ``any`` threshold it
+    must count every allele of each status, so its shared count is checked
+    against ``allele_concordance_summary.tsv``, the other table that counts
+    them.
+    """
+    reads = _load_summary_tables(_rollup_summary_root(tmp_path))
+    assert reads["quality_summary"].problem is None
+
+    sweep = pop_qual_threshold_sweep(reads["quality_summary"].rows)
+
+    assert sweep.problem is None
+    allele_totals = next(
+        row
+        for row in reads["comparison_summary"].rows
+        if row["caller"] == "freebayes"
+        and row["variant_type"] == "SNP"
+        and row["truth_af_bin"] == "ALL"
+    )
+    everything = _sweep_row(sweep, "freebayes", "SNP", "any")
+    assert everything["shared_alleles"] == int(allele_totals["shared_allele_count"]) == 2
+    assert everything["reference_only_alleles"] == int(
+        allele_totals["reference_only_allele_count"]
+    )
+    assert everything["query_only_alleles"] == int(allele_totals["query_only_allele_count"])
+    assert everything["retained_alleles"] == int(allele_totals["allele_count"]) == 5
+    assert everything["retained_fraction"] == 1.0
+    assert everything["reference_recall"] == pytest.approx(2 / 3)
+
+    # The reference-only allele has no QUAL, so any numeric threshold drops it;
+    # both shared alleles are at QUAL 50 or above, both query-only ones below 20.
+    at_ten = _sweep_row(sweep, "freebayes", "SNP", ">=10")
+    assert (at_ten["shared_alleles"], at_ten["query_only_alleles"]) == (2, 2)
+    assert at_ten["reference_only_alleles"] == 0
+    assert at_ten["reference_recall"] == pytest.approx(2 / 3)
+    at_twenty = _sweep_row(sweep, "freebayes", "SNP", ">=20")
+    assert (at_twenty["shared_alleles"], at_twenty["query_only_alleles"]) == (2, 0)
+    assert at_twenty["query_only_fraction"] == 0.0
+    # A threshold that keeps nothing keeps nothing, and a fraction of nothing
+    # is not zero: it has no value.
+    at_hundred = _sweep_row(sweep, "freebayes", "SNP", ">=100")
+    assert at_hundred["retained_alleles"] == 0
+    assert at_hundred["reference_recall"] == 0.0
+    assert at_hundred["query_only_fraction"] is None
+
+
+def test_a_qual_table_without_the_status_rollup_is_a_problem_not_a_zero_curve(
+    tmp_path: Path,
+) -> None:
+    """The table the builder wrote before the fix, stamped with today's version.
+
+    Its status totals are there and its status x QUAL-bin rollup is not, which
+    is exactly the shape that drew zeros. The version check cannot catch it --
+    this file claims a version whose writer emits the rollup -- so the sweep
+    checks the rows it sums against the totals they must add up to, and says
+    which are missing rather than drawing them as zero.
+    """
+    tables = _rollup_summary_root(tmp_path)
+    _drop_rows(tables / "quality_filter_summary.tsv", _is_status_rollup)
+    reads = _load_summary_tables(tables)
+    assert reads["quality_summary"].problem is None
+
+    sweep = pop_qual_threshold_sweep(reads["quality_summary"].rows)
+
+    assert sweep.rows == ()
+    assert sweep.problem is not None
+    assert "quality_filter_summary" in sweep.problem
+    for status in ("shared", "query_only", "reference_only"):
+        assert f"freebayes SNP {status}" in sweep.problem
+    assert "build_pop_comparison_summary" in sweep.problem
+
+
+def test_a_qual_rollup_that_does_not_add_up_to_its_total_is_a_problem(
+    tmp_path: Path,
+) -> None:
+    """Part of a rollup is not a smaller sweep, it is a wrong one."""
+    tables = _rollup_summary_root(tmp_path)
+    _drop_rows(
+        tables / "quality_filter_summary.tsv",
+        lambda row: _is_status_rollup(row)
+        and row["allele_status"] == "query_only"
+        and row["qual_bin"] == "10-19",
+    )
+
+    sweep = pop_qual_threshold_sweep(_load_summary_tables(tables)["quality_summary"].rows)
+
+    assert sweep.rows == ()
+    assert sweep.problem is not None
+    assert "freebayes SNP query_only" in sweep.problem
+    assert "freebayes SNP shared" not in sweep.problem
+
+
+def test_a_quality_table_written_before_the_rollup_is_refused(tmp_path: Path) -> None:
+    """v1 tables lack the rollup, so a reader that accepted v1 would draw zeros.
+
+    Refused by version rather than by the sweep's own check, because the
+    version is what a skipped rebuild hands back untouched: the summary stage
+    reuses its outputs when its fingerprint matches, and the fingerprint hashes
+    this version. Without the bump a rebuild on unchanged comparisons would
+    keep the table that drew zeros.
+    """
+    assert PRE_ROLLUP_QUALITY_FILTER_SUMMARY_SCHEMA_VERSION != (
+        POP_QUALITY_FILTER_SUMMARY_SCHEMA_VERSION
+    )
+    tables = _rollup_summary_root(tmp_path)
+    _drop_rows(tables / "quality_filter_summary.tsv", _is_status_rollup)
+    _restamp(
+        tables / "quality_filter_summary.tsv",
+        PRE_ROLLUP_QUALITY_FILTER_SUMMARY_SCHEMA_VERSION,
+    )
+
+    reads = _load_summary_tables(tables)
+
+    read = reads["quality_summary"]
+    assert read.rows == []
+    assert read.problem is not None
+    assert PRE_ROLLUP_QUALITY_FILTER_SUMMARY_SCHEMA_VERSION in read.problem
+    assert pop_qual_threshold_sweep(read.rows).rows == ()
+    assert pop_dashboard_empty_reason(reads, "No QUAL threshold rows", "quality_summary").refused
+
+
+def test_a_qual_count_that_is_not_a_count_is_a_problem_not_a_zero() -> None:
+    """A blank count is not zero alleles, and the page is not the place to raise."""
+    row = _filled(
+        QUALITY_SUMMARY_FIELDNAMES,
+        {
+            "schema_version": POP_QUALITY_FILTER_SUMMARY_SCHEMA_VERSION,
+            "caller": "freebayes",
+            "variant_type": "SNP",
+            "truth_af_bin": "ALL",
+            "allele_status": "shared",
+            "filter_category": "ALL",
+            "qual_bin": "ALL",
+            "allele_count": "",
+        },
+    )
+
+    sweep = pop_qual_threshold_sweep([row])
+
+    assert sweep.rows == ()
+    assert sweep.problem is not None
+    assert "freebayes SNP shared" in sweep.problem
+    assert "is not a count" in sweep.problem

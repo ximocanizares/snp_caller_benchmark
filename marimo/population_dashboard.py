@@ -28,6 +28,7 @@ def _():
         pop_dashboard_empty_reason,
         pop_dashboard_partial_reads,
         pop_dashboard_schema_problems,
+        pop_qual_threshold_sweep,
     )
 
     return (
@@ -45,6 +46,7 @@ def _():
         pop_dashboard_empty_reason,
         pop_dashboard_partial_reads,
         pop_dashboard_schema_problems,
+        pop_qual_threshold_sweep,
         textwrap,
         POP_DASHBOARD_DISTANCE_MAX_CALLERS,
         POP_DASHBOARD_DISTANCE_MAX_PAIRS,
@@ -2953,71 +2955,19 @@ def _(
 
 
 @app.cell
-def _(quality_summary_rows, short_label, to_float):
-    _qual_bin_order = ("missing", "0", "1-9", "10-19", "20-29", "30-49", "50-99", "100+")
-    _qual_thresholds = (
-        ("any", _qual_bin_order),
-        (">=0", ("0", "1-9", "10-19", "20-29", "30-49", "50-99", "100+")),
-        (">=1", ("1-9", "10-19", "20-29", "30-49", "50-99", "100+")),
-        (">=10", ("10-19", "20-29", "30-49", "50-99", "100+")),
-        (">=20", ("20-29", "30-49", "50-99", "100+")),
-        (">=30", ("30-49", "50-99", "100+")),
-        (">=50", ("50-99", "100+")),
-        (">=100", ("100+",)),
-    )
-    _status_totals = {}
-    _counts_by_bin = {}
-    for _row in quality_summary_rows:
-        if (
-            _row.get("truth_af_bin") != "ALL"
-            or _row.get("filter_category") != "ALL"
-            or _row.get("variant_type") == "ALL"
-        ):
-            continue
-        _key = (_row.get("caller", ""), _row.get("variant_type", ""), _row.get("allele_status", ""))
-        if _row.get("qual_bin") == "ALL":
-            _status_totals[_key] = to_float(_row.get("allele_count"))
-        elif _row.get("qual_bin") not in {"", "ALL"}:
-            _counts_by_bin[(*_key, _row.get("qual_bin", ""))] = to_float(_row.get("allele_count"))
-    quality_threshold_rows = []
-    for _caller, _variant_type in sorted({(key[0], key[1]) for key in _status_totals}):
-        _shared_total = _status_totals.get((_caller, _variant_type, "shared"), 0.0)
-        _reference_only_total = _status_totals.get((_caller, _variant_type, "reference_only"), 0.0)
-        _query_only_total = _status_totals.get((_caller, _variant_type, "query_only"), 0.0)
-        _allele_total = _shared_total + _reference_only_total + _query_only_total
-        _reference_denominator = _shared_total + _reference_only_total
-        for _threshold_label, _included_bins in _qual_thresholds:
-            _shared = sum(
-                _counts_by_bin.get((_caller, _variant_type, "shared", _bin), 0.0)
-                for _bin in _included_bins
-            )
-            _query_only = sum(
-                _counts_by_bin.get((_caller, _variant_type, "query_only", _bin), 0.0)
-                for _bin in _included_bins
-            )
-            _reference_only = sum(
-                _counts_by_bin.get((_caller, _variant_type, "reference_only", _bin), 0.0)
-                for _bin in _included_bins
-            )
-            _retained = _shared + _query_only + _reference_only
-            quality_threshold_rows.append(
-                {
-                    "caller_key": _caller,
-                    "caller": short_label(_caller),
-                    "variant_type": _variant_type,
-                    "threshold": _threshold_label,
-                    "retained_alleles": _retained,
-                    "retained_fraction": _retained / _allele_total if _allele_total else 0.0,
-                    "reference_recall": _shared / _reference_denominator
-                    if _reference_denominator
-                    else 0.0,
-                    "query_only_fraction": _query_only / _retained if _retained else 0.0,
-                    "shared_alleles": _shared,
-                    "reference_only_alleles": _reference_only,
-                    "query_only_alleles": _query_only,
-                }
-            )
-    return (quality_threshold_rows,)
+def _(pop_qual_threshold_sweep, quality_summary_rows, short_label):
+    # Computed in reporting/pop_dashboard_tables.py rather than here, so a test
+    # can drive it. The cell this replaced summed rows the summary builder
+    # never wrote -- one allele status, one QUAL bin, every FILTER category --
+    # and drew a reference recall of zero for every caller at every threshold.
+    # The function checks those rows add up to each status total first, and
+    # hands back why they do not instead of a sweep of zeros.
+    _sweep = pop_qual_threshold_sweep(quality_summary_rows)
+    quality_threshold_rows = [
+        {**row, "caller": short_label(row["caller_key"])} for row in _sweep.rows
+    ]
+    quality_threshold_problem = _sweep.problem or ""
+    return quality_threshold_problem, quality_threshold_rows
 
 
 @app.cell
@@ -3108,7 +3058,17 @@ def _(genotype_quality_summary_rows, short_label, to_float):
 
 
 @app.cell
-def _(fmt_count, genotype_threshold_rows, mo, quality_threshold_rows):
+def _(
+    fmt_count,
+    genotype_threshold_rows,
+    mo,
+    quality_threshold_problem,
+    quality_threshold_rows,
+):
+    def _rounded(value):
+        # A ratio with nothing under it has no value; it is not zero.
+        return None if value is None else round(value, 4)
+
     _quality_preview = [
         {
             "metric": "QUAL",
@@ -3116,9 +3076,9 @@ def _(fmt_count, genotype_threshold_rows, mo, quality_threshold_rows):
             "variant_type": row["variant_type"],
             "threshold": row["threshold"],
             "retained": fmt_count(row["retained_alleles"]),
-            "retained_fraction": round(row["retained_fraction"], 4),
-            "reference_recall": round(row["reference_recall"], 4),
-            "query_only_fraction": round(row["query_only_fraction"], 4),
+            "retained_fraction": _rounded(row["retained_fraction"]),
+            "reference_recall": _rounded(row["reference_recall"]),
+            "query_only_fraction": _rounded(row["query_only_fraction"]),
         }
         for row in quality_threshold_rows
     ]
@@ -3146,6 +3106,11 @@ def _(fmt_count, genotype_threshold_rows, mo, quality_threshold_rows):
                 ),
                 kind="info",
             ),
+            *(
+                [mo.callout(mo.md(quality_threshold_problem), kind="danger")]
+                if quality_threshold_problem
+                else []
+            ),
             mo.ui.table([*_quality_preview, *_genotype_preview], page_size=30),
         ]
     )
@@ -3158,6 +3123,7 @@ def _(
     empty_figure_note,
     mo,
     plt,
+    quality_threshold_problem,
     quality_threshold_rows,
     short_label,
     variant_type_order,
@@ -3183,9 +3149,15 @@ def _(
                 }
                 if not _values_by_threshold:
                     continue
+                # A threshold with no value is a gap in the line, not a zero.
                 _ax.plot(
                     _x,
-                    [_values_by_threshold.get(_threshold, 0.0) for _threshold in _threshold_order],
+                    [
+                        float("nan")
+                        if _values_by_threshold.get(_threshold) is None
+                        else _values_by_threshold[_threshold]
+                        for _threshold in _threshold_order
+                    ],
                     marker="o",
                     linewidth=1.5,
                     label=short_label(_caller),
@@ -3209,7 +3181,11 @@ def _(
             fontsize=7,
         )
     else:
-        empty_figure_note(axes_qual_sweep[0], "No QUAL threshold rows", "quality_summary")
+        empty_figure_note(
+            axes_qual_sweep[0],
+            quality_threshold_problem or "No QUAL threshold rows",
+            "quality_summary",
+        )
     fig_qual_sweep.subplots_adjust(left=0.08, right=0.98, bottom=0.28, wspace=0.18)
     mo.vstack(
         [

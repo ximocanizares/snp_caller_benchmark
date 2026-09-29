@@ -1382,3 +1382,55 @@ def test_the_trio_dashboard_finds_a_run_where_its_writer_put_it(
     for caller, values in expected.items():
         assert shown[caller]["duration_seconds"] == values["duration_seconds"]
         assert shown[caller]["max_rss_mb"] == values["max_rss_mb"]
+# Appended by the QUAL threshold sweep fix: what the sweep panel shows.
+
+
+def _qual_sweep_rows(page: str) -> list[dict]:
+    """The QUAL rows of the page's threshold-sweep preview table, if any."""
+    return [
+        row
+        for rows in _rendered_tables(page)
+        for row in rows
+        if isinstance(row, dict) and row.get("metric") == "QUAL"
+    ]
+
+
+def test_the_ibs_qual_sweep_shows_the_alleles_its_table_counts(tmp_path: Path) -> None:
+    """The sweep panel draws the builder's counts, or says why it cannot.
+
+    The page used to sum rows the builder never wrote and show a reference
+    recall of 0 for every caller at every threshold -- a panel of plausible
+    zeros. Both renders here read a table the builder itself wrote. The second
+    has the status x QUAL-bin rollup taken out, which is the shape every table
+    written before the fix has, and must show no sweep rows and the reason.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from test_pop_comparison_summary import _build_rollup_summary  # noqa: PLC0415
+    from test_pop_dashboard_tables import _drop_rows, _is_status_rollup  # noqa: PLC0415
+
+    (tmp_path / "fixed").mkdir()
+    (tmp_path / "stale").mkdir()
+    fixed_tables = _build_rollup_summary(tmp_path / "fixed").output_dir
+    stale_tables = _build_rollup_summary(tmp_path / "stale").output_dir
+    _drop_rows(stale_tables / "quality_filter_summary.tsv", _is_status_rollup)
+
+    fixed = _population_page(fixed_tables.parent, tmp_path, "qual_sweep_fixed")
+    stale = _population_page(stale_tables.parent, tmp_path, "qual_sweep_stale")
+
+    assert failed_cells(fixed) == [], failed_cells(fixed)
+    assert failed_cells(stale) == [], failed_cells(stale)
+
+    shown = {
+        (row["caller"], row["variant_type"], row["threshold"]): row
+        for row in _qual_sweep_rows(fixed)
+    }
+    everything = shown[("FreeBayes", "SNP", "any")]
+    assert everything["retained"] == "5"
+    assert everything["reference_recall"] == round(2 / 3, 4)
+    assert shown[("FreeBayes", "SNP", ">=20")]["reference_recall"] == round(2 / 3, 4)
+    assert shown[("FreeBayes", "SNP", ">=20")]["query_only_fraction"] == 0.0
+
+    assert _qual_sweep_rows(stale) == []
+    stale_text = _population_page_text(stale)
+    assert "status x QUAL-bin rollup" in stale_text
+    assert "freebayes SNP shared" in stale_text

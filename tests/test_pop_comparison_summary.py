@@ -682,3 +682,141 @@ def test_the_gq_source_breakdown_counts_a_merged_row_that_could_not_be_scored() 
     ) == len(rows)
     # And the unscored row is not dragged into the mean as a zero.
     assert stats.gq_observed == 2
+
+
+# The rollup the IBS dashboard's QUAL threshold sweep reads: one row per
+# (caller, variant_type, allele_status, qual_bin) at truth_af_bin=ALL and
+# filter_category=ALL. The sweep sums shared, query-only and reference-only
+# alleles bin by bin, so without this row every one of those sums is zero.
+_QUAL_SWEEP_SCOPE = {"truth_af_bin": "ALL", "filter_category": "ALL"}
+
+
+def _write_rollup_reference_vcf(path: Path) -> None:
+    path.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##contig=<ID=chr1,length=100>\n"
+        "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n"
+        "chr1\t1\t.\tA\tC\t50\tPASS\t.\tGT\t0/1\t1/1\n"
+        "chr1\t2\t.\tA\tG\t50\tPASS\t.\tGT\t0/1\t0/0\n"
+        "chr1\t4\t.\tA\tT\t50\tPASS\t.\tGT\t0/1\t0/1\n",
+        encoding="utf-8",
+    )
+
+
+def _write_rollup_caller_vcf(path: Path) -> None:
+    """Two alleles of one status in one QUAL bin, under two FILTER categories.
+
+    chr1:1 and chr1:4 are both shared and both in the 50-99 bin, one PASS and
+    one filtered; chr1:3 and chr1:5 are both query-only in the 10-19 bin, one
+    with no FILTER and one PASS. chr1:2 is the reference-only allele, which has
+    no caller QUAL at all. A rollup that summed nothing -- or only one filter
+    category -- cannot produce the counts asserted on below.
+    """
+    path.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##contig=<ID=chr1,length=100>\n"
+        "##FILTER=<ID=lowQ,Description=\"Low quality\">\n"
+        "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n"
+        "chr1\t1\t.\tA\tC\t50\tPASS\t.\tGT\t0/1\t1/1\n"
+        "chr1\t3\t.\tA\tG\t12\t.\t.\tGT\t0/1\t0/0\n"
+        "chr1\t4\t.\tA\tT\t60\tlowQ\t.\tGT\t0/1\t0/1\n"
+        "chr1\t5\t.\tA\tC\t15\tPASS\t.\tGT\t0/0\t0/1\n",
+        encoding="utf-8",
+    )
+
+
+def _build_rollup_summary(tmp_path: Path):
+    config_path = _write_population_config(tmp_path)
+    reference_vcf = tmp_path / "truth_reference_cohort.normalized.vcf"
+    caller_vcf = tmp_path / "freebayes.normalized.vcf"
+    _write_rollup_reference_vcf(reference_vcf)
+    _write_rollup_caller_vcf(caller_vcf)
+    config = load_population_config(config_path, project_root=tmp_path)
+    reference = build_pop_reference_tables(config, reference_vcf=reference_vcf)
+    comparison = build_pop_caller_comparison(
+        config,
+        caller="freebayes",
+        caller_vcf=caller_vcf,
+        reference_alleles=reference.allele_table,
+        reference_genotypes=reference.genotype_table,
+    )
+    return build_pop_comparison_summary(config, comparison_dirs=(comparison.output_dir,))
+
+
+def test_quality_summary_rolls_each_allele_status_up_over_filter_categories(
+    tmp_path: Path,
+) -> None:
+    """Every status x QUAL-bin row has a filter_category=ALL row summing it.
+
+    The builder wrote status x bin only per FILTER category, and status=ALL x
+    bin only as the rollup, so the one combination the dashboard's QUAL
+    threshold sweep reads -- a specific status, a specific bin, every FILTER
+    category -- was never written. The sweep summed rows that were not there
+    and drew a reference recall of zero for every caller at every threshold,
+    which looks like a result.
+
+    The GQ and DP sweeps did not have the defect because their rollups over
+    the other binned dimension exist; this pins the QUAL table to the same
+    shape, and pins that the rollup is a sum and not a copy of one category.
+    """
+    result = _build_rollup_summary(tmp_path)
+    rows = _read_tsv(result.quality_summary_table)
+
+    per_category: dict[tuple[str, str, str, str], list[dict[str, str]]] = {}
+    rollup: dict[tuple[str, str, str, str], dict[str, str]] = {}
+    for row in rows:
+        if (
+            row["truth_af_bin"] != "ALL"
+            or row["variant_type"] == "ALL"
+            or row["allele_status"] == "ALL"
+            or row["qual_bin"] == "ALL"
+        ):
+            continue
+        key = (row["caller"], row["variant_type"], row["allele_status"], row["qual_bin"])
+        if row["filter_category"] == "ALL":
+            rollup[key] = row
+        else:
+            per_category.setdefault(key, []).append(row)
+
+    # The fixture writes status x bin rows at all, or everything below is vacuous.
+    assert per_category
+    assert set(rollup) == set(per_category)
+    for key, category_rows in per_category.items():
+        assert int(rollup[key]["allele_count"]) == sum(
+            int(row["allele_count"]) for row in category_rows
+        ), key
+        assert int(rollup[key]["qual_observed_count"]) == sum(
+            int(row["qual_observed_count"]) for row in category_rows
+        ), key
+
+    shared = ("freebayes", "SNP", "shared", "50-99")
+    assert {row["filter_category"] for row in per_category[shared]} == {"PASS", "FILTERED"}
+    assert rollup[shared]["allele_count"] == "2"
+    assert rollup[shared]["mean_qual"] == "55"
+    assert rollup[shared]["min_qual"] == "50"
+    assert rollup[shared]["max_qual"] == "60"
+    query_only = ("freebayes", "SNP", "query_only", "10-19")
+    assert {row["filter_category"] for row in per_category[query_only]} == {"PASS", "MISSING"}
+    assert rollup[query_only]["allele_count"] == "2"
+    reference_only = ("freebayes", "SNP", "reference_only", "missing")
+    assert rollup[reference_only]["allele_count"] == "1"
+    assert rollup[reference_only]["qual_observed_count"] == "0"
+
+    # And each status's bins add up to that status's total, which is what lets
+    # the sweep's "any" threshold be checked against the table itself.
+    totals = {
+        (row["caller"], row["variant_type"], row["allele_status"]): int(row["allele_count"])
+        for row in rows
+        if row["truth_af_bin"] == "ALL"
+        and row["filter_category"] == "ALL"
+        and row["qual_bin"] == "ALL"
+        and row["variant_type"] != "ALL"
+        and row["allele_status"] != "ALL"
+    }
+    assert set(totals) == {key[:3] for key in rollup}
+    for status_key, total in totals.items():
+        assert sum(
+            int(row["allele_count"]) for key, row in rollup.items() if key[:3] == status_key
+        ) == total, status_key

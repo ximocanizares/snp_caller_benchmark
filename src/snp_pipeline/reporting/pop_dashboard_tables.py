@@ -36,6 +36,7 @@ from typing import Iterable, Mapping, Sequence
 
 from snp_pipeline.errors import InputValidationError
 from snp_pipeline.pop_comparison_summary import (
+    QUAL_BINS,
     READABLE_POP_ALLELE_CONCORDANCE_SUMMARY_SCHEMA_VERSIONS,
     READABLE_POP_ALLELE_FREQUENCY_SUMMARY_SCHEMA_VERSIONS,
     READABLE_POP_GENOTYPE_CONCORDANCE_SUMMARY_SCHEMA_VERSIONS,
@@ -967,6 +968,174 @@ def _read_validated(
             schema_version = found
             rows.append(row)
     return rows, schema_version, None
+
+
+# ---------------------------------------------------------------------------
+# The QUAL threshold sweep, which sums rows the page has to be able to find.
+#
+# It was a notebook cell, and the rows it summed -- one allele_status, one QUAL
+# bin, every FILTER category -- were never written by the builder. Each sum
+# over them was a sum over nothing, and the cell drew it: a reference recall of
+# zero for every caller at every threshold, which reads as a result. It lives
+# here now so a test can drive it, and it checks the rows it sums before
+# summing them, because a zero it cannot tell from an absent row is the defect.
+# ---------------------------------------------------------------------------
+
+# The statuses a sweep counts, and the order its QUAL bins rise in.
+POP_QUAL_SWEEP_STATUSES = ("shared", "reference_only", "query_only")
+
+# Each threshold and the bins it keeps. ``any`` keeps the ``missing`` bin --
+# every reference-only allele is there, having no caller QUAL -- and every
+# numeric threshold drops it. The bins are discrete, so the sweep is too.
+POP_QUAL_SWEEP_THRESHOLDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("any", QUAL_BINS),
+    (">=0", QUAL_BINS[1:]),
+    (">=1", QUAL_BINS[2:]),
+    (">=10", QUAL_BINS[3:]),
+    (">=20", QUAL_BINS[4:]),
+    (">=30", QUAL_BINS[5:]),
+    (">=50", QUAL_BINS[6:]),
+    (">=100", QUAL_BINS[7:]),
+)
+
+# How many (caller, variant type, status) keys a problem names before it stops
+# naming them. The sentence is drawn inside a figure.
+POP_QUAL_SWEEP_MAX_NAMED = 6
+
+
+@dataclass(frozen=True)
+class PopQualThresholdSweep:
+    """The sweep's rows, or why there are none.
+
+    ``problem`` is set when the table carries a status total whose QUAL-bin
+    rollup is absent or does not add up to it. ``rows`` is then empty: a sweep
+    over part of a rollup is not a smaller sweep but a wrong one, and a panel
+    with no rows says why through the same empty state as a missing table.
+    """
+
+    rows: tuple[dict[str, object], ...]
+    problem: str | None
+
+
+def pop_qual_threshold_sweep(
+    quality_rows: Iterable[Mapping[str, str]],
+) -> PopQualThresholdSweep:
+    """Alleles kept, and reference recall, at each minimum QUAL.
+
+    Read from ``quality_filter_summary.tsv`` at ``truth_af_bin=ALL`` and
+    ``filter_category=ALL``: per status, its total (``qual_bin=ALL``) and its
+    count in each QUAL bin. Reference recall keeps the whole reference as its
+    denominator, so an allele a threshold drops counts as missed. A ratio whose
+    denominator is zero is ``None`` rather than ``0.0``.
+    """
+    totals: dict[tuple[str, str, str], int] = {}
+    by_bin: dict[tuple[str, str, str], dict[str, int]] = {}
+    for row in quality_rows:
+        if row.get("truth_af_bin") != "ALL" or row.get("filter_category") != "ALL":
+            continue
+        variant_type = str(row.get("variant_type", "") or "")
+        status = str(row.get("allele_status", "") or "")
+        if variant_type == "ALL" or status not in POP_QUAL_SWEEP_STATUSES:
+            continue
+        key = (str(row.get("caller", "") or ""), variant_type, status)
+        qual_bin = str(row.get("qual_bin", "") or "")
+        try:
+            count = int(row.get("allele_count") or "")
+        except ValueError:
+            # Reported rather than raised: a marimo cell that raises takes its
+            # downstream cells with it. And not read as zero, which is the
+            # failure this function exists to stop.
+            return PopQualThresholdSweep(
+                rows=(),
+                problem=(
+                    "IBS quality_filter_summary: allele_count "
+                    f"{row.get('allele_count')!r} for {' '.join(key)} at qual_bin "
+                    f"{qual_bin} is not a count, so the QUAL threshold sweep is "
+                    "not drawn. Rebuild the table with "
+                    "build_pop_comparison_summary.py."
+                ),
+            )
+        if qual_bin == "ALL":
+            totals[key] = count
+        else:
+            by_bin.setdefault(key, {})[qual_bin] = count
+
+    problem = _qual_sweep_rollup_problem(totals, by_bin)
+    if problem is not None:
+        return PopQualThresholdSweep(rows=(), problem=problem)
+
+    rows: list[dict[str, object]] = []
+    for caller, variant_type in sorted({key[:2] for key in totals}):
+        status_totals = {
+            status: totals.get((caller, variant_type, status), 0)
+            for status in POP_QUAL_SWEEP_STATUSES
+        }
+        allele_total = sum(status_totals.values())
+        reference_total = status_totals["shared"] + status_totals["reference_only"]
+        for threshold, kept_bins in POP_QUAL_SWEEP_THRESHOLDS:
+            kept = {
+                status: sum(
+                    by_bin.get((caller, variant_type, status), {}).get(qual_bin, 0)
+                    for qual_bin in kept_bins
+                )
+                for status in POP_QUAL_SWEEP_STATUSES
+            }
+            retained = sum(kept.values())
+            rows.append(
+                {
+                    "caller_key": caller,
+                    "variant_type": variant_type,
+                    "threshold": threshold,
+                    "retained_alleles": retained,
+                    "retained_fraction": _ratio(retained, allele_total),
+                    "reference_recall": _ratio(kept["shared"], reference_total),
+                    "query_only_fraction": _ratio(kept["query_only"], retained),
+                    "shared_alleles": kept["shared"],
+                    "reference_only_alleles": kept["reference_only"],
+                    "query_only_alleles": kept["query_only"],
+                }
+            )
+    return PopQualThresholdSweep(rows=tuple(rows), problem=None)
+
+
+def _ratio(numerator: int, denominator: int) -> float | None:
+    return numerator / denominator if denominator else None
+
+
+def _qual_sweep_rollup_problem(
+    totals: Mapping[tuple[str, str, str], int],
+    by_bin: Mapping[tuple[str, str, str], Mapping[str, int]],
+) -> str | None:
+    """Why these rows cannot be swept, or ``None`` when every total is covered.
+
+    A status's QUAL-bin rows must add up to its total, over the bins the sweep
+    knows. That one check covers every way the sum goes wrong: a table from
+    before the rollup (bins absent, totals present), part of a rollup, and a
+    bin the builder writes that the sweep does not know.
+    """
+    uncovered = sorted(
+        key
+        for key in {*totals, *by_bin}
+        if sum(by_bin.get(key, {}).get(qual_bin, 0) for qual_bin in QUAL_BINS)
+        != totals.get(key, 0)
+    )
+    if not uncovered:
+        return None
+    named = ", ".join(
+        f"{caller} {variant_type} {status} "
+        f"({sum(by_bin.get((caller, variant_type, status), {}).values())} of "
+        f"{totals.get((caller, variant_type, status), 0)})"
+        for caller, variant_type, status in uncovered[:POP_QUAL_SWEEP_MAX_NAMED]
+    )
+    elided = len(uncovered) - POP_QUAL_SWEEP_MAX_NAMED
+    return (
+        "IBS quality_filter_summary: the status x QUAL-bin rollup "
+        "(truth_af_bin=ALL, filter_category=ALL) does not add up to the status "
+        f"total for {named}{f', and {elided} more' if elided > 0 else ''} "
+        "(alleles in QUAL bins of total). The QUAL threshold sweep sums those "
+        "rows, so it is not drawn rather than drawn as zeros. Rebuild the table "
+        "with build_pop_comparison_summary.py."
+    )
 
 
 # ---------------------------------------------------------------------------
