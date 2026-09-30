@@ -16,12 +16,14 @@ from snp_pipeline.benchmark.quality import (
 from snp_pipeline.errors import ReportingError
 from snp_pipeline.reporting.quality import (
     AXIS_NOT_FROM_ZERO_NOTE,
+    CAPPED_TICK_LABEL_GAP_POINTS,
     FRACTION_AXIS_MIN_SPAN,
     FRACTION_AXIS_PADDING,
     SWEEP_CURVE_ALPHA,
     SWEEP_CURVE_LINEWIDTH,
     SWEEP_REPLICATE_ALPHA,
     SWEEP_REPLICATE_LINEWIDTH,
+    _make_room_for_capped_ends,
     _threshold_axis_limit,
     best_genotype_quality_thresholds,
     best_quality_thresholds,
@@ -1613,8 +1615,9 @@ def test_the_qual_sweep_shares_one_axis_across_replicate_curves() -> None:
 # the figures do is end the x axis at X and count every value above it in the
 # last bin, drawn at X. They say that now, in those words, and only when some
 # value is actually above X -- the GQ axis ends at 99, where GQ itself stops,
-# and "clipped at 99" claimed a clipping that never happened. The last tick
-# carries "≥X", because that bin holds everything from its left edge upwards.
+# and "clipped at 99" claimed a clipping that never happened. The tick at X
+# reads "≥X": the values at or above X are drawn in the bin that ends there,
+# beside that bin's own values below X.
 
 
 def capped_depth_records() -> list[GenotypeQualityRecord]:
@@ -1756,3 +1759,239 @@ def test_the_capped_end_label_does_not_print_over_its_neighbour() -> None:
         assert axis.get_xticklabels()[-1].get_text() == "≥300.98"
         for left, right in zip(extents, extents[1:]):
             assert left.x1 < right.x0, (left, right)
+
+
+# Review follow-ups on the capped axes and the fitted sweep axes.
+
+
+def _four_distribution_figures(*, capped: bool) -> list:
+    qual_records = four_caller_qual_callset()
+    top_qual = max(record.qual for record in qual_records)
+    depth_records = capped_depth_records()
+    gq_records = [make_gq_record("concordant", gq, pos=gq + 1) for gq in range(0, 100, 3)]
+    return [
+        plot_quality_distributions(
+            qual_records, variant_type="SNP", qual_max=300.0 if capped else top_qual
+        ),
+        plot_genotype_quality_distributions(
+            gq_records, variant_type="SNP", gq_max=50.0 if capped else 99.0
+        ),
+        plot_genotype_quality_zygosity_distributions(
+            gq_records, variant_type="SNP", gq_max=50.0 if capped else 99.0
+        ),
+        plot_genotype_depth_zygosity_distributions(
+            depth_records, variant_type="SNP", bins=20, depth_max=100.0 if capped else 900.0
+        ),
+    ]
+
+
+@pytest.mark.parametrize("capped", [True, False], ids=["capped", "uncapped"])
+def test_the_distribution_figures_draw_on_a_backend_without_get_renderer(capped: bool) -> None:
+    """The SVG and PDF canvases have no ``get_renderer``; laying out ticks must not need it."""
+    import io
+
+    from matplotlib import pyplot
+
+    backend = pyplot.get_backend()
+    pyplot.switch_backend("svg")
+    try:
+        for figure in _four_distribution_figures(capped=capped):
+            buffer = io.BytesIO()
+            figure.savefig(buffer, format="svg")
+            assert buffer.getvalue()
+            pyplot.close(figure)
+    finally:
+        pyplot.switch_backend(backend)
+
+
+def _label_gap_points(figure, axis, left_index: int) -> float:
+    """Points between a tick label's right edge and the last label's left edge."""
+    renderer = figure._get_renderer()
+    labels = [tick.label1 for tick in axis.xaxis.get_major_ticks()]
+    left = labels[left_index].get_window_extent(renderer)
+    end = labels[-1].get_window_extent(renderer)
+    return (end.x0 - left.x1) * 72.0 / figure.dpi
+
+
+def test_a_label_that_nearly_touches_the_capped_end_is_dropped() -> None:
+    """Not only no overlap: a label within the stated gap of "≥cap" goes too.
+
+    The tick is placed, by bisection on the drawn widths, so that its label
+    ends half the gap short of "≥100": the labels do not overlap, and would
+    print edge to edge if the gap were zero.
+    """
+    from matplotlib import pyplot
+
+    figure, axis = pyplot.subplots()
+    axis.set_xlim(0, 100)
+
+    def gap_at(location: float) -> float:
+        axis.set_xticks([0, location, 100], ["0", "88", "≥100"])
+        return _label_gap_points(figure, axis, 1)
+
+    near, far = 99.0, 50.0  # the label overlaps at 99 and is well clear at 50
+    target = CAPPED_TICK_LABEL_GAP_POINTS / 2
+    for _ in range(60):
+        middle = (near + far) / 2
+        if gap_at(middle) < target:
+            near = middle
+        else:
+            far = middle
+    assert 0 < gap_at(far) < CAPPED_TICK_LABEL_GAP_POINTS
+
+    _make_room_for_capped_ends(figure)
+
+    assert [text.get_text() for text in axis.get_xticklabels()] == ["0", "≥100"]
+    pyplot.close(figure)
+
+
+def test_a_label_clear_of_the_gap_is_kept() -> None:
+    from matplotlib import pyplot
+
+    figure, axis = pyplot.subplots()
+    axis.set_xlim(0, 100)
+    axis.set_xticks([0, 50, 100], ["0", "50", "≥100"])
+    assert _label_gap_points(figure, axis, 1) > CAPPED_TICK_LABEL_GAP_POINTS
+
+    _make_room_for_capped_ends(figure)
+
+    assert [text.get_text() for text in axis.get_xticklabels()] == ["0", "50", "≥100"]
+    pyplot.close(figure)
+
+
+def test_making_room_tolerates_tick_labels_that_are_hidden() -> None:
+    from matplotlib import pyplot
+
+    figure, axis = pyplot.subplots()
+    axis.set_xlim(0, 100)
+    axis.set_xticks([0, 50, 98, 100], ["0", "50", "98", "≥100"])
+    axis.xaxis.get_major_ticks()[1].label1.set_visible(False)
+
+    _make_room_for_capped_ends(figure)
+
+    labels = [text.get_text() for text in axis.get_xticklabels()]
+    assert labels[-1] == "≥100"
+    assert "98" not in labels
+    pyplot.close(figure)
+
+
+def test_the_depth_axis_is_named_once_under_several_callers() -> None:
+    records = capped_depth_records() + [
+        make_gq_record(
+            record.status,
+            record.gq,
+            caller="freebayes",
+            zygosity=record.zygosity,
+            depth=record.depth,
+            pos=record.pos,
+        )
+        for record in capped_depth_records()
+    ]
+
+    figure = plot_genotype_depth_zygosity_distributions(records, variant_type="SNP", bins=20)
+
+    assert [axis.get_xlabel() for axis in figure.axes] == [
+        "",
+        "",
+        "Read depth at the genotype call (FORMAT/DP, reads)",
+        "Read depth at the genotype call (FORMAT/DP, reads)",
+    ]
+
+
+def caller_only_above_every_comparison() -> list[GenotypeQualityRecord]:
+    """Comparable genotypes up to GQ 60, and caller-only ones at GQ 99 above them all.
+
+    Above GQ 60 the sweep retains only caller-only calls, so it compares
+    nothing, and its concordance there is a 0.0 that measures nothing.
+    """
+    records = high_concordance_gq_records()
+    records += [
+        make_gq_record("caller_only", 99, caller=caller, pos=10_000 + index)
+        for caller in ("gatk", "freebayes")
+        for index in range(30)
+    ]
+    return records
+
+
+def test_the_gq_sweep_neither_fits_nor_draws_thresholds_that_compare_nothing() -> None:
+    rows = genotype_quality_sweep(caller_only_above_every_comparison())
+    assert any(int(row["compared"]) == 0 for row in rows)
+    compared = [row for row in rows if int(row["compared"]) > 0]
+
+    figure = plot_genotype_quality_sweep(rows, variant_type="SNP")
+
+    expected = fraction_axis_limits(float(row["genotype_concordance"]) for row in compared)
+    for axis in figure.axes:
+        assert axis.get_ylim() == pytest.approx(expected)
+        for line in axis.lines:
+            if line.get_linestyle() == "-":
+                assert 0.0 not in list(line.get_ydata())
+    assert expected[0] > 0.5
+    retention_axis = figure.axes[0]
+    for line in retention_axis.lines:
+        assert 0 not in list(line.get_xdata())
+
+
+def best_markers(axis) -> list:
+    return [collection for collection in axis.collections if len(collection.get_offsets())]
+
+
+def test_a_best_point_on_the_edge_of_a_fitted_axis_is_drawn_whole() -> None:
+    gq_figure = plot_genotype_quality_sweep(
+        genotype_quality_sweep(high_concordance_gq_records()), variant_type="SNP"
+    )
+    # Every FP below every TP, so the best-F1 threshold keeps no FP: precision
+    # 1.0, on the top edge of the fitted precision axis.
+    qual_records = [make_record("TP", 50.0 + index, pos=index + 1, truth_total=60)
+                    for index in range(50)]
+    qual_records += [make_record("FP", 1.0 + index, pos=100 + index, truth_total=60)
+                     for index in range(10)]
+    qual_figure = plot_quality_sweep(quality_sweep(qual_records), variant_type="SNP")
+
+    for axis in (gq_figure.axes[0], qual_figure.axes[0]):
+        markers = best_markers(axis)
+        assert markers
+        lower, upper = axis.get_ylim()
+        on_edge = [
+            marker for marker in markers if marker.get_offsets()[0][1] == pytest.approx(upper)
+        ]
+        assert on_edge
+        assert all(not marker.get_clip_on() for marker in on_edge)
+
+
+def test_a_best_point_outside_the_fitted_axis_is_not_drawn_over_its_neighbour() -> None:
+    """A caller that compared nothing has a best row at concordance 0.0.
+
+    That row is outside the axis fitted to the callers that did compare
+    something, and an unclipped marker there would float over the panel below.
+    """
+    records = high_concordance_gq_records() + [
+        make_gq_record("caller_only", gq, caller="deepvariant", pos=20_000 + gq)
+        for gq in range(0, 60, 2)
+    ]
+    rows = genotype_quality_sweep(records)
+
+    figure = plot_genotype_quality_sweep(rows, variant_type="SNP")
+
+    for axis in figure.axes:
+        lower, upper = axis.get_ylim()
+        left, right = axis.get_xlim()
+        for marker in best_markers(axis):
+            x, y = marker.get_offsets()[0]
+            inside = lower <= y <= upper and min(left, right) <= x <= max(left, right)
+            assert inside or marker.get_clip_on()
+
+
+@pytest.mark.parametrize(
+    ("limits", "point", "clip"),
+    [
+        (((0.0, 10.0), (0.9, 1.0)), (5.0, 1.0), False),
+        (((0.0, 10.0), (0.9, 1.0)), (5.0, 0.5), True),
+        (((0.0, 10.0), (0.9, 1.0)), (11.0, 0.95), True),
+    ],
+    ids=["on-the-edge", "below", "right-of"],
+)
+def test_a_best_marker_is_clipped_only_when_outside_its_axes(limits, point, clip) -> None:
+    from snp_pipeline.reporting.quality import _marker_clip_on
+
+    assert _marker_clip_on(*point, xlim=limits[0], ylim=limits[1]) is clip

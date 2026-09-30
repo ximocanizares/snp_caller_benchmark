@@ -130,30 +130,67 @@ def _label_capped_axis_end(axis, cap: float) -> None:
 
 
 def _make_room_for_capped_ends(figure: Figure) -> None:
-    """Drop every tick whose label would overlap a "≥cap" label beside it.
+    """Drop every tick whose label would come within the gap of a "≥cap" label.
 
     Called after ``tight_layout``, so the widths measured are the drawn ones.
     Label widths scale with the figure's resolution like everything else, so
     what does not collide here does not collide in a saved SVG or PNG either.
+
+    Ticks are read as tick objects, each with its own label, so an axis whose
+    labels are partly hidden -- the inner rows of a shared-axis grid -- pairs
+    every location with its own label. The renderer is fetched only when some
+    axis has a capped end to make room for, and through the figure rather than
+    the canvas: the SVG and PDF canvases have no ``get_renderer``.
     """
-    renderer = figure.canvas.get_renderer()
+    renderer = None
     gap = CAPPED_TICK_LABEL_GAP_POINTS * figure.dpi / 72.0
     for axis in figure.axes:
-        ticks = list(axis.get_xticks())
-        labels = [text.get_text() for text in axis.get_xticklabels()]
-        if not labels or not labels[-1].startswith("≥"):
+        ticks = axis.xaxis.get_major_ticks()
+        if not ticks:
             continue
-        texts = axis.get_xticklabels()
-        end_left = texts[-1].get_window_extent(renderer).x0
+        end = ticks[-1].label1
+        if not (end.get_visible() and end.get_text().startswith("≥")):
+            continue
+        if renderer is None:
+            renderer = figure._get_renderer()
+        end_left = end.get_window_extent(renderer).x0
         kept = [
-            (tick, label)
-            for tick, label, text in zip(ticks[:-1], labels[:-1], texts[:-1], strict=True)
-            if text.get_window_extent(renderer).x1 + gap < end_left
+            (tick.get_loc(), tick.label1.get_text())
+            for tick in ticks[:-1]
+            if not (tick.label1.get_visible() and tick.label1.get_text())
+            or tick.label1.get_window_extent(renderer).x1 + gap < end_left
         ]
         axis.set_xticks(
-            [*(tick for tick, _ in kept), ticks[-1]],
-            [*(label for _, label in kept), labels[-1]],
+            [*(location for location, _ in kept), ticks[-1].get_loc()],
+            [*(label for _, label in kept), end.get_text()],
         )
+
+
+def _marker_clip_on(
+    x: float,
+    y: float,
+    *,
+    xlim: tuple[float, float],
+    ylim: tuple[float, float],
+) -> bool:
+    """Whether a best-point marker at (x, y) is clipped to its axes.
+
+    A fitted axis often ends exactly at the best point -- a precision or a
+    concordance of 1.0 -- and a clipped marker there is cut in half, so a
+    marker inside the limits (edges included) is drawn unclipped. One outside
+    them is clipped: unclipped, it would float over the neighbouring panel.
+    """
+    inside_x = min(xlim) <= x <= max(xlim)
+    inside_y = min(ylim) <= y <= max(ylim)
+    return not (inside_x and inside_y)
+
+
+def _settle_marker_clipping(axis, markers) -> None:
+    """Clip each marker by where it sits once the axis limits are final."""
+    xlim, ylim = axis.get_xlim(), axis.get_ylim()
+    for marker in markers:
+        x, y = marker.get_offsets()[0]
+        marker.set_clip_on(_marker_clip_on(float(x), float(y), xlim=xlim, ylim=ylim))
 
 
 def _axis_label(label: str, lower: float, *, vertical: bool) -> str:
@@ -1478,6 +1515,7 @@ def plot_quality_sweep(
         fig, (precision_recall_axis, threshold_axis) = plt.subplots(
             1, 2, figsize=(11.5, 4.5)
         )
+        best_markers = []
         for caller in CALLER_ORDER:
             if not any(row["caller"] == caller for row in sweep_rows):
                 continue
@@ -1519,17 +1557,16 @@ def plot_quality_sweep(
                     for row in best_rows
                     if row["caller"] == caller and str(row.get("run_id", "")) == run_id
                 )
-                precision_recall_axis.scatter(
-                    [float(best["recall"])],
-                    [float(best["precision"])],
-                    color=color,
-                    edgecolor="white",
-                    alpha=alpha,
-                    zorder=3,
-                    # A fitted axis can end exactly at the best point (a
-                    # precision of 1.0), which would cut the marker in half.
-                    clip_on=False,
-                    gid=f"best|{series}",
+                best_markers.append(
+                    precision_recall_axis.scatter(
+                        [float(best["recall"])],
+                        [float(best["precision"])],
+                        color=color,
+                        edgecolor="white",
+                        alpha=alpha,
+                        zorder=3,
+                        gid=f"best|{series}",
+                    )
                 )
                 threshold_axis.axvline(
                     float(best["threshold"]),
@@ -1592,6 +1629,7 @@ def plot_quality_sweep(
         if max(thresholds) > upper:
             title += f"\n(sweep continues past the axis, to QUAL {max(thresholds):g})"
         threshold_axis.set_title(title)
+        _settle_marker_clipping(precision_recall_axis, best_markers)
         for axis in (precision_recall_axis, threshold_axis):
             axis.grid(color="#D9D9D9", linewidth=0.6)
             axis.legend(frameon=False, fontsize=8)
@@ -1622,8 +1660,15 @@ def plot_genotype_quality_sweep(
         fig, (retention_axis, threshold_axis) = plt.subplots(
             1, 2, figsize=(11.5, 4.5)
         )
+        # A threshold above every comparable genotype of a caller retains only
+        # caller-only calls. It compares nothing, and the 0.0 concordance the
+        # sweep writes for it measures nothing, so it is neither drawn nor
+        # fitted: drawn, it dropped each curve to 0 at its right end and pulled
+        # the fitted axis back to 0-1. The sweep table keeps those rows.
+        compared_rows = [row for row in sweep_rows if int(row["compared"]) > 0]
+        best_markers = []
         for caller in CALLER_ORDER:
-            caller_rows = [row for row in sweep_rows if row["caller"] == caller]
+            caller_rows = [row for row in compared_rows if row["caller"] == caller]
             if not caller_rows:
                 continue
             color = CALLER_COLORS[caller]
@@ -1640,15 +1685,14 @@ def plot_genotype_quality_sweep(
                 label=CALLER_LABELS[caller],
             )
             best = next(row for row in best_rows if row["caller"] == caller)
-            retention_axis.scatter(
-                [int(best["compared"])],
-                [float(best["genotype_concordance"])],
-                color=color,
-                edgecolor="white",
-                zorder=3,
-                # The fitted axis often ends at a concordance of 1.0, which is
-                # where the best point usually sits.
-                clip_on=False,
+            best_markers.append(
+                retention_axis.scatter(
+                    [int(best["compared"])],
+                    [float(best["genotype_concordance"])],
+                    color=color,
+                    edgecolor="white",
+                    zorder=3,
+                )
             )
             threshold_axis.axvline(
                 float(best["threshold"]),
@@ -1659,7 +1703,7 @@ def plot_genotype_quality_sweep(
 
         # Both panels plot the same metric, so they share one fitted axis.
         concordance_limits = fraction_axis_limits(
-            float(row["genotype_concordance"]) for row in sweep_rows
+            float(row["genotype_concordance"]) for row in compared_rows
         )
         concordance_label = _axis_label(
             "Genotype concordance", concordance_limits[0], vertical=True
@@ -1689,6 +1733,7 @@ def plot_genotype_quality_sweep(
                 }
             ),
         )
+        _settle_marker_clipping(retention_axis, best_markers)
         for axis in (retention_axis, threshold_axis):
             axis.grid(color="#D9D9D9", linewidth=0.6)
             axis.legend(frameon=False, fontsize=8)
