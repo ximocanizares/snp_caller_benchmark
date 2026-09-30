@@ -1,0 +1,301 @@
+"""The GIAB trio summary page, rendered: figures first, tables in tabs beside them.
+
+Rendered through a real ``marimo export`` over tables written by the module's
+own writers, because what these tests guard is the page's layout -- which
+table sits in which section, which note stays in view -- and none of that is
+visible from the helpers the page calls.
+"""
+
+from __future__ import annotations
+
+import ast
+import html as html_module
+import json
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_marimo_smoke import (  # noqa: E402
+    _cell_html,
+    _export_notebook,
+    _rendered_tables,
+    _write_quality_and_false_negative_tables,
+    cell_images,
+    failed_cells,
+    session_cells,
+)
+
+NOTEBOOK = Path(__file__).resolve().parents[1] / "marimo" / "trio_summary_dashboard.py"
+CALLERS = ("freebayes", "gatk", "deepvariant", "join_per_sample")
+SAMPLES = (("HG002", "child"), ("HG003", "father"), ("HG004", "mother"))
+
+
+def _write_summary_tables(results_root: Path) -> None:
+    """Accuracy at 10x and 300x, QUAL values, and Mendelian rows at 300x only.
+
+    The Mendelian table carries one coverage, as the study's does: its rows
+    come from the trio called over one shared BED, which was done at full
+    coverage only, so the 10x points are the ones the page has to account for.
+    """
+    from snp_pipeline.benchmark.accuracy import AccuracyRecord, write_accuracy_tsv
+    from snp_pipeline.benchmark.mendelian import MendelianRecord, write_mendelian_tsv
+
+    tables = results_root / "trio_benchmark" / "tables"
+    accuracy = []
+    for index, caller in enumerate(CALLERS):
+        for coverage in (10.0, 300.0):
+            for sample_id, role in SAMPLES:
+                for variant_type in ("SNP", "INDEL"):
+                    for filter_mode in ("PASS", "ALL"):
+                        fn = 30 - index * 5 if coverage == 10.0 else 6 - index
+                        accuracy.append(
+                            AccuracyRecord(
+                                run_id=f"coverage_{sample_id.lower()}_{coverage:g}x",
+                                caller=caller,
+                                sample_id=sample_id,
+                                family_role=role,
+                                variant_type=variant_type,
+                                region_stratum="GIAB_CONFIDENT_SELECTED_100",
+                                filter_mode=filter_mode,
+                                coverage=coverage,
+                                replicate=1,
+                                truth_tp=100 - fn,
+                                query_tp=100 - fn,
+                                fp=2 + index,
+                                fn=fn,
+                            )
+                        )
+    write_accuracy_tsv(accuracy, tables / "accuracy.tsv")
+    _write_quality_and_false_negative_tables(
+        results_root, run_id="coverage_hg002_300x", coverage=300.0
+    )
+    mendelian = [
+        MendelianRecord(
+            run_id="trio_common_100",
+            caller=caller,
+            region_stratum="GIAB_TRIO_COMMON",
+            filter_mode=filter_mode,
+            coverage=300.0,
+            replicate=1,
+            variant_type=variant_type,
+            total_sites=1_000,
+            testable_sites=1_000,
+            skipped_missing_gt=0,
+            skipped_non_diploid_gt=0,
+            mendelian_ok=1_000 - (index + 1),
+            mendelian_violation=index + 1,
+            apparent_denovo=index + 1,
+            hom_alt_missing_parental_transmission=0,
+            inherited_allele_combination_invalid=0,
+        )
+        for index, caller in enumerate(CALLERS)
+        for variant_type in ("SNP", "INDEL", "ALL")
+        for filter_mode in ("PASS", "ALL")
+    ]
+    write_mendelian_tsv(mendelian, tables / "mendelian.tsv")
+
+
+@pytest.fixture(scope="module")
+def summary_page(tmp_path_factory) -> str:
+    tmp_path = tmp_path_factory.mktemp("trio_summary")
+    results_root = tmp_path / "results"
+    _write_summary_tables(results_root)
+    page = _export_notebook(NOTEBOOK, results_root, tmp_path, label="tables")
+    assert failed_cells(page) == []
+    return page
+
+
+@pytest.fixture(scope="module")
+def empty_summary_page(tmp_path_factory) -> str:
+    tmp_path = tmp_path_factory.mktemp("trio_summary_empty")
+    page = _export_notebook(NOTEBOOK, tmp_path / "empty_results", tmp_path, label="empty")
+    assert failed_cells(page) == []
+    return page
+
+
+def _readable(html: str) -> str:
+    return (
+        html_module.unescape(html_module.unescape(html))
+        .replace("\\u003c", "<")
+        .replace("\\u003e", ">")
+    )
+
+
+def _outside_tabs(html: str) -> str:
+    """``html`` with every ``<marimo-tabs>`` element, and all it holds, cut out."""
+    kept = []
+    depth = 0
+    position = 0
+    for match in re.finditer(r"<(/?)marimo-tabs\b[^>]*>", html):
+        if not match.group(1):
+            if depth == 0:
+                kept.append(html[position : match.start()])
+            depth += 1
+        else:
+            depth -= 1
+            if depth == 0:
+                position = match.end()
+    if depth == 0:
+        kept.append(html[position:])
+    return "".join(kept)
+
+
+def _tab_labels(html: str) -> list[list[str]]:
+    """Per ``<marimo-tabs>`` element, its tab labels as plain text, in order."""
+    labels = []
+    for match in re.finditer(r"<marimo-tabs\b[^>]*data-tabs='([^']*)'", html):
+        raw = json.loads(html_module.unescape(match.group(1)))
+        labels.append([re.sub(r"<[^>]+>", "", label).strip() for label in raw])
+    return labels
+
+
+def _section(page: str, heading: str) -> tuple[int, str]:
+    """The index and HTML of the first cell after the one headed ``heading`` that draws."""
+    cells = session_cells(page)
+    images = cell_images(page)
+    [start] = [
+        index for index, cell in enumerate(cells) if f">{heading}</h2>" in _cell_html(cell)
+    ]
+    for index in range(start + 1, len(cells)):
+        if images[index] or "<marimo-tabs" in _cell_html(cells[index]):
+            return index, _cell_html(cells[index])
+    raise AssertionError(f"no drawing cell after {heading}")
+
+
+def test_every_table_is_in_a_tab_beside_the_figure_it_belongs_to(summary_page: str) -> None:
+    """A table is a tab of its section; the figure is the tab shown first.
+
+    The page used to end on one cell of four tables under their own headings,
+    after every figure -- so "Caller output vs truth trend table" and the
+    Pareto's unmatched points read as sections that had lost their figures.
+    """
+    images = cell_images(summary_page)
+    tables = 0
+    for index, cell in enumerate(session_cells(summary_page)):
+        html = _cell_html(cell)
+        count = html.count("<marimo-table")
+        if not count:
+            continue
+        tables += count
+        assert "<marimo-table" not in _outside_tabs(html), index
+        assert images[index], f"cell {index} holds a table without its figure"
+        for labels in _tab_labels(html):
+            assert labels[0] in {"Figure", "Figures"}, labels
+            assert all(label.startswith("Table: ") for label in labels[1:]), labels
+    # Accuracy trends, TP/FP QUAL summary, the Pareto points, the coverage
+    # points without a Mendelian row, and the caller output trend.
+    assert tables >= 5, tables
+
+
+def test_the_pareto_is_drawn_and_says_it_is_one_point_per_caller(summary_page: str) -> None:
+    index, html = _section(summary_page, "Pareto: GIAB error vs Mendelian violation rate")
+
+    assert cell_images(summary_page)[index]
+    readable = _readable(html)
+    assert "one point per caller" in readable
+    assert "300x" in readable
+    labels = [label for group in _tab_labels(html) for label in group]
+    assert any("without a Mendelian row" in label for label in labels), labels
+
+
+def test_the_coverage_points_without_a_mendelian_row_say_why(summary_page: str) -> None:
+    [missing] = [
+        rows
+        for rows in _rendered_tables(summary_page)
+        if rows and set(rows[0]) >= {"caller", "coverage", "reason"}
+    ]
+
+    assert {row["coverage"] for row in missing} == {"10x"}
+    assert len(missing) == len(CALLERS)
+    for row in missing:
+        assert "shared BED" in row["reason"], row
+        assert "300x" in row["reason"], row
+
+
+def test_caller_output_vs_truth_draws_its_five_panels(summary_page: str) -> None:
+    index, html = _section(summary_page, "Caller output vs GIAB truth")
+
+    assert len(cell_images(summary_page)[index]) == 5
+    assert "<marimo-tabs" in html
+
+
+def test_an_empty_page_names_the_table_each_figure_is_missing(empty_summary_page: str) -> None:
+    """With no tables, each figure's place says which input it needs, in view."""
+    visible = _readable(
+        "".join(_outside_tabs(_cell_html(cell)) for cell in session_cells(empty_summary_page))
+    )
+    for table in (
+        "accuracy.tsv",
+        "quality.tsv",
+        "genotype_quality_summary.tsv",
+        "mendelian.tsv",
+    ):
+        assert f"No `{table}`" in visible or f"No <code>{table}</code>" in visible, table
+    assert "build_mendelian_table.py" in visible
+    assert not any(cell_images(empty_summary_page))
+
+
+def test_the_summary_page_fits_its_axes_rather_than_pinning_them() -> None:
+    """No metric axis of the page is pinned at 0-1 or at 0; each is fitted."""
+    source = NOTEBOOK.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    pinned = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"set_ylim", "set_xlim"}
+        ):
+            constants = [argument for argument in node.args if isinstance(argument, ast.Constant)]
+            keywords = [
+                keyword.arg
+                for keyword in node.keywords
+                if isinstance(keyword.value, ast.Constant)
+            ]
+            if constants or keywords:
+                pinned.append(ast.unparse(node))
+    assert pinned == [], pinned
+    for helper in ("fraction_axis_limits", "rate_axis_limits", "fitted_axis_label"):
+        assert helper in source, helper
+
+
+def test_a_point_on_the_edge_of_a_fitted_axis_is_drawn_whole() -> None:
+    """A fitted axis ends at the data, so a mark there is not cut in half.
+
+    Genotype concordance reaches 1.0 and several Mendelian rates are exactly 0:
+    on a fitted axis those points sit on the frame, and a clipped marker there
+    is half a marker. The limits contain every point, so nothing unclipped can
+    leave the panel.
+    """
+    tree = ast.parse(NOTEBOOK.read_text(encoding="utf-8"))
+    fitted_cells = [
+        cell
+        for cell in tree.body
+        if isinstance(cell, ast.FunctionDef)
+        and {"fraction_axis_limits", "rate_axis_limits"}
+        & {node.id for node in ast.walk(cell) if isinstance(node, ast.Name)}
+    ]
+    calls = [
+        node
+        for cell in fitted_cells
+        for node in ast.walk(cell)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in {"plot", "scatter"}
+        and any(
+            keyword.arg == "label"
+            and isinstance(keyword.value, ast.Subscript)
+            and ast.unparse(keyword.value).startswith("CALLER_LABELS")
+            for keyword in node.keywords
+        )
+    ]
+    assert calls
+    for call in calls:
+        keywords = {keyword.arg: keyword.value for keyword in call.keywords}
+        assert "clip_on" in keywords, ast.unparse(call)
+        assert isinstance(keywords["clip_on"], ast.Constant)
+        assert keywords["clip_on"].value is False

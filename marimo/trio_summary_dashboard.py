@@ -8,7 +8,6 @@ app = marimo.App(width="full")
 def _():
     import csv
     from collections import defaultdict
-    from pathlib import Path
     from statistics import mean
 
     import marimo as mo
@@ -21,8 +20,17 @@ def _():
     from snp_pipeline.reporting.export import figure_to_svg_bytes, rows_to_tsv_bytes
     from snp_pipeline.reporting.performance import load_runtime_rows
     from snp_pipeline.reporting.quality import (
+        fitted_axis_label,
+        fraction_axis_limits,
         plot_quality_by_coverage_status_boxplot,
+        rate_axis_limits,
         summarize_quality_by_coverage_status,
+    )
+    from snp_pipeline.reporting.trio_summary import (
+        match_pareto_rows,
+        pareto_coverage_statement,
+        trio_coverage_label,
+        trio_coverage_x,
     )
 
     report_callers = (
@@ -33,25 +41,34 @@ def _():
         "join_per_sample_previous",
     )
     sample_ids = ("HG002", "HG003", "HG004")
+    # The smallest span the Pareto's Mendelian axis is drawn over.
+    MENDELIAN_RATE_AXIS_MIN_SPAN = 0.002
     return (
+        MENDELIAN_RATE_AXIS_MIN_SPAN,
         CALLER_COLORS,
         CALLER_LABELS,
-        Path,
         csv,
         defaultdict,
         figure_to_svg_bytes,
+        fitted_axis_label,
+        fraction_axis_limits,
         load_accuracy_tsv,
         load_mendelian_tsv,
         load_quality_tsv,
         load_runtime_rows,
+        match_pareto_rows,
         mean,
         mo,
+        pareto_coverage_statement,
         plot_quality_by_coverage_status_boxplot,
         plt,
+        rate_axis_limits,
         report_callers,
         rows_to_tsv_bytes,
         sample_ids,
         summarize_quality_by_coverage_status,
+        trio_coverage_label,
+        trio_coverage_x,
     )
 
 
@@ -67,13 +84,16 @@ def _(mo):
     DeepVariant, and Pop_var_caller without DUST or BAQ and without an
     additional QUAL filter.
 
+    Every section shows its figures first; its tables are in the tabs beside
+    them, each with its TSV download. Figure downloads sit under the figures.
+
     [Back to the per-sample dashboard](http://{_dashboard_host}:2718)
     """)
     return
 
 
 @app.cell
-def _(Path, csv, load_accuracy_tsv, load_mendelian_tsv, load_quality_tsv, mo, report_callers):
+def _(csv, load_accuracy_tsv, load_mendelian_tsv, load_quality_tsv, mo, report_callers):
 
     # Prefer the table that carries the previous caller binary as its own
     # series; fall back to the plain one where that build has not been run.
@@ -83,8 +103,8 @@ def _(Path, csv, load_accuracy_tsv, load_mendelian_tsv, load_quality_tsv, mo, re
     if not accuracy_path.is_file():
         accuracy_path = results_root("trio_benchmark", "tables", "accuracy.tsv")
     quality_path = results_root("trio_benchmark", "tables", "quality.tsv")
-    genotype_quality_summary_path = Path(
-        "results/trio_benchmark/tables/genotype_quality_summary.tsv"
+    genotype_quality_summary_path = results_root(
+        "trio_benchmark", "tables", "genotype_quality_summary.tsv"
     )
     mendelian_path = results_root("trio_benchmark", "tables", "mendelian.tsv")
     def _load_tsv_rows(_path):
@@ -151,20 +171,53 @@ def _(Path, csv, load_accuracy_tsv, load_mendelian_tsv, load_quality_tsv, mo, re
         ],
         justify="start",
     )
-    return accuracy_records, genotype_quality_summary_rows, mendelian_records, quality_records
+    return (
+        accuracy_path,
+        accuracy_records,
+        genotype_quality_summary_path,
+        genotype_quality_summary_rows,
+        mendelian_path,
+        mendelian_records,
+        quality_path,
+        quality_records,
+    )
 
 
 @app.cell
-def _():
-    def coverage_label(coverage):
-        return (
-            "300x"
-            if coverage > 100
-            else f"{int(coverage)}x"
-            if float(coverage).is_integer()
-            else f"{coverage:g}x"
-        )
+def _(mo, rows_to_tsv_bytes):
+    def figure_table_tabs(figure_view, tables, *, figure_tab="Figure"):
+        """The figure as the tab shown first, and each table in a tab after it.
 
+        ``tables`` is a list of (name, rows, TSV filename). A table tab holds
+        its TSV download above the table. A table with no rows says so inside
+        its tab; the notes that say a figure has no data are never passed in
+        here, so they stay in view.
+        """
+        tabs = {figure_tab: figure_view}
+        for name, table_rows, filename in tables:
+            tabs[f"Table: {name} ({len(table_rows)} rows)"] = (
+                mo.vstack(
+                    [
+                        mo.download(
+                            data=lambda rows=table_rows: rows_to_tsv_bytes(rows),
+                            filename=filename,
+                            mimetype="text/tab-separated-values",
+                            label=f"Download {name} TSV",
+                        ),
+                        mo.ui.table(table_rows),
+                    ]
+                )
+                if table_rows
+                else mo.md(f"_{name}: no rows._")
+            )
+        return mo.ui.tabs(tabs)
+
+    return (figure_table_tabs,)
+
+
+@app.cell
+def _(trio_coverage_label):
+    coverage_label = trio_coverage_label
     return (coverage_label,)
 
 
@@ -218,6 +271,30 @@ def _(
 
 
 @app.cell
+def _(accuracy_path, accuracy_records, filter_selector, mo, stratum_selector, variant_selector):
+    def accuracy_empty_note():
+        """Why an accuracy figure has nothing to draw: no table, or no rows selected."""
+        if not accuracy_records:
+            return mo.callout(
+                mo.md(
+                    f"No `accuracy.tsv` rows: `{accuracy_path}` is missing or empty, "
+                    "so there is nothing to draw. It is written by "
+                    "`build_accuracy_table.py` from the hap.py summaries."
+                ),
+                kind="warn",
+            )
+        return mo.callout(
+            mo.md(
+                f"No accuracy rows for **{variant_selector.value}**, "
+                f"**{filter_selector.value}** in `{stratum_selector.value}`."
+            ),
+            kind="warn",
+        )
+
+    return (accuracy_empty_note,)
+
+
+@app.cell
 def _(
     CALLER_LABELS,
     coverage_label,
@@ -225,6 +302,7 @@ def _(
     mean,
     report_callers,
     selected_records,
+    trio_coverage_x,
 ):
     _grouped = defaultdict(list)
     for _record in selected_records:
@@ -238,7 +316,7 @@ def _(
                 for key in _grouped
                 if key[0] == _caller
             ],
-            key=lambda key: 300.0 if key[1] == "300x" else float(key[1].removesuffix("x")),
+            key=lambda key: trio_coverage_x(key[1]),
         )
         for _caller_key in _caller_keys:
             _coverage_label = _caller_key[1]
@@ -250,11 +328,6 @@ def _(
                 for record in _records
                 if record.genotype_concordance is not None
             ]
-            _coverage_x = (
-                300.0
-                if _coverage_label == "300x"
-                else float(_coverage_label.removesuffix("x"))
-            )
             _replicate_groups = defaultdict(list)
             for _record in _records:
                 _replicate_groups[_record.replicate].append(_record)
@@ -285,7 +358,7 @@ def _(
                     "caller": _caller,
                     "caller_label": CALLER_LABELS[_caller],
                     "coverage": _coverage_label,
-                    "coverage_x": _coverage_x,
+                    "coverage_x": trio_coverage_x(_coverage_label),
                     "sample_count": len({record.sample_id for record in _records}),
                     "replicate_count": len(_replicate_groups),
                     "measured_coverage": mean(record.coverage for record in _records),
@@ -321,6 +394,10 @@ def _(filter_selector, mo, stratum_selector, variant_selector):
     Evolution across available coverage points for **{variant_selector.value}**,
     **{filter_selector.value}** calls in `{stratum_selector.value}`. Each point
     aggregates the three trio members for a caller.
+
+    Each metric's y axis is fitted to the values it draws (5% padding, never
+    outside 0-1) rather than pinned at 0-1, so the differences between callers
+    are visible; an axis that does not start at 0 says so in its label.
     """)
     return
 
@@ -329,7 +406,11 @@ def _(filter_selector, mo, stratum_selector, variant_selector):
 def _(
     CALLER_COLORS,
     CALLER_LABELS,
+    accuracy_empty_note,
+    figure_table_tabs,
     figure_to_svg_bytes,
+    fitted_axis_label,
+    fraction_axis_limits,
     metric_trend_rows,
     mo,
     plt,
@@ -350,6 +431,17 @@ def _(
             for row in metric_trend_rows
         }
         for _metric, _label in _metrics:
+            _values = [
+                float(row[_metric]) for row in metric_trend_rows if row[_metric] is not None
+            ]
+            if not _values:
+                _panels.append(
+                    mo.callout(
+                        mo.md(f"No {_label.lower()} values in the selected accuracy rows."),
+                        kind="neutral",
+                    )
+                )
+                continue
             _figure, _axis = plt.subplots(figsize=(7.6, 4.4))
             for _caller in report_callers:
                 _caller_rows = sorted(
@@ -369,15 +461,17 @@ def _(
                     linewidth=1.8,
                     color=CALLER_COLORS[_caller],
                     label=CALLER_LABELS[_caller],
+                    clip_on=False,
                 )
             _axis.set_xscale("log")
             _axis.set_xticks(
                 _coverage_ticks,
                 [_coverage_labels[value] for value in _coverage_ticks],
             )
-            _axis.set_ylim(0, 1.01)
+            _limits = fraction_axis_limits(_values)
+            _axis.set_ylim(*_limits)
             _axis.set_xlabel("Coverage")
-            _axis.set_ylabel(_label)
+            _axis.set_ylabel(fitted_axis_label(_label, _limits[0], vertical=True))
             _axis.set_title(f"{_label} by coverage")
             _axis.grid(color="#D9D9D9", linewidth=0.6)
             _axis.set_axisbelow(True)
@@ -397,9 +491,19 @@ def _(
                     ]
                 )
             )
-        _view = mo.vstack(_panels)
+        _view = figure_table_tabs(
+            mo.vstack(_panels),
+            [
+                (
+                    "Accuracy by coverage",
+                    metric_trend_rows,
+                    "giab_trio_accuracy_by_coverage.tsv",
+                )
+            ],
+            figure_tab="Figures",
+        )
     else:
-        _view = mo.md("_Joint accuracy trend data are not available yet._")
+        _view = accuracy_empty_note()
     _view
     return (metric_trend_figures,)
 
@@ -415,7 +519,8 @@ def _(mo, variant_selector):
     is the median, and whiskers/outliers summarize how caller QUAL changes
     with coverage. The y scale is shared between TP and FP inside each caller
     panel, but is fitted independently per caller so their distributions remain
-    readable.
+    readable. On a linear scale a caller's axis starts at its lowest QUAL,
+    padded, rather than at 0, and says so when it does not start at 0.
 
     With the y range at **Cap at each caller's 99th percentile**, a caller's y
     axis ends 8% above the 99th percentile of that caller's QUAL values. Values
@@ -456,14 +561,15 @@ def _(mo):
 
 @app.cell
 def _(
+    figure_table_tabs,
     figure_to_svg_bytes,
     fp_qual_show_outliers,
     fp_qual_y_range,
     fp_qual_y_scale,
     mo,
     plot_quality_by_coverage_status_boxplot,
+    quality_path,
     quality_records,
-    rows_to_tsv_bytes,
     summarize_quality_by_coverage_status,
     variant_selector,
 ):
@@ -488,37 +594,43 @@ def _(
                 else None
             ),
         )
-        _view = mo.vstack(
+        _view = figure_table_tabs(
+            mo.vstack(
+                [
+                    _figure,
+                    mo.download(
+                        data=lambda: figure_to_svg_bytes(_figure),
+                        filename=(
+                            "giab_trio_tp_fp_qual_by_coverage_"
+                            f"{variant_selector.value.lower()}.svg"
+                        ),
+                        mimetype="image/svg+xml",
+                        label="Download TP/FP QUAL SVG",
+                    ),
+                ]
+            ),
             [
-                _figure,
-                mo.hstack(
-                    [
-                        mo.download(
-                            data=lambda: figure_to_svg_bytes(_figure),
-                            filename=(
-                                "giab_trio_tp_fp_qual_by_coverage_"
-                                f"{variant_selector.value.lower()}.svg"
-                            ),
-                            mimetype="image/svg+xml",
-                            label="Download TP/FP QUAL SVG",
-                        ),
-                        mo.download(
-                            data=lambda rows=_quality_rows: rows_to_tsv_bytes(rows),
-                            filename=(
-                                "giab_trio_tp_fp_qual_by_coverage_"
-                                f"{variant_selector.value.lower()}.tsv"
-                            ),
-                            mimetype="text/tab-separated-values",
-                            label="Download TP/FP QUAL summary TSV",
-                        ),
-                    ],
-                    justify="start",
-                ),
-                mo.ui.table(_quality_rows),
-            ]
+                (
+                    "TP/FP QUAL summary",
+                    _quality_rows,
+                    "giab_trio_tp_fp_qual_by_coverage_"
+                    f"{variant_selector.value.lower()}.tsv",
+                )
+            ],
+        )
+    elif not quality_records:
+        _view = mo.callout(
+            mo.md(
+                f"No `quality.tsv` rows: `{quality_path}` is missing or empty, so "
+                "there is no QUAL distribution to draw."
+            ),
+            kind="warn",
         )
     else:
-        _view = mo.md("_No TP/FP QUAL rows for the current variant type._")
+        _view = mo.callout(
+            mo.md(f"No TP/FP QUAL rows for **{variant_selector.value}** in `quality.tsv`."),
+            kind="warn",
+        )
     _view
     return
 
@@ -617,12 +729,13 @@ def _(coverage_label, defaultdict, genotype_quality_summary_rows, report_callers
 def _(
     CALLER_COLORS,
     CALLER_LABELS,
+    figure_table_tabs,
     figure_to_svg_bytes,
+    genotype_quality_summary_path,
     genotype_quality_trend_rows,
     mo,
     plt,
     report_callers,
-    rows_to_tsv_bytes,
     variant_selector,
 ):
     if genotype_quality_trend_rows:
@@ -666,41 +779,37 @@ def _(
         _axes[1].legend(frameon=False, fontsize=8)
         _figure.suptitle(f"{variant_selector.value} precomputed GQ/DP summaries")
         _figure.tight_layout()
-        _view = mo.vstack(
+        _view = figure_table_tabs(
+            mo.vstack(
+                [
+                    _figure,
+                    mo.download(
+                        data=lambda: figure_to_svg_bytes(_figure),
+                        filename=(
+                            "giab_trio_precomputed_gq_dp_"
+                            f"{variant_selector.value.lower()}.svg"
+                        ),
+                        mimetype="image/svg+xml",
+                        label="Download GQ/DP SVG",
+                    ),
+                ]
+            ),
             [
-                _figure,
-                mo.hstack(
-                    [
-                        mo.download(
-                            data=lambda: figure_to_svg_bytes(_figure),
-                            filename=(
-                                "giab_trio_precomputed_gq_dp_"
-                                f"{variant_selector.value.lower()}.svg"
-                            ),
-                            mimetype="image/svg+xml",
-                            label="Download GQ/DP SVG",
-                        ),
-                        mo.download(
-                            data=lambda: rows_to_tsv_bytes(genotype_quality_trend_rows),
-                            filename=(
-                                "giab_trio_precomputed_gq_dp_"
-                                f"{variant_selector.value.lower()}.tsv"
-                            ),
-                            mimetype="text/tab-separated-values",
-                            label="Download GQ/DP TSV",
-                        ),
-                    ],
-                    justify="start",
-                ),
-                mo.ui.table(genotype_quality_trend_rows),
-            ]
+                (
+                    "GQ/DP by coverage",
+                    genotype_quality_trend_rows,
+                    "giab_trio_precomputed_gq_dp_"
+                    f"{variant_selector.value.lower()}.tsv",
+                )
+            ],
         )
     else:
         _view = mo.callout(
             mo.md(
-                "No `genotype_quality_summary.tsv` rows are available for the current "
-                "variant type. Regenerate `results/trio_benchmark/tables/quality.tsv` "
-                "with the optimized coverage benchmark runner to materialize them."
+                "No `genotype_quality_summary.tsv` rows for the current variant type "
+                f"(`{genotype_quality_summary_path}`). Regenerate "
+                "`results/trio_benchmark/tables/quality.tsv` with the optimized "
+                "coverage benchmark runner to materialize them."
             ),
             kind="warn",
         )
@@ -716,10 +825,21 @@ def _(filter_selector, mo, stratum_selector, variant_selector):
     `GIAB error` is shown two ways from the selected GIAB accuracy table:
     `1 - F1` and normalized error burden `(FP + FN) / truth_total`.
     The Mendelian violation rate comes from `mendelian.tsv`, matched by caller,
-    coverage, filter mode, and variant type. Accuracy uses `{stratum_selector.value}`;
-    Mendelian rows use the trio-common benchmark regions available in the
-    Mendelian table. Coverage points without a matching Mendelian row are listed
-    below the plots instead of being imputed.
+    coverage, filter mode, and variant type, with replicates pooled
+    (violations over testable sites).
+
+    The two sides are measured on different regions. Accuracy uses
+    `{stratum_selector.value}`; a Mendelian row needs the three samples called
+    over **one shared BED**, and `mendelian.tsv` carries such rows only at the
+    coverages where that was done. In this study that is the single
+    full-coverage run, so the figure has **at most one point per caller, at
+    300x** -- it is not a coverage curve. Every accuracy coverage point without
+    a Mendelian row is listed in its own tab, with the reason, instead of
+    being imputed.
+
+    Both axes are fitted to the points drawn, from 0 unless the points are far
+    from it; the two panels share the Mendelian axis, which spans at least
+    0.002.
 
     Current selection: **{variant_selector.value}**, **{filter_selector.value}**.
     """)
@@ -727,59 +847,13 @@ def _(filter_selector, mo, stratum_selector, variant_selector):
 
 
 @app.cell
-def _(
-    coverage_label,
-    filter_selector,
-    mendelian_records,
-    metric_trend_rows,
-    variant_selector,
-):
-    _mendelian_by_key = {}
-    for _record in mendelian_records:
-        if (
-            _record.variant_type != variant_selector.value
-            or _record.filter_mode != filter_selector.value
-        ):
-            continue
-        _mendelian_by_key[
-            (_record.caller, coverage_label(_record.coverage))
-        ] = _record
-
-    pareto_rows = []
-    missing_pareto_rows = []
-    for _row in metric_trend_rows:
-        _record = _mendelian_by_key.get(
-            (str(_row["caller"]), str(_row["coverage"]))
-        )
-        if _record is None:
-            missing_pareto_rows.append(
-                {
-                    "caller": _row["caller"],
-                    "caller_label": _row["caller_label"],
-                    "coverage": _row["coverage"],
-                    "reason": "missing matching Mendelian row",
-                }
-            )
-            continue
-        pareto_rows.append(
-            {
-                "caller": _row["caller"],
-                "caller_label": _row["caller_label"],
-                "coverage": _row["coverage"],
-                "coverage_x": _row["coverage_x"],
-                "giab_error_1_minus_f1": 1.0 - float(_row["f1"]),
-                "giab_error_fp_fn_normalized": _row["fp_fn_normalized"],
-                "truth_total": _row["truth_total"],
-                "fp": _row["fp"],
-                "fn": _row["fn"],
-                "f1": _row["f1"],
-                "precision": _row["precision"],
-                "recall": _row["recall"],
-                "mendelian_violation_rate": _record.violation_rate,
-                "mendelian_testable_sites": _record.testable_sites,
-                "mendelian_violations": _record.mendelian_violation,
-            }
-        )
+def _(filter_selector, match_pareto_rows, mendelian_records, metric_trend_rows, variant_selector):
+    pareto_rows, missing_pareto_rows = match_pareto_rows(
+        metric_trend_rows,
+        mendelian_records,
+        variant_type=variant_selector.value,
+        filter_mode=filter_selector.value,
+    )
     return missing_pareto_rows, pareto_rows
 
 
@@ -787,19 +861,51 @@ def _(
 def _(
     CALLER_COLORS,
     CALLER_LABELS,
+    accuracy_empty_note,
+    figure_table_tabs,
     figure_to_svg_bytes,
+    MENDELIAN_RATE_AXIS_MIN_SPAN,
+    fitted_axis_label,
+    fraction_axis_limits,
+    mendelian_path,
+    mendelian_records,
+    metric_trend_rows,
+    missing_pareto_rows,
     mo,
+    pareto_coverage_statement,
     pareto_rows,
     plt,
+    rate_axis_limits,
     report_callers,
 ):
+    _tables = [
+        ("Pareto points", pareto_rows, "giab_trio_pareto_giab_error_mendelian.tsv"),
+        (
+            "coverage points without a Mendelian row",
+            missing_pareto_rows,
+            "giab_trio_pareto_missing_mendelian.tsv",
+        ),
+    ]
+    pareto_figure = None
     if pareto_rows:
+        _statement = pareto_coverage_statement(pareto_rows)
+        _several_coverages = len({row["coverage"] for row in pareto_rows}) > 1
         _figure, _axes = plt.subplots(1, 2, figsize=(13.0, 5.0), sharey=True)
         _x_metrics = (
-            ("giab_error_1_minus_f1", "GIAB error (1 - F1)"),
-            ("giab_error_fp_fn_normalized", "GIAB error ((FP + FN) / truth total)"),
+            ("giab_error_1_minus_f1", "GIAB error (1 - F1)", fraction_axis_limits),
+            (
+                "giab_error_fp_fn_normalized",
+                "GIAB error ((FP + FN) / truth total)",
+                rate_axis_limits,
+            ),
         )
-        for _axis, (_metric, _xlabel) in zip(_axes, _x_metrics, strict=True):
+        # Violation rates sit near 0.001; the fraction fit's 0.02 minimum
+        # span would lay them flat along the floor.
+        _y_limits = rate_axis_limits(
+            (float(row["mendelian_violation_rate"]) for row in pareto_rows),
+            min_span=MENDELIAN_RATE_AXIS_MIN_SPAN,
+        )
+        for _axis, (_metric, _xlabel, _fit) in zip(_axes, _x_metrics, strict=True):
             for _caller in report_callers:
                 _caller_rows = [
                     row for row in pareto_rows if row["caller"] == _caller
@@ -809,56 +915,94 @@ def _(
                 _axis.scatter(
                     [float(row[_metric]) for row in _caller_rows],
                     [float(row["mendelian_violation_rate"]) for row in _caller_rows],
-                    s=[
-                        40 + min(180, float(row["coverage_x"]) * 0.45)
-                        for row in _caller_rows
-                    ],
+                    s=64,
                     color=CALLER_COLORS[_caller],
-                    alpha=0.82,
                     edgecolor="white",
-                    linewidth=0.7,
+                    linewidth=1.0,
+                    zorder=3,
+                    clip_on=False,
                     label=CALLER_LABELS[_caller],
                 )
-                for _row in _caller_rows:
-                    _axis.annotate(
-                        str(_row["coverage"]),
-                        (
-                            float(_row[_metric]),
-                            float(_row["mendelian_violation_rate"]),
-                        ),
-                        xytext=(4, 4),
-                        textcoords="offset points",
-                        fontsize=8,
-                        color=CALLER_COLORS[_caller],
-                    )
-            _axis.set_xlabel(_xlabel)
+                if _several_coverages:
+                    for _row in _caller_rows:
+                        _axis.annotate(
+                            str(_row["coverage"]),
+                            (
+                                float(_row[_metric]),
+                                float(_row["mendelian_violation_rate"]),
+                            ),
+                            xytext=(4, 4),
+                            textcoords="offset points",
+                            fontsize=8,
+                            color="#4D4D4D",
+                        )
+            _x_limits = _fit(float(row[_metric]) for row in pareto_rows)
+            _axis.set_xlim(*_x_limits)
+            _axis.set_xlabel(fitted_axis_label(_xlabel, _x_limits[0], vertical=False))
             _axis.set_title(_xlabel)
-            _axis.set_xlim(left=0)
-            _axis.set_ylim(bottom=0)
             _axis.grid(color="#D9D9D9", linewidth=0.6)
             _axis.set_axisbelow(True)
-        _axes[0].set_ylabel("Mendelian violation rate")
+        _axes[0].set_ylim(*_y_limits)
+        _axes[0].set_ylabel(
+            fitted_axis_label("Mendelian violation rate", _y_limits[0], vertical=True)
+        )
         _axes[1].legend(frameon=False, fontsize=8)
-        _figure.suptitle("Pareto: GIAB error vs Mendelian violation rate")
+        _figure.suptitle(
+            f"Pareto: GIAB error vs Mendelian violation rate\n({_statement})"
+        )
         _figure.tight_layout()
         pareto_figure = _figure
+        _view = figure_table_tabs(
+            mo.vstack(
+                [
+                    pareto_figure,
+                    mo.download(
+                        data=lambda: figure_to_svg_bytes(pareto_figure),
+                        filename="giab_trio_pareto_giab_error_mendelian.svg",
+                        mimetype="image/svg+xml",
+                        label="Download Pareto SVG",
+                    ),
+                    mo.md(
+                        f"Drawn: {_statement}. "
+                        f"{len(missing_pareto_rows)} accuracy coverage point(s) have no "
+                        "Mendelian row; the tab *coverage points without a Mendelian "
+                        "row* says why for each."
+                    ),
+                ]
+            ),
+            _tables,
+        )
+    elif not mendelian_records:
+        _view = mo.callout(
+            mo.md(
+                f"No `mendelian.tsv` rows: `{mendelian_path}` is missing or empty, so "
+                "there is no Mendelian violation rate to plot. It is the "
+                "concatenation of the per-caller `mendelian_parts/<caller>.tsv` "
+                "tables that `scripts/build_mendelian_table.py` writes over a trio "
+                "called on one shared BED."
+            ),
+            kind="warn",
+        )
+    elif not metric_trend_rows:
+        _view = accuracy_empty_note()
+    else:
         _view = mo.vstack(
             [
-                pareto_figure,
-                mo.download(
-                    data=lambda: figure_to_svg_bytes(pareto_figure),
-                    filename="giab_trio_pareto_giab_error_mendelian.svg",
-                    mimetype="image/svg+xml",
-                    label="Download Pareto SVG",
+                mo.callout(
+                    mo.md(
+                        "No accuracy coverage point of this selection has a matching "
+                        "Mendelian row, so there is no point to draw. The table says "
+                        "why for each."
+                    ),
+                    kind="warn",
+                ),
+                mo.ui.tabs(
+                    {
+                        f"Table: {name} ({len(rows)} rows)": mo.ui.table(rows)
+                        for name, rows, filename in _tables[1:]
+                    }
                 ),
             ]
-        )
-    else:
-        pareto_figure = None
-        _view = mo.md(
-            "_No matched accuracy/Mendelian rows for the current selection. "
-            "The plot will populate when `mendelian.tsv` contains matching "
-            "caller, coverage, filter, and variant-type rows._"
         )
     _view
     return (pareto_figure,)
@@ -877,13 +1021,13 @@ def _(filter_selector, mo, stratum_selector, variant_selector):
     (`TP + FP`), false positives, and false negatives across coverage. This
     makes 5-50X, which have three seeds, comparable with the single 300X run.
     `TP + FN` is caller-independent when all callers are compared against the
-    same GIAB truth set.
+    same GIAB truth set. These are counts, drawn on axes fitted to them.
     """)
     return
 
 
 @app.cell
-def _(CALLER_LABELS, coverage_label, defaultdict, mean, report_callers, selected_records):
+def _(CALLER_LABELS, coverage_label, defaultdict, mean, report_callers, selected_records, trio_coverage_x):
     _grouped = defaultdict(list)
     for _record in selected_records:
         _coverage_label = coverage_label(_record.coverage)
@@ -892,7 +1036,7 @@ def _(CALLER_LABELS, coverage_label, defaultdict, mean, report_callers, selected
     for _caller in report_callers:
         _caller_keys = sorted(
             [key for key in _grouped if key[0] == _caller],
-            key=lambda key: 300.0 if key[1] == "300x" else float(key[1].removesuffix("x")),
+            key=lambda key: trio_coverage_x(key[1]),
         )
         for _caller_key in _caller_keys:
             _coverage_label = _caller_key[1]
@@ -935,11 +1079,7 @@ def _(CALLER_LABELS, coverage_label, defaultdict, mean, report_callers, selected
                     "caller": _caller,
                     "caller_label": CALLER_LABELS[_caller],
                     "coverage": _coverage_label,
-                    "coverage_x": (
-                        300.0
-                        if _coverage_label == "300x"
-                        else float(_coverage_label.removesuffix("x"))
-                    ),
+                    "coverage_x": trio_coverage_x(_coverage_label),
                     "sample_count": len({record.sample_id for record in _records}),
                     "replicate_count": len(_replicate_groups),
                     "truth_total": mean(
@@ -973,7 +1113,9 @@ def _(CALLER_LABELS, coverage_label, defaultdict, mean, report_callers, selected
 def _(
     CALLER_COLORS,
     CALLER_LABELS,
+    accuracy_empty_note,
     caller_output_trend_rows,
+    figure_table_tabs,
     figure_to_svg_bytes,
     mo,
     plt,
@@ -1063,93 +1205,39 @@ def _(
                     ]
                 )
             )
-        _view = mo.vstack(_panels)
+        _view = figure_table_tabs(
+            mo.vstack(_panels),
+            [
+                (
+                    "Caller output vs truth by coverage",
+                    caller_output_trend_rows,
+                    "giab_trio_caller_output_vs_truth_by_coverage.tsv",
+                )
+            ],
+            figure_tab="Figures",
+        )
     else:
-        _view = mo.md("_Caller output vs truth trend rows are not available._")
+        _view = accuracy_empty_note()
     _view
     return (caller_output_figures,)
 
 
 @app.cell
-def _(
-    caller_output_trend_rows,
-    metric_trend_rows,
-    missing_pareto_rows,
-    mo,
-    pareto_rows,
-    rows_to_tsv_bytes,
-):
-    if metric_trend_rows or pareto_rows or missing_pareto_rows or caller_output_trend_rows:
-        _view = mo.vstack(
-            [
-                mo.md("### Accuracy trend table"),
-                mo.ui.table(metric_trend_rows)
-                if metric_trend_rows
-                else mo.md("_No accuracy trend rows._"),
-                mo.md("### Pareto table"),
-                mo.ui.table(pareto_rows)
-                if pareto_rows
-                else mo.md("_No matched Pareto rows._"),
-                mo.md("### Pareto coverage points missing Mendelian rows"),
-                mo.ui.table(missing_pareto_rows)
-                if missing_pareto_rows
-                else mo.md("_All accuracy coverage points have matching Mendelian rows._"),
-                mo.md("### Caller output vs truth trend table"),
-                mo.ui.table(caller_output_trend_rows)
-                if caller_output_trend_rows
-                else mo.md("_No caller output trend rows._"),
-                mo.hstack(
-                    [
-                        mo.download(
-                            data=lambda: rows_to_tsv_bytes(metric_trend_rows),
-                            filename="giab_trio_accuracy_by_coverage.tsv",
-                            mimetype="text/tab-separated-values",
-                            label="Accuracy TSV",
-                        ),
-                        mo.download(
-                            data=lambda: rows_to_tsv_bytes(pareto_rows),
-                            filename="giab_trio_pareto_giab_error_mendelian.tsv",
-                            mimetype="text/tab-separated-values",
-                            label="Pareto TSV",
-                        ),
-                        mo.download(
-                            data=lambda: rows_to_tsv_bytes(missing_pareto_rows),
-                            filename="giab_trio_pareto_missing_mendelian.tsv",
-                            mimetype="text/tab-separated-values",
-                            label="Missing Pareto TSV",
-                        ),
-                        mo.download(
-                            data=lambda: rows_to_tsv_bytes(caller_output_trend_rows),
-                            filename="giab_trio_caller_output_vs_truth_by_coverage.tsv",
-                            mimetype="text/tab-separated-values",
-                            label="Caller output TSV",
-                        ),
-                    ],
-                    justify="start",
-                ),
-            ]
-        )
-    else:
-        _view = mo.md("")
-    _view
-    return
+def _(load_runtime_rows, report_callers, sample_ids):
+    from snp_pipeline.project_config import results_root as _results_root
 
-
-@app.cell
-def _(Path, load_runtime_rows, report_callers, sample_ids):
     runtime_rows = []
     for _sample_id in sample_ids:
         _run_id = f"{_sample_id.lower()}_selected_100"
         _paths = {
-            caller: Path("results") / _run_id / caller / _sample_id / "run_metadata.json"
+            caller: _results_root(_run_id, caller, _sample_id, "run_metadata.json")
             for caller in ("freebayes", "gatk", "deepvariant", "join_per_sample")
         }
-        _paths["join_per_sample_no_dust_no_baq"] = (
-            Path("results")
-            / f"{_run_id}_no_dust_no_baq"
-            / "join_per_sample"
-            / _sample_id
-            / "run_metadata.json"
+        _paths["join_per_sample_no_dust_no_baq"] = _results_root(
+            f"{_run_id}_no_dust_no_baq",
+            "join_per_sample",
+            _sample_id,
+            "run_metadata.json",
         )
         runtime_rows.extend(load_runtime_rows(_paths))
     runtime_rows = [

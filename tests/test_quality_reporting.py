@@ -2269,7 +2269,7 @@ def test_the_boxplot_cap_note_says_where_the_axis_ends_and_what_is_not_drawn() -
     note = boxplot_cap_note(axis, quantile=0.99)
 
     assert "99th percentile" in note
-    assert f"{axis.percentile:.4g}" in note
+    assert f"{axis.percentile:,.0f}" in note
     assert "1 of 102 values" in note
     assert "not drawn" in note
     assert "every value" in note
@@ -2312,3 +2312,19 @@ def test_the_full_range_boxplot_carries_no_cap_note() -> None:
     [axis] = figure.axes
     assert axis.get_title(loc="left") == ""
     assert axis.get_ylim()[1] >= 9_000.0
+
+
+def test_a_rate_axis_can_take_a_span_on_the_scale_of_its_values() -> None:
+    """Mendelian violation rates sit near 0.001, where a 0.02 span flattens them."""
+    assert rate_axis_limits([0.0, 0.0015], min_span=0.002) == pytest.approx((0.0, 0.002))
+    assert rate_axis_limits([0.0, 0.0015])[1] == pytest.approx(FRACTION_AXIS_MIN_SPAN)
+
+
+def test_the_boxplot_cap_note_writes_a_large_qual_in_plain_digits() -> None:
+    quals = [float(value) for value in range(0, 12_000, 10)] + [90_000.0] * 5
+
+    axis = boxplot_qual_axis(quals, quantile=0.99, log_y=False, log_floor=1e-3)
+    note = boxplot_cap_note(axis, quantile=0.99)
+
+    assert "e+" not in note
+    assert f"{axis.percentile:,.0f}" in note

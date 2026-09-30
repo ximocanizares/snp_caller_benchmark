@@ -61,24 +61,35 @@ def fraction_axis_limits(values: Iterable[float | None]) -> tuple[float, float]:
     the axis is the full 0-1 scale. The result depends only on the minimum and
     maximum, so it does not depend on the order of the values.
     """
-    return _fitted_axis_limits(values, ceiling=FRACTION_AXIS_BOUNDS[1])
+    return _fitted_axis_limits(
+        values, ceiling=FRACTION_AXIS_BOUNDS[1], min_span=FRACTION_AXIS_MIN_SPAN
+    )
 
 
-def rate_axis_limits(values: Iterable[float | None]) -> tuple[float, float]:
+def rate_axis_limits(
+    values: Iterable[float | None],
+    *,
+    min_span: float = FRACTION_AXIS_MIN_SPAN,
+) -> tuple[float, float]:
     """Axis limits for a non-negative rate that may exceed 1, fitted to ``values``.
 
     ``(FP + FN) / truth total`` is such a rate: a callset with more false
     positives than truth variants passes 1. The fit is the one of
     ``fraction_axis_limits`` -- the same padding, the same minimum span, the
     floor at 0 -- without the ceiling. With no finite value the axis is 0-1.
+
+    ``min_span`` is for rates far below the scale that minimum was set for:
+    Mendelian violation rates of about 0.001 on a 0.02 axis are one flat line
+    along its floor.
     """
-    return _fitted_axis_limits(values, ceiling=None)
+    return _fitted_axis_limits(values, ceiling=None, min_span=min_span)
 
 
 def _fitted_axis_limits(
     values: Iterable[float | None],
     *,
     ceiling: float | None,
+    min_span: float,
 ) -> tuple[float, float]:
     floor = FRACTION_AXIS_BOUNDS[0]
     finite = [
@@ -92,10 +103,10 @@ def _fitted_axis_limits(
     padding = (high - low) * FRACTION_AXIS_PADDING
     lower = max(floor, low - padding)
     upper = high + padding if ceiling is None else min(ceiling, high + padding)
-    if upper - lower < FRACTION_AXIS_MIN_SPAN:
+    if upper - lower < min_span:
         middle = (lower + upper) / 2
-        lower = middle - FRACTION_AXIS_MIN_SPAN / 2
-        upper = middle + FRACTION_AXIS_MIN_SPAN / 2
+        lower = middle - min_span / 2
+        upper = middle + min_span / 2
         if lower < floor:
             upper, lower = upper + (floor - lower), floor
         if ceiling is not None and upper > ceiling:
@@ -777,6 +788,11 @@ def _ordinal(number: int) -> str:
     return f"{number}{ {1: 'st', 2: 'nd', 3: 'rd'}.get(number % 10, 'th') }"
 
 
+def _qual_text(qual: float) -> str:
+    """A QUAL in plain digits: 12,010 rather than 1.201e+04."""
+    return f"{qual:,.0f}" if abs(qual) >= 100 else f"{qual:.3g}"
+
+
 def boxplot_cap_note(axis: BoxplotQualAxis, *, quantile: float | None) -> str:
     """What a capped QUAL box plot says about its axis, or "" if it hides nothing."""
     if not axis.hidden_count or quantile is None or axis.percentile is None:
@@ -784,7 +800,7 @@ def boxplot_cap_note(axis: BoxplotQualAxis, *, quantile: float | None) -> str:
     headroom = round(BOXPLOT_AXIS_HEADROOM * 100)
     return (
         f"(y axis ends {headroom}% above this caller's "
-        f"{_ordinal(round(quantile * 100))} percentile QUAL, {axis.percentile:.4g}: "
+        f"{_ordinal(round(quantile * 100))} percentile QUAL, {_qual_text(axis.percentile)}: "
         f"{axis.hidden_count} of {axis.total_count} values are above it and not drawn;\n"
         "boxes and whiskers are computed from every value)"
     )
