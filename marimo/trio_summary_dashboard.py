@@ -6,40 +6,30 @@ app = marimo.App(width="full")
 
 @app.cell
 def _():
-    import csv
-    from collections import defaultdict
-    from statistics import mean
-
     import marimo as mo
     from matplotlib import pyplot as plt
 
-    from snp_pipeline.benchmark.accuracy import load_accuracy_tsv
-    from snp_pipeline.benchmark.mendelian import load_mendelian_tsv
-    from snp_pipeline.benchmark.quality import load_quality_tsv
     from snp_pipeline.reporting.accuracy import CALLER_COLORS, CALLER_LABELS
     from snp_pipeline.reporting.export import figure_to_svg_bytes, rows_to_tsv_bytes
     from snp_pipeline.reporting.performance import load_runtime_rows
     from snp_pipeline.reporting.quality import (
         fitted_axis_label,
         fraction_axis_limits,
-        plot_quality_by_coverage_status_boxplot,
+        plot_quality_boxplot_summary,
         rate_axis_limits,
-        summarize_quality_by_coverage_status,
     )
-    from snp_pipeline.reporting.trio_summary import (
-        match_pareto_rows,
-        pareto_coverage_statement,
-        trio_coverage_label,
-        trio_coverage_x,
+    from snp_pipeline.reporting.trio_summary import pareto_coverage_statement
+    from snp_pipeline.reporting.trio_summary_tables import (
+        TRIO_SUMMARY_CALLERS,
+        TRIO_SUMMARY_TABLE_SPECS,
+        TRIO_SUMMARY_TABLES_COMMAND,
+        load_trio_summary_tables,
+        qual_boxplot_summary_from_rows,
+        select_rows,
     )
 
-    report_callers = (
-        "freebayes",
-        "gatk",
-        "deepvariant",
-        "join_per_sample",
-        "join_per_sample_previous",
-    )
+    # The builder keeps these callers, in this order; the page draws them.
+    report_callers = TRIO_SUMMARY_CALLERS
     sample_ids = ("HG002", "HG003", "HG004")
     # The smallest span the Pareto's Mendelian axis is drawn over.
     MENDELIAN_RATE_AXIS_MIN_SPAN = 0.002
@@ -47,28 +37,23 @@ def _():
         MENDELIAN_RATE_AXIS_MIN_SPAN,
         CALLER_COLORS,
         CALLER_LABELS,
-        csv,
-        defaultdict,
+        TRIO_SUMMARY_TABLE_SPECS,
+        TRIO_SUMMARY_TABLES_COMMAND,
         figure_to_svg_bytes,
         fitted_axis_label,
         fraction_axis_limits,
-        load_accuracy_tsv,
-        load_mendelian_tsv,
-        load_quality_tsv,
         load_runtime_rows,
-        match_pareto_rows,
-        mean,
+        load_trio_summary_tables,
         mo,
         pareto_coverage_statement,
-        plot_quality_by_coverage_status_boxplot,
+        plot_quality_boxplot_summary,
         plt,
+        qual_boxplot_summary_from_rows,
         rate_axis_limits,
         report_callers,
         rows_to_tsv_bytes,
         sample_ids,
-        summarize_quality_by_coverage_status,
-        trio_coverage_label,
-        trio_coverage_x,
+        select_rows,
     )
 
 
@@ -87,100 +72,90 @@ def _(mo):
     Every section shows its figures first; its tables are in the tabs beside
     them, each with its TSV download. Figure downloads sit under the figures.
 
+    The page draws the precomputed `trio_summary_*.tsv` tables that
+    `build_trio_summary_tables.py` writes from `accuracy.tsv`, `quality.tsv`,
+    `mendelian.tsv` and `genotype_quality_summary.tsv`; it reduces nothing
+    itself, and says so when those tables are missing or out of date.
+
     [Back to the per-sample dashboard](http://{_dashboard_host}:2718)
     """)
     return
 
 
 @app.cell
-def _(csv, load_accuracy_tsv, load_mendelian_tsv, load_quality_tsv, mo, report_callers):
-
-    # Prefer the table that carries the previous caller binary as its own
-    # series; fall back to the plain one where that build has not been run.
+def _(TRIO_SUMMARY_TABLE_SPECS, TRIO_SUMMARY_TABLES_COMMAND, load_trio_summary_tables, mo):
     from snp_pipeline.project_config import results_root
 
-    accuracy_path = results_root("trio_benchmark", "tables", "accuracy_with_baseline.tsv")
-    if not accuracy_path.is_file():
-        accuracy_path = results_root("trio_benchmark", "tables", "accuracy.tsv")
-    quality_path = results_root("trio_benchmark", "tables", "quality.tsv")
-    genotype_quality_summary_path = results_root(
-        "trio_benchmark", "tables", "genotype_quality_summary.tsv"
-    )
-    mendelian_path = results_root("trio_benchmark", "tables", "mendelian.tsv")
-    def _load_tsv_rows(_path):
-        if not _path.exists():
-            return []
-        with _path.open(encoding="utf-8", newline="") as _handle:
-            return list(csv.DictReader(_handle, delimiter="\t"))
-    accuracy_records = (
-        [
-            record
-            for record in load_accuracy_tsv(accuracy_path)
-            if record.caller in report_callers
-        ]
-        if accuracy_path.exists()
-        else []
-    )
-    quality_records = (
-        [
-            record
-            for record in load_quality_tsv(quality_path)
-            if record.caller in report_callers
-        ]
-        if quality_path.exists()
-        else []
-    )
-    genotype_quality_summary_rows = [
-        row
-        for row in _load_tsv_rows(genotype_quality_summary_path)
-        if row.get("caller") in report_callers
+    tables_dir = results_root("trio_benchmark", "tables")
+    summary = load_trio_summary_tables(tables_dir)
+
+    def input_state(role):
+        """What the summary recorded about one canonical table, or None if nothing did."""
+        return summary.input_state(role) or {}
+
+    def input_records(role):
+        return int(input_state(role).get("records") or 0)
+
+    def input_path(role, default_name):
+        return input_state(role).get("path") or str(tables_dir / default_name)
+
+    def stale_callouts(key):
+        """The staleness warnings of one figure's table, to put above the figure."""
+        return [mo.callout(mo.md(note), kind="danger") for note in summary.stale_notes_for(key)]
+
+    _built = [
+        key for key in TRIO_SUMMARY_TABLE_SPECS if summary.problem(key) is None
     ]
-    mendelian_records = (
+    _accuracy = input_state("accuracy")
+    _callouts = [
+        mo.callout(
+            mo.md(
+                f"`accuracy.tsv`: **{input_records('accuracy')} rows**, "
+                f"**{int(_accuracy.get('samples') or 0)} samples**"
+            ),
+            kind="success" if input_records("accuracy") else "warn",
+        ),
+        mo.callout(
+            mo.md(f"`quality.tsv`: **{input_records('quality')} alleles**"),
+            kind="success" if input_records("quality") else "warn",
+        ),
+        mo.callout(
+            mo.md(
+                "`genotype_quality_summary.tsv`: "
+                f"**{input_records('genotype_quality_summary')} rows**"
+            ),
+            kind="success" if input_records("genotype_quality_summary") else "warn",
+        ),
+        mo.callout(
+            mo.md(f"`mendelian.tsv`: **{input_records('mendelian')} rows**"),
+            kind="success" if input_records("mendelian") else "warn",
+        ),
+    ]
+    _notes = []
+    if len(_built) < len(TRIO_SUMMARY_TABLE_SPECS):
+        _notes.append(
+            mo.callout(
+                mo.md(
+                    f"{len(TRIO_SUMMARY_TABLE_SPECS) - len(_built)} of the "
+                    f"{len(TRIO_SUMMARY_TABLE_SPECS)} trio summary tables in `{tables_dir}` "
+                    "cannot be read; each figure that needs one says which. Build them "
+                    f"with `{TRIO_SUMMARY_TABLES_COMMAND}` from the study root."
+                ),
+                kind="warn",
+            )
+        )
+    _notes.extend(mo.callout(mo.md(note), kind="danger") for note in summary.stale_notes)
+    mo.vstack(
         [
-            record
-            for record in load_mendelian_tsv(mendelian_path)
-            if record.caller in report_callers
+            mo.md(
+                "Counts are of the canonical tables as the summary tables were built "
+                "from them."
+            ),
+            mo.hstack(_callouts, justify="start"),
+            *_notes,
         ]
-        if mendelian_path.exists()
-        else []
     )
-    mo.hstack(
-        [
-            mo.callout(
-                mo.md(
-                    f"`accuracy.tsv`: **{len(accuracy_records)} rows**, "
-                    f"**{len({record.sample_id for record in accuracy_records})} samples**"
-                ),
-                kind="success" if accuracy_records else "warn",
-            ),
-            mo.callout(
-                mo.md(f"`quality.tsv`: **{len(quality_records)} alleles**"),
-                kind="success" if quality_records else "warn",
-            ),
-            mo.callout(
-                mo.md(
-                    "`genotype_quality_summary.tsv`: "
-                    f"**{len(genotype_quality_summary_rows)} rows**"
-                ),
-                kind="success" if genotype_quality_summary_rows else "warn",
-            ),
-            mo.callout(
-                mo.md(f"`mendelian.tsv`: **{len(mendelian_records)} rows**"),
-                kind="success" if mendelian_records else "warn",
-            ),
-        ],
-        justify="start",
-    )
-    return (
-        accuracy_path,
-        accuracy_records,
-        genotype_quality_summary_path,
-        genotype_quality_summary_rows,
-        mendelian_path,
-        mendelian_records,
-        quality_path,
-        quality_records,
-    )
+    return input_path, input_records, input_state, stale_callouts, summary
 
 
 @app.cell
@@ -216,20 +191,15 @@ def _(mo, rows_to_tsv_bytes):
 
 
 @app.cell
-def _(trio_coverage_label):
-    coverage_label = trio_coverage_label
-    return (coverage_label,)
-
-
-@app.cell
-def _(accuracy_records, mo):
-    stratum_options = sorted({record.region_stratum for record in accuracy_records}) or [
+def _(mo, summary):
+    _trend = summary.rows("accuracy_trend")
+    stratum_options = sorted({row["region_stratum"] for row in _trend}) or [
         "GIAB_CONFIDENT_SELECTED_100"
     ]
     filter_options = [
         value
         for value in ("PASS", "ALL")
-        if any(record.filter_mode == value for record in accuracy_records)
+        if any(row["filter_mode"] == value for row in _trend)
     ] or ["PASS"]
     variant_selector = mo.ui.dropdown(
         options=["SNP", "INDEL"],
@@ -254,30 +224,39 @@ def _(accuracy_records, mo):
 
 
 @app.cell
-def _(
-    accuracy_records,
-    filter_selector,
-    stratum_selector,
-    variant_selector,
-):
-    selected_records = [
-        record
-        for record in accuracy_records
-        if record.variant_type == variant_selector.value
-        and record.region_stratum == stratum_selector.value
-        and record.filter_mode == filter_selector.value
-    ]
-    return (selected_records,)
+def _(filter_selector, select_rows, stratum_selector, summary, variant_selector):
+    # Every selection is materialized by the builder; the page picks its rows.
+    _selection = {
+        "variant_type": variant_selector.value,
+        "region_stratum": stratum_selector.value,
+        "filter_mode": filter_selector.value,
+    }
+    metric_trend_rows = select_rows(summary.rows("accuracy_trend"), **_selection)
+    caller_output_trend_rows = select_rows(summary.rows("caller_output_trend"), **_selection)
+    pareto_rows = select_rows(summary.rows("pareto"), **_selection)
+    missing_pareto_rows = select_rows(summary.rows("pareto_missing"), **_selection)
+    return caller_output_trend_rows, metric_trend_rows, missing_pareto_rows, pareto_rows
 
 
 @app.cell
-def _(accuracy_path, accuracy_records, filter_selector, mo, stratum_selector, variant_selector):
-    def accuracy_empty_note():
-        """Why an accuracy figure has nothing to draw: no table, or no rows selected."""
-        if not accuracy_records:
+def _(
+    filter_selector,
+    input_path,
+    input_records,
+    mo,
+    stratum_selector,
+    summary,
+    variant_selector,
+):
+    def accuracy_empty_note(key="accuracy_trend"):
+        """Why an accuracy figure has nothing to draw: no summary, no table, no rows selected."""
+        if summary.problem(key):
+            return mo.callout(mo.md(summary.problem(key)), kind="warn")
+        if not input_records("accuracy"):
             return mo.callout(
                 mo.md(
-                    f"No `accuracy.tsv` rows: `{accuracy_path}` is missing or empty, "
+                    f"No `accuracy.tsv` rows: `{input_path('accuracy', 'accuracy.tsv')}` "
+                    "was missing or empty when the summary tables were built, "
                     "so there is nothing to draw. It is written by "
                     "`build_accuracy_table.py` from the hap.py summaries."
                 ),
@@ -292,98 +271,6 @@ def _(accuracy_path, accuracy_records, filter_selector, mo, stratum_selector, va
         )
 
     return (accuracy_empty_note,)
-
-
-@app.cell
-def _(
-    CALLER_LABELS,
-    coverage_label,
-    defaultdict,
-    mean,
-    report_callers,
-    selected_records,
-    trio_coverage_x,
-):
-    _grouped = defaultdict(list)
-    for _record in selected_records:
-        _coverage_label = coverage_label(_record.coverage)
-        _grouped[(_record.caller, _coverage_label)].append(_record)
-    metric_trend_rows = []
-    for _caller in report_callers:
-        _caller_keys = sorted(
-            [
-                key
-                for key in _grouped
-                if key[0] == _caller
-            ],
-            key=lambda key: trio_coverage_x(key[1]),
-        )
-        for _caller_key in _caller_keys:
-            _coverage_label = _caller_key[1]
-            _records = _grouped.get(_caller_key, [])
-            if not _records:
-                continue
-            _genotype_values = [
-                record.genotype_concordance
-                for record in _records
-                if record.genotype_concordance is not None
-            ]
-            _replicate_groups = defaultdict(list)
-            for _record in _records:
-                _replicate_groups[_record.replicate].append(_record)
-            _replicate_totals = []
-            for _replicate_records in _replicate_groups.values():
-                _rep_truth_tp = sum(record.truth_tp for record in _replicate_records)
-                _rep_query_tp = sum(record.query_tp for record in _replicate_records)
-                _rep_fp = sum(record.fp for record in _replicate_records)
-                _rep_fn = sum(record.fn for record in _replicate_records)
-                _rep_truth_total = _rep_truth_tp + _rep_fn
-                _replicate_totals.append(
-                    {
-                        "truth_total": _rep_truth_total,
-                        "query_total": _rep_query_tp + _rep_fp,
-                        "truth_tp": _rep_truth_tp,
-                        "query_tp": _rep_query_tp,
-                        "fp": _rep_fp,
-                        "fn": _rep_fn,
-                        "fp_fn_normalized": (
-                            (_rep_fp + _rep_fn) / _rep_truth_total
-                            if _rep_truth_total
-                            else 0.0
-                        ),
-                    }
-                )
-            metric_trend_rows.append(
-                {
-                    "caller": _caller,
-                    "caller_label": CALLER_LABELS[_caller],
-                    "coverage": _coverage_label,
-                    "coverage_x": trio_coverage_x(_coverage_label),
-                    "sample_count": len({record.sample_id for record in _records}),
-                    "replicate_count": len(_replicate_groups),
-                    "measured_coverage": mean(record.coverage for record in _records),
-                    "truth_total": mean(
-                        total["truth_total"] for total in _replicate_totals
-                    ),
-                    "query_total": mean(
-                        total["query_total"] for total in _replicate_totals
-                    ),
-                    "truth_tp": mean(total["truth_tp"] for total in _replicate_totals),
-                    "query_tp": mean(total["query_tp"] for total in _replicate_totals),
-                    "fp": mean(total["fp"] for total in _replicate_totals),
-                    "fn": mean(total["fn"] for total in _replicate_totals),
-                    "fp_fn_normalized": mean(
-                        total["fp_fn_normalized"] for total in _replicate_totals
-                    ),
-                    "precision": mean(record.precision for record in _records),
-                    "recall": mean(record.recall for record in _records),
-                    "f1": mean(record.f1 for record in _records),
-                    "genotype_concordance": (
-                        mean(_genotype_values) if _genotype_values else None
-                    ),
-                }
-            )
-    return (metric_trend_rows,)
 
 
 @app.cell
@@ -415,6 +302,7 @@ def _(
     mo,
     plt,
     report_callers,
+    stale_callouts,
 ):
     _metrics = (
         ("precision", "Precision"),
@@ -492,7 +380,7 @@ def _(
                 )
             )
         _view = figure_table_tabs(
-            mo.vstack(_panels),
+            mo.vstack([*stale_callouts("accuracy_trend"), *_panels]),
             [
                 (
                     "Accuracy by coverage",
@@ -503,7 +391,7 @@ def _(
             figure_tab="Figures",
         )
     else:
-        _view = accuracy_empty_note()
+        _view = accuracy_empty_note("accuracy_trend")
     _view
     return (metric_trend_figures,)
 
@@ -515,7 +403,11 @@ def _(mo, variant_selector):
 
     Box-and-whisker plots for **{variant_selector.value}** true positives and
     false positives in `quality.tsv`, aggregated across the three trio samples
-    and available seeds. The box shows the interquartile range, the white line
+    and available seeds. The statistics of every box -- quartiles, whiskers at
+    1.5 IQR, fliers -- and of every axis are precomputed from all alleles into
+    `trio_summary_qual_boxplot*.tsv`; the figure is drawn from them. The table
+    tab holds the statistics of the selected y scale: on the log scale they
+    are of the values as drawn, with QUAL 0 at the axis floor. The box shows the interquartile range, the white line
     is the median, and whiskers/outliers summarize how caller QUAL changes
     with coverage. The y scale is shared between TP and FP inside each caller
     panel, but is fitted independently per caller so their distributions remain
@@ -566,37 +458,50 @@ def _(
     fp_qual_show_outliers,
     fp_qual_y_range,
     fp_qual_y_scale,
+    input_path,
+    input_records,
     mo,
-    plot_quality_by_coverage_status_boxplot,
-    quality_path,
-    quality_records,
-    summarize_quality_by_coverage_status,
+    plot_quality_boxplot_summary,
+    qual_boxplot_summary_from_rows,
+    select_rows,
+    stale_callouts,
+    summary,
     variant_selector,
 ):
-    _selected_quality_records = [
-        record
-        for record in quality_records
-        if record.variant_type == variant_selector.value
-    ]
-    _quality_rows = summarize_quality_by_coverage_status(
-        _selected_quality_records,
-        variant_type=variant_selector.value,
+    _problem = next(
+        (
+            summary.problem(key)
+            for key in ("qual_boxplot", "qual_boxplot_fliers", "qual_boxplot_axes")
+            if summary.problem(key)
+        ),
+        None,
     )
-    if _quality_rows:
-        _figure = plot_quality_by_coverage_status_boxplot(
-            _selected_quality_records,
+    _qual_summary = (
+        None
+        if _problem
+        else qual_boxplot_summary_from_rows(
+            summary.rows("qual_boxplot"),
+            summary.rows("qual_boxplot_fliers"),
+            summary.rows("qual_boxplot_axes"),
             variant_type=variant_selector.value,
+            y_scale=fp_qual_y_scale.value,
+        )
+    )
+    _quality_rows = select_rows(
+        summary.rows("qual_boxplot"),
+        variant_type=variant_selector.value,
+        y_scale=fp_qual_y_scale.value,
+    )
+    if _qual_summary is not None:
+        _figure = plot_quality_boxplot_summary(
+            _qual_summary,
             show_fliers=bool(fp_qual_show_outliers.value),
-            log_y=fp_qual_y_scale.value == "log",
-            y_max_quantile=(
-                0.99
-                if fp_qual_y_range.value == "Cap at each caller's 99th percentile"
-                else None
-            ),
+            capped=fp_qual_y_range.value == "Cap at each caller's 99th percentile",
         )
         _view = figure_table_tabs(
             mo.vstack(
                 [
+                    *stale_callouts("qual_boxplot"),
                     _figure,
                     mo.download(
                         data=lambda: figure_to_svg_bytes(_figure),
@@ -618,11 +523,14 @@ def _(
                 )
             ],
         )
-    elif not quality_records:
+    elif _problem:
+        _view = mo.callout(mo.md(_problem), kind="warn")
+    elif not input_records("quality"):
         _view = mo.callout(
             mo.md(
-                f"No `quality.tsv` rows: `{quality_path}` is missing or empty, so "
-                "there is no QUAL distribution to draw."
+                f"No `quality.tsv` rows: `{input_path('quality', 'quality.tsv')}` was "
+                "missing or empty when the summary tables were built, so there is no "
+                "QUAL distribution to draw."
             ),
             kind="warn",
         )
@@ -643,85 +551,18 @@ def _(mo, variant_selector):
     Dashboard-ready `FORMAT/GQ` and `FORMAT/DP` summaries for
     **{variant_selector.value}**. These rows are materialized by the coverage
     benchmark runner from normalized caller VCFs, so this dashboard does not
-    scan large VCF/BCF files interactively. FreeBayes or other callers without
+    scan large VCF/BCF files interactively; their means per coverage are
+    precomputed into `trio_summary_gq_dp_trend.tsv`. FreeBayes or other callers without
     native `FORMAT/GQ` may contribute pseudo-GQ estimated from `GL`/`PL`.
     """)
     return
 
 
 @app.cell
-def _(coverage_label, defaultdict, genotype_quality_summary_rows, report_callers, variant_selector):
-    _grouped = defaultdict(
-        lambda: {
-            "genotype_count": 0,
-            "gq_weighted_sum": 0.0,
-            "gq_observed_count": 0,
-            "dp_weighted_sum": 0.0,
-            "dp_observed_count": 0,
-            "gq_native_count": 0,
-            "gq_estimated_from_gl_count": 0,
-            "gq_estimated_from_pl_count": 0,
-            "gq_missing_count": 0,
-        }
+def _(select_rows, summary, variant_selector):
+    genotype_quality_trend_rows = select_rows(
+        summary.rows("gq_dp_trend"), variant_type=variant_selector.value
     )
-    for _row in genotype_quality_summary_rows:
-        if (
-            _row.get("variant_type") != variant_selector.value
-            or _row.get("genotype_status") != "ALL"
-            or _row.get("zygosity") != "ALL"
-            or _row.get("gq_source") != "ALL"
-            or _row.get("gq_bin") != "ALL"
-            or _row.get("dp_bin") != "ALL"
-        ):
-            continue
-        _caller = _row["caller"]
-        if _caller not in report_callers:
-            continue
-        _coverage = float(_row["coverage"])
-        _key = (_caller, _coverage)
-        _target = _grouped[_key]
-        _genotype_count = int(_row["genotype_count"])
-        _gq_observed_count = int(_row["gq_observed_count"])
-        _dp_observed_count = int(_row["dp_observed_count"])
-        _target["genotype_count"] += _genotype_count
-        _target["gq_observed_count"] += _gq_observed_count
-        _target["dp_observed_count"] += _dp_observed_count
-        _target["gq_native_count"] += int(_row["gq_native_count"])
-        _target["gq_estimated_from_gl_count"] += int(_row["gq_estimated_from_gl_count"])
-        _target["gq_estimated_from_pl_count"] += int(_row["gq_estimated_from_pl_count"])
-        _target["gq_missing_count"] += int(_row["gq_missing_count"])
-        if _row["mean_gq"]:
-            _target["gq_weighted_sum"] += float(_row["mean_gq"]) * _gq_observed_count
-        if _row["mean_dp"]:
-            _target["dp_weighted_sum"] += float(_row["mean_dp"]) * _dp_observed_count
-
-    genotype_quality_trend_rows = []
-    for (_caller, _coverage), _values in sorted(_grouped.items()):
-        _coverage_text = coverage_label(_coverage)
-        genotype_quality_trend_rows.append(
-            {
-                "caller": _caller,
-                "coverage": _coverage_text,
-                "coverage_x": _coverage,
-                "genotype_count": _values["genotype_count"],
-                "gq_observed_count": _values["gq_observed_count"],
-                "dp_observed_count": _values["dp_observed_count"],
-                "mean_gq": (
-                    _values["gq_weighted_sum"] / _values["gq_observed_count"]
-                    if _values["gq_observed_count"]
-                    else None
-                ),
-                "mean_dp": (
-                    _values["dp_weighted_sum"] / _values["dp_observed_count"]
-                    if _values["dp_observed_count"]
-                    else None
-                ),
-                "gq_native_count": _values["gq_native_count"],
-                "gq_estimated_from_gl_count": _values["gq_estimated_from_gl_count"],
-                "gq_estimated_from_pl_count": _values["gq_estimated_from_pl_count"],
-                "gq_missing_count": _values["gq_missing_count"],
-            }
-        )
     return (genotype_quality_trend_rows,)
 
 
@@ -731,11 +572,13 @@ def _(
     CALLER_LABELS,
     figure_table_tabs,
     figure_to_svg_bytes,
-    genotype_quality_summary_path,
     genotype_quality_trend_rows,
+    input_path,
     mo,
     plt,
     report_callers,
+    stale_callouts,
+    summary,
     variant_selector,
 ):
     if genotype_quality_trend_rows:
@@ -782,6 +625,7 @@ def _(
         _view = figure_table_tabs(
             mo.vstack(
                 [
+                    *stale_callouts("gq_dp_trend"),
                     _figure,
                     mo.download(
                         data=lambda: figure_to_svg_bytes(_figure),
@@ -803,13 +647,19 @@ def _(
                 )
             ],
         )
+    elif summary.problem("gq_dp_trend"):
+        _view = mo.callout(mo.md(summary.problem("gq_dp_trend")), kind="warn")
     else:
+        _genotype_path = input_path(
+            "genotype_quality_summary", "genotype_quality_summary.tsv"
+        )
         _view = mo.callout(
             mo.md(
                 "No `genotype_quality_summary.tsv` rows for the current variant type "
-                f"(`{genotype_quality_summary_path}`). Regenerate "
+                f"(`{_genotype_path}`, as the summary tables were built). Regenerate "
                 "`results/trio_benchmark/tables/quality.tsv` with the optimized "
-                "coverage benchmark runner to materialize them."
+                "coverage benchmark runner to materialize them, then rebuild the "
+                "summary tables."
             ),
             kind="warn",
         )
@@ -847,17 +697,6 @@ def _(filter_selector, mo, stratum_selector, variant_selector):
 
 
 @app.cell
-def _(filter_selector, match_pareto_rows, mendelian_records, metric_trend_rows, variant_selector):
-    pareto_rows, missing_pareto_rows = match_pareto_rows(
-        metric_trend_rows,
-        mendelian_records,
-        variant_type=variant_selector.value,
-        filter_mode=filter_selector.value,
-    )
-    return missing_pareto_rows, pareto_rows
-
-
-@app.cell
 def _(
     CALLER_COLORS,
     CALLER_LABELS,
@@ -867,8 +706,8 @@ def _(
     MENDELIAN_RATE_AXIS_MIN_SPAN,
     fitted_axis_label,
     fraction_axis_limits,
-    mendelian_path,
-    mendelian_records,
+    input_path,
+    input_records,
     metric_trend_rows,
     missing_pareto_rows,
     mo,
@@ -877,6 +716,8 @@ def _(
     plt,
     rate_axis_limits,
     report_callers,
+    stale_callouts,
+    summary,
 ):
     _tables = [
         ("Pareto points", pareto_rows, "giab_trio_pareto_giab_error_mendelian.tsv"),
@@ -955,6 +796,7 @@ def _(
         _view = figure_table_tabs(
             mo.vstack(
                 [
+                    *stale_callouts("pareto"),
                     pareto_figure,
                     mo.download(
                         data=lambda: figure_to_svg_bytes(pareto_figure),
@@ -972,10 +814,16 @@ def _(
             ),
             _tables,
         )
-    elif not mendelian_records:
+    elif summary.problem("pareto") or summary.problem("pareto_missing"):
+        _view = mo.callout(
+            mo.md(summary.problem("pareto") or summary.problem("pareto_missing")),
+            kind="warn",
+        )
+    elif not input_records("mendelian"):
         _view = mo.callout(
             mo.md(
-                f"No `mendelian.tsv` rows: `{mendelian_path}` is missing or empty, so "
+                f"No `mendelian.tsv` rows: `{input_path('mendelian', 'mendelian.tsv')}` "
+                "was missing or empty when the summary tables were built, so "
                 "there is no Mendelian violation rate to plot. It is the "
                 "concatenation of the per-caller `mendelian_parts/<caller>.tsv` "
                 "tables that `scripts/build_mendelian_table.py` writes over a trio "
@@ -984,7 +832,7 @@ def _(
             kind="warn",
         )
     elif not metric_trend_rows:
-        _view = accuracy_empty_note()
+        _view = accuracy_empty_note("accuracy_trend")
     else:
         _view = mo.vstack(
             [
@@ -1027,89 +875,6 @@ def _(filter_selector, mo, stratum_selector, variant_selector):
 
 
 @app.cell
-def _(CALLER_LABELS, coverage_label, defaultdict, mean, report_callers, selected_records, trio_coverage_x):
-    _grouped = defaultdict(list)
-    for _record in selected_records:
-        _coverage_label = coverage_label(_record.coverage)
-        _grouped[(_record.caller, _coverage_label)].append(_record)
-    caller_output_trend_rows = []
-    for _caller in report_callers:
-        _caller_keys = sorted(
-            [key for key in _grouped if key[0] == _caller],
-            key=lambda key: trio_coverage_x(key[1]),
-        )
-        for _caller_key in _caller_keys:
-            _coverage_label = _caller_key[1]
-            _records = _grouped.get(_caller_key, [])
-            if not _records:
-                continue
-            _replicate_groups = defaultdict(list)
-            for _record in _records:
-                _replicate_groups[_record.replicate].append(_record)
-            _replicate_totals = []
-            for _replicate_records in _replicate_groups.values():
-                _rep_truth_tp = sum(record.truth_tp for record in _replicate_records)
-                _rep_query_tp = sum(record.query_tp for record in _replicate_records)
-                _rep_fp = sum(record.fp for record in _replicate_records)
-                _rep_fn = sum(record.fn for record in _replicate_records)
-                _rep_truth_total = _rep_truth_tp + _rep_fn
-                _rep_caller_total = _rep_query_tp + _rep_fp
-                _replicate_totals.append(
-                    {
-                        "truth_total": _rep_truth_total,
-                        "truth_recovered_tp": _rep_truth_tp,
-                        "truth_missing_fn": _rep_fn,
-                        "caller_total": _rep_caller_total,
-                        "caller_matching_tp": _rep_query_tp,
-                        "caller_extra_fp": _rep_fp,
-                        "precision": (
-                            _rep_query_tp / _rep_caller_total
-                            if _rep_caller_total
-                            else 0.0
-                        ),
-                        "recall": (
-                            _rep_truth_tp / _rep_truth_total
-                            if _rep_truth_total
-                            else 0.0
-                        ),
-                    }
-                )
-            caller_output_trend_rows.append(
-                {
-                    "caller": _caller,
-                    "caller_label": CALLER_LABELS[_caller],
-                    "coverage": _coverage_label,
-                    "coverage_x": trio_coverage_x(_coverage_label),
-                    "sample_count": len({record.sample_id for record in _records}),
-                    "replicate_count": len(_replicate_groups),
-                    "truth_total": mean(
-                        total["truth_total"] for total in _replicate_totals
-                    ),
-                    "truth_recovered_tp": mean(
-                        total["truth_recovered_tp"] for total in _replicate_totals
-                    ),
-                    "truth_missing_fn": mean(
-                        total["truth_missing_fn"] for total in _replicate_totals
-                    ),
-                    "caller_total": mean(
-                        total["caller_total"] for total in _replicate_totals
-                    ),
-                    "caller_matching_tp": mean(
-                        total["caller_matching_tp"] for total in _replicate_totals
-                    ),
-                    "caller_extra_fp": mean(
-                        total["caller_extra_fp"] for total in _replicate_totals
-                    ),
-                    "precision": mean(
-                        total["precision"] for total in _replicate_totals
-                    ),
-                    "recall": mean(total["recall"] for total in _replicate_totals),
-                }
-            )
-    return (caller_output_trend_rows,)
-
-
-@app.cell
 def _(
     CALLER_COLORS,
     CALLER_LABELS,
@@ -1120,6 +885,7 @@ def _(
     mo,
     plt,
     report_callers,
+    stale_callouts,
 ):
     _metrics = (
         ("truth_total", "Mean GIAB truth alleles per trio replicate"),
@@ -1206,7 +972,7 @@ def _(
                 )
             )
         _view = figure_table_tabs(
-            mo.vstack(_panels),
+            mo.vstack([*stale_callouts("caller_output_trend"), *_panels]),
             [
                 (
                     "Caller output vs truth by coverage",
@@ -1217,7 +983,7 @@ def _(
             figure_tab="Figures",
         )
     else:
-        _view = accuracy_empty_note()
+        _view = accuracy_empty_note("caller_output_trend")
     _view
     return (caller_output_figures,)
 

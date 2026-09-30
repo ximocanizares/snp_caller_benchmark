@@ -96,6 +96,17 @@ def _write_summary_tables(results_root: Path) -> None:
         for filter_mode in ("PASS", "ALL")
     ]
     write_mendelian_tsv(mendelian, tables / "mendelian.tsv")
+    _build_summary(results_root)
+
+
+def _build_summary(results_root: Path) -> None:
+    from snp_pipeline.reporting.trio_summary_tables import (
+        build_trio_summary_tables,
+        default_trio_summary_inputs,
+    )
+
+    tables = results_root / "trio_benchmark" / "tables"
+    build_trio_summary_tables(default_trio_summary_inputs(tables), tables, command=["test"])
 
 
 @pytest.fixture(scope="module")
@@ -222,11 +233,43 @@ def test_caller_output_vs_truth_draws_its_five_panels(summary_page: str) -> None
     assert "<marimo-tabs" in html
 
 
-def test_an_empty_page_names_the_table_each_figure_is_missing(empty_summary_page: str) -> None:
-    """With no tables, each figure's place says which input it needs, in view."""
-    visible = _readable(
-        "".join(_outside_tabs(_cell_html(cell)) for cell in session_cells(empty_summary_page))
-    )
+def _visible(page: str) -> str:
+    return _readable("".join(_outside_tabs(_cell_html(cell)) for cell in session_cells(page)))
+
+
+def _names(visible: str, name: str) -> bool:
+    return f"`{name}`" in visible or f"<code>{name}</code>" in visible
+
+
+def test_an_empty_page_names_the_summary_table_each_figure_needs(empty_summary_page: str) -> None:
+    """With no summary tables, each figure's place names its table and the build command."""
+    from snp_pipeline.reporting.trio_summary_tables import TRIO_SUMMARY_TABLES_COMMAND
+
+    visible = _visible(empty_summary_page)
+    for table in (
+        "trio_summary_accuracy_trend.tsv",
+        "trio_summary_qual_boxplot.tsv",
+        "trio_summary_gq_dp_trend.tsv",
+        "trio_summary_pareto.tsv",
+        "trio_summary_caller_output_trend.tsv",
+    ):
+        assert _names(visible, table), table
+    assert TRIO_SUMMARY_TABLES_COMMAND in visible
+    assert not any(cell_images(empty_summary_page))
+
+
+def test_a_summary_of_absent_inputs_names_the_input_each_figure_is_missing(
+    tmp_path: Path,
+) -> None:
+    """Summary tables built with no inputs say which canonical table each figure lacks."""
+    results_root = tmp_path / "results"
+    (results_root / "trio_benchmark" / "tables").mkdir(parents=True)
+    _build_summary(results_root)
+
+    page = _export_notebook(NOTEBOOK, results_root, tmp_path, label="absent_inputs")
+
+    assert failed_cells(page) == []
+    visible = _visible(page)
     for table in (
         "accuracy.tsv",
         "quality.tsv",
@@ -235,7 +278,46 @@ def test_an_empty_page_names_the_table_each_figure_is_missing(empty_summary_page
     ):
         assert f"No `{table}`" in visible or f"No <code>{table}</code>" in visible, table
     assert "build_mendelian_table.py" in visible
-    assert not any(cell_images(empty_summary_page))
+    assert not any(cell_images(page))
+
+
+def test_a_summary_older_than_its_input_is_drawn_with_a_warning(tmp_path: Path) -> None:
+    from snp_pipeline.reporting.trio_summary_tables import TRIO_SUMMARY_TABLES_COMMAND
+
+    results_root = tmp_path / "results"
+    _write_summary_tables(results_root)
+    quality = results_root / "trio_benchmark" / "tables" / "quality.tsv"
+    lines = quality.read_text(encoding="utf-8").splitlines(keepends=True)
+    quality.write_text("".join(lines[:-1]), encoding="utf-8")
+
+    page = _export_notebook(NOTEBOOK, results_root, tmp_path, label="stale")
+
+    assert failed_cells(page) == []
+    visible = _visible(page)
+    assert "out of date" in visible
+    assert "changed after the summary was built" in visible
+    assert TRIO_SUMMARY_TABLES_COMMAND in visible
+    index, _html = _section(page, "TP/FP QUAL distributions by coverage")
+    assert cell_images(page)[index]
+
+
+def test_the_page_reads_no_per_variant_table() -> None:
+    """The page selects rows of the summary tables; it reduces nothing itself."""
+    source = NOTEBOOK.read_text(encoding="utf-8")
+
+    for name in (
+        "load_quality_tsv",
+        "load_accuracy_tsv",
+        "load_mendelian_tsv",
+        "summarize_quality_by_coverage_status",
+        "plot_quality_by_coverage_status_boxplot",
+        "DictReader",
+        "defaultdict",
+        "results_root(\"trio_benchmark\", \"tables\", \"quality.tsv\")",
+    ):
+        assert name not in source, name
+    assert "load_trio_summary_tables" in source
+    assert "plot_quality_boxplot_summary" in source
 
 
 def test_the_summary_page_fits_its_axes_rather_than_pinning_them() -> None:

@@ -428,6 +428,17 @@ def test_an_input_changed_after_the_build_is_named_stale(built: Path) -> None:
     assert TRIO_SUMMARY_TABLES_COMMAND in notes[0]
 
 
+def test_a_stale_input_is_named_on_the_tables_built_from_it_only(built: Path) -> None:
+    quality = built / "quality.tsv"
+    quality.write_text(quality.read_text(encoding="utf-8") + quality.read_text().splitlines()[1] + "\n")
+
+    tables = load_trio_summary_tables(built)
+
+    assert tables.stale_notes_for("accuracy_trend") == ()
+    [note] = tables.stale_notes_for("qual_boxplot")
+    assert "quality.tsv" in note
+
+
 def test_an_input_that_appeared_after_the_build_is_named_stale(tmp_path: Path) -> None:
     tables_dir = tmp_path / "tables"
     tables_dir.mkdir()

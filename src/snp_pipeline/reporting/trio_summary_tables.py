@@ -831,14 +831,15 @@ def input_changes(
     current: Mapping[str, Path],
     *,
     hashes: dict[Path, str] | None = None,
-) -> list[str]:
+) -> dict[str, str]:
     """How each recorded input differs from the one the page would build from now.
 
-    ``hashes`` caches SHA-256 digests across calls; a file is hashed only when
-    its size or mtime differs from the recorded ones.
+    Keyed by input role; an unchanged input has no entry. ``hashes`` caches
+    SHA-256 digests across calls; a file is hashed only when its size or
+    mtime differs from the recorded ones.
     """
     hashes = {} if hashes is None else hashes
-    changes = []
+    changes: dict[str, str] = {}
     for role, fingerprint in sorted(recorded.items()):
         name = INPUT_TABLE_NAMES.get(role, role)
         path = current.get(role)
@@ -846,13 +847,13 @@ def input_changes(
             continue
         resolved = Path(path).resolve()
         if str(resolved) != fingerprint.get("path"):
-            changes.append(
+            changes[role] = (
                 f"the {name} input is now `{resolved}`, not `{fingerprint.get('path')}`"
             )
             continue
         exists = resolved.is_file()
         if exists != bool(fingerprint.get("present")):
-            changes.append(
+            changes[role] = (
                 f"`{resolved.name}` exists now and did not when the summary was built"
                 if exists
                 else f"`{resolved.name}` is gone since the summary was built"
@@ -869,7 +870,7 @@ def input_changes(
         if resolved not in hashes:
             hashes[resolved] = _sha256(resolved)
         if hashes[resolved] != fingerprint.get("sha256"):
-            changes.append(f"`{resolved.name}` changed after the summary was built")
+            changes[role] = f"`{resolved.name}` changed after the summary was built"
     return changes
 
 
@@ -879,8 +880,24 @@ class TrioSummaryTables:
 
     tables_dir: Path
     tables: dict[str, LoadedTable]
-    stale_notes: tuple[str, ...] = ()
+    stale_by_input: dict[str, str] = field(default_factory=dict)
+    build_note: str | None = None
     input_states: dict[str, dict[str, object]] = field(default_factory=dict)
+
+    @property
+    def stale_notes(self) -> tuple[str, ...]:
+        """Every staleness note: one per changed input, and one if builds differ."""
+        notes = [_stale_note(change) for _role, change in sorted(self.stale_by_input.items())]
+        return tuple(notes + ([self.build_note] if self.build_note else []))
+
+    def stale_notes_for(self, key: str) -> tuple[str, ...]:
+        """The staleness notes that concern one table: its inputs, and the build."""
+        notes = [
+            _stale_note(self.stale_by_input[role])
+            for role in TRIO_SUMMARY_TABLE_SPECS[key].inputs
+            if role in self.stale_by_input
+        ]
+        return tuple(notes + ([self.build_note] if self.build_note else []))
 
     def rows(self, key: str) -> list[dict[str, object]]:
         return self.tables[key].rows
@@ -915,22 +932,26 @@ def load_trio_summary_tables(
         build_ids.add(table.metadata.get("build_id"))
         for role, fingerprint in (table.metadata.get("inputs") or {}).items():
             recorded.setdefault(role, fingerprint)
-    notes = [
-        f"The trio summary tables are out of date: {change}. Rebuild them with "
+    build_note = (
+        f"The trio summary tables in `{tables_dir}` come from different builds, so "
+        "their figures may disagree. Rebuild them together with "
         f"`{TRIO_SUMMARY_TABLES_COMMAND}` from the study root."
-        for change in input_changes(recorded, current)
-    ]
-    if len(build_ids) > 1:
-        notes.append(
-            f"The trio summary tables in `{tables_dir}` come from different builds, so "
-            "their figures may disagree. Rebuild them together with "
-            f"`{TRIO_SUMMARY_TABLES_COMMAND}` from the study root."
-        )
+        if len(build_ids) > 1
+        else None
+    )
     return TrioSummaryTables(
         tables_dir=tables_dir,
         tables=tables,
-        stale_notes=tuple(notes),
+        stale_by_input=input_changes(recorded, current),
+        build_note=build_note,
         input_states=recorded,
+    )
+
+
+def _stale_note(change: str) -> str:
+    return (
+        f"The trio summary tables are out of date: {change}. Rebuild them with "
+        f"`{TRIO_SUMMARY_TABLES_COMMAND}` from the study root."
     )
 
 
