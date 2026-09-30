@@ -1728,3 +1728,31 @@ def test_the_gq_axes_are_labelled_as_genotype_quality() -> None:
         "Genotype quality (FORMAT/GQ, Phred scale)",
     ]
     assert sweep.axes[1].get_xlabel() == "Genotype quality threshold (FORMAT/GQ)"
+
+
+def test_the_capped_end_label_does_not_print_over_its_neighbour() -> None:
+    """"≥300.98" is wider than a decade tick; the tick beside it has to make room.
+
+    On the study's INDEL panel the 100 tick sat 12% of the axis from a cap at
+    300.98, and the two labels printed into each other as "100≥300.98".
+    """
+    figure = plot_quality_distributions(
+        four_caller_qual_callset(),
+        variant_type="SNP",
+        bins=40,
+        qual_max=300.98,
+        cap_description="the 99th percentile",
+    )
+    figure.canvas.draw()
+    renderer = figure.canvas.get_renderer()
+
+    for axis in figure.axes:
+        lower, upper = axis.get_xlim()
+        extents = [
+            text.get_window_extent(renderer)
+            for position, text in zip(axis.get_xticks(), axis.get_xticklabels(), strict=True)
+            if lower <= position <= upper and text.get_text()
+        ]
+        assert axis.get_xticklabels()[-1].get_text() == "≥300.98"
+        for left, right in zip(extents, extents[1:]):
+            assert left.x1 < right.x0, (left, right)

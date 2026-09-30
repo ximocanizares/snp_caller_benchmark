@@ -90,10 +90,11 @@ GQ_AXIS_LABEL = "Genotype quality (FORMAT/GQ, Phred scale)"
 GQ_THRESHOLD_AXIS_LABEL = "Genotype quality threshold (FORMAT/GQ)"
 
 # A distribution whose x axis is capped counts every value above the cap in its
-# last bin, and the tick at the cap says so as "≥cap". A regular tick closer
-# to it than this share of the axis width would print on top of that label, so
-# it is dropped.
-CAPPED_TICK_MIN_GAP = 0.08
+# last bin, and the tick at the cap says so as "≥cap". A regular tick whose
+# label would come closer to that label than this many points is dropped;
+# which ones that is depends on the drawn label widths, so it is measured on
+# the laid-out figure rather than guessed from a share of the axis.
+CAPPED_TICK_LABEL_GAP_POINTS = 4.0
 
 
 def _cap_title_suffix(
@@ -119,23 +120,40 @@ def _label_capped_axis_end(axis, cap: float) -> None:
     """Put a "≥cap" tick at the end of a capped axis, keeping the ticks below it.
 
     The ticks already on the axis -- the QUAL axis's own decades, or
-    matplotlib's for a linear one -- are kept up to the cap, less any that
-    would collide with the new label, and every label is written as its value.
+    matplotlib's for a linear one -- are kept up to the cap, and every label is
+    written as its value. The ones that would print over the "≥cap" label are
+    removed by ``_make_room_for_capped_ends`` once the figure is laid out.
     """
     lower, _upper = axis.get_xlim()
-    transform = axis.xaxis.get_transform()
-    start, end = transform.transform([lower, cap])
-    width = end - start
-
-    def position(value: float) -> float:
-        return (transform.transform([value])[0] - start) / width if width else 0.0
-
-    kept = [
-        float(tick)
-        for tick in axis.get_xticks()
-        if lower <= tick < cap and position(float(tick)) <= 1.0 - CAPPED_TICK_MIN_GAP
-    ]
+    kept = [float(tick) for tick in axis.get_xticks() if lower <= tick < cap]
     axis.set_xticks([*kept, cap], [*(f"{tick:g}" for tick in kept), f"≥{cap:g}"])
+
+
+def _make_room_for_capped_ends(figure: Figure) -> None:
+    """Drop every tick whose label would overlap a "≥cap" label beside it.
+
+    Called after ``tight_layout``, so the widths measured are the drawn ones.
+    Label widths scale with the figure's resolution like everything else, so
+    what does not collide here does not collide in a saved SVG or PNG either.
+    """
+    renderer = figure.canvas.get_renderer()
+    gap = CAPPED_TICK_LABEL_GAP_POINTS * figure.dpi / 72.0
+    for axis in figure.axes:
+        ticks = list(axis.get_xticks())
+        labels = [text.get_text() for text in axis.get_xticklabels()]
+        if not labels or not labels[-1].startswith("≥"):
+            continue
+        texts = axis.get_xticklabels()
+        end_left = texts[-1].get_window_extent(renderer).x0
+        kept = [
+            (tick, label)
+            for tick, label, text in zip(ticks[:-1], labels[:-1], texts[:-1], strict=True)
+            if text.get_window_extent(renderer).x1 + gap < end_left
+        ]
+        axis.set_xticks(
+            [*(tick for tick, _ in kept), ticks[-1]],
+            [*(label for _, label in kept), labels[-1]],
+        )
 
 
 def _axis_label(label: str, lower: float, *, vertical: bool) -> str:
@@ -938,6 +956,7 @@ def plot_quality_distributions(
             fontsize=12,
         )
         fig.tight_layout()
+        _make_room_for_capped_ends(fig)
         return fig
 
 
@@ -1054,6 +1073,7 @@ def plot_genotype_quality_distributions(
             fontsize=12,
         )
         fig.tight_layout()
+        _make_room_for_capped_ends(fig)
         return fig
 
 
@@ -1183,6 +1203,7 @@ def plot_genotype_quality_zygosity_distributions(
             fontsize=12,
         )
         fig.tight_layout()
+        _make_room_for_capped_ends(fig)
         return fig
 
 
@@ -1324,6 +1345,7 @@ def plot_genotype_depth_zygosity_distributions(
             fontsize=12,
         )
         fig.tight_layout()
+        _make_room_for_capped_ends(fig)
         return fig
 
 
