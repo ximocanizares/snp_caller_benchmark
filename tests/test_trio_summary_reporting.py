@@ -139,7 +139,7 @@ def test_rows_of_another_selection_do_not_match() -> None:
 
     assert rows == []
     [gap] = missing
-    assert "SNP" in gap["reason"] and "PASS" in gap["reason"]
+    assert gap["reason"] == "mendelian.tsv has no SNP PASS rows"
 
 
 def test_an_empty_mendelian_table_is_the_reason_for_every_gap() -> None:
@@ -348,3 +348,79 @@ def test_a_gq_dp_point_without_observations_has_no_mean() -> None:
     )
 
     assert row["mean_gq"] is None
+
+
+def test_precision_recall_and_f1_are_the_mean_of_the_sample_rows_not_the_pooled_counts() -> None:
+    records = [
+        accuracy("gatk", "HG002", truth_tp=90, query_tp=90, fp=10, fn=10),
+        accuracy("gatk", "HG003", truth_tp=10, query_tp=10, fp=90, fn=90),
+    ]
+
+    [row] = accuracy_trend_rows(records, callers=("gatk",))
+
+    assert row["precision"] == pytest.approx((0.9 + 0.1) / 2)
+    assert row["recall"] == pytest.approx((0.9 + 0.1) / 2)
+    assert row["f1"] == pytest.approx((records[0].f1 + records[1].f1) / 2)
+    # Pooled counts would give 100 / 200 for both; the two differ on purpose.
+    assert row["precision"] != pytest.approx(100 / 200 + 0.01)
+
+
+def test_the_measured_coverage_of_a_point_is_the_mean_over_its_rows() -> None:
+    records = [
+        accuracy("gatk", "HG002", coverage=287.0),
+        accuracy("gatk", "HG003", coverage=301.0),
+        accuracy("gatk", "HG004", coverage=312.0),
+    ]
+
+    [row] = accuracy_trend_rows(records, callers=("gatk",))
+
+    assert row["coverage"] == "300x"
+    assert row["measured_coverage"] == pytest.approx((287.0 + 301.0 + 312.0) / 3)
+
+
+def test_a_replicate_without_truth_or_calls_has_zero_rates_not_an_error() -> None:
+    empty = accuracy("gatk", "HG002", truth_tp=0, query_tp=0, fp=0, fn=0, genotype_concordance=None)
+
+    [trend] = accuracy_trend_rows([empty], callers=("gatk",))
+    [output] = caller_output_trend_rows([empty], callers=("gatk",))
+
+    assert trend["fp_fn_normalized"] == 0.0
+    assert output["precision"] == 0.0
+    assert output["recall"] == 0.0
+
+
+def test_the_caller_output_rates_default_to_zero_one_denominator_at_a_time() -> None:
+    no_calls = accuracy("gatk", "HG002", truth_tp=0, query_tp=0, fp=0, fn=10)
+    no_truth = accuracy("gatk", "HG002", coverage=5.0, truth_tp=0, query_tp=0, fp=4, fn=0)
+
+    rows = caller_output_trend_rows([no_calls, no_truth], callers=("gatk",))
+
+    by_coverage = {row["coverage"]: row for row in rows}
+    assert by_coverage["30x"]["precision"] == 0.0
+    assert by_coverage["30x"]["recall"] == 0.0
+    assert by_coverage["5x"]["precision"] == 0.0
+    assert by_coverage["5x"]["recall"] == 0.0
+    [trend] = [
+        row
+        for row in accuracy_trend_rows([no_truth], callers=("gatk",))
+        if row["coverage"] == "5x"
+    ]
+    assert trend["fp_fn_normalized"] == 0.0
+
+
+@pytest.mark.parametrize(
+    "column", ["genotype_status", "zygosity", "gq_source", "gq_bin", "dp_bin"]
+)
+def test_the_gq_dp_trend_reads_only_the_rows_that_total_every_dimension(column: str) -> None:
+    [row] = genotype_quality_trend_rows(
+        [
+            gq_summary_row("gatk", 30.0, mean_gq=40.0, mean_dp=20.0),
+            gq_summary_row("gatk", 30.0, mean_gq=99.0, mean_dp=99.0, **{column: "OTHER"}),
+        ],
+        variant_type="SNP",
+        callers=("gatk",),
+    )
+
+    assert row["genotype_count"] == 10
+    assert row["mean_gq"] == pytest.approx(40.0)
+    assert row["mean_dp"] == pytest.approx(20.0)

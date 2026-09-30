@@ -141,6 +141,26 @@ def _write_inputs(tables: Path, *, mendelian: bool = True, gq: bool = True) -> N
                             alt="C" if variant_type == "SNP" else "AT",
                         )
                     )
+    # A caller the page does not report, as in accuracy.tsv above; CALLER_ORDER
+    # names it, so only the builder's caller filter keeps it out.
+    for index in range(20):
+        position += 1
+        quality.append(
+            QualityRecord(
+                run_id="coverage_hg002_10x_seed42",
+                caller="join_per_sample_no_dust",
+                sample_id="HG002",
+                coverage=10.0,
+                variant_type="SNP",
+                status="TP" if index % 4 else "FP",
+                qual=float(index),
+                truth_total=100,
+                chrom="chr1",
+                pos=position,
+                ref="A",
+                alt="C",
+            )
+        )
     write_quality_tsv(quality, tables / "quality.tsv")
 
     if mendelian:
@@ -370,6 +390,67 @@ def test_the_box_plot_table_says_what_its_statistics_are_of(built: Path) -> None
     assert all(row["values_below_log_floor"] >= 0 for row in axes)
     assert TRIO_SUMMARY_TABLE_SPECS["qual_boxplot"].schema_version.endswith("-v2")
     assert TRIO_SUMMARY_TABLE_SPECS["qual_boxplot_axes"].schema_version.endswith("-v2")
+
+
+def test_no_table_carries_a_caller_the_page_does_not_report(built: Path) -> None:
+    tables = load_trio_summary_tables(built)
+
+    for key in TRIO_SUMMARY_TABLE_SPECS:
+        callers = {row["caller"] for row in tables.rows(key)}
+        assert callers, key
+        assert callers <= set(TRIO_SUMMARY_CALLERS), (key, callers)
+
+
+def test_each_input_records_how_many_rows_the_summary_read_from_it(built: Path) -> None:
+    tables = load_trio_summary_tables(built)
+    reported = set(TRIO_SUMMARY_CALLERS)
+
+    def count(name: str) -> int:
+        with (built / name).open(encoding="utf-8", newline="") as handle:
+            return sum(row["caller"] in reported for row in csv.DictReader(handle, delimiter="\t"))
+
+    assert tables.input_state("accuracy")["records"] == count("accuracy.tsv") > 0
+    assert tables.input_state("accuracy")["samples"] == 3
+    assert tables.input_state("quality")["records"] == count("quality.tsv") > 0
+    assert tables.input_state("mendelian")["records"] == count("mendelian.tsv") > 0
+    assert (
+        tables.input_state("genotype_quality_summary")["records"]
+        == count("genotype_quality_summary.tsv")
+        > 0
+    )
+
+
+def test_counts_come_back_with_the_types_they_were_built_with(built: Path) -> None:
+    """A mean count that is whole is an int, as the page's reduction made it: no "123.0"."""
+    from snp_pipeline.reporting.export import rows_to_tsv_bytes
+
+    records = [
+        record
+        for record in load_accuracy_tsv(built / "accuracy.tsv")
+        if record.caller in TRIO_SUMMARY_CALLERS
+        and (record.variant_type, record.filter_mode) == ("SNP", "PASS")
+    ]
+    selection = {
+        "variant_type": "SNP",
+        "region_stratum": "GIAB_CONFIDENT_SELECTED_100",
+        "filter_mode": "PASS",
+    }
+    tables = load_trio_summary_tables(built)
+    for key, build in (
+        ("accuracy_trend", accuracy_trend_rows),
+        ("caller_output_trend", caller_output_trend_rows),
+    ):
+        expected = build(records, callers=TRIO_SUMMARY_CALLERS)
+        loaded = select_rows(tables.rows(key), **selection)
+        assert [{k: type(v) for k, v in row.items()} for row in loaded] == [
+            {k: type(v) for k, v in row.items()} for row in expected
+        ], key
+    single = [row for row in select_rows(tables.rows("accuracy_trend"), **selection)
+              if row["replicate_count"] == 1]
+    assert single and all(isinstance(row["fp"], int) for row in single)
+    downloaded = rows_to_tsv_bytes(single).decode("utf-8").splitlines()
+    fp_column = downloaded[0].split("\t").index("fp")
+    assert all("." not in line.split("\t")[fp_column] for line in downloaded[1:])
 
 
 def test_a_selection_drops_the_columns_it_selected_on() -> None:

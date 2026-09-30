@@ -1,7 +1,7 @@
 """The tables the GIAB trio summary page draws, built once from the canonical tables.
 
 `marimo/trio_summary_dashboard.py` used to load `quality.tsv` -- one row per
-allele, 171,882 of them in the first study -- and reduce it to box plot
+allele -- and reduce it to box plot
 statistics in a cell on every render, beside the accuracy trends, the Pareto
 join with `mendelian.tsv` and the GQ/DP means it also derived in cells. The
 page now reads what this module writes: one small table per figure family,
@@ -138,7 +138,12 @@ SELECTION_COLUMNS = ("variant_type", "region_stratum", "filter_mode")
 
 @dataclass(frozen=True)
 class Column:
-    """A table column and how its text is read back: str, int, float, optional_float, bool."""
+    """A table column and how its text is read back.
+
+    ``kind`` is str, int, float, optional_float, bool, or count_mean: a count
+    averaged over replicates, an int when the mean is whole and a float
+    otherwise, as the reduction produced it.
+    """
 
     name: str
     kind: str = "str"
@@ -190,12 +195,12 @@ TRIO_SUMMARY_TABLE_SPECS: dict[str, TrioSummaryTableSpec] = {
                 "sample_count:int",
                 "replicate_count:int",
                 "measured_coverage:float",
-                "truth_total:float",
-                "query_total:float",
-                "truth_tp:float",
-                "query_tp:float",
-                "fp:float",
-                "fn:float",
+                "truth_total:count_mean",
+                "query_total:count_mean",
+                "truth_tp:count_mean",
+                "query_tp:count_mean",
+                "fp:count_mean",
+                "fn:count_mean",
                 "fp_fn_normalized:float",
                 "precision:float",
                 "recall:float",
@@ -218,12 +223,12 @@ TRIO_SUMMARY_TABLE_SPECS: dict[str, TrioSummaryTableSpec] = {
                 *_POINT,
                 "sample_count:int",
                 "replicate_count:int",
-                "truth_total:float",
-                "truth_recovered_tp:float",
-                "truth_missing_fn:float",
-                "caller_total:float",
-                "caller_matching_tp:float",
-                "caller_extra_fp:float",
+                "truth_total:count_mean",
+                "truth_recovered_tp:count_mean",
+                "truth_missing_fn:count_mean",
+                "caller_total:count_mean",
+                "caller_matching_tp:count_mean",
+                "caller_extra_fp:count_mean",
                 "precision:float",
                 "recall:float",
             ),
@@ -243,9 +248,9 @@ TRIO_SUMMARY_TABLE_SPECS: dict[str, TrioSummaryTableSpec] = {
                 *_POINT,
                 "giab_error_1_minus_f1:float",
                 "giab_error_fp_fn_normalized:float",
-                "truth_total:float",
-                "fp:float",
-                "fn:float",
+                "truth_total:count_mean",
+                "fp:count_mean",
+                "fn:count_mean",
                 "f1:float",
                 "precision:float",
                 "recall:float",
@@ -899,6 +904,10 @@ def _parse(value: str, kind: str) -> object:
         return int(value)
     if kind == "float":
         return float(value)
+    if kind == "count_mean":
+        # A count averaged over replicates: statistics.mean keeps a whole
+        # mean of ints an int, and the table's text says which it was.
+        return int(value) if value.lstrip("-").isdigit() else float(value)
     if kind == "optional_float":
         return float(value) if value != "" else None
     if kind == "bool":
