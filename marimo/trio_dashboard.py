@@ -1340,7 +1340,11 @@ def _(mo):
     ## QUAL distributions
 
     Independent exact-allele analysis after biallelic splitting and
-    left-normalization. SNP and INDEL use independent 99th-percentile clipping.
+    left-normalization. Each variant type's QUAL axis ends at the 99th
+    percentile of its calls' QUAL, pooled over the callers shown, so SNP and
+    INDEL each get their own axis. The calls above it -- at most 1% -- are not
+    dropped: they are counted in the last bin, whose tick reads "≥" that
+    value, so a few very high QUALs do not squeeze everything else to the left.
     """)
     return
 
@@ -1412,6 +1416,7 @@ def _(
             qual_max=max(1.0, _qual_max),
             density=True,
             linthresh=qual_axis_band,
+            cap_description="the 99th percentile",
         )
         _quality_panels.append(
             mo.vstack(
@@ -1568,10 +1573,14 @@ def _(mo):
     mo.md("""
     ## Genotype-depth by zygosity and concordance
 
-    `FORMAT/DP` distribution for comparable genotype calls. Columns separate
-    heterozygous and homozygous calls, and colors separate concordant and
-    discordant genotypes. Caller-only alleles are excluded from this diagnostic
-    because they have no truth genotype for concordance.
+    Read-depth distribution for comparable genotype calls. The depth is
+    `FORMAT/DP`: the per-sample read depth the caller reports for that
+    genotype, as opposed to `INFO/DP`, the depth of the site as a whole.
+    Columns separate heterozygous and homozygous calls, and colors separate
+    concordant and discordant genotypes. Caller-only alleles are excluded from
+    this diagnostic because they have no truth genotype for concordance. The
+    axis ends at the 99th-percentile depth of the panel; deeper genotypes are
+    counted in the last bin, whose tick reads "≥" that depth.
     """)
     return
 
@@ -1601,6 +1610,9 @@ def _(
             bins=60,
             depth_max=max(1.0, _limit.value),
             density=True,
+            # When the percentile landed in the table's overflow bin the axis
+            # ends at the bin instead, and the callout above says so.
+            cap_description="the 99th percentile" if _limit.is_exact else None,
         )
         _depth_zygosity_panels.append(
             mo.vstack(

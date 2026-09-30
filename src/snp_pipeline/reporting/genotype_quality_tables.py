@@ -242,9 +242,10 @@ class GenotypeMetricPoint:
 
     ``overflow`` marks a genotype the table only located above its metric's
     cap. Its value is held at ``cap + 1``, which is what the figures draw it at
-    -- they clip every value to the axis maximum, which is at or below the cap
-    -- but is not what it measured, so the axis statistics check this flag
-    rather than trusting the number.
+    -- they end the axis at its maximum, at or below ``cap + 1``, and draw every
+    value above it at the maximum, in the last bin -- but is not what it
+    measured, so the axis statistics check this flag rather than trusting the
+    number.
     """
 
     caller: str
@@ -369,7 +370,7 @@ def genotype_quality_axis_max(points: Sequence[GenotypeMetricPoint]) -> AxisLimi
     A non-empty overflow bin cannot be resolved. The table says a genotype was
     above 99 and not what it was, and `max` of the observed values is exactly
     the number that is missing. The axis is then drawn to ``cap + 1``, which is
-    where those genotypes are already clipped, and the note says the figure is
+    where those genotypes are already held, and the note says the figure is
     no longer the one the VCF walk drew.
     """
     if not points:

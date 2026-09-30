@@ -83,6 +83,60 @@ def fraction_axis_limits(values: Iterable[float | None]) -> tuple[float, float]:
     return lower, upper
 
 
+# What the genotype axes measure, in words first and the VCF field second. A
+# bare "FORMAT/DP" told a reader which field was read and not what it is.
+DEPTH_AXIS_LABEL = "Read depth at the genotype call (FORMAT/DP, reads)"
+GQ_AXIS_LABEL = "Genotype quality (FORMAT/GQ, Phred scale)"
+GQ_THRESHOLD_AXIS_LABEL = "Genotype quality threshold (FORMAT/GQ)"
+
+# A distribution whose x axis is capped counts every value above the cap in its
+# last bin, and the tick at the cap says so as "≥cap". A regular tick closer
+# to it than this share of the axis width would print on top of that label, so
+# it is dropped.
+CAPPED_TICK_MIN_GAP = 0.08
+
+
+def _cap_title_suffix(
+    cap: float,
+    values: Iterable[float],
+    cap_description: str | None,
+) -> str:
+    """What a title says about an axis capped at ``cap``, if anything is above it.
+
+    The figures end the x axis at ``cap`` and draw every value above it at
+    ``cap``, which puts it in the last bin. That is said only when it happens:
+    an axis that reaches every value has capped nothing, and saying otherwise
+    is what made the old "(clipped at 99)" on the GQ panels unreadable.
+    """
+    if not any(value > cap for value in values):
+        return ""
+    where = f"{cap_description}, {cap:g}" if cap_description else f"{cap:g}"
+    return f" (x axis capped at {where}; higher values drawn in the last bin)"
+
+
+def _label_capped_axis_end(axis, cap: float) -> None:
+    """Put a "≥cap" tick at the end of a capped axis, keeping the ticks below it.
+
+    The ticks already on the axis -- the QUAL axis's own decades, or
+    matplotlib's for a linear one -- are kept up to the cap, less any that
+    would collide with the new label, and every label is written as its value.
+    """
+    lower, _upper = axis.get_xlim()
+    transform = axis.xaxis.get_transform()
+    start, end = transform.transform([lower, cap])
+    width = end - start
+
+    def position(value: float) -> float:
+        return (transform.transform([value])[0] - start) / width if width else 0.0
+
+    kept = [
+        float(tick)
+        for tick in axis.get_xticks()
+        if lower <= tick < cap and position(float(tick)) <= 1.0 - CAPPED_TICK_MIN_GAP
+    ]
+    axis.set_xticks([*kept, cap], [*(f"{tick:g}" for tick in kept), f"≥{cap:g}"])
+
+
 def _axis_label(label: str, lower: float, *, vertical: bool) -> str:
     """``label``, with the not-from-zero note when the axis is zoomed."""
     if lower <= FRACTION_AXIS_BOUNDS[0]:
@@ -771,8 +825,13 @@ def plot_quality_distributions(
     density: bool = True,
     log_y: bool = False,
     linthresh: float | None = None,
+    cap_description: str | None = None,
 ) -> Figure:
     """TP and FP QUAL for each caller, on one axis the four of them can share.
+
+    ``qual_max`` ends the axis; a call above it is drawn at it, in the last
+    bin, and the title and the last tick say so. ``cap_description`` names
+    where the cap came from ("the 99th percentile") for the title.
 
     The axis is symmetric-log above ``linthresh``, and the bins follow it. Left
     out, the threshold is read from the records this panel draws, which is the
@@ -815,6 +874,10 @@ def plot_quality_distributions(
         qual_max,
     )
     edges = _qual_histogram_edges(band, qual_max, bins)
+    cap_suffix = _cap_title_suffix(
+        qual_max, (record.qual for record in selected), cap_description
+    )
+    capped = bool(cap_suffix)
 
     with plt.rc_context(
         {
@@ -863,13 +926,14 @@ def plot_quality_distributions(
                 axis.set_yscale("log")
             axis.set_title(CALLER_LABELS[caller], color=CALLER_COLORS[caller])
             _draw_qual_axis(axis, linthresh=band, upper=qual_max, label="QUAL")
+            if capped:
+                _label_capped_axis_end(axis, qual_max)
             axis.set_ylabel("Share of calls" if density else "Count")
             axis.grid(color="#D9D9D9", linewidth=0.6)
             axis.legend(frameon=False, fontsize=8)
 
         fig.suptitle(
-            f"{variant_type} QUAL distribution: exact-allele TP vs FP "
-            f"(clipped at {qual_max:g})",
+            f"{variant_type} QUAL distribution: exact-allele TP vs FP{cap_suffix}",
             fontsize=12,
         )
         fig.tight_layout()
@@ -884,7 +948,13 @@ def plot_genotype_quality_distributions(
     gq_max: float | None = None,
     density: bool = True,
     log_y: bool = False,
+    cap_description: str | None = None,
 ) -> Figure:
+    """GQ by genotype concordance, one panel per caller.
+
+    ``gq_max`` ends the axis; a GQ above it is drawn at it, in the last bin,
+    and the title and the last tick say so.
+    """
     selected = [record for record in records if record.variant_type == variant_type]
     callers = [caller for caller in CALLER_ORDER if any(r.caller == caller for r in selected)]
     if not callers:
@@ -895,6 +965,7 @@ def plot_genotype_quality_distributions(
         gq_max = max(record.gq for record in selected)
     if gq_max <= 0:
         raise ReportingError("gq_max must be greater than zero.")
+    cap_suffix = _cap_title_suffix(gq_max, (record.gq for record in selected), cap_description)
 
     with plt.rc_context(
         {
@@ -970,14 +1041,15 @@ def plot_genotype_quality_distributions(
                 f"{CALLER_LABELS[caller]}{source_label}",
                 color=CALLER_COLORS[caller],
             )
-            axis.set_xlabel("GQ")
+            axis.set_xlabel(GQ_AXIS_LABEL)
+            if cap_suffix:
+                _label_capped_axis_end(axis, gq_max)
             axis.set_ylabel("Density" if density else "Count")
             axis.grid(color="#D9D9D9", linewidth=0.6)
             axis.legend(frameon=False, fontsize=8)
 
         fig.suptitle(
-            f"{variant_type} GQ distribution: genotype concordance "
-            f"(clipped at {gq_max:g})",
+            f"{variant_type} GQ distribution: genotype concordance{cap_suffix}",
             fontsize=12,
         )
         fig.tight_layout()
@@ -992,7 +1064,9 @@ def plot_genotype_quality_zygosity_distributions(
     gq_max: float | None = None,
     density: bool = True,
     log_y: bool = False,
+    cap_description: str | None = None,
 ) -> Figure:
+    """GQ by caller zygosity and genotype concordance, capped like the GQ panel."""
     selected = [record for record in records if record.variant_type == variant_type]
     callers = [caller for caller in CALLER_ORDER if any(r.caller == caller for r in selected)]
     zygosities = [
@@ -1010,6 +1084,7 @@ def plot_genotype_quality_zygosity_distributions(
         gq_max = max(record.gq for record in selected)
     if gq_max <= 0:
         raise ReportingError("gq_max must be greater than zero.")
+    cap_suffix = _cap_title_suffix(gq_max, (record.gq for record in selected), cap_description)
 
     status_styles = {
         "concordant": ("Concordant", "#009E73"),
@@ -1092,15 +1167,16 @@ def plot_genotype_quality_zygosity_distributions(
                         f"{'Density' if density else 'Count'}",
                         color=CALLER_COLORS[caller],
                     )
-                axis.set_xlabel("GQ")
+                axis.set_xlabel(GQ_AXIS_LABEL)
+                if cap_suffix:
+                    _label_capped_axis_end(axis, gq_max)
                 axis.grid(color="#D9D9D9", linewidth=0.6)
                 handles, _labels = axis.get_legend_handles_labels()
                 if handles:
                     axis.legend(frameon=False, fontsize=7)
 
         fig.suptitle(
-            f"{variant_type} GQ by caller zygosity and genotype concordance "
-            f"(clipped at {gq_max:g})",
+            f"{variant_type} GQ by caller zygosity and genotype concordance{cap_suffix}",
             fontsize=12,
         )
         fig.tight_layout()
@@ -1115,7 +1191,14 @@ def plot_genotype_depth_zygosity_distributions(
     depth_max: float | None = None,
     density: bool = True,
     log_y: bool = False,
+    cap_description: str | None = None,
 ) -> Figure:
+    """FORMAT/DP -- the read depth the caller reports for the sample at the
+    genotype -- by caller zygosity and genotype concordance.
+
+    ``depth_max`` ends the axis; a depth above it is drawn at it, in the last
+    bin, and the title and the last tick say so.
+    """
     selected = [
         record
         for record in records
@@ -1139,6 +1222,11 @@ def plot_genotype_depth_zygosity_distributions(
         depth_max = max(record.depth for record in selected if record.depth is not None)
     if depth_max <= 0:
         raise ReportingError("depth_max must be greater than zero.")
+    cap_suffix = _cap_title_suffix(
+        depth_max,
+        (record.depth for record in selected if record.depth is not None),
+        cap_description,
+    )
 
     status_styles = {
         "concordant": ("Concordant", "#009E73"),
@@ -1217,15 +1305,17 @@ def plot_genotype_depth_zygosity_distributions(
                         f"{'Density' if density else 'Count'}",
                         color=CALLER_COLORS[caller],
                     )
-                axis.set_xlabel("FORMAT/DP")
+                axis.set_xlabel(DEPTH_AXIS_LABEL)
+                if cap_suffix:
+                    _label_capped_axis_end(axis, depth_max)
                 axis.grid(color="#D9D9D9", linewidth=0.6)
                 handles, _labels = axis.get_legend_handles_labels()
                 if handles:
                     axis.legend(frameon=False, fontsize=7)
 
         fig.suptitle(
-            f"{variant_type} genotype depth by zygosity and concordance "
-            f"(clipped at {depth_max:g})",
+            f"{variant_type} read depth by caller zygosity and genotype concordance"
+            f"{cap_suffix}",
             fontsize=12,
         )
         fig.tight_layout()
@@ -1554,7 +1644,7 @@ def plot_genotype_quality_sweep(
             title=f"{variant_type}: concordance vs retained calls",
         )
         threshold_axis.set(
-            xlabel="GQ threshold",
+            xlabel=GQ_THRESHOLD_AXIS_LABEL,
             ylabel=concordance_label,
             ylim=concordance_limits,
             title=f"{variant_type}: concordance by GQ threshold",

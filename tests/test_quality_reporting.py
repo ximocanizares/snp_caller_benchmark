@@ -894,8 +894,8 @@ def test_qual_distribution_draws_every_call_including_the_ones_at_qual_zero() ->
     FreeBayes and 722, 1.7% of its callset, from the per-sample join. Dropping
     them would quietly move that caller's curve; they stay, in a bin whose
     left edge is zero. Nor does an axis that ends below the largest QUAL lose
-    the calls above it: they are clipped into the last bin, which the panel
-    has always said in its title.
+    the calls above it: they are drawn at the cap, in the last bin, which the
+    title and the last tick say.
     """
     records = four_caller_qual_callset()
     for qual_max in (20_000.0, 500.0):
@@ -1606,3 +1606,117 @@ def test_the_qual_sweep_shares_one_axis_across_replicate_curves() -> None:
     assert figure.axes[1].get_ylim() == pytest.approx(
         fraction_axis_limits([float(row["f1"]) for row in rows])
     )
+
+
+# What a capped distribution axis says about itself. The titles used to end
+# in "(clipped at X)", which a reader of the dashboard could not decode: what
+# the figures do is end the x axis at X and count every value above it in the
+# last bin, drawn at X. They say that now, in those words, and only when some
+# value is actually above X -- the GQ axis ends at 99, where GQ itself stops,
+# and "clipped at 99" claimed a clipping that never happened. The last tick
+# carries "≥X", because that bin holds everything from its left edge upwards.
+
+
+def capped_depth_records() -> list[GenotypeQualityRecord]:
+    return [
+        make_gq_record(
+            "concordant" if index % 4 else "discordant",
+            30,
+            zygosity="heterozygous" if index % 2 else "homozygous",
+            depth=depth,
+            pos=index + 1,
+        )
+        for index, depth in enumerate([*range(10, 60), 400, 900])
+    ]
+
+
+def last_tick_label(axis) -> str:
+    axis.figure.canvas.draw()
+    lower, upper = axis.get_xlim()
+    labels = [
+        text.get_text()
+        for position, text in zip(axis.get_xticks(), axis.get_xticklabels(), strict=True)
+        if lower <= position <= upper and text.get_text()
+    ]
+    return labels[-1]
+
+
+def test_a_capped_qual_axis_says_what_it_does_with_the_calls_above_it() -> None:
+    records = four_caller_qual_callset()
+    assert max(record.qual for record in records) > 500.0
+
+    figure = plot_quality_distributions(
+        records,
+        variant_type="SNP",
+        bins=40,
+        qual_max=500.0,
+        cap_description="the 99th percentile",
+    )
+
+    title = figure._suptitle.get_text()
+    assert "clipped" not in title
+    assert "x axis capped at the 99th percentile, 500" in title
+    assert "higher values drawn in the last bin" in title
+    for axis in figure.axes:
+        assert last_tick_label(axis) == "≥500"
+
+
+def test_an_uncapped_qual_axis_claims_no_cap() -> None:
+    records = four_caller_qual_callset()
+    top = max(record.qual for record in records)
+
+    figure = plot_quality_distributions(
+        records, variant_type="SNP", bins=40, qual_max=top, cap_description="the maximum"
+    )
+
+    assert "capped" not in figure._suptitle.get_text()
+    assert "clipped" not in figure._suptitle.get_text()
+    assert not last_tick_label(figure.axes[0]).startswith("≥")
+
+
+def test_a_cap_without_a_description_still_says_where_it_is() -> None:
+    figure = plot_genotype_depth_zygosity_distributions(
+        capped_depth_records(), variant_type="SNP", bins=20, depth_max=100.0
+    )
+
+    title = figure._suptitle.get_text()
+    assert "x axis capped at 100; higher values drawn in the last bin" in title
+    assert last_tick_label(figure.axes[0]) == "≥100"
+
+
+def test_the_gq_axes_are_capped_only_when_a_gq_is_above_the_cap() -> None:
+    records = [make_gq_record("concordant", gq, pos=gq + 1) for gq in range(0, 100, 3)]
+
+    at_the_top = plot_genotype_quality_distributions(records, variant_type="SNP", gq_max=99.0)
+    below = plot_genotype_quality_zygosity_distributions(
+        records, variant_type="SNP", gq_max=50.0
+    )
+
+    assert "capped" not in at_the_top._suptitle.get_text()
+    assert "clipped" not in at_the_top._suptitle.get_text()
+    assert "x axis capped at 50; higher values drawn in the last bin" in (
+        below._suptitle.get_text()
+    )
+    assert last_tick_label(below.axes[0]) == "≥50"
+
+
+def test_the_depth_axis_is_labelled_as_read_depth() -> None:
+    figure = plot_genotype_depth_zygosity_distributions(
+        capped_depth_records(), variant_type="SNP", bins=20
+    )
+
+    for axis in figure.axes:
+        assert axis.get_xlabel() == "Read depth at the genotype call (FORMAT/DP, reads)"
+    assert "genotype depth" not in figure._suptitle.get_text()
+
+
+def test_the_gq_axes_are_labelled_as_genotype_quality() -> None:
+    records = high_concordance_gq_records()
+
+    distribution = plot_genotype_quality_distributions(records, variant_type="SNP")
+    zygosity = plot_genotype_quality_zygosity_distributions(records, variant_type="SNP")
+    sweep = plot_genotype_quality_sweep(genotype_quality_sweep(records), variant_type="SNP")
+
+    for axis in (*distribution.axes, *zygosity.axes):
+        assert axis.get_xlabel() == "Genotype quality (FORMAT/GQ, Phred scale)"
+    assert sweep.axes[1].get_xlabel() == "Genotype quality threshold (FORMAT/GQ)"
