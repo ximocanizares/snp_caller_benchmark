@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import pytest
 
+from snp_pipeline.benchmark.accuracy import AccuracyRecord
 from snp_pipeline.benchmark.mendelian import MendelianRecord
 from snp_pipeline.reporting.trio_summary import (
+    accuracy_trend_rows,
+    caller_output_trend_rows,
+    genotype_quality_trend_rows,
     match_pareto_rows,
     pareto_coverage_statement,
     trio_coverage_label,
@@ -191,3 +195,156 @@ def test_the_pareto_names_every_coverage_when_there_are_several() -> None:
 
     assert "30x" in statement and "300x" in statement
     assert "one point per caller" not in statement
+
+
+# -- the coverage trends, reduced once for every selection -------------------------------
+
+
+def accuracy(
+    caller: str,
+    sample_id: str,
+    *,
+    coverage: float = 30.0,
+    replicate: int = 1,
+    truth_tp: int = 90,
+    query_tp: int = 91,
+    fp: int = 5,
+    fn: int = 10,
+    genotype_concordance: float | None = 0.99,
+) -> AccuracyRecord:
+    return AccuracyRecord(
+        run_id=f"coverage_{sample_id.lower()}_{coverage:g}x_seed{41 + replicate}",
+        caller=caller,
+        sample_id=sample_id,
+        family_role={"HG002": "child", "HG003": "father", "HG004": "mother"}[sample_id],
+        variant_type="SNP",
+        region_stratum="GIAB_CONFIDENT_SELECTED_100",
+        filter_mode="PASS",
+        coverage=coverage,
+        replicate=replicate,
+        truth_tp=truth_tp,
+        query_tp=query_tp,
+        fp=fp,
+        fn=fn,
+        genotype_concordance=genotype_concordance,
+    )
+
+
+def test_an_accuracy_trend_point_sums_the_trio_per_replicate_and_averages_replicates() -> None:
+    records = [
+        accuracy("gatk", "HG002", replicate=1, truth_tp=90, query_tp=91, fp=5, fn=10),
+        accuracy("gatk", "HG003", replicate=1, truth_tp=80, query_tp=80, fp=4, fn=20),
+        accuracy("gatk", "HG002", replicate=2, truth_tp=94, query_tp=94, fp=3, fn=6),
+        accuracy("gatk", "HG003", replicate=2, truth_tp=70, query_tp=71, fp=9, fn=30),
+    ]
+
+    [row] = accuracy_trend_rows(records, callers=("freebayes", "gatk"))
+
+    assert row["caller"] == "gatk"
+    assert row["coverage"] == "30x"
+    assert row["coverage_x"] == 30.0
+    assert row["sample_count"] == 2
+    assert row["replicate_count"] == 2
+    assert row["truth_total"] == pytest.approx(((90 + 10 + 80 + 20) + (94 + 6 + 70 + 30)) / 2)
+    assert row["fp"] == pytest.approx((9 + 12) / 2)
+    assert row["fp_fn_normalized"] == pytest.approx((39 / 200 + 48 / 200) / 2)
+    assert row["f1"] == pytest.approx(sum(record.f1 for record in records) / 4)
+    assert row["genotype_concordance"] == pytest.approx(0.99)
+
+
+def test_accuracy_trend_rows_follow_the_caller_order_and_the_coverage_axis() -> None:
+    records = [
+        accuracy(caller, "HG002", coverage=coverage)
+        for caller in ("join_per_sample", "gatk")
+        for coverage in (300.0, 5.0, 30.0)
+    ]
+
+    rows = accuracy_trend_rows(records, callers=("gatk", "join_per_sample"))
+
+    assert [(row["caller"], row["coverage"]) for row in rows] == [
+        ("gatk", "5x"),
+        ("gatk", "30x"),
+        ("gatk", "300x"),
+        ("join_per_sample", "5x"),
+        ("join_per_sample", "30x"),
+        ("join_per_sample", "300x"),
+    ]
+
+
+def test_a_trend_point_without_genotype_concordance_has_none_not_zero() -> None:
+    [row] = accuracy_trend_rows(
+        [accuracy("gatk", "HG002", genotype_concordance=None)], callers=("gatk",)
+    )
+
+    assert row["genotype_concordance"] is None
+
+
+def test_the_caller_output_trend_is_the_mean_per_trio_replicate() -> None:
+    records = [
+        accuracy("gatk", "HG002", replicate=1, truth_tp=90, query_tp=91, fp=5, fn=10),
+        accuracy("gatk", "HG003", replicate=1, truth_tp=80, query_tp=80, fp=4, fn=20),
+        accuracy("gatk", "HG002", replicate=2, truth_tp=94, query_tp=94, fp=3, fn=6),
+    ]
+
+    [row] = caller_output_trend_rows(records, callers=("gatk",))
+
+    assert row["truth_total"] == pytest.approx((200 + 100) / 2)
+    assert row["truth_recovered_tp"] == pytest.approx((170 + 94) / 2)
+    assert row["caller_total"] == pytest.approx((180 + 97) / 2)
+    assert row["caller_extra_fp"] == pytest.approx((9 + 3) / 2)
+    assert row["precision"] == pytest.approx((171 / 180 + 94 / 97) / 2)
+    assert row["recall"] == pytest.approx((170 / 200 + 94 / 100) / 2)
+
+
+def gq_summary_row(caller: str, coverage: float, **values: object) -> dict[str, str]:
+    row = {
+        "caller": caller,
+        "coverage": f"{coverage}",
+        "variant_type": "SNP",
+        "genotype_status": "ALL",
+        "zygosity": "ALL",
+        "gq_source": "ALL",
+        "gq_bin": "ALL",
+        "dp_bin": "ALL",
+        "genotype_count": "10",
+        "gq_observed_count": "10",
+        "dp_observed_count": "8",
+        "gq_native_count": "10",
+        "gq_estimated_from_gl_count": "0",
+        "gq_estimated_from_pl_count": "0",
+        "gq_missing_count": "0",
+        "mean_gq": "40.0",
+        "mean_dp": "20.0",
+    }
+    row.update({key: str(value) for key, value in values.items()})
+    return row
+
+
+def test_the_gq_dp_trend_weights_each_mean_by_its_observed_count() -> None:
+    rows = genotype_quality_trend_rows(
+        [
+            gq_summary_row("gatk", 30.0, gq_observed_count=10, mean_gq=40.0),
+            gq_summary_row("gatk", 30.0, gq_observed_count=30, mean_gq=20.0),
+            gq_summary_row("gatk", 30.0, zygosity="HET", mean_gq=99.0),
+            gq_summary_row("gatk", 30.0, variant_type="INDEL", mean_gq=99.0),
+            gq_summary_row("hipstr", 30.0, mean_gq=99.0),
+        ],
+        variant_type="SNP",
+        callers=("gatk",),
+    )
+
+    [row] = rows
+    assert row["coverage"] == "30x"
+    assert row["genotype_count"] == 20
+    assert row["mean_gq"] == pytest.approx((40.0 * 10 + 20.0 * 30) / 40)
+    assert row["mean_dp"] == pytest.approx(20.0)
+
+
+def test_a_gq_dp_point_without_observations_has_no_mean() -> None:
+    [row] = genotype_quality_trend_rows(
+        [gq_summary_row("gatk", 5.0, gq_observed_count=0, mean_gq="")],
+        variant_type="SNP",
+        callers=("gatk",),
+    )
+
+    assert row["mean_gq"] is None

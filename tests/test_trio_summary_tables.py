@@ -1,0 +1,500 @@
+"""The trio summary page's tables: built once from the canonical tables, read back whole.
+
+The page used to reduce ``quality.tsv`` -- one row per allele -- and
+``accuracy.tsv`` inside its cells on every render. These tests hold the
+builder to the reductions the page draws and the reading side to its three
+promises: the rows come back with the types they were written with, a table
+that is missing or of another schema is a refusal naming the build command
+rather than an exception or an empty figure, and an input that changed after
+the build is reported as such.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import os
+import random
+from pathlib import Path
+
+import pytest
+
+from snp_pipeline.benchmark.accuracy import AccuracyRecord, load_accuracy_tsv, write_accuracy_tsv
+from snp_pipeline.benchmark.mendelian import MendelianRecord, write_mendelian_tsv
+from snp_pipeline.benchmark.quality import QualityRecord, load_quality_tsv, write_quality_tsv
+from snp_pipeline.reporting.quality import summarize_quality_boxplot
+from snp_pipeline.reporting.trio_summary import (
+    accuracy_trend_rows,
+    caller_output_trend_rows,
+    match_pareto_rows,
+)
+from snp_pipeline.reporting.trio_summary_tables import (
+    TRIO_SUMMARY_CALLERS,
+    TRIO_SUMMARY_TABLE_SPECS,
+    TRIO_SUMMARY_TABLES_COMMAND,
+    TrioSummaryInputs,
+    build_trio_summary_tables,
+    default_trio_summary_inputs,
+    load_trio_summary_tables,
+    main,
+    qual_boxplot_summary_from_rows,
+    select_rows,
+)
+
+SAMPLES = (("HG002", "child"), ("HG003", "father"), ("HG004", "mother"))
+CALLERS = ("freebayes", "gatk", "deepvariant", "join_per_sample")
+GQ_SUMMARY_COLUMNS = (
+    "schema_version",
+    "run_id",
+    "sample_id",
+    "coverage",
+    "caller",
+    "variant_type",
+    "genotype_status",
+    "zygosity",
+    "gq_source",
+    "gq_bin",
+    "dp_bin",
+    "genotype_count",
+    "gq_observed_count",
+    "dp_observed_count",
+    "gq_native_count",
+    "gq_estimated_from_gl_count",
+    "gq_estimated_from_pl_count",
+    "gq_missing_count",
+    "mean_gq",
+    "mean_dp",
+)
+
+
+def _write_inputs(tables: Path, *, mendelian: bool = True, gq: bool = True) -> None:
+    generator = random.Random(7)
+    accuracy = []
+    for index, caller in enumerate(CALLERS):
+        for coverage in (10.0, 300.0):
+            replicates = (1, 2) if coverage == 10.0 else (1,)
+            for replicate in replicates:
+                for sample_id, role in SAMPLES:
+                    for variant_type in ("SNP", "INDEL"):
+                        for filter_mode in ("PASS", "ALL"):
+                            fn = generator.randint(1, 30)
+                            accuracy.append(
+                                AccuracyRecord(
+                                    run_id=f"coverage_{sample_id.lower()}_{coverage:g}x",
+                                    caller=caller,
+                                    sample_id=sample_id,
+                                    family_role=role,
+                                    variant_type=variant_type,
+                                    region_stratum="GIAB_CONFIDENT_SELECTED_100",
+                                    filter_mode=filter_mode,
+                                    coverage=coverage,
+                                    replicate=replicate,
+                                    truth_tp=100 - fn,
+                                    query_tp=100 - fn,
+                                    fp=2 + index,
+                                    fn=fn,
+                                    genotype_concordance=None if index == 0 else 0.99,
+                                )
+                            )
+    # A caller the page does not report: it must not reach any table.
+    accuracy.append(
+        AccuracyRecord(
+            run_id="coverage_hg002_10x",
+            caller="join_per_sample_no_dust",
+            sample_id="HG002",
+            family_role="child",
+            variant_type="SNP",
+            region_stratum="GIAB_CONFIDENT_SELECTED_100",
+            filter_mode="PASS",
+            coverage=10.0,
+            replicate=1,
+            truth_tp=50,
+            query_tp=50,
+            fp=1,
+            fn=50,
+        )
+    )
+    write_accuracy_tsv(accuracy, tables / "accuracy.tsv")
+
+    quality = []
+    position = 0
+    for caller in CALLERS:
+        for coverage in (10.0, 300.0):
+            for variant_type in ("SNP", "INDEL"):
+                for index in range(60):
+                    position += 1
+                    quality.append(
+                        QualityRecord(
+                            run_id=f"coverage_hg002_{coverage:g}x_seed{42 + index % 2}",
+                            caller=caller,
+                            sample_id=SAMPLES[index % 3][0],
+                            coverage=coverage,
+                            variant_type=variant_type,
+                            status="FP" if index % 6 == 0 else "TP",
+                            qual=0.0 if index % 29 == 0 else round(
+                                generator.lognormvariate(3.0, 1.1), 2
+                            ),
+                            truth_total=100,
+                            chrom="chr1",
+                            pos=position,
+                            ref="A",
+                            alt="C" if variant_type == "SNP" else "AT",
+                        )
+                    )
+    write_quality_tsv(quality, tables / "quality.tsv")
+
+    if mendelian:
+        write_mendelian_tsv(
+            [
+                MendelianRecord(
+                    run_id="trio_common_100",
+                    caller=caller,
+                    region_stratum="GIAB_TRIO_COMMON",
+                    filter_mode=filter_mode,
+                    coverage=300.0,
+                    replicate=1,
+                    variant_type=variant_type,
+                    total_sites=1_000,
+                    testable_sites=1_000,
+                    skipped_missing_gt=0,
+                    skipped_non_diploid_gt=0,
+                    mendelian_ok=1_000 - (index + 1),
+                    mendelian_violation=index + 1,
+                    apparent_denovo=index + 1,
+                    hom_alt_missing_parental_transmission=0,
+                    inherited_allele_combination_invalid=0,
+                )
+                for index, caller in enumerate(CALLERS)
+                for variant_type in ("SNP", "INDEL", "ALL")
+                for filter_mode in ("PASS", "ALL")
+            ],
+            tables / "mendelian.tsv",
+        )
+    if gq:
+        with (tables / "genotype_quality_summary.tsv").open("w", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=GQ_SUMMARY_COLUMNS, delimiter="\t")
+            writer.writeheader()
+            for caller in CALLERS:
+                for coverage in (10.0, 300.0):
+                    for variant_type in ("SNP", "INDEL"):
+                        writer.writerow(
+                            {
+                                "schema_version": "giab-genotype-quality-summary-v1",
+                                "run_id": f"coverage_hg002_{coverage:g}x",
+                                "sample_id": "HG002",
+                                "coverage": coverage,
+                                "caller": caller,
+                                "variant_type": variant_type,
+                                **dict.fromkeys(
+                                    ("genotype_status", "zygosity", "gq_source", "gq_bin"),
+                                    "ALL",
+                                ),
+                                "dp_bin": "ALL",
+                                "genotype_count": 10,
+                                "gq_observed_count": 10,
+                                "dp_observed_count": 10,
+                                "gq_native_count": 10,
+                                "gq_estimated_from_gl_count": 0,
+                                "gq_estimated_from_pl_count": 0,
+                                "gq_missing_count": 0,
+                                "mean_gq": 30.0 + coverage / 10,
+                                "mean_dp": coverage / 3,
+                            }
+                        )
+
+
+@pytest.fixture
+def built(tmp_path: Path) -> Path:
+    tables = tmp_path / "tables"
+    tables.mkdir()
+    _write_inputs(tables)
+    build_trio_summary_tables(default_trio_summary_inputs(tables), tables, command=["test"])
+    return tables
+
+
+def test_every_table_is_written_with_its_schema_version_and_a_sidecar(built: Path) -> None:
+    for spec in TRIO_SUMMARY_TABLE_SPECS.values():
+        path = built / spec.filename
+        with path.open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle, delimiter="\t"))
+        assert rows, spec.key
+        assert {row["schema_version"] for row in rows} == {spec.schema_version}
+        sidecar = json.loads(Path(f"{path}.metadata.json").read_text(encoding="utf-8"))
+        assert sidecar["schema_version"] == spec.schema_version
+        assert sidecar["rows"] == len(rows)
+        assert sidecar["columns"] == list(spec.fieldnames)
+        assert sidecar["parameters"]["callers"] == list(TRIO_SUMMARY_CALLERS)
+        for fingerprint in sidecar["inputs"].values():
+            assert set(fingerprint) >= {"path", "present", "size_bytes", "mtime_ns", "sha256"}
+            assert fingerprint["present"] is True
+            assert len(fingerprint["sha256"]) == 64
+
+
+def test_a_table_records_only_the_inputs_it_is_built_from(built: Path) -> None:
+    def inputs_of(key: str) -> set[str]:
+        spec = TRIO_SUMMARY_TABLE_SPECS[key]
+        sidecar = json.loads((built / f"{spec.filename}.metadata.json").read_text())
+        return set(sidecar["inputs"])
+
+    assert inputs_of("qual_boxplot") == {"quality"}
+    assert inputs_of("accuracy_trend") == {"accuracy"}
+    assert inputs_of("pareto") == {"accuracy", "mendelian"}
+    assert inputs_of("gq_dp_trend") == {"genotype_quality_summary"}
+
+
+def test_the_build_is_deterministic(built: Path, tmp_path: Path) -> None:
+    again = tmp_path / "again"
+    build_trio_summary_tables(default_trio_summary_inputs(built), again, command=["test"])
+
+    for spec in TRIO_SUMMARY_TABLE_SPECS.values():
+        assert (again / spec.filename).read_bytes() == (built / spec.filename).read_bytes()
+
+
+def test_the_accuracy_trend_table_is_every_selection_of_the_page(built: Path) -> None:
+    records = [
+        record
+        for record in load_accuracy_tsv(built / "accuracy.tsv")
+        if record.caller in TRIO_SUMMARY_CALLERS
+    ]
+    tables = load_trio_summary_tables(built)
+
+    for variant_type in ("SNP", "INDEL"):
+        for filter_mode in ("PASS", "ALL"):
+            selection = {
+                "variant_type": variant_type,
+                "region_stratum": "GIAB_CONFIDENT_SELECTED_100",
+                "filter_mode": filter_mode,
+            }
+            selected = [
+                record
+                for record in records
+                if (record.variant_type, record.region_stratum, record.filter_mode)
+                == tuple(selection.values())
+            ]
+            expected = accuracy_trend_rows(selected, callers=TRIO_SUMMARY_CALLERS)
+            loaded = select_rows(tables.rows("accuracy_trend"), **selection)
+            assert _approx_rows(loaded) == _approx_rows(expected)
+            assert _approx_rows(select_rows(tables.rows("caller_output_trend"), **selection)) == (
+                _approx_rows(caller_output_trend_rows(selected, callers=TRIO_SUMMARY_CALLERS))
+            )
+    assert not any(
+        row["caller"] == "join_per_sample_no_dust" for row in tables.rows("accuracy_trend")
+    )
+
+
+def _approx_rows(rows):
+    return [
+        {key: pytest.approx(value) if isinstance(value, float) else value for key, value in row.items()}
+        for row in rows
+    ]
+
+
+def test_a_missing_genotype_concordance_comes_back_as_none(built: Path) -> None:
+    rows = load_trio_summary_tables(built).rows("accuracy_trend")
+
+    assert {row["genotype_concordance"] for row in rows if row["caller"] == "freebayes"} == {None}
+    assert all(isinstance(row["sample_count"], int) for row in rows)
+    assert all(isinstance(row["f1"], float) for row in rows)
+
+
+def test_the_pareto_tables_carry_the_matched_and_the_missing_points(built: Path) -> None:
+    tables = load_trio_summary_tables(built)
+    selection = {
+        "variant_type": "SNP",
+        "region_stratum": "GIAB_CONFIDENT_SELECTED_100",
+        "filter_mode": "PASS",
+    }
+    trend = select_rows(tables.rows("accuracy_trend"), **selection)
+    from snp_pipeline.benchmark.mendelian import load_mendelian_tsv
+
+    expected, expected_missing = match_pareto_rows(
+        trend,
+        load_mendelian_tsv(built / "mendelian.tsv"),
+        variant_type="SNP",
+        filter_mode="PASS",
+    )
+
+    assert _approx_rows(select_rows(tables.rows("pareto"), **selection)) == _approx_rows(expected)
+    missing = select_rows(tables.rows("pareto_missing"), **selection)
+    assert missing == expected_missing
+    assert {row["coverage"] for row in missing} == {"10x"}
+
+
+def test_the_qual_boxplot_comes_back_as_the_summary_it_was_built_from(built: Path) -> None:
+    records = [
+        record
+        for record in load_quality_tsv(built / "quality.tsv")
+        if record.caller in TRIO_SUMMARY_CALLERS
+    ]
+    tables = load_trio_summary_tables(built)
+
+    for variant_type in ("SNP", "INDEL"):
+        for y_scale in ("linear", "log"):
+            loaded = qual_boxplot_summary_from_rows(
+                tables.rows("qual_boxplot"),
+                tables.rows("qual_boxplot_fliers"),
+                tables.rows("qual_boxplot_axes"),
+                variant_type=variant_type,
+                y_scale=y_scale,
+            )
+            assert loaded == summarize_quality_boxplot(
+                records, variant_type=variant_type, log_y=y_scale == "log"
+            )
+    assert (
+        qual_boxplot_summary_from_rows(
+            tables.rows("qual_boxplot"),
+            tables.rows("qual_boxplot_fliers"),
+            tables.rows("qual_boxplot_axes"),
+            variant_type="MNP",
+            y_scale="linear",
+        )
+        is None
+    )
+
+
+def test_a_selection_drops_the_columns_it_selected_on() -> None:
+    rows = [
+        {"variant_type": "SNP", "filter_mode": "PASS", "caller": "gatk"},
+        {"variant_type": "INDEL", "filter_mode": "PASS", "caller": "gatk"},
+    ]
+
+    assert select_rows(rows, variant_type="SNP", filter_mode="PASS") == [{"caller": "gatk"}]
+
+
+def test_a_missing_summary_is_a_refusal_that_names_the_build_command(tmp_path: Path) -> None:
+    tables = load_trio_summary_tables(tmp_path)
+
+    for key in TRIO_SUMMARY_TABLE_SPECS:
+        assert tables.rows(key) == []
+        problem = tables.problem(key)
+        assert problem is not None
+        assert TRIO_SUMMARY_TABLE_SPECS[key].filename in problem
+        assert TRIO_SUMMARY_TABLES_COMMAND in problem
+    assert tables.stale_notes == ()
+
+
+def test_a_table_of_another_schema_version_is_refused_not_read(built: Path) -> None:
+    spec = TRIO_SUMMARY_TABLE_SPECS["accuracy_trend"]
+    path = built / spec.filename
+    path.write_text(
+        path.read_text(encoding="utf-8").replace(spec.schema_version, "giab-other-v0"),
+        encoding="utf-8",
+    )
+
+    tables = load_trio_summary_tables(built)
+
+    assert tables.rows("accuracy_trend") == []
+    assert "giab-other-v0" in tables.problem("accuracy_trend")
+    assert TRIO_SUMMARY_TABLES_COMMAND in tables.problem("accuracy_trend")
+    assert tables.problem("caller_output_trend") is None
+
+
+def test_an_absent_input_gives_empty_tables_that_say_it_was_absent(tmp_path: Path) -> None:
+    tables_dir = tmp_path / "tables"
+    tables_dir.mkdir()
+    _write_inputs(tables_dir, mendelian=False, gq=False)
+
+    build_trio_summary_tables(default_trio_summary_inputs(tables_dir), tables_dir, command=["t"])
+    tables = load_trio_summary_tables(tables_dir)
+
+    assert tables.problem("gq_dp_trend") is None
+    assert tables.rows("gq_dp_trend") == []
+    assert tables.input_state("genotype_quality_summary")["present"] is False
+    assert tables.input_state("mendelian")["present"] is False
+    assert tables.rows("pareto") == []
+    assert all(
+        "mendelian.tsv" in row["reason"] for row in tables.rows("pareto_missing")
+    )
+    assert tables.input_state("accuracy")["records"] > 0
+
+
+def test_an_input_touched_but_unchanged_is_not_stale(built: Path) -> None:
+    quality = built / "quality.tsv"
+    stat = quality.stat()
+    os.utime(quality, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
+
+    assert load_trio_summary_tables(built).stale_notes == ()
+
+
+def test_an_input_changed_after_the_build_is_named_stale(built: Path) -> None:
+    quality = built / "quality.tsv"
+    quality.write_text(quality.read_text(encoding="utf-8") + quality.read_text().splitlines()[1] + "\n")
+
+    notes = load_trio_summary_tables(built).stale_notes
+
+    assert len(notes) == 1
+    assert "quality.tsv" in notes[0]
+    assert "changed" in notes[0]
+    assert TRIO_SUMMARY_TABLES_COMMAND in notes[0]
+
+
+def test_an_input_that_appeared_after_the_build_is_named_stale(tmp_path: Path) -> None:
+    tables_dir = tmp_path / "tables"
+    tables_dir.mkdir()
+    _write_inputs(tables_dir, mendelian=False)
+    build_trio_summary_tables(default_trio_summary_inputs(tables_dir), tables_dir, command=["t"])
+    _write_inputs(tables_dir)
+
+    notes = load_trio_summary_tables(tables_dir).stale_notes
+
+    assert any("mendelian.tsv" in note and "exists now" in note for note in notes), notes
+
+
+def test_tables_from_two_builds_are_named(built: Path, tmp_path: Path) -> None:
+    other = tmp_path / "other"
+    other.mkdir()
+    _write_inputs(other, mendelian=False)
+    build_trio_summary_tables(default_trio_summary_inputs(other), other, command=["t"])
+    spec = TRIO_SUMMARY_TABLE_SPECS["caller_output_trend"]
+    for suffix in ("", ".metadata.json"):
+        (built / f"{spec.filename}{suffix}").write_bytes(
+            (other / f"{spec.filename}{suffix}").read_bytes()
+        )
+
+    notes = load_trio_summary_tables(built).stale_notes
+
+    assert any("different builds" in note for note in notes), notes
+
+
+def test_the_accuracy_input_prefers_the_table_with_the_previous_binary(tmp_path: Path) -> None:
+    assert default_trio_summary_inputs(tmp_path).accuracy == tmp_path / "accuracy.tsv"
+    (tmp_path / "accuracy_with_baseline.tsv").write_text("", encoding="utf-8")
+
+    assert (
+        default_trio_summary_inputs(tmp_path).accuracy
+        == tmp_path / "accuracy_with_baseline.tsv"
+    )
+
+
+def test_the_command_line_builds_into_the_output_directory(tmp_path: Path) -> None:
+    tables_dir = tmp_path / "tables"
+    tables_dir.mkdir()
+    _write_inputs(tables_dir)
+    output = tmp_path / "out"
+
+    assert main(["--tables-dir", str(tables_dir), "--output-dir", str(output)]) == 0
+
+    for spec in TRIO_SUMMARY_TABLE_SPECS.values():
+        assert (output / spec.filename).is_file()
+    sidecar = json.loads(
+        (output / f"{TRIO_SUMMARY_TABLE_SPECS['pareto'].filename}.metadata.json").read_text()
+    )
+    assert sidecar["command"][-2:] == ["--output-dir", str(output)]
+
+
+def test_the_inputs_can_be_named_one_by_one(tmp_path: Path) -> None:
+    tables_dir = tmp_path / "tables"
+    tables_dir.mkdir()
+    _write_inputs(tables_dir)
+    inputs = TrioSummaryInputs(
+        accuracy=tables_dir / "accuracy.tsv",
+        quality=tables_dir / "quality.tsv",
+        mendelian=tables_dir / "absent_mendelian.tsv",
+        genotype_quality_summary=tables_dir / "genotype_quality_summary.tsv",
+    )
+
+    build_trio_summary_tables(inputs, tables_dir, command=["t"])
+
+    state = load_trio_summary_tables(tables_dir, inputs=inputs).input_state("mendelian")
+    assert state["present"] is False
+    assert state["path"].endswith("absent_mendelian.tsv")
