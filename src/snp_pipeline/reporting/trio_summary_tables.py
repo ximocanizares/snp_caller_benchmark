@@ -49,10 +49,13 @@ from __future__ import annotations
 
 import argparse
 import csv
+import functools
 import hashlib
+import inspect
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
@@ -64,8 +67,10 @@ from pathlib import Path
 from snp_pipeline.benchmark.accuracy import AccuracyRecord, load_accuracy_tsv
 from snp_pipeline.benchmark.mendelian import MendelianRecord, load_mendelian_tsv
 from snp_pipeline.benchmark.quality import QualityRecord, load_quality_tsv
-from snp_pipeline.errors import InputValidationError, ReportingError
+from snp_pipeline.errors import InputValidationError, PipelineError, ReportingError
 from snp_pipeline.reporting.accuracy import CALLER_LABELS
+from snp_pipeline.reporting import quality as quality_reporting
+from snp_pipeline.reporting import trio_summary as trio_summary_reporting
 from snp_pipeline.reporting.quality import (
     BOXPLOT_WHISKER_IQR_MULTIPLE,
     DISTRIBUTION_AXIS_PERCENTILE,
@@ -473,11 +478,35 @@ def load_trio_summary_inputs(
     """
     reported = set(callers)
     paths = inputs.by_role()
-    fingerprints = {role: file_fingerprint(path) for role, path in paths.items()}
+    try:
+        fingerprints = {role: file_fingerprint(path) for role, path in paths.items()}
+    except OSError as error:
+        raise InputValidationError(
+            f"Cannot read an input of the trio summary tables: {error}",
+            code="TRIO_SUMMARY_INPUT_UNREADABLE",
+        ) from error
+    if not any(fingerprint["present"] for fingerprint in fingerprints.values()):
+        raise InputValidationError(
+            "None of the trio summary tables' inputs exists: "
+            + ", ".join(str(path) for path in paths.values())
+            + ". Nothing is written; build the canonical tables first, or name them "
+            "with --accuracy, --quality, --mendelian and --genotype-quality-summary.",
+            code="TRIO_SUMMARY_NO_INPUTS",
+        )
 
     def present(role: str) -> bool:
         return bool(fingerprints[role]["present"])
 
+    try:
+        return _read_trio_summary_inputs(paths, fingerprints, reported, present)
+    except OSError as error:
+        raise InputValidationError(
+            f"Cannot read an input of the trio summary tables: {error}",
+            code="TRIO_SUMMARY_INPUT_UNREADABLE",
+        ) from error
+
+
+def _read_trio_summary_inputs(paths, fingerprints, reported, present) -> LoadedInputs:
     accuracy = (
         [r for r in load_accuracy_tsv(paths["accuracy"]) if r.caller in reported]
         if present("accuracy")
@@ -686,14 +715,82 @@ def build_parameters(callers: Sequence[str] = TRIO_SUMMARY_CALLERS) -> dict[str,
     }
 
 
-def _build_id(fingerprints: Mapping[str, object], parameters: Mapping[str, object]) -> str:
+# What the tables' content depends on besides the inputs and parameters: the
+# code that reduces them. Hashing these, not the whole package, keeps a change
+# to an unrelated figure from marking the tables stale.
+_BUILDER_SOURCES = (
+    "snp_pipeline.reporting.trio_summary_tables",
+    "snp_pipeline.reporting.trio_summary",
+    "snp_pipeline.reporting.quality:summarize_quality_boxplot",
+    "snp_pipeline.reporting.quality:boxplot_qual_axis",
+    "snp_pipeline.reporting.quality:_percentile",
+    "snp_pipeline.reporting.quality:_boxplot_log_floor",
+    "snp_pipeline.reporting.quality:QualBox",
+)
+
+
+@functools.cache
+def _builder_sources_sha256() -> str:
+    objects = {
+        "snp_pipeline.reporting.trio_summary_tables": sys.modules[__name__],
+        "snp_pipeline.reporting.trio_summary": trio_summary_reporting,
+    }
+    digest = hashlib.sha256()
+    for name in _BUILDER_SOURCES:
+        module_name, _, attribute = name.partition(":")
+        source_object = (
+            getattr(quality_reporting, attribute) if attribute else objects[module_name]
+        )
+        digest.update(name.encode("utf-8") + b"\0")
+        digest.update(inspect.getsource(source_object).encode("utf-8") + b"\0")
+    return digest.hexdigest()
+
+
+def builder_fingerprint() -> dict[str, object]:
+    """The version of what builds the tables: schemas, the reducing code, its libraries."""
+    return {
+        "schema_versions": {
+            key: spec.schema_version for key, spec in TRIO_SUMMARY_TABLE_SPECS.items()
+        },
+        "sources": list(_BUILDER_SOURCES),
+        "sources_sha256": _builder_sources_sha256(),
+        "tool_versions": _tool_versions(),
+    }
+
+
+def _git_commit() -> str | None:
+    """The toolkit commit the builder ran from, if it runs from a checkout. Provenance only."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout.strip() or None
+
+
+def _build_id(
+    fingerprints: Mapping[str, Mapping[str, object]],
+    parameters: Mapping[str, object],
+    builder: Mapping[str, object],
+) -> str:
+    """One id for the tables of one build: same inputs, parameters and builder.
+
+    Inputs enter by content (presence and SHA-256), not by path or mtime, so
+    the same study built in another place has the same id.
+    """
     payload = json.dumps(
         {
             "inputs": {
-                role: {key: value for key, value in fingerprint.items() if key != "mtime_ns"}
+                role: {"present": fingerprint["present"], "sha256": fingerprint["sha256"]}
                 for role, fingerprint in sorted(fingerprints.items())
             },
             "parameters": parameters,
+            "builder": builder,
         },
         sort_keys=True,
     )
@@ -741,7 +838,9 @@ def build_trio_summary_tables(
     loaded = load_trio_summary_inputs(inputs, callers=callers)
     rows = build_trio_summary_rows(loaded, callers=callers)
     parameters = build_parameters(callers)
-    build_id = _build_id(loaded.fingerprints, parameters)
+    builder = builder_fingerprint()
+    build_id = _build_id(loaded.fingerprints, parameters, builder)
+    git_commit = _git_commit()
     generated = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -764,7 +863,8 @@ def build_trio_summary_tables(
             "inputs": {role: loaded.fingerprints[role] for role in spec.inputs},
             "parameters": parameters,
             "command": list(command),
-            "tool_versions": _tool_versions(),
+            "builder": builder,
+            "git_commit": git_commit,
         }
         _write_atomically(
             Path(f"{path}.metadata.json"), json.dumps(sidecar, indent=2, sort_keys=True) + "\n"
@@ -860,6 +960,11 @@ def load_trio_summary_table(tables_dir: Path, spec: TrioSummaryTableSpec) -> Loa
         return refused(inputs_problem)
     if metadata.get("columns") != list(spec.fieldnames):
         return refused("has a sidecar whose columns are not its schema's")
+    if not isinstance(metadata.get("builder"), dict):
+        return refused(
+            "has a sidecar that does not record the builder that wrote it, so whether "
+            "it is current cannot be checked"
+        )
     try:
         data = path.read_bytes()
     except OSError as error:
@@ -911,29 +1016,31 @@ def input_changes(
 ) -> dict[str, str]:
     """How each recorded input differs from the one the page would build from now.
 
-    Keyed by input role; an unchanged input has no entry. ``hashes`` caches
-    SHA-256 digests across calls; a file is hashed only when its size or
-    mtime differs from the recorded ones.
+    Keyed by input role; an unchanged input has no entry. Inputs compare by
+    content, not by path, so a study moved or mounted elsewhere is not stale:
+    the current file is unchanged if its size and mtime are the recorded
+    ones, or failing that if its SHA-256 is. ``hashes`` caches digests across
+    calls.
     """
     hashes = {} if hashes is None else hashes
     changes: dict[str, str] = {}
     for role, fingerprint in sorted(recorded.items()):
-        name = INPUT_TABLE_NAMES.get(role, role)
         path = current.get(role)
         if path is None:
             continue
         resolved = Path(path).resolve()
-        if str(resolved) != fingerprint.get("path"):
-            changes[role] = (
-                f"the {name} input is now `{resolved}`, not `{fingerprint.get('path')}`"
-            )
-            continue
+        recorded_path = str(fingerprint.get("path"))
+        where = (
+            f"`{resolved}`, built from `{recorded_path}`"
+            if str(resolved) != recorded_path
+            else f"`{resolved.name}`"
+        )
         exists = resolved.is_file()
         if exists != bool(fingerprint.get("present")):
             changes[role] = (
-                f"`{resolved.name}` exists now and did not when the summary was built"
+                f"{where} exists now and did not when the summary was built"
                 if exists
-                else f"`{resolved.name}` is gone since the summary was built"
+                else f"{where} is gone since the summary was built"
             )
             continue
         if not exists:
@@ -948,12 +1055,22 @@ def input_changes(
             if resolved not in hashes:
                 hashes[resolved] = _sha256(resolved)
         except OSError as error:
-            changes[role] = (
-                f"`{resolved.name}` could not be read to check whether it changed ({error})"
-            )
+            changes[role] = f"{where} could not be read to check whether it changed ({error})"
             continue
         if hashes[resolved] != fingerprint.get("sha256"):
-            changes[role] = f"`{resolved.name}` changed after the summary was built"
+            changes[role] = f"{where} changed after the summary was built"
+    return changes
+
+
+def builder_changes(recorded: Mapping[str, object], current: Mapping[str, object]) -> list[str]:
+    """What differs between the builder that wrote a table and the one installed now."""
+    changes = []
+    if recorded.get("schema_versions") != current["schema_versions"]:
+        changes.append("its table schema versions")
+    if recorded.get("sources_sha256") != current["sources_sha256"]:
+        changes.append("its code")
+    if recorded.get("tool_versions") != current["tool_versions"]:
+        changes.append("its library versions")
     return changes
 
 
@@ -963,23 +1080,21 @@ class TrioSummaryTables:
 
     tables_dir: Path
     tables: dict[str, LoadedTable]
-    stale_by_input: dict[str, str] = field(default_factory=dict)
+    stale_by_table: dict[str, tuple[str, ...]] = field(default_factory=dict)
     build_note: str | None = None
     input_states: dict[str, dict[str, object]] = field(default_factory=dict)
 
     @property
     def stale_notes(self) -> tuple[str, ...]:
-        """Every staleness note: one per changed input, and one if builds differ."""
-        notes = [_stale_note(change) for _role, change in sorted(self.stale_by_input.items())]
+        """Every staleness note once: changed inputs, other builders, mixed builds."""
+        notes: list[str] = []
+        for key in TRIO_SUMMARY_TABLE_SPECS:
+            notes.extend(note for note in self.stale_by_table.get(key, ()) if note not in notes)
         return tuple(notes + ([self.build_note] if self.build_note else []))
 
     def stale_notes_for(self, key: str) -> tuple[str, ...]:
-        """The staleness notes that concern one table: its inputs, and the build."""
-        notes = [
-            _stale_note(self.stale_by_input[role])
-            for role in TRIO_SUMMARY_TABLE_SPECS[key].inputs
-            if role in self.stale_by_input
-        ]
+        """The staleness notes of one table, checked against what it records itself."""
+        notes = list(self.stale_by_table.get(key, ()))
         return tuple(notes + ([self.build_note] if self.build_note else []))
 
     def rows(self, key: str) -> list[dict[str, object]]:
@@ -989,7 +1104,7 @@ class TrioSummaryTables:
         return self.tables[key].problem
 
     def input_state(self, role: str) -> dict[str, object] | None:
-        """The recorded fingerprint of an input, from the tables built from it."""
+        """The recorded fingerprint of an input, from the first table built from it."""
         return self.input_states.get(role)
 
 
@@ -999,7 +1114,8 @@ def load_trio_summary_tables(
     """Every summary table under ``tables_dir``, refusals and staleness included.
 
     ``inputs`` are the files the tables should have been built from; by
-    default, the ones ``default_trio_summary_inputs`` would choose now.
+    default, the ones ``default_trio_summary_inputs`` would choose now. Each
+    table is checked against the inputs and builder its own sidecar records.
     """
     tables_dir = Path(tables_dir)
     current = (inputs or default_trio_summary_inputs(tables_dir)).by_role()
@@ -1007,14 +1123,32 @@ def load_trio_summary_tables(
         key: load_trio_summary_table(tables_dir, spec)
         for key, spec in TRIO_SUMMARY_TABLE_SPECS.items()
     }
+    builder = builder_fingerprint()
+    hashes: dict[Path, str] = {}
     recorded: dict[str, dict[str, object]] = {}
+    stale_by_table: dict[str, tuple[str, ...]] = {}
     build_ids = set()
-    for table in tables.values():
+    for key, table in tables.items():
         if table.metadata is None:
             continue
         build_ids.add(table.metadata.get("build_id"))
-        for role, fingerprint in (table.metadata.get("inputs") or {}).items():
+        table_inputs = table.metadata["inputs"]
+        for role, fingerprint in table_inputs.items():
             recorded.setdefault(role, fingerprint)
+        notes = [
+            _stale_note(change)
+            for change in input_changes(table_inputs, current, hashes=hashes).values()
+        ]
+        other_builder = builder_changes(table.metadata["builder"], builder)
+        if other_builder:
+            notes.append(
+                _stale_note(
+                    "they were written by another version of the builder (different "
+                    + ", ".join(other_builder)
+                    + ")"
+                )
+            )
+        stale_by_table[key] = tuple(notes)
     build_note = (
         f"The trio summary tables in `{tables_dir}` come from different builds, so "
         "their figures may disagree. Rebuild them together with "
@@ -1025,7 +1159,7 @@ def load_trio_summary_tables(
     return TrioSummaryTables(
         tables_dir=tables_dir,
         tables=tables,
-        stale_by_input=input_changes(recorded, current),
+        stale_by_table=stale_by_table,
         build_note=build_note,
         input_states=recorded,
     )
@@ -1208,7 +1342,11 @@ def main(argv: list[str] | None = None) -> int:
                 "empty and record it as absent.",
                 file=sys.stderr,
             )
-    written = build_trio_summary_tables(inputs, output_dir, command=command)
+    try:
+        written = build_trio_summary_tables(inputs, output_dir, command=command)
+    except PipelineError as error:
+        print(f"ERROR [{error.code}]: {error}", file=sys.stderr)
+        return error.exit_code
     for key, path in written.items():
         sidecar = json.loads(Path(f"{path}.metadata.json").read_text(encoding="utf-8"))
         print(f"{path}\t{sidecar['rows']} rows\t{TRIO_SUMMARY_TABLE_SPECS[key].schema_version}")

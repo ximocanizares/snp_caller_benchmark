@@ -30,6 +30,28 @@ from test_marimo_smoke import (  # noqa: E402
 
 NOTEBOOK = Path(__file__).resolve().parents[1] / "marimo" / "trio_summary_dashboard.py"
 CALLERS = ("freebayes", "gatk", "deepvariant", "join_per_sample")
+GENOTYPE_QUALITY_SUMMARY_COLUMNS = (
+    "schema_version",
+    "run_id",
+    "sample_id",
+    "coverage",
+    "caller",
+    "variant_type",
+    "genotype_status",
+    "zygosity",
+    "gq_source",
+    "gq_bin",
+    "dp_bin",
+    "genotype_count",
+    "gq_observed_count",
+    "dp_observed_count",
+    "gq_native_count",
+    "gq_estimated_from_gl_count",
+    "gq_estimated_from_pl_count",
+    "gq_missing_count",
+    "mean_gq",
+    "mean_dp",
+)
 SAMPLES = (("HG002", "child"), ("HG003", "father"), ("HG004", "mother"))
 
 
@@ -261,9 +283,22 @@ def test_an_empty_page_names_the_summary_table_each_figure_needs(empty_summary_p
 def test_a_summary_of_absent_inputs_names_the_input_each_figure_is_missing(
     tmp_path: Path,
 ) -> None:
-    """Summary tables built with no inputs say which canonical table each figure lacks."""
+    """Summary tables built from empty or absent inputs say which one each figure lacks.
+
+    Every input absent is refused by the builder, so three are written with
+    their header and no rows, and mendelian.tsv is left absent.
+    """
+    from snp_pipeline.benchmark.accuracy import write_accuracy_tsv
+    from snp_pipeline.benchmark.quality import write_quality_tsv
+
     results_root = tmp_path / "results"
-    (results_root / "trio_benchmark" / "tables").mkdir(parents=True)
+    tables = results_root / "trio_benchmark" / "tables"
+    tables.mkdir(parents=True)
+    write_accuracy_tsv([], tables / "accuracy.tsv")
+    write_quality_tsv([], tables / "quality.tsv")
+    (tables / "genotype_quality_summary.tsv").write_text(
+        "\t".join(GENOTYPE_QUALITY_SUMMARY_COLUMNS) + "\n", encoding="utf-8"
+    )
     _build_summary(results_root)
 
     page = _export_notebook(NOTEBOOK, results_root, tmp_path, label="absent_inputs")

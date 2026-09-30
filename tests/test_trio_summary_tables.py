@@ -642,6 +642,146 @@ def test_tables_from_two_builds_are_named(built: Path, tmp_path: Path) -> None:
     assert any("different builds" in note for note in notes), notes
 
 
+def test_tables_from_two_builds_carry_their_own_inputs_notes(built: Path, tmp_path: Path) -> None:
+    """With mixed builds, each table is checked against the inputs it records itself."""
+    other = tmp_path / "other"
+    other.mkdir()
+    _write_inputs(other)
+    quality = other / "quality.tsv"
+    quality.write_text(
+        quality.read_text(encoding="utf-8") + quality.read_text().splitlines()[1] + "\n",
+        encoding="utf-8",
+    )
+    build_trio_summary_tables(default_trio_summary_inputs(other), other, command=["t"])
+    spec = TRIO_SUMMARY_TABLE_SPECS["qual_boxplot"]
+    for suffix in ("", ".metadata.json"):
+        (built / f"{spec.filename}{suffix}").write_bytes(
+            (other / f"{spec.filename}{suffix}").read_bytes()
+        )
+
+    tables = load_trio_summary_tables(built)
+
+    changed = [note for note in tables.stale_notes_for("qual_boxplot") if "quality.tsv" in note]
+    assert len(changed) == 1, tables.stale_notes_for("qual_boxplot")
+    assert not any("quality.tsv" in note for note in tables.stale_notes_for("qual_boxplot_axes"))
+    assert any("different builds" in note for note in tables.stale_notes_for("qual_boxplot_axes"))
+
+
+def test_tables_moved_with_their_inputs_are_not_stale(built: Path, tmp_path: Path) -> None:
+    """A study moved, or mounted at /workspace, is the same study: inputs compare by content."""
+    import shutil
+
+    moved = tmp_path / "moved" / "tables"
+    shutil.copytree(built, moved)
+    assert load_trio_summary_tables(moved).stale_notes == ()
+
+    rewritten = tmp_path / "rewritten"
+    rewritten.mkdir()
+    for path in built.iterdir():
+        (rewritten / path.name).write_bytes(path.read_bytes())
+    assert load_trio_summary_tables(rewritten).stale_notes == ()
+
+
+def test_another_input_at_another_path_is_stale(built: Path) -> None:
+    (built / "accuracy_with_baseline.tsv").write_text(
+        (built / "accuracy.tsv").read_text(encoding="utf-8").replace("\t0.99\n", "\t0.98\n"),
+        encoding="utf-8",
+    )
+
+    notes = load_trio_summary_tables(built).stale_notes_for("accuracy_trend")
+
+    assert len(notes) == 1
+    assert "accuracy_with_baseline.tsv" in notes[0]
+
+
+def test_an_input_changed_without_changing_its_size_is_stale(built: Path) -> None:
+    quality = built / "quality.tsv"
+    text = quality.read_text(encoding="utf-8")
+    stat = quality.stat()
+    changed = text.replace("\tTP\t", "\tFP\t", 1)
+    assert len(changed) == len(text) and changed != text
+    quality.write_text(changed, encoding="utf-8")
+    os.utime(quality, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+
+    [note] = load_trio_summary_tables(built).stale_notes_for("qual_boxplot")
+    assert "quality.tsv" in note and "changed" in note
+
+
+def test_tables_written_by_another_version_of_the_builder_are_stale(built: Path) -> None:
+    path = built / TRIO_SUMMARY_TABLE_SPECS["pareto"].filename
+    sidecar = json.loads(Path(f"{path}.metadata.json").read_text(encoding="utf-8"))
+    builder = dict(sidecar["builder"])
+    builder["sources_sha256"] = "0" * 64
+    _edit_sidecar(path, builder=builder)
+
+    tables = load_trio_summary_tables(built)
+
+    [note] = [note for note in tables.stale_notes_for("pareto") if "builder" in note]
+    assert "code" in note
+    assert not any("builder" in note for note in tables.stale_notes_for("accuracy_trend"))
+
+
+def test_a_sidecar_without_its_builder_version_is_refused(built: Path) -> None:
+    path = built / TRIO_SUMMARY_TABLE_SPECS["pareto"].filename
+    _edit_sidecar(path, builder=None)
+
+    _only_refused(load_trio_summary_tables(built), "pareto", "builder")
+
+
+def test_the_build_id_changes_with_the_builder(tmp_path: Path, monkeypatch) -> None:
+    import snp_pipeline.reporting.trio_summary_tables as module
+
+    tables_dir = tmp_path / "tables"
+    tables_dir.mkdir()
+    _write_inputs(tables_dir)
+
+    def build_id() -> str:
+        build_trio_summary_tables(default_trio_summary_inputs(tables_dir), tables_dir, command=["t"])
+        spec = TRIO_SUMMARY_TABLE_SPECS["pareto"]
+        return json.loads((tables_dir / f"{spec.filename}.metadata.json").read_text())["build_id"]
+
+    first = build_id()
+    assert build_id() == first
+    real = module.builder_fingerprint()
+    for field, value in (
+        ("sources_sha256", "1" * 64),
+        ("schema_versions", {**real["schema_versions"], "pareto": "giab-other-v0"}),
+        ("tool_versions", {**real["tool_versions"], "matplotlib": "0.0"}),
+    ):
+        monkeypatch.setattr(module, "builder_fingerprint", lambda f=field, v=value: {**real, f: v})
+        assert build_id() != first, field
+    fingerprint = real
+    assert set(fingerprint) >= {"schema_versions", "sources_sha256", "tool_versions"}
+    assert fingerprint["schema_versions"] == {
+        key: spec.schema_version for key, spec in TRIO_SUMMARY_TABLE_SPECS.items()
+    }
+
+
+def test_a_build_with_every_input_absent_is_refused(tmp_path: Path) -> None:
+    from snp_pipeline.errors import InputValidationError
+
+    with pytest.raises(InputValidationError) as error:
+        build_trio_summary_tables(default_trio_summary_inputs(tmp_path), tmp_path, command=["t"])
+    assert error.value.code == "TRIO_SUMMARY_NO_INPUTS"
+    assert main(["--tables-dir", str(tmp_path)]) == 2
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_an_unreadable_input_fails_the_build_with_a_typed_error(tmp_path: Path) -> None:
+    from snp_pipeline.errors import InputValidationError
+
+    _write_inputs(tmp_path)
+    quality = tmp_path / "quality.tsv"
+    quality.chmod(0)
+    try:
+        if os.access(quality, os.R_OK):
+            pytest.skip("running with permissions that read any file")
+        with pytest.raises(InputValidationError, match="quality.tsv"):
+            build_trio_summary_tables(default_trio_summary_inputs(tmp_path), tmp_path, command=["t"])
+    finally:
+        quality.chmod(0o644)
+
+
 def test_the_accuracy_input_prefers_the_table_with_the_previous_binary(tmp_path: Path) -> None:
     assert default_trio_summary_inputs(tmp_path).accuracy == tmp_path / "accuracy.tsv"
     (tmp_path / "accuracy_with_baseline.tsv").write_text("", encoding="utf-8")
