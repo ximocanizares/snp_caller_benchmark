@@ -1995,3 +1995,55 @@ def test_a_best_marker_is_clipped_only_when_outside_its_axes(limits, point, clip
     from snp_pipeline.reporting.quality import _marker_clip_on
 
     assert _marker_clip_on(*point, xlim=limits[0], ylim=limits[1]) is clip
+
+
+# Where the dashboard caps its QUAL and depth axes, and what the title may call
+# that cap. Computed in the page until now, where no test could reach it.
+
+
+def test_the_qual_axis_cap_is_the_rank_99th_percentile() -> None:
+    from snp_pipeline.reporting.quality import qual_axis_cap
+
+    quals = [float(value) for value in range(1, 201)]
+    cap = qual_axis_cap(list(reversed(quals)))
+
+    # The element at index int(0.99 * 200) = 198 of the sorted QUALs: an
+    # observed value, not an interpolation.
+    assert cap.value == 199.0
+    assert cap.description == "the 99th percentile"
+    assert qual_axis_cap([5.0]).value == 5.0
+
+
+def test_a_qual_cap_raised_to_the_floor_is_not_called_a_percentile() -> None:
+    from snp_pipeline.reporting.quality import DISTRIBUTION_AXIS_FLOOR, qual_axis_cap
+
+    cap = qual_axis_cap([0.0, 0.1, 0.2, 0.5])
+
+    assert cap.value == DISTRIBUTION_AXIS_FLOOR
+    assert cap.description is None
+
+
+def test_an_empty_qual_panel_has_no_cap() -> None:
+    from snp_pipeline.reporting.quality import qual_axis_cap
+
+    with pytest.raises(ReportingError):
+        qual_axis_cap([])
+
+
+@pytest.mark.parametrize(
+    ("value", "exact", "expected"),
+    [
+        (12.0, True, (12.0, "the 99th percentile")),
+        (501.0, False, (501.0, None)),
+        (0.0, True, (1.0, None)),
+    ],
+    ids=["percentile", "overflow", "floor"],
+)
+def test_the_depth_axis_cap_says_the_percentile_only_when_it_is_one(
+    value, exact, expected
+) -> None:
+    from snp_pipeline.reporting.quality import depth_axis_cap
+
+    cap = depth_axis_cap(value, exact=exact)
+
+    assert (cap.value, cap.description) == expected

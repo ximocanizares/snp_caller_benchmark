@@ -4,6 +4,7 @@ import bisect
 import math
 from collections import defaultdict
 from collections.abc import Mapping
+from dataclasses import dataclass
 from statistics import mean, median
 from typing import Iterable
 
@@ -95,6 +96,53 @@ GQ_THRESHOLD_AXIS_LABEL = "Genotype quality threshold (FORMAT/GQ)"
 # which ones that is depends on the drawn label widths, so it is measured on
 # the laid-out figure rather than guessed from a share of the axis.
 CAPPED_TICK_LABEL_GAP_POINTS = 4.0
+
+
+# Where the trio page ends its QUAL and depth axes: the rank 99th percentile
+# of the panel's values -- the element at index ``min(n - 1, int(0.99 n))`` of
+# the sorted values, so always an observed one -- but never below 1, so a
+# panel of near-zero values still has an axis to draw on.
+DISTRIBUTION_AXIS_PERCENTILE = 0.99
+DISTRIBUTION_AXIS_PERCENTILE_NAME = "the 99th percentile"
+DISTRIBUTION_AXIS_FLOOR = 1.0
+
+
+@dataclass(frozen=True)
+class AxisCap:
+    """Where a distribution's x axis ends, and what its title may call that.
+
+    ``description`` is None when the cap is not the percentile -- the floor
+    won, or the percentile could not be read -- so the title then states the
+    number alone instead of naming a statistic it is not.
+    """
+
+    value: float
+    description: str | None
+
+
+def qual_axis_cap(quals: Iterable[float]) -> AxisCap:
+    """The QUAL axis end of one panel, pooled over the callers it draws."""
+    ordered = sorted(quals)
+    if not ordered:
+        raise ReportingError("An empty QUAL panel has no axis cap.")
+    percentile = ordered[
+        min(len(ordered) - 1, int(DISTRIBUTION_AXIS_PERCENTILE * len(ordered)))
+    ]
+    if percentile < DISTRIBUTION_AXIS_FLOOR:
+        return AxisCap(DISTRIBUTION_AXIS_FLOOR, None)
+    return AxisCap(percentile, DISTRIBUTION_AXIS_PERCENTILE_NAME)
+
+
+def depth_axis_cap(percentile: float, *, exact: bool) -> AxisCap:
+    """The depth axis end, from ``genotype_depth_axis_max``'s value.
+
+    ``exact`` is that limit's ``is_exact``: when the percentile fell in the
+    histogram's overflow bin the value is the bin's, not the percentile, and
+    the dashboard's callout says so.
+    """
+    if percentile < DISTRIBUTION_AXIS_FLOOR:
+        return AxisCap(DISTRIBUTION_AXIS_FLOOR, None)
+    return AxisCap(percentile, DISTRIBUTION_AXIS_PERCENTILE_NAME if exact else None)
 
 
 def _cap_title_suffix(

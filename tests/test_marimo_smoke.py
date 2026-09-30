@@ -1564,7 +1564,9 @@ def _write_quality_and_false_negative_tables(
     )
 
     records = []
-    for caller in ("freebayes", "gatk"):
+    # Four callers where the run artifacts carry two: the QUAL controls are
+    # built from these, and only four tell caller order from key order.
+    for caller in ("join_per_sample", "deepvariant", "freebayes", "gatk"):
         for variant_type, ref, alt in (("SNP", "A", "C"), ("INDEL", "A", "AT")):
             for index in range(40):
                 records.append(
@@ -1671,9 +1673,14 @@ def test_the_snp_qual_filter_shows_caller_labels_not_caller_keys(
         if "SNP QUAL filter" in _cell_html(cell)
     ]
 
-    assert "FreeBayes minimum SNP QUAL" in section
-    assert "GATK minimum SNP QUAL" in section
-    for key in ("freebayes", "gatk"):
+    labels = [
+        f"{name} minimum SNP QUAL"
+        for name in ("FreeBayes", "GATK", "DeepVariant", "Pop_var_caller")
+    ]
+    # In the order every figure on the page draws the callers, not by key.
+    positions = [section.index(label) for label in labels]
+    assert positions == sorted(positions), positions
+    for key in ("freebayes", "gatk", "deepvariant", "join_per_sample"):
         assert key not in section, key
     assert "marimo-number" in section
 
@@ -1726,9 +1733,75 @@ def test_the_trio_page_keeps_its_empty_state_notes_in_view(tmp_path: Path) -> No
     for note in (
         "No accuracy data.",
         "No accuracy rows for this selection.",
+        "No SNP QUAL values for this selection, so there is nothing to filter.",
         "No run metadata found for this selection.",
         "No false-negative SNP list for this selection.",
         "No QUAL sweep data.",
         "No GQ sweep data.",
     ):
         assert note in visible, note
+
+
+def test_the_trio_page_caps_its_axes_through_the_tested_helpers() -> None:
+    """The QUAL and depth caps come from ``qual_axis_cap`` and ``depth_axis_cap``.
+
+    Each figure takes both the value and the description from one cap, so the
+    title cannot call a cap the 99th percentile when the floor or the table's
+    overflow bin decided it. Computed inline, as they were, no test reached
+    either number.
+    """
+    source = (
+        Path(__file__).resolve().parents[1] / "marimo" / "trio_dashboard.py"
+    ).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    assert "0.99" not in source
+
+    bound: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id in {"qual_axis_cap", "depth_axis_cap"}
+        ):
+            bound[node.targets[0].id] = node.value.func.id
+            if node.value.func.id == "depth_axis_cap":
+                # The overflow case is the one the percentile's name must not
+                # reach, and ``is_exact`` is what says the case has happened.
+                [exact] = [
+                    keyword.value for keyword in node.value.keywords if keyword.arg == "exact"
+                ]
+                assert isinstance(exact, ast.Attribute) and exact.attr == "is_exact"
+
+    for figure, value_keyword, helper in (
+        ("plot_quality_distributions", "qual_max", "qual_axis_cap"),
+        ("plot_genotype_depth_zygosity_distributions", "depth_max", "depth_axis_cap"),
+    ):
+        [call] = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == figure
+        ]
+        keywords = {keyword.arg: keyword.value for keyword in call.keywords}
+        value, description = keywords[value_keyword], keywords["cap_description"]
+        for expression, attribute in ((value, "value"), (description, "description")):
+            assert isinstance(expression, ast.Attribute), ast.unparse(expression)
+            assert expression.attr == attribute
+            assert bound[expression.value.id] == helper
+        assert value.value.id == description.value.id
+
+
+def test_the_trio_page_says_ge_only_of_values_above_the_cap(
+    trio_page_with_tables: str,
+) -> None:
+    """The QUAL and depth sections describe the "≥" tick as conditional, as it is."""
+    for heading in ("QUAL distributions", "Genotype-depth by zygosity and concordance"):
+        [section] = [
+            _cell_html(cell)
+            for cell in session_cells(trio_page_with_tables)
+            if f">{heading}</h2>" in _cell_html(cell)
+        ]
+        assert "If any" in section, heading
+        assert "whose tick reads" not in section, heading

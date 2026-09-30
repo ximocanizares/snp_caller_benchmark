@@ -11,7 +11,7 @@ def _():
 
     import marimo as mo
 
-    from snp_pipeline.benchmark.accuracy import load_accuracy_tsv
+    from snp_pipeline.benchmark.accuracy import CALLER_ORDER, load_accuracy_tsv
     from snp_pipeline.benchmark.false_negatives import load_false_negative_snps_tsv
     from snp_pipeline.benchmark.quality import load_quality_tsv
     from snp_pipeline.benchmark.run_paths import RunPaths
@@ -55,6 +55,7 @@ def _():
     from snp_pipeline.reporting.quality import (
         best_genotype_quality_thresholds,
         best_quality_thresholds,
+        depth_axis_cap,
         genotype_quality_sweep,
         plot_genotype_depth_zygosity_distributions,
         plot_genotype_quality_distributions,
@@ -62,6 +63,7 @@ def _():
         plot_genotype_quality_zygosity_distributions,
         plot_quality_distributions,
         plot_quality_sweep,
+        qual_axis_cap,
         qual_axis_linthresh,
         quality_sweep_by_run,
     )
@@ -76,12 +78,14 @@ def _():
     }
 
     return (
+        CALLER_ORDER,
         ComparisonError,
         GENOTYPE_QUALITY_TABLE_COMMAND,
         Path,
         RunPaths,
         best_genotype_quality_thresholds,
         best_quality_thresholds,
+        depth_axis_cap,
         depth_panel_points,
         figure_to_svg_bytes,
         genotype_depth_axis_max,
@@ -113,6 +117,7 @@ def _():
         quality_filtered_accuracy_records,
         plot_quality_distributions,
         plot_quality_sweep,
+        qual_axis_cap,
         qual_axis_linthresh,
         plot_runtime_resources,
         plot_titv,
@@ -408,12 +413,18 @@ def _(quality_records, selected_records):
 
 
 @app.cell
-def _(CALLER_LABELS, mo, selected_quality_records):
+def _(CALLER_LABELS, CALLER_ORDER, mo, selected_quality_records):
     _threshold_elements = {}
     _snp_quality_records = [
         record for record in selected_quality_records if record.variant_type == "SNP"
     ]
-    for _caller in sorted({_record.caller for _record in _snp_quality_records}):
+    # In the order every figure on the page draws the callers; a caller the
+    # order does not name follows, by key.
+    _present = {_record.caller for _record in _snp_quality_records}
+    for _caller in [
+        *(_known for _known in CALLER_ORDER if _known in _present),
+        *sorted(_present - set(CALLER_ORDER)),
+    ]:
         _quals = [
             _record.qual
             for _record in _snp_quality_records
@@ -1384,10 +1395,12 @@ def _(mo):
 
     Independent exact-allele analysis after biallelic splitting and
     left-normalization. Each variant type's QUAL axis ends at the 99th
-    percentile of its calls' QUAL, pooled over the callers shown, so SNP and
-    INDEL each get their own axis. The calls above it -- at most 1% -- are not
-    dropped: they are counted in the last bin, whose tick reads "≥" that
-    value, so a few very high QUALs do not squeeze everything else to the left.
+    percentile of its calls' QUAL, pooled over the callers shown (or at 1, if
+    that percentile is lower), so SNP and INDEL each get their own axis. If any
+    call is above that cap -- at most 1% are -- it is not dropped: it is
+    counted in the last bin, the last tick then reads "≥" the cap, and the
+    title says so. A few very high QUALs therefore do not squeeze everything
+    else to the left.
     """)
     return
 
@@ -1438,6 +1451,7 @@ def _(
     mo,
     plot_quality_distributions,
     qual_axis_band,
+    qual_axis_cap,
     selected_quality_records,
     variant_types,
 ):
@@ -1450,16 +1464,15 @@ def _(
         ]
         if not _records:
             continue
-        _quals = sorted(record.qual for record in _records)
-        _qual_max = _quals[min(len(_quals) - 1, int(0.99 * len(_quals)))]
+        _qual_cap = qual_axis_cap(record.qual for record in _records)
         _figure = plot_quality_distributions(
             _records,
             variant_type=_variant_type,
             bins=50,
-            qual_max=max(1.0, _qual_max),
+            qual_max=_qual_cap.value,
             density=True,
             linthresh=qual_axis_band,
-            cap_description="the 99th percentile",
+            cap_description=_qual_cap.description,
         )
         _quality_panels.append(
             mo.vstack(
@@ -1622,14 +1635,16 @@ def _(mo):
     Columns separate heterozygous and homozygous calls, and colors separate
     concordant and discordant genotypes. Caller-only alleles are excluded from
     this diagnostic because they have no truth genotype for concordance. The
-    axis ends at the 99th-percentile depth of the panel; deeper genotypes are
-    counted in the last bin, whose tick reads "≥" that depth.
+    axis ends at the 99th-percentile depth of the panel (or at 1, if that is
+    lower). If any genotype is deeper than that cap, it is counted in the last
+    bin, the last tick then reads "≥" the cap, and the title says so.
     """)
     return
 
 
 @app.cell
 def _(
+    depth_axis_cap,
     depth_panel_points,
     figure_to_svg_bytes,
     genotype_depth_axis_max,
@@ -1647,15 +1662,16 @@ def _(
         if not _points:
             continue
         _limit = genotype_depth_axis_max(_points)
+        # When the percentile landed in the table's overflow bin the axis ends
+        # at the bin instead, and the callout above says so.
+        _depth_cap = depth_axis_cap(_limit.value, exact=_limit.is_exact)
         _figure = plot_genotype_depth_zygosity_distributions(
             _points,
             variant_type=_variant_type,
             bins=60,
-            depth_max=max(1.0, _limit.value),
+            depth_max=_depth_cap.value,
             density=True,
-            # When the percentile landed in the table's overflow bin the axis
-            # ends at the bin instead, and the callout above says so.
-            cap_description="the 99th percentile" if _limit.is_exact else None,
+            cap_description=_depth_cap.description,
         )
         _depth_zygosity_panels.append(
             mo.vstack(
