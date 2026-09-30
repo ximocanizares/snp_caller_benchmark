@@ -353,16 +353,15 @@ def test_a_gq_dp_point_without_observations_has_no_mean() -> None:
 def test_precision_recall_and_f1_are_the_mean_of_the_sample_rows_not_the_pooled_counts() -> None:
     records = [
         accuracy("gatk", "HG002", truth_tp=90, query_tp=90, fp=10, fn=10),
-        accuracy("gatk", "HG003", truth_tp=10, query_tp=10, fp=90, fn=90),
+        accuracy("gatk", "HG003", truth_tp=10, query_tp=10, fp=10, fn=40),
     ]
 
     [row] = accuracy_trend_rows(records, callers=("gatk",))
 
-    assert row["precision"] == pytest.approx((0.9 + 0.1) / 2)
-    assert row["recall"] == pytest.approx((0.9 + 0.1) / 2)
+    # Pooled counts would give precision 100 / 120 and recall 100 / 150.
+    assert row["precision"] == pytest.approx((0.9 + 0.5) / 2)
+    assert row["recall"] == pytest.approx((0.9 + 0.2) / 2)
     assert row["f1"] == pytest.approx((records[0].f1 + records[1].f1) / 2)
-    # Pooled counts would give 100 / 200 for both; the two differ on purpose.
-    assert row["precision"] != pytest.approx(100 / 200 + 0.01)
 
 
 def test_the_measured_coverage_of_a_point_is_the_mean_over_its_rows() -> None:
