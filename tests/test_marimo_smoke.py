@@ -1533,3 +1533,202 @@ def test_the_ibs_qual_sweep_figure_plots_the_series_the_module_computes() -> Non
         if isinstance(node, ast.Constant) and isinstance(node.value, str)
     }
     assert not labels & literals, sorted(labels & literals)
+
+
+# Appended to tests/test_marimo_smoke.py: the trio page's layout -- the SNP QUAL
+# controls and where its tables sit.
+
+
+def _write_quality_and_false_negative_tables(
+    results_root: Path,
+    *,
+    run_id: str,
+    coverage: float,
+    sample_id: str = "HG002",
+) -> None:
+    """`quality.tsv` and `false_negative_snps.tsv` for the run `_write_run_artifacts` wrote.
+
+    Enough rows for every table-bearing panel of the trio page to have rows:
+    the caller-overlap UpSet, the QUAL sweep's best thresholds and the
+    false-negative inspection, beside the runtime and raw-count tables the
+    run artifacts already feed.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from snp_pipeline.benchmark.false_negatives import (  # noqa: PLC0415
+        FalseNegativeSnpRecord,
+        write_false_negative_snps_tsv,
+    )
+    from snp_pipeline.benchmark.quality import (  # noqa: PLC0415
+        QualityRecord,
+        write_quality_tsv,
+    )
+
+    records = []
+    for caller in ("freebayes", "gatk"):
+        for variant_type, ref, alt in (("SNP", "A", "C"), ("INDEL", "A", "AT")):
+            for index in range(40):
+                records.append(
+                    QualityRecord(
+                        run_id=run_id,
+                        caller=caller,
+                        sample_id=sample_id,
+                        coverage=coverage,
+                        variant_type=variant_type,
+                        status="FP" if index % 8 == 0 else "TP",
+                        qual=float(5 + index * 3),
+                        truth_total=100,
+                        chrom="chr1",
+                        pos=1_000 + index,
+                        ref=ref,
+                        alt=alt,
+                    )
+                )
+    write_quality_tsv(records, results_root / "trio_benchmark" / "tables" / "quality.tsv")
+    write_false_negative_snps_tsv(
+        [
+            FalseNegativeSnpRecord(
+                run_id=run_id,
+                caller="gatk",
+                sample_id=sample_id,
+                coverage=coverage,
+                replicate=1,
+                region_stratum="GIAB_CONFIDENT_SELECTED_100",
+                filter_mode="PASS",
+                chrom="chr1",
+                pos=5_000,
+                ref="G",
+                alt="T",
+                truth_qual=50.0,
+                truth_snp_total=100,
+            )
+        ],
+        results_root / "trio_benchmark" / "tables" / "false_negative_snps.tsv",
+    )
+
+
+def _cell_html(cell: dict) -> str:
+    """The HTML a cell rendered, joined over its outputs.
+
+    marimo files a lone ``mo.md`` under ``text/markdown`` and everything else
+    under ``text/html``; both payloads are HTML.
+    """
+    return "".join(
+        output["data"].get(mimetype, "")
+        for output in cell.get("outputs") or []
+        if isinstance(output, dict) and isinstance(output.get("data"), dict)
+        for mimetype in ("text/html", "text/markdown")
+    )
+
+
+def _outside_accordions(html: str) -> str:
+    """``html`` with every ``<marimo-accordion>`` element, and all it holds, cut out."""
+    kept = []
+    depth = 0
+    position = 0
+    for match in re.finditer(r"<(/?)marimo-accordion\b[^>]*>", html):
+        if not match.group(1):
+            if depth == 0:
+                kept.append(html[position : match.start()])
+            depth += 1
+        else:
+            depth -= 1
+            if depth == 0:
+                position = match.end()
+    if depth == 0:
+        kept.append(html[position:])
+    return "".join(kept)
+
+
+@pytest.fixture(scope="module")
+def trio_page_with_tables(tmp_path_factory) -> str:
+    tmp_path = tmp_path_factory.mktemp("trio_layout")
+    run_id = "coverage_hg002_300x_seed42"
+    results_root = tmp_path / "results"
+    _write_run_artifacts(results_root, run_id=run_id, coverage=300.0, seed=42)
+    _write_quality_and_false_negative_tables(results_root, run_id=run_id, coverage=300.0)
+    page = _export_notebook(
+        Path(__file__).resolve().parents[1] / "marimo" / "trio_dashboard.py",
+        results_root,
+        tmp_path,
+        label="layout",
+    )
+    assert failed_cells(page) == []
+    return page
+
+
+def test_the_snp_qual_filter_shows_caller_labels_not_caller_keys(
+    trio_page_with_tables: str,
+) -> None:
+    """The QUAL controls are named by their labels, not by the keys they are stored under.
+
+    ``mo.ui.dictionary`` renders each key beside its element, so the section
+    read `"freebayes"` and `"gatk"` -- in quotes, as JSON -- next to controls
+    already labelled "FreeBayes minimum SNP QUAL".
+    """
+    [section] = [
+        _cell_html(cell)
+        for cell in session_cells(trio_page_with_tables)
+        if "SNP QUAL filter" in _cell_html(cell)
+    ]
+
+    assert "FreeBayes minimum SNP QUAL" in section
+    assert "GATK minimum SNP QUAL" in section
+    for key in ("freebayes", "gatk"):
+        assert key not in section, key
+    assert "marimo-number" in section
+
+
+def test_every_trio_table_is_folded_behind_a_control_that_names_it(
+    trio_page_with_tables: str,
+) -> None:
+    """A reader opens a table; the page does not open every one of them for her.
+
+    Every `mo.ui.table` on the page sits inside an accordion whose label says
+    which table it holds. The figures, the download buttons and the notes that
+    say a panel has no data stay outside, where they are seen without a click.
+    """
+    import html as html_module  # noqa: PLC0415
+
+    tables = 0
+    labels: list[str] = []
+    for cell in session_cells(trio_page_with_tables):
+        html = _cell_html(cell)
+        tables += html.count("<marimo-table")
+        assert "<marimo-table" not in _outside_accordions(html)
+        # An accordion's labels are HTML inside JSON inside an attribute.
+        readable = html_module.unescape(html_module.unescape(html)).replace("\\u003c", "<")
+        labels.extend(re.findall(r"Show table: ([^<]+?) \(\d+ rows\)", readable))
+    # Runtime, raw accuracy counts, two caller overlaps, two QUAL sweep best
+    # thresholds and the false-negative inspection.
+    assert tables >= 7, tables
+    assert len(labels) == tables, labels
+    for name in (
+        "Caller runtime and memory",
+        "Raw accuracy counts",
+        "SNP caller overlap",
+        "False-negative SNPs",
+        "SNP best QUAL thresholds",
+    ):
+        assert name in labels, (name, labels)
+
+
+def test_the_trio_page_keeps_its_empty_state_notes_in_view(tmp_path: Path) -> None:
+    """A note that says a panel has no data is never folded away with a table."""
+    page = _export_notebook(
+        Path(__file__).resolve().parents[1] / "marimo" / "trio_dashboard.py",
+        tmp_path / "empty_results",
+        tmp_path,
+        label="empty",
+    )
+
+    assert failed_cells(page) == []
+    visible = "".join(_outside_accordions(_cell_html(cell)) for cell in session_cells(page))
+    for note in (
+        "No accuracy data.",
+        "No accuracy rows for this selection.",
+        "No run metadata found for this selection.",
+        "No false-negative SNP list for this selection.",
+        "No QUAL sweep data.",
+        "No GQ sweep data.",
+    ):
+        assert note in visible, note

@@ -145,6 +145,23 @@ def _(mo, os):
 
 
 @app.cell
+def _(mo):
+    def folded_table(name, rows):
+        """A data table behind a control that names it, closed until opened.
+
+        Every table on this page is drawn this way, so the figures read as
+        one page and a reader opens the numbers she wants. The download
+        buttons stay outside, beside the figure they belong to, and so do the
+        notes that say a panel has no data: those are never folded away.
+        """
+        return mo.accordion(
+            {f"Show table: {name} ({len(rows)} rows)": mo.ui.table(rows)}
+        )
+
+    return (folded_table,)
+
+
+@app.cell
 def _(
     ComparisonError,
     Path,
@@ -417,6 +434,16 @@ def _(CALLER_LABELS, mo, selected_quality_records):
         _threshold_elements,
         label="Caller-specific SNP QUAL thresholds",
     )
+    # Laid out from the dictionary's own elements rather than rendered as the
+    # dictionary: `mo.ui.dictionary` shows each key beside its element, so the
+    # page read `"join_per_sample"` next to a control already labelled
+    # "Pop_var_caller minimum SNP QUAL". The elements are the dictionary's, so
+    # moving one still updates `snp_quality_selector.value`, keyed by caller.
+    _threshold_controls = (
+        snp_quality_selector.vstack()
+        if _threshold_elements
+        else mo.md("_No SNP QUAL values for this selection, so there is nothing to filter._")
+    )
     mo.vstack(
         [
             mo.md(
@@ -430,7 +457,7 @@ def _(CALLER_LABELS, mo, selected_quality_records):
                 "plots, Ti/Tv, runtime, stratification "
                 "and INDEL panels are not changed by this SNP QUAL filter."
             ),
-            snp_quality_selector,
+            _threshold_controls,
         ]
     )
     return (snp_quality_selector,)
@@ -867,6 +894,7 @@ def _(RunPaths, load_runtime_rows, selected_records):
 @app.cell
 def _(
     figure_to_svg_bytes,
+    folded_table,
     metadata_to_json_bytes,
     mo,
     plot_runtime_resources,
@@ -898,7 +926,7 @@ def _(
         _runtime_view = mo.vstack(
             [
                 _runtime_figure,
-                mo.ui.table(runtime_rows),
+                folded_table("Caller runtime and memory", runtime_rows),
                 mo.hstack(
                     [
                         mo.download(
@@ -946,6 +974,7 @@ def _(mo):
 @app.cell
 def _(
     figure_to_svg_bytes,
+    folded_table,
     mo,
     plot_caller_overlap_upset,
     plot_precision_recall,
@@ -989,7 +1018,7 @@ def _(
             _children.extend(
                 [
                     _overlap_figure,
-                    mo.ui.table(_overlap_rows),
+                    folded_table(f"{_variant_type} caller overlap", _overlap_rows),
                     mo.hstack(
                         [
                             mo.download(
@@ -1078,7 +1107,13 @@ def _(
 
 
 @app.cell
-def _(mo, selected_metric_records, snp_quality_filter_active, snp_quality_thresholds):
+def _(
+    folded_table,
+    mo,
+    selected_metric_records,
+    snp_quality_filter_active,
+    snp_quality_thresholds,
+):
     _raw_rows = [
         {
             "variant_type": record.variant_type,
@@ -1104,13 +1139,21 @@ def _(mo, selected_metric_records, snp_quality_filter_active, snp_quality_thresh
         }
         for record in selected_metric_records
     ]
-    mo.vstack([mo.md("### Raw accuracy counts"), mo.ui.table(_raw_rows)])
+    mo.vstack(
+        [
+            mo.md("### Raw accuracy counts"),
+            folded_table("Raw accuracy counts", _raw_rows)
+            if _raw_rows
+            else mo.md("_No accuracy rows for this selection._"),
+        ]
+    )
     return
 
 
 @app.cell
 def _(
     false_negative_snp_records,
+    folded_table,
     mo,
     rows_to_tsv_bytes,
     selected_quality_records,
@@ -1211,7 +1254,7 @@ def _(
             ),
             *(
                 [
-                    mo.ui.table(_rows),
+                    folded_table("False-negative SNPs", _rows),
                     mo.download(
                         data=lambda rows=_rows: rows_to_tsv_bytes(rows),
                         filename="false_negative_snps_selected.tsv",
@@ -1661,6 +1704,7 @@ def _(
     figure_to_svg_bytes,
     genotype_gq_points,
     genotype_quality_axis_max,
+    folded_table,
     genotype_quality_sweep,
     mo,
     plot_genotype_quality_sweep,
@@ -1689,7 +1733,7 @@ def _(
                         else []
                     ),
                     _figure,
-                    mo.ui.table(_best_rows),
+                    folded_table(f"{_variant_type} best GQ thresholds", _best_rows),
                     mo.download(
                         data=lambda figure=_figure: figure_to_svg_bytes(figure),
                         filename=f"giab_gq_sweep_{_variant_type.lower()}.svg",
@@ -1720,6 +1764,7 @@ def _(mo):
 def _(
     best_quality_thresholds,
     figure_to_svg_bytes,
+    folded_table,
     mo,
     plot_quality_sweep,
     qual_axis_band,
@@ -1752,7 +1797,7 @@ def _(
                 [
                     mo.md(f"### {_variant_type}"),
                     _figure,
-                    mo.ui.table(_best_rows),
+                    folded_table(f"{_variant_type} best QUAL thresholds", _best_rows),
                     mo.download(
                         data=lambda figure=_figure: figure_to_svg_bytes(figure),
                         filename=f"giab_qual_sweep_{_variant_type.lower()}.svg",
