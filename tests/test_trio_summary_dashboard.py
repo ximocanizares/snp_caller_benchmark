@@ -332,8 +332,12 @@ def test_a_summary_older_than_its_input_is_drawn_with_a_warning(tmp_path: Path) 
     assert "out of date" in visible
     assert "changed after the summary was built" in visible
     assert TRIO_SUMMARY_TABLES_COMMAND in visible
-    index, _html = _section(page, "TP/FP QUAL distributions by coverage")
+    index, html = _section(page, "TP/FP QUAL distributions by coverage")
     assert cell_images(page)[index]
+    # Above the figure it concerns, not only at the top of the page.
+    assert "out of date" in _readable(html)
+    _index, accuracy_html = _section(page, "Accuracy trends by coverage")
+    assert "out of date" not in _readable(accuracy_html)
 
 
 def test_the_page_reads_no_per_variant_table() -> None:
@@ -416,3 +420,183 @@ def test_a_point_on_the_edge_of_a_fitted_axis_is_drawn_whole() -> None:
         assert "clip_on" in keywords, ast.unparse(call)
         assert isinstance(keywords["clip_on"], ast.Constant)
         assert keywords["clip_on"].value is False
+
+
+# -- the page's controls select what it draws -------------------------------------------
+
+CAP = "Cap at each caller's 99th percentile"
+
+
+def _notebook_with_qual_controls(tmp_path: Path, *, y_scale: str, y_range: str, fliers: bool):
+    """A copy of the page whose QUAL controls start at the given values."""
+    source = NOTEBOOK.read_text(encoding="utf-8")
+    for pattern, replacement in (
+        (r'value="linear",(\s*)label="TP/FP QUAL y-axis"', f'value="{y_scale}",\\1label="TP/FP QUAL y-axis"'),
+        (
+            r'value="Cap at each caller\'s 99th percentile",(\s*)label="TP/FP QUAL y-range"',
+            f'value="{y_range}",\\1label="TP/FP QUAL y-range"',
+        ),
+        (r'value=True,(\s*)label="Show outliers"', f'value={fliers},\\1label="Show outliers"'),
+    ):
+        source, count = re.subn(pattern, replacement, source)
+        assert count == 1, pattern
+    path = tmp_path / f"qual_{y_scale}_{'capped' if y_range == CAP else 'full'}_{fliers}.py"
+    path.write_text(source, encoding="utf-8")
+    return path
+
+
+def _write_qual_extremes(results_root: Path) -> None:
+    """QUAL values each control changes the drawing of: fliers below the cap and a
+    tail above it, QUAL 0 and positive QUAL under the log floor."""
+    from snp_pipeline.benchmark.quality import QualityRecord, load_quality_tsv, write_quality_tsv
+
+    path = results_root / "trio_benchmark" / "tables" / "quality.tsv"
+    records = load_quality_tsv(path)
+    extra = []
+    for caller in ("join_per_sample", "deepvariant", "freebayes", "gatk"):
+        for index, qual in enumerate([0.0, 2e-4, 5e-4] + [50.0 + index for index in range(100)]
+                                     + [400.0, 450.0, 5_000.0, 9_000.0]):
+            extra.append(
+                QualityRecord(
+                    run_id="coverage_hg002_300x",
+                    caller=caller,
+                    sample_id="HG002",
+                    coverage=300.0,
+                    variant_type="SNP",
+                    status="TP",
+                    qual=qual,
+                    truth_total=100,
+                    chrom="chr2",
+                    pos=10_000 + index,
+                    ref="A",
+                    alt="C",
+                )
+            )
+    write_quality_tsv(records + extra, path)
+
+
+def _png_pixels(data: bytes):
+    import io
+
+    from PIL import Image
+
+    image = Image.open(io.BytesIO(data)).convert("RGBA")
+    return image.size, image.tobytes()
+
+
+def _expected_qual_figure(results_root: Path, *, y_scale: str, capped: bool, fliers: bool):
+    import io
+
+    from snp_pipeline.reporting.quality import plot_quality_boxplot_summary
+    from snp_pipeline.reporting.trio_summary_tables import (
+        load_trio_summary_tables,
+        qual_boxplot_summary_from_rows,
+    )
+
+    tables = load_trio_summary_tables(results_root / "trio_benchmark" / "tables")
+    summary = qual_boxplot_summary_from_rows(
+        tables.rows("qual_boxplot"),
+        tables.rows("qual_boxplot_fliers"),
+        tables.rows("qual_boxplot_axes"),
+        variant_type="SNP",
+        y_scale=y_scale,
+    )
+    figure = plot_quality_boxplot_summary(summary, show_fliers=fliers, capped=capped)
+    buffer = io.BytesIO()
+    # How marimo renders a figure into the page.
+    figure.savefig(buffer, format="png", bbox_inches="tight", dpi=figure.dpi)
+    return _png_pixels(buffer.getvalue())
+
+
+@pytest.fixture(scope="module")
+def qual_control_pages(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("trio_summary_qual_controls")
+    results_root = tmp_path / "results"
+    _write_summary_tables(results_root)
+    _write_qual_extremes(results_root)
+    _build_summary(results_root)
+    pages = {}
+    for y_scale, y_range, fliers in (("linear", CAP, True), ("log", "Full range", False)):
+        notebook = _notebook_with_qual_controls(
+            tmp_path, y_scale=y_scale, y_range=y_range, fliers=fliers
+        )
+        page = _export_notebook(notebook, results_root, tmp_path, label=notebook.stem)
+        assert failed_cells(page) == []
+        pages[(y_scale, y_range == CAP, fliers)] = page
+    return results_root, pages
+
+
+def test_the_qual_controls_select_the_figure_drawn(qual_control_pages) -> None:
+    """Each control reaches the drawing: y scale, capped or full range, outliers.
+
+    The page's figure is compared with the one drawn directly from the tables
+    for the same controls, and every other combination is shown to differ, so
+    a control wired to the wrong option or to none fails here.
+    """
+    import base64
+
+    results_root, pages = qual_control_pages
+    combinations = [
+        (y_scale, capped, fliers)
+        for y_scale in ("linear", "log")
+        for capped in (True, False)
+        for fliers in (True, False)
+    ]
+    expected = {
+        combination: _expected_qual_figure(
+            results_root, y_scale=combination[0], capped=combination[1], fliers=combination[2]
+        )
+        for combination in combinations
+    }
+    assert len({pixels for pixels in expected.values()}) == len(combinations)
+    for controls, page in pages.items():
+        index, _html = _section(page, "TP/FP QUAL distributions by coverage")
+        [image] = cell_images(page)[index]
+        drawn = _png_pixels(base64.b64decode(image))
+        assert drawn == expected[controls], controls
+
+
+def test_the_qual_tab_holds_the_rows_of_the_selected_y_scale(qual_control_pages) -> None:
+    _results_root, pages = qual_control_pages
+    for (y_scale, _capped, _fliers), page in pages.items():
+        [rows] = [
+            rows
+            for rows in _rendered_tables(page)
+            if rows and "statistics_of" in rows[0]
+        ]
+        expected = "QUAL as called" if y_scale == "linear" else "QUAL as drawn on the log axis"
+        assert all(str(row["statistics_of"]).startswith(expected) for row in rows), y_scale
+
+
+def test_the_page_header_counts_the_inputs_the_summary_read(summary_page: str) -> None:
+    visible = _visible(summary_page)
+
+    # 4 callers x 2 coverages x 3 samples x 2 variant types x 2 filter modes
+    assert "accuracy.tsv</code>: <strong>96 rows</strong>, <strong>3 samples" in visible
+    # 4 callers x 2 variant types x 40 alleles
+    assert "quality.tsv</code>: <strong>320 alleles" in visible
+    assert "mendelian.tsv</code>: <strong>24 rows" in visible
+
+
+def test_an_empty_page_says_the_inputs_are_not_available(empty_summary_page: str) -> None:
+    visible = _visible(empty_summary_page)
+
+    for name in ("accuracy.tsv", "quality.tsv", "genotype_quality_summary.tsv", "mendelian.tsv"):
+        assert f"{name}</code>: <strong>not available" in visible, name
+    assert "0 rows" not in visible
+
+
+def test_a_refused_table_of_missing_points_is_named_in_its_tab(tmp_path: Path) -> None:
+    results_root = tmp_path / "results"
+    _write_summary_tables(results_root)
+    missing = results_root / "trio_benchmark" / "tables" / "trio_summary_pareto_missing.tsv"
+    missing.write_text(missing.read_text(encoding="utf-8")[:-40], encoding="utf-8")
+
+    page = _export_notebook(NOTEBOOK, results_root, tmp_path, label="pareto_missing")
+
+    assert failed_cells(page) == []
+    index, html = _section(page, "Pareto: GIAB error vs Mendelian violation rate")
+    assert cell_images(page)[index]
+    readable = _readable(html)
+    assert "trio_summary_pareto_missing.tsv" in readable
+    assert "checksum" in readable

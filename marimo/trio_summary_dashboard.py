@@ -9,6 +9,7 @@ def _():
     import marimo as mo
     from matplotlib import pyplot as plt
 
+    from snp_pipeline.errors import ReportingError
     from snp_pipeline.reporting.accuracy import CALLER_COLORS, CALLER_LABELS
     from snp_pipeline.reporting.export import figure_to_svg_bytes, rows_to_tsv_bytes
     from snp_pipeline.reporting.performance import load_runtime_rows
@@ -37,6 +38,7 @@ def _():
         MENDELIAN_RATE_AXIS_MIN_SPAN,
         CALLER_COLORS,
         CALLER_LABELS,
+        ReportingError,
         TRIO_SUMMARY_TABLE_SPECS,
         TRIO_SUMMARY_TABLES_COMMAND,
         figure_to_svg_bytes,
@@ -106,30 +108,32 @@ def _(TRIO_SUMMARY_TABLE_SPECS, TRIO_SUMMARY_TABLES_COMMAND, load_trio_summary_t
     _built = [
         key for key in TRIO_SUMMARY_TABLE_SPECS if summary.problem(key) is None
     ]
-    _accuracy = input_state("accuracy")
+    def _input_callout(role, name, counted):
+        """One input's count as the summary recorded it, or that no summary records it."""
+        if summary.input_state(role) is None:
+            return mo.callout(
+                mo.md(f"`{name}`: **not available** (no readable summary table records it)"),
+                kind="warn",
+            )
+        return mo.callout(
+            mo.md(f"`{name}`: {counted}"),
+            kind="success" if input_records(role) else "warn",
+        )
+
     _callouts = [
-        mo.callout(
-            mo.md(
-                f"`accuracy.tsv`: **{input_records('accuracy')} rows**, "
-                f"**{int(_accuracy.get('samples') or 0)} samples**"
-            ),
-            kind="success" if input_records("accuracy") else "warn",
+        _input_callout(
+            "accuracy",
+            "accuracy.tsv",
+            f"**{input_records('accuracy')} rows**, "
+            f"**{int(input_state('accuracy').get('samples') or 0)} samples**",
         ),
-        mo.callout(
-            mo.md(f"`quality.tsv`: **{input_records('quality')} alleles**"),
-            kind="success" if input_records("quality") else "warn",
+        _input_callout("quality", "quality.tsv", f"**{input_records('quality')} alleles**"),
+        _input_callout(
+            "genotype_quality_summary",
+            "genotype_quality_summary.tsv",
+            f"**{input_records('genotype_quality_summary')} rows**",
         ),
-        mo.callout(
-            mo.md(
-                "`genotype_quality_summary.tsv`: "
-                f"**{input_records('genotype_quality_summary')} rows**"
-            ),
-            kind="success" if input_records("genotype_quality_summary") else "warn",
-        ),
-        mo.callout(
-            mo.md(f"`mendelian.tsv`: **{input_records('mendelian')} rows**"),
-            kind="success" if input_records("mendelian") else "warn",
-        ),
+        _input_callout("mendelian", "mendelian.tsv", f"**{input_records('mendelian')} rows**"),
     ]
     _notes = []
     if len(_built) < len(TRIO_SUMMARY_TABLE_SPECS):
@@ -163,15 +167,19 @@ def _(mo, rows_to_tsv_bytes):
     def figure_table_tabs(figure_view, tables, *, figure_tab="Figure"):
         """The figure as the tab shown first, and each table in a tab after it.
 
-        ``tables`` is a list of (name, rows, TSV filename). A table tab holds
-        its TSV download above the table. A table with no rows says so inside
-        its tab; the notes that say a figure has no data are never passed in
-        here, so they stay in view.
+        ``tables`` is a list of (name, rows, TSV filename) or (name, rows, TSV
+        filename, refusal). A table tab holds its TSV download above the
+        table. A refused table shows its refusal in its tab, and a table with
+        no rows says so; the notes that say a figure has no data are never
+        passed in here, so they stay in view.
         """
         tabs = {figure_tab: figure_view}
-        for name, table_rows, filename in tables:
+        for name, table_rows, filename, *refusal in tables:
+            problem = refusal[0] if refusal else None
             tabs[f"Table: {name} ({len(table_rows)} rows)"] = (
-                mo.vstack(
+                mo.callout(mo.md(problem), kind="warn")
+                if problem
+                else mo.vstack(
                     [
                         mo.download(
                             data=lambda rows=table_rows: rows_to_tsv_bytes(rows),
@@ -460,6 +468,7 @@ def _(mo):
 
 @app.cell
 def _(
+    ReportingError,
     figure_table_tabs,
     figure_to_svg_bytes,
     fp_qual_show_outliers,
@@ -483,17 +492,18 @@ def _(
         ),
         None,
     )
-    _qual_summary = (
-        None
-        if _problem
-        else qual_boxplot_summary_from_rows(
-            summary.rows("qual_boxplot"),
-            summary.rows("qual_boxplot_fliers"),
-            summary.rows("qual_boxplot_axes"),
-            variant_type=variant_selector.value,
-            y_scale=fp_qual_y_scale.value,
-        )
-    )
+    _qual_summary = None
+    if not _problem:
+        try:
+            _qual_summary = qual_boxplot_summary_from_rows(
+                summary.rows("qual_boxplot"),
+                summary.rows("qual_boxplot_fliers"),
+                summary.rows("qual_boxplot_axes"),
+                variant_type=variant_selector.value,
+                y_scale=fp_qual_y_scale.value,
+            )
+        except ReportingError as _error:
+            _problem = str(_error)
     _quality_rows = select_rows(
         summary.rows("qual_boxplot"),
         variant_type=variant_selector.value,
@@ -726,12 +736,14 @@ def _(
     stale_callouts,
     summary,
 ):
+    _missing_problem = summary.problem("pareto_missing")
     _tables = [
         ("Pareto points", pareto_rows, "giab_trio_pareto_giab_error_mendelian.tsv"),
         (
             "coverage points without a Mendelian row",
             missing_pareto_rows,
             "giab_trio_pareto_missing_mendelian.tsv",
+            _missing_problem,
         ),
     ]
     pareto_figure = None
@@ -813,19 +825,21 @@ def _(
                     ),
                     mo.md(
                         f"Drawn: {_statement}. "
-                        f"{len(missing_pareto_rows)} accuracy coverage point(s) have no "
-                        "Mendelian row; the tab *coverage points without a Mendelian "
-                        "row* says why for each."
+                        + (
+                            "The table of the coverage points without a Mendelian row "
+                            "cannot be read; its tab says why."
+                            if _missing_problem
+                            else f"{len(missing_pareto_rows)} accuracy coverage point(s) "
+                            "have no Mendelian row; the tab *coverage points without a "
+                            "Mendelian row* says why for each."
+                        )
                     ),
                 ]
             ),
             _tables,
         )
-    elif summary.problem("pareto") or summary.problem("pareto_missing"):
-        _view = mo.callout(
-            mo.md(summary.problem("pareto") or summary.problem("pareto_missing")),
-            kind="warn",
-        )
+    elif summary.problem("pareto"):
+        _view = mo.callout(mo.md(summary.problem("pareto")), kind="warn")
     elif not input_records("mendelian"):
         _view = mo.callout(
             mo.md(
@@ -853,8 +867,12 @@ def _(
                 ),
                 mo.ui.tabs(
                     {
-                        f"Table: {name} ({len(rows)} rows)": mo.ui.table(rows)
-                        for name, rows, filename in _tables[1:]
+                        f"Table: {name} ({len(rows)} rows)": (
+                            mo.callout(mo.md(problem), kind="warn")
+                            if problem
+                            else mo.ui.table(rows)
+                        )
+                        for name, rows, filename, problem in _tables[1:]
                     }
                 ),
             ]
