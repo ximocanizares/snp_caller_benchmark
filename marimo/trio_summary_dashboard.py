@@ -405,14 +405,21 @@ def _(mo, variant_selector):
     false positives in `quality.tsv`, aggregated across the three trio samples
     and available seeds. The statistics of every box -- quartiles, whiskers at
     1.5 IQR, fliers -- and of every axis are precomputed from all alleles into
-    `trio_summary_qual_boxplot*.tsv`; the figure is drawn from them. The table
-    tab holds the statistics of the selected y scale: on the log scale they
-    are of the values as drawn, with QUAL 0 at the axis floor. The box shows the interquartile range, the white line
-    is the median, and whiskers/outliers summarize how caller QUAL changes
-    with coverage. The y scale is shared between TP and FP inside each caller
-    panel, but is fitted independently per caller so their distributions remain
-    readable. On a linear scale a caller's axis starts at its lowest QUAL,
-    padded, rather than at 0, and says so when it does not start at 0.
+    `trio_summary_qual_boxplot*.tsv`; the figure is drawn from them. The box
+    shows the interquartile range, the white line is the median, and
+    whiskers/outliers summarize how caller QUAL changes with coverage. The y
+    scale is shared between TP and FP inside each caller panel, but is fitted
+    independently per caller so their distributions remain readable. On a
+    linear scale a caller's axis starts at its lowest QUAL, padded, rather than
+    at 0, and says so when it does not start at 0.
+
+    On the **log** scale the axis has a floor, half the smallest positive QUAL
+    of the variant type but never below 0.001, and **every value below it is
+    drawn at it**: QUAL 0, and positive QUAL values smaller than the floor,
+    which FreeBayes writes. A panel that moved values says how many, and its
+    boxes, whiskers and table rows are statistics of the values as drawn; the
+    table tab says so in `statistics_of` and counts the moved values of each
+    box in `values_at_log_floor`. The linear scale's rows are of QUAL as called.
 
     With the y range at **Cap at each caller's 99th percentile**, a caller's y
     axis ends 8% above the 99th percentile of that caller's QUAL values. Values

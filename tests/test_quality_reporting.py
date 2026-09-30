@@ -2340,7 +2340,8 @@ def _boxplot_fixture_records() -> list[QualityRecord]:
     """QUAL values the box plot has to get exactly right, from a fixed seed.
 
     Three callers at three coverages: long right tails that produce fliers on
-    both sides, QUAL 0 values that the log axis moves to its floor, a coverage
+    both sides, QUAL 0 and QUAL 0.0002 values that the log axis moves to its
+    floor (which is then its 0.001 minimum), a coverage
     where one caller has no FP at all (a missing box), a caller absent at one
     coverage, and a single-value box whose whiskers collapse onto it.
     """
@@ -2360,6 +2361,8 @@ def _boxplot_fixture_records() -> list[QualityRecord]:
                     position += 1
                     if index % 37 == 0:
                         qual = 0.0
+                    elif index % 41 == 0:
+                        qual = 2e-4
                     elif index % 23 == 0:
                         qual = generator.uniform(2_000.0, 20_000.0)
                     else:
@@ -2402,7 +2405,7 @@ def test_the_boxplot_summary_carries_the_statistics_matplotlib_draws(log_y: bool
     summary = summarize_quality_boxplot(records, variant_type="SNP", log_y=log_y)
 
     positive = [record.qual for record in records if record.qual > 0]
-    assert summary.log_floor == max(min(positive) * 0.5, 1e-3)
+    assert summary.log_floor == max(min(positive) * 0.5, 1e-3) == 1e-3
     assert summary.coverages == (5.0, 30.0, 300.0)
     assert [axis.caller for axis in summary.caller_axes] == [
         caller for caller in CALLER_ORDER if caller in {"gatk", "freebayes", "join_per_sample"}
@@ -2431,6 +2434,17 @@ def test_the_boxplot_summary_carries_the_statistics_matplotlib_draws(log_y: bool
         assert list(box.fliers) == list(expected["fliers"])
         assert box.minimum == min(values)
         assert box.maximum == max(values)
+        raw = _raw_box_values(
+            records,
+            caller=box.caller,
+            coverage=box.coverage,
+            status=box.status,
+            log_floor=summary.log_floor,
+            log_y=False,
+        )
+        assert box.values_at_log_floor == (
+            sum(value < summary.log_floor for value in raw) if log_y else 0
+        )
         iqr = box.q3 - box.q1
         inside = [
             value
@@ -2480,6 +2494,9 @@ def test_the_boxplot_summary_axes_are_the_raw_value_axes() -> None:
                     quals, quantile=quantile, log_y=log_y, log_floor=summary.log_floor
                 )
             assert caller_axis.has_nonpositive_qual == any(value <= 0 for value in quals)
+            assert caller_axis.values_below_log_floor == sum(
+                value < summary.log_floor for value in quals
+            )
 
 
 def _figure_pixels(figure) -> bytes:
@@ -2531,3 +2548,44 @@ def test_a_boxplot_drawn_from_its_summary_is_the_raw_value_boxplot(
 def test_a_boxplot_summary_refuses_a_variant_type_it_has_no_rows_for() -> None:
     with pytest.raises(ReportingError, match="INDEL"):
         summarize_quality_boxplot(_boxplot_fixture_records(), variant_type="INDEL", log_y=False)
+
+
+def _log_floor_notes(figure) -> dict[str, list[str]]:
+    return {
+        axis.get_ylabel().split("\n")[0]: [text.get_text() for text in axis.texts]
+        for axis in figure.axes
+    }
+
+
+def test_the_log_axis_says_how_many_values_it_moved_to_its_floor() -> None:
+    """Not only QUAL 0: every value below the floor is drawn at it, and counted."""
+    records = [
+        make_record("TP", qual, caller="gatk", coverage=30, pos=index + 1)
+        for index, qual in enumerate([1e-5, 5e-4, 10.0, 20.0, 30.0])
+    ] + [
+        make_record("TP", qual, caller="freebayes", coverage=30, pos=index + 100)
+        for index, qual in enumerate([0.0, 10.0, 20.0])
+    ] + [
+        make_record("TP", qual, caller="deepvariant", coverage=30, pos=index + 200)
+        for index, qual in enumerate([5.0, 10.0, 20.0])
+    ]
+
+    summary = summarize_quality_boxplot(records, variant_type="SNP", log_y=True)
+    raw = _log_floor_notes(
+        plot_quality_by_coverage_status_boxplot(records, variant_type="SNP", log_y=True)
+    )
+    drawn = _log_floor_notes(plot_quality_boxplot_summary(summary))
+
+    assert summary.log_floor == 1e-3
+    assert drawn == raw
+    assert drawn[CALLER_LABELS["gatk"]] == ["2 of 5 QUAL values below 0.001 drawn at 0.001"]
+    assert drawn[CALLER_LABELS["freebayes"]] == [
+        "1 of 3 QUAL values below 0.001 (QUAL 0 among them) drawn at 0.001"
+    ]
+    assert drawn[CALLER_LABELS["deepvariant"]] == []
+    linear = _log_floor_notes(
+        plot_quality_boxplot_summary(
+            summarize_quality_boxplot(records, variant_type="SNP", log_y=False)
+        )
+    )
+    assert all(texts == [] for texts in linear.values())

@@ -23,8 +23,9 @@ Eight tables, under the trio benchmark's tables directory:
   the statistics matplotlib draws, every flier in the order it draws them,
   and per caller panel the capped and full-range axes with the count of
   values each leaves above it (``summarize_quality_boxplot``). The y scale is
-  a dimension because the log axis draws QUAL 0 at its floor and so has
-  statistics of its own; the y range is one because the cap is per caller.
+  a dimension because the log axis draws every value below its floor (QUAL
+  0, and positive QUAL under 0.001) at the floor and so has statistics of
+  its own; the y range is one because the cap is per caller.
 
 Each table carries its ``schema_version`` on every row and a
 ``.metadata.json`` sidecar with its columns, row count, own checksum, the
@@ -295,12 +296,15 @@ TRIO_SUMMARY_TABLE_SPECS: dict[str, TrioSummaryTableSpec] = {
         TrioSummaryTableSpec(
             key="qual_boxplot",
             filename="trio_summary_qual_boxplot.tsv",
-            schema_version="giab-trio-summary-qual-boxplot-v1",
+            schema_version="giab-trio-summary-qual-boxplot-v2",
             description=(
                 "TP/FP QUAL box plot statistics per variant type, y scale, caller, "
                 "coverage and status, pooled over samples and runs: matplotlib's "
-                "boxplot_stats with whiskers at 1.5 IQR, over the values as drawn (QUAL "
-                "0 at the log floor on the log scale)."
+                "boxplot_stats with whiskers at 1.5 IQR, over the values as drawn. On "
+                "the log scale every value below the axis floor (QUAL 0 and any "
+                "positive QUAL under it) is drawn at the floor, so those rows are "
+                "statistics of the moved values; statistics_of says which, "
+                "values_at_log_floor how many were moved."
             ),
             inputs=("quality",),
             columns=_columns(
@@ -322,6 +326,8 @@ TRIO_SUMMARY_TABLE_SPECS: dict[str, TrioSummaryTableSpec] = {
                 "whisker_low:float",
                 "whisker_high:float",
                 "flier_count:int",
+                "values_at_log_floor:int",
+                "statistics_of",
             ),
         ),
         TrioSummaryTableSpec(
@@ -346,7 +352,7 @@ TRIO_SUMMARY_TABLE_SPECS: dict[str, TrioSummaryTableSpec] = {
         TrioSummaryTableSpec(
             key="qual_boxplot_axes",
             filename="trio_summary_qual_boxplot_axes.tsv",
-            schema_version="giab-trio-summary-qual-boxplot-axes-v1",
+            schema_version="giab-trio-summary-qual-boxplot-axes-v2",
             description=(
                 "The y axis of each caller panel of the TP/FP QUAL box plot per variant "
                 "type, y scale and y range: capped 8% above the caller's interpolated "
@@ -368,6 +374,7 @@ TRIO_SUMMARY_TABLE_SPECS: dict[str, TrioSummaryTableSpec] = {
                 "value_count:int",
                 "log_floor:float",
                 "has_nonpositive_qual:bool",
+                "values_below_log_floor:int",
             ),
         ),
     )
@@ -567,6 +574,12 @@ def qual_boxplot_rows(
     """The box, flier and axis rows of one variant type and y scale."""
     y_scale = "log" if summary.log_y else "linear"
     keys = {"variant_type": summary.variant_type, "y_scale": y_scale}
+    statistics_of = (
+        "QUAL as drawn on the log axis: values below "
+        f"{summary.log_floor:g} at {summary.log_floor:g}"
+        if summary.log_y
+        else "QUAL as called"
+    )
     boxes, fliers, axes = [], [], []
     for box in summary.boxes:
         boxes.append(
@@ -588,6 +601,8 @@ def qual_boxplot_rows(
                 "whisker_low": box.whisker_low,
                 "whisker_high": box.whisker_high,
                 "flier_count": len(box.fliers),
+                "values_at_log_floor": box.values_at_log_floor,
+                "statistics_of": statistics_of,
             }
         )
         fliers.extend(
@@ -617,6 +632,7 @@ def qual_boxplot_rows(
                     "value_count": axis.total_count,
                     "log_floor": summary.log_floor,
                     "has_nonpositive_qual": caller_axis.has_nonpositive_qual,
+                    "values_below_log_floor": caller_axis.values_below_log_floor,
                 }
             )
     return boxes, fliers, axes
@@ -1224,6 +1240,7 @@ def qual_boxplot_summary_from_rows(
             ),
             sample_ids=tuple(str(row["pooled_samples"]).split(",")),
             run_count=int(row["pooled_runs"]),
+            values_at_log_floor=int(row["values_at_log_floor"]),
         )
         for row in boxes
     )
@@ -1256,6 +1273,7 @@ def qual_boxplot_summary_from_rows(
             capped=axis_of(ranges["capped"]),
             full=axis_of(ranges["full"]),
             has_nonpositive_qual=bool(ranges["capped"]["has_nonpositive_qual"]),
+            values_below_log_floor=int(ranges["capped"]["values_below_log_floor"]),
         )
         for caller, ranges in by_caller.items()
     )

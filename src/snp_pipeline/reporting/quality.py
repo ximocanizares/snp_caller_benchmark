@@ -869,8 +869,9 @@ def summarize_fp_quality_by_coverage(
 # at the most extreme values within 1.5 IQR of the box. Named because the
 # precomputed statistics below must use the rule the drawing would.
 BOXPLOT_WHISKER_IQR_MULTIPLE = 1.5
-# Where a log axis draws QUAL 0: half the smallest positive QUAL, never
-# below this floor.
+# The floor of a log axis: half the smallest positive QUAL, never below this
+# minimum. Every value below the floor -- QUAL 0, and any positive QUAL under
+# the minimum, which FreeBayes writes -- is drawn at it.
 BOXPLOT_LOG_FLOOR_MIN = 1e-3
 BOXPLOT_LOG_FLOOR_FRACTION = 0.5
 BOXPLOT_STATUS_STYLES = {
@@ -890,6 +891,32 @@ BOXPLOT_RC_PARAMS = {
 
 def _boxplot_width(statuses: tuple[str, ...]) -> float:
     return 0.28 if len(statuses) > 1 else 0.52
+
+
+def boxplot_log_floor_note(
+    *, below_floor: int, total: int, log_floor: float, includes_nonpositive: bool
+) -> str:
+    """What a log panel says about the values it drew at its floor, or "" if none."""
+    if not below_floor:
+        return ""
+    zero = " (QUAL 0 among them)" if includes_nonpositive else ""
+    return (
+        f"{below_floor} of {total} QUAL values below {log_floor:g}{zero} "
+        f"drawn at {log_floor:g}"
+    )
+
+
+def _draw_log_floor_note(axis, note: str) -> None:
+    axis.text(
+        0.01,
+        0.96,
+        note,
+        ha="left",
+        va="top",
+        fontsize=7,
+        color="#666666",
+        transform=axis.transAxes,
+    )
 
 
 def _boxplot_log_floor(positive_quals: list[float]) -> float:
@@ -1015,17 +1042,14 @@ def plot_quality_by_coverage_status_boxplot(
             cap_note = boxplot_cap_note(y_axis, quantile=y_max_quantile)
             if cap_note:
                 axis.set_title(cap_note, loc="left", fontsize=7.5, color="#555555")
-            if log_y and any(value <= 0 for value in caller_quals):
-                axis.text(
-                    0.01,
-                    0.96,
-                    f"QUAL=0 drawn at {log_floor:g}",
-                    ha="left",
-                    va="top",
-                    fontsize=7,
-                    color="#666666",
-                    transform=axis.transAxes,
-                )
+            floor_note = boxplot_log_floor_note(
+                below_floor=sum(value < log_floor for value in caller_quals),
+                total=len(caller_quals),
+                log_floor=log_floor,
+                includes_nonpositive=any(value <= 0 for value in caller_quals),
+            )
+            if log_y and floor_note:
+                _draw_log_floor_note(axis, floor_note)
             axis.set_ylabel(
                 f"{CALLER_LABELS[caller]}\nQUAL"
                 + (
@@ -1050,9 +1074,11 @@ class QualBox:
 
     The values are a caller's alleles of one status at one coverage, pooled
     over the samples and runs named here. On a log axis they are the values
-    as drawn -- QUAL 0 moved to the axis floor -- so these statistics are the
+    as drawn -- every value below the axis floor, QUAL 0 and any positive QUAL
+    under ``BOXPLOT_LOG_FLOOR_MIN``, moved to it -- so these statistics are the
     ones the log panel draws, which differ from the linear panel's wherever a
-    box holds a QUAL 0. ``fliers`` are in matplotlib's order (those below the
+    box holds a value below the floor. ``values_at_log_floor`` counts those
+    (0 on a linear axis). ``fliers`` are in matplotlib's order (those below the
     low whisker, then those above the high one, each in input order).
     """
 
@@ -1071,6 +1097,7 @@ class QualBox:
     fliers: tuple[float, ...]
     sample_ids: tuple[str, ...]
     run_count: int
+    values_at_log_floor: int
 
     def bxp_stats(self) -> dict[str, object]:
         """The statistics in the shape ``Axes.bxp`` draws."""
@@ -1087,12 +1114,18 @@ class QualBox:
 
 @dataclass(frozen=True)
 class QualBoxplotCallerAxis:
-    """One caller panel's y axis, capped and full range, and its QUAL 0 note."""
+    """One caller panel's y axis, capped and full range, and its log floor note.
+
+    ``values_below_log_floor`` counts the caller's values under the log
+    floor, which a log panel draws at the floor; ``has_nonpositive_qual``
+    says whether QUAL 0 is among them.
+    """
 
     caller: str
     capped: BoxplotQualAxis
     full: BoxplotQualAxis
     has_nonpositive_qual: bool
+    values_below_log_floor: int
 
 
 @dataclass(frozen=True)
@@ -1189,6 +1222,9 @@ def summarize_quality_boxplot(
                         fliers=tuple(float(value) for value in stats["fliers"]),
                         sample_ids=tuple(sorted({record.sample_id for record in group})),
                         run_count=len({record.run_id for record in group}),
+                        values_at_log_floor=(
+                            sum(record.qual < log_floor for record in group) if log_y else 0
+                        ),
                     )
                 )
     caller_axes = tuple(
@@ -1201,6 +1237,7 @@ def summarize_quality_boxplot(
                 quals_by_caller[caller], quantile=None, log_y=log_y, log_floor=log_floor
             ),
             has_nonpositive_qual=any(value <= 0 for value in quals_by_caller[caller]),
+            values_below_log_floor=sum(value < log_floor for value in quals_by_caller[caller]),
         )
         for caller in callers
     )
@@ -1290,17 +1327,14 @@ def plot_quality_boxplot_summary(
             cap_note = boxplot_cap_note(y_axis, quantile=quantile)
             if cap_note:
                 axis.set_title(cap_note, loc="left", fontsize=7.5, color="#555555")
-            if log_y and caller_axis.has_nonpositive_qual:
-                axis.text(
-                    0.01,
-                    0.96,
-                    f"QUAL=0 drawn at {summary.log_floor:g}",
-                    ha="left",
-                    va="top",
-                    fontsize=7,
-                    color="#666666",
-                    transform=axis.transAxes,
-                )
+            floor_note = boxplot_log_floor_note(
+                below_floor=caller_axis.values_below_log_floor,
+                total=caller_axis.full.total_count,
+                log_floor=summary.log_floor,
+                includes_nonpositive=caller_axis.has_nonpositive_qual,
+            )
+            if log_y and floor_note:
+                _draw_log_floor_note(axis, floor_note)
             axis.set_ylabel(
                 f"{CALLER_LABELS[caller]}\nQUAL"
                 + (

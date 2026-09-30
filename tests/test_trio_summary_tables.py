@@ -352,6 +352,26 @@ def test_the_qual_boxplot_comes_back_as_the_summary_it_was_built_from(built: Pat
     )
 
 
+def test_the_box_plot_table_says_what_its_statistics_are_of(built: Path) -> None:
+    """Log-scale rows are statistics of the drawn values, and say so with the count moved."""
+    tables = load_trio_summary_tables(built)
+    boxes = tables.rows("qual_boxplot")
+    axes = tables.rows("qual_boxplot_axes")
+
+    linear = [row for row in boxes if row["y_scale"] == "linear"]
+    log = [row for row in boxes if row["y_scale"] == "log"]
+    assert {row["statistics_of"] for row in linear} == {"QUAL as called"}
+    [floor] = {row["log_floor"] for row in axes if row["variant_type"] == "SNP"}
+    assert {row["statistics_of"] for row in log if row["variant_type"] == "SNP"} == {
+        f"QUAL as drawn on the log axis: values below {floor:g} at {floor:g}"
+    }
+    assert all(row["values_at_log_floor"] == 0 for row in linear)
+    assert sum(row["values_at_log_floor"] for row in log) > 0
+    assert all(row["values_below_log_floor"] >= 0 for row in axes)
+    assert TRIO_SUMMARY_TABLE_SPECS["qual_boxplot"].schema_version.endswith("-v2")
+    assert TRIO_SUMMARY_TABLE_SPECS["qual_boxplot_axes"].schema_version.endswith("-v2")
+
+
 def test_a_selection_drops_the_columns_it_selected_on() -> None:
     rows = [
         {"variant_type": "SNP", "filter_mode": "PASS", "caller": "gatk"},
