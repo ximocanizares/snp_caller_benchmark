@@ -1635,6 +1635,10 @@ def _(mo):
     The dot and dotted line mark the threshold with highest genotype
     concordance for each caller, preferring thresholds that retain more
     truth-supported genotype comparisons when concordance ties.
+
+    The concordance axis, shared by both panels, is fitted to the curves
+    rather than fixed at 0-1, and its label says so when it does not start
+    at 0: differences between callers look larger on a zoomed axis.
     """)
     return
 
@@ -1693,6 +1697,9 @@ def _(mo):
     ## QUAL threshold sweep
 
     The dot and dotted line mark the F1-optimal threshold for each caller.
+    Recall, precision and F1 axes are fitted to the curves rather than fixed
+    at 0-1, and each label says so when its axis does not start at 0:
+    differences between callers look larger on a zoomed axis.
     """)
     return
 

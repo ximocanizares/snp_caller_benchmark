@@ -15,6 +15,9 @@ from snp_pipeline.benchmark.quality import (
 )
 from snp_pipeline.errors import ReportingError
 from snp_pipeline.reporting.quality import (
+    AXIS_NOT_FROM_ZERO_NOTE,
+    FRACTION_AXIS_MIN_SPAN,
+    FRACTION_AXIS_PADDING,
     SWEEP_CURVE_ALPHA,
     SWEEP_CURVE_LINEWIDTH,
     SWEEP_REPLICATE_ALPHA,
@@ -22,6 +25,7 @@ from snp_pipeline.reporting.quality import (
     _threshold_axis_limit,
     best_genotype_quality_thresholds,
     best_quality_thresholds,
+    fraction_axis_limits,
     genotype_quality_sweep,
     plot_genotype_depth_zygosity_distributions,
     plot_genotype_quality_distributions,
@@ -1452,4 +1456,153 @@ def test_threshold_axis_limit_takes_the_widest_of_the_replicate_curves() -> None
 
     assert _threshold_axis_limit({"gatk|a": narrow, "gatk|b": wide}) == (
         _threshold_axis_limit({"gatk|b": wide})
+    )
+
+
+# The metric axes of the two sweep figures. They used to be pinned at 0-1.015,
+# which on the study's data put every curve in the top tenth of the panel: GQ
+# concordance runs from 0.93 to 1.0 and SNP precision from about 0.9 to 1.0,
+# so the differences between callers the figure exists to show were a few
+# pixels. They are fitted to the data now, and a fitted axis that no longer
+# starts at 0 says so, because a zoomed axis exaggerates the differences it
+# makes visible.
+
+
+def test_a_fraction_axis_is_fitted_to_the_data_with_padding() -> None:
+    lower, upper = fraction_axis_limits([0.90, 0.95, 0.98])
+
+    span = 0.98 - 0.90
+    assert lower == pytest.approx(0.90 - FRACTION_AXIS_PADDING * span)
+    assert upper == pytest.approx(0.98 + FRACTION_AXIS_PADDING * span)
+
+
+def test_a_fraction_axis_never_leaves_zero_to_one() -> None:
+    assert fraction_axis_limits([0.0, 1.0]) == (0.0, 1.0)
+    assert fraction_axis_limits([0.001, 0.5])[0] == 0.0
+    assert fraction_axis_limits([0.6, 0.9999])[1] == 1.0
+
+
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        (
+            [0.97, 0.97, 0.97],
+            (0.97 - FRACTION_AXIS_MIN_SPAN / 2, 0.97 + FRACTION_AXIS_MIN_SPAN / 2),
+        ),
+        ([1.0], (1.0 - FRACTION_AXIS_MIN_SPAN, 1.0)),
+        ([0.0], (0.0, FRACTION_AXIS_MIN_SPAN)),
+        ([], (0.0, 1.0)),
+        ([None, float("nan")], (0.0, 1.0)),
+        (
+            [None, 0.5, float("nan"), float("inf")],
+            (0.5 - FRACTION_AXIS_MIN_SPAN / 2, 0.5 + FRACTION_AXIS_MIN_SPAN / 2),
+        ),
+    ],
+    ids=["all-equal", "single-one", "single-zero", "empty", "no-finite", "one-finite"],
+)
+def test_a_degenerate_fraction_axis_still_has_a_span(values, expected) -> None:
+    lower, upper = fraction_axis_limits(values)
+
+    assert lower == pytest.approx(expected[0])
+    assert upper == pytest.approx(expected[1])
+    assert 0.0 <= lower < upper <= 1.0
+
+
+def test_a_fraction_axis_does_not_depend_on_the_order_of_its_values() -> None:
+    values = [0.93, 0.991, 0.95, 1.0, 0.972]
+
+    assert fraction_axis_limits(values) == fraction_axis_limits(sorted(values))
+    assert fraction_axis_limits(values) == fraction_axis_limits(list(reversed(values)))
+
+
+def high_concordance_gq_records() -> list[GenotypeQualityRecord]:
+    """Concordance from about 0.9 at GQ 0 to 1.0 at the top, as on the study's SNP panel."""
+    records = []
+    for caller in ("gatk", "freebayes"):
+        for index in range(200):
+            gq = index % 60
+            status = "discordant" if gq < 6 and index % 3 == 0 else "concordant"
+            records.append(make_gq_record(status, gq, caller=caller, pos=index + 1))
+    return records
+
+
+def test_the_gq_sweep_fits_one_concordance_axis_shared_by_both_panels() -> None:
+    rows = genotype_quality_sweep(high_concordance_gq_records())
+    concordances = [float(row["genotype_concordance"]) for row in rows]
+
+    figure = plot_genotype_quality_sweep(rows, variant_type="SNP")
+
+    retention_axis, threshold_axis = figure.axes
+    expected = fraction_axis_limits(concordances)
+    assert retention_axis.get_ylim() == pytest.approx(expected)
+    assert threshold_axis.get_ylim() == pytest.approx(expected)
+    assert expected[0] > 0.5
+    for axis in (retention_axis, threshold_axis):
+        assert AXIS_NOT_FROM_ZERO_NOTE in axis.get_ylabel()
+
+
+def test_the_gq_sweep_says_nothing_about_zero_when_its_axis_starts_there() -> None:
+    records = [
+        make_gq_record("concordant" if gq < 20 else "discordant", gq, pos=gq + 1)
+        for gq in range(40)
+    ]
+    rows = genotype_quality_sweep(records)
+    assert min(float(row["genotype_concordance"]) for row in rows) == 0.0
+
+    figure = plot_genotype_quality_sweep(rows, variant_type="SNP")
+
+    for axis in figure.axes:
+        assert axis.get_ylim()[0] == 0.0
+        assert AXIS_NOT_FROM_ZERO_NOTE not in axis.get_ylabel()
+
+
+def test_a_gq_sweep_where_every_genotype_is_concordant_still_draws() -> None:
+    records = [make_gq_record("concordant", gq, pos=gq + 1) for gq in range(30)]
+    rows = genotype_quality_sweep(records)
+
+    figure = plot_genotype_quality_sweep(rows, variant_type="SNP")
+
+    lower, upper = figure.axes[0].get_ylim()
+    assert (lower, upper) == pytest.approx((1.0 - FRACTION_AXIS_MIN_SPAN, 1.0))
+
+
+def test_the_qual_sweep_fits_recall_precision_and_f1_to_their_own_ranges() -> None:
+    rows = quality_sweep(four_caller_qual_callset())
+
+    figure = plot_quality_sweep(rows, variant_type="SNP")
+
+    precision_recall_axis, threshold_axis = figure.axes
+    assert precision_recall_axis.get_xlim() == pytest.approx(
+        fraction_axis_limits([float(row["recall"]) for row in rows])
+    )
+    assert precision_recall_axis.get_ylim() == pytest.approx(
+        fraction_axis_limits([float(row["precision"]) for row in rows])
+    )
+    assert threshold_axis.get_ylim() == pytest.approx(
+        fraction_axis_limits([float(row["f1"]) for row in rows])
+    )
+
+
+def test_the_qual_sweep_marks_each_metric_axis_that_does_not_start_at_zero() -> None:
+    rows = quality_sweep(four_caller_qual_callset())
+    figure = plot_quality_sweep(rows, variant_type="SNP")
+    precision_recall_axis, threshold_axis = figure.axes
+
+    for label, limits in (
+        (precision_recall_axis.get_xlabel(), precision_recall_axis.get_xlim()),
+        (precision_recall_axis.get_ylabel(), precision_recall_axis.get_ylim()),
+        (threshold_axis.get_ylabel(), threshold_axis.get_ylim()),
+    ):
+        assert (AXIS_NOT_FROM_ZERO_NOTE in label) == (limits[0] > 0.0), label
+    # Precision is the one this callset keeps high all the way down.
+    assert precision_recall_axis.get_ylim()[0] > 0.0
+
+
+def test_the_qual_sweep_shares_one_axis_across_replicate_curves() -> None:
+    rows = quality_sweep_by_run(make_replicated_records())
+
+    figure = plot_quality_sweep(rows, variant_type="SNP")
+
+    assert figure.axes[1].get_ylim() == pytest.approx(
+        fraction_axis_limits([float(row["f1"]) for row in rows])
     )

@@ -33,6 +33,63 @@ SWEEP_CURVE_ALPHA = 1.0
 SWEEP_REPLICATE_LINEWIDTH = 1.1
 SWEEP_REPLICATE_ALPHA = 0.8
 
+# The metric axes of the sweep figures -- precision, recall, F1, genotype
+# concordance -- are fitted to the data rather than pinned at 0-1: on the
+# study's panels those metrics sit between 0.9 and 1.0, and on a 0-1 axis the
+# differences between callers are a few pixels. The fit pads the data range by
+# this share of it on each side, and never spans less than the minimum below,
+# so a panel whose values are all equal still has an axis to draw on.
+FRACTION_AXIS_PADDING = 0.05
+FRACTION_AXIS_MIN_SPAN = 0.02
+FRACTION_AXIS_BOUNDS = (0.0, 1.0)
+# What a fitted axis that does not start at 0 says in its label. A zoomed axis
+# exaggerates the differences it makes visible, so it has to admit to zooming.
+AXIS_NOT_FROM_ZERO_NOTE = "axis does not start at 0"
+
+
+def fraction_axis_limits(values: Iterable[float | None]) -> tuple[float, float]:
+    """Axis limits for a metric bounded by 0 and 1, fitted to ``values``.
+
+    The data range is padded by ``FRACTION_AXIS_PADDING`` of itself on each
+    side and clamped to [0, 1]. A range narrower than
+    ``FRACTION_AXIS_MIN_SPAN`` -- every value equal, or a single value -- is
+    widened to that span around its middle and shifted back inside [0, 1] if
+    it leaves it, so 1.0 alone gets 0.98-1.0 rather than an empty axis.
+
+    ``None``, NaN and infinite values are ignored; with no finite value left
+    the axis is the full 0-1 scale. The result depends only on the minimum and
+    maximum, so it does not depend on the order of the values.
+    """
+    floor, ceiling = FRACTION_AXIS_BOUNDS
+    finite = [
+        float(value)
+        for value in values
+        if value is not None and math.isfinite(float(value))
+    ]
+    if not finite:
+        return floor, ceiling
+    low, high = min(finite), max(finite)
+    padding = (high - low) * FRACTION_AXIS_PADDING
+    lower = max(floor, low - padding)
+    upper = min(ceiling, high + padding)
+    if upper - lower < FRACTION_AXIS_MIN_SPAN:
+        middle = (lower + upper) / 2
+        lower = middle - FRACTION_AXIS_MIN_SPAN / 2
+        upper = middle + FRACTION_AXIS_MIN_SPAN / 2
+        if lower < floor:
+            upper, lower = upper + (floor - lower), floor
+        if upper > ceiling:
+            lower, upper = lower - (upper - ceiling), ceiling
+    return lower, upper
+
+
+def _axis_label(label: str, lower: float, *, vertical: bool) -> str:
+    """``label``, with the not-from-zero note when the axis is zoomed."""
+    if lower <= FRACTION_AXIS_BOUNDS[0]:
+        return label
+    separator = "\n" if vertical else " "
+    return f"{label}{separator}({AXIS_NOT_FROM_ZERO_NOTE})"
+
 
 def quality_sweep(
     records: Iterable[QualityRecord],
@@ -1352,6 +1409,9 @@ def plot_quality_sweep(
                     edgecolor="white",
                     alpha=alpha,
                     zorder=3,
+                    # A fitted axis can end exactly at the best point (a
+                    # precision of 1.0), which would cut the marker in half.
+                    clip_on=False,
                     gid=f"best|{series}",
                 )
                 threshold_axis.axvline(
@@ -1363,14 +1423,24 @@ def plot_quality_sweep(
                     gid=f"best|{series}",
                 )
 
+        # Each metric gets one axis fitted over every curve the panel draws,
+        # callers and replicates together, so the curves stay comparable.
+        recall_limits = fraction_axis_limits(float(row["recall"]) for row in sweep_rows)
+        precision_limits = fraction_axis_limits(
+            float(row["precision"]) for row in sweep_rows
+        )
+        f1_limits = fraction_axis_limits(float(row["f1"]) for row in sweep_rows)
         precision_recall_axis.set(
-            xlabel="Recall",
-            ylabel="Precision",
-            xlim=(0, 1.015),
-            ylim=(0, 1.015),
+            xlabel=_axis_label("Recall", recall_limits[0], vertical=False),
+            ylabel=_axis_label("Precision", precision_limits[0], vertical=True),
+            xlim=recall_limits,
+            ylim=precision_limits,
             title=f"{variant_type}: precision-recall by QUAL threshold",
         )
-        threshold_axis.set(ylabel="F1", ylim=(0, 1.015))
+        threshold_axis.set(
+            ylabel=_axis_label("F1", f1_limits[0], vertical=True),
+            ylim=f1_limits,
+        )
         thresholds = [float(row["threshold"]) for row in sweep_rows]
         band = linthresh if linthresh is not None else qual_axis_linthresh(
             {
@@ -1459,6 +1529,9 @@ def plot_genotype_quality_sweep(
                 color=color,
                 edgecolor="white",
                 zorder=3,
+                # The fitted axis often ends at a concordance of 1.0, which is
+                # where the best point usually sits.
+                clip_on=False,
             )
             threshold_axis.axvline(
                 float(best["threshold"]),
@@ -1467,16 +1540,23 @@ def plot_genotype_quality_sweep(
                 alpha=0.7,
             )
 
+        # Both panels plot the same metric, so they share one fitted axis.
+        concordance_limits = fraction_axis_limits(
+            float(row["genotype_concordance"]) for row in sweep_rows
+        )
+        concordance_label = _axis_label(
+            "Genotype concordance", concordance_limits[0], vertical=True
+        )
         retention_axis.set(
             xlabel="Compared genotype calls retained",
-            ylabel="Genotype concordance",
-            ylim=(0, 1.015),
+            ylabel=concordance_label,
+            ylim=concordance_limits,
             title=f"{variant_type}: concordance vs retained calls",
         )
         threshold_axis.set(
             xlabel="GQ threshold",
-            ylabel="Genotype concordance",
-            ylim=(0, 1.015),
+            ylabel=concordance_label,
+            ylim=concordance_limits,
             title=f"{variant_type}: concordance by GQ threshold",
         )
         threshold_axis.set_xlim(
