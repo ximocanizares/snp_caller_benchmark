@@ -17,6 +17,7 @@ from snp_pipeline.errors import ReportingError
 from snp_pipeline.reporting.quality import (
     AXIS_NOT_FROM_ZERO_NOTE,
     BOXPLOT_AXIS_HEADROOM,
+    BOXPLOT_WHISKER_IQR_MULTIPLE,
     CAPPED_TICK_LABEL_GAP_POINTS,
     FRACTION_AXIS_MIN_SPAN,
     FRACTION_AXIS_PADDING,
@@ -39,6 +40,7 @@ from snp_pipeline.reporting.quality import (
     plot_genotype_quality_sweep,
     plot_genotype_quality_zygosity_distributions,
     plot_fp_quality_by_coverage_boxplot,
+    plot_quality_boxplot_summary,
     plot_quality_by_coverage_status_boxplot,
     plot_quality_distributions,
     plot_quality_sweep,
@@ -47,6 +49,7 @@ from snp_pipeline.reporting.quality import (
     quality_sweep,
     quality_sweep_by_run,
     summarize_fp_quality_by_coverage,
+    summarize_quality_boxplot,
     summarize_quality_by_coverage_status,
 )
 from snp_pipeline.reporting.accuracy import (
@@ -2328,3 +2331,203 @@ def test_the_boxplot_cap_note_writes_a_large_qual_in_plain_digits() -> None:
 
     assert "e+" not in note
     assert f"{axis.percentile:,.0f}" in note
+
+
+# -- the TP/FP QUAL box plot drawn from precomputed statistics ---------------------------
+
+
+def _boxplot_fixture_records() -> list[QualityRecord]:
+    """QUAL values the box plot has to get exactly right, from a fixed seed.
+
+    Three callers at three coverages: long right tails that produce fliers on
+    both sides, QUAL 0 values that the log axis moves to its floor, a coverage
+    where one caller has no FP at all (a missing box), a caller absent at one
+    coverage, and a single-value box whose whiskers collapse onto it.
+    """
+    generator = random.Random(20260930)
+    records: list[QualityRecord] = []
+    position = 0
+    for caller in ("gatk", "freebayes", "join_per_sample"):
+        for coverage in (5.0, 30.0, 300.0):
+            if caller == "freebayes" and coverage == 300.0:
+                continue
+            for status, count in (("TP", 180), ("FP", 25)):
+                if caller == "gatk" and coverage == 5.0 and status == "FP":
+                    continue
+                if caller == "join_per_sample" and coverage == 30.0 and status == "FP":
+                    count = 1
+                for index in range(count):
+                    position += 1
+                    if index % 37 == 0:
+                        qual = 0.0
+                    elif index % 23 == 0:
+                        qual = generator.uniform(2_000.0, 20_000.0)
+                    else:
+                        qual = round(generator.lognormvariate(3.5, 0.8), 2)
+                    records.append(
+                        QualityRecord(
+                            run_id=f"cov{coverage:g}_seed{42 + index % 3}",
+                            caller=caller,
+                            sample_id=("HG002", "HG003", "HG004")[index % 3],
+                            coverage=coverage,
+                            variant_type="SNP",
+                            status=status,
+                            qual=qual,
+                            truth_total=100,
+                            chrom="chr1",
+                            pos=position,
+                            ref="A",
+                            alt="C",
+                        )
+                    )
+    return records
+
+
+def _raw_box_values(records, *, caller, coverage, status, log_floor, log_y):
+    return [
+        max(record.qual, log_floor) if log_y else record.qual
+        for record in records
+        if record.caller == caller and record.coverage == coverage and record.status == status
+    ]
+
+
+@pytest.mark.parametrize("log_y", [False, True], ids=["linear", "log"])
+def test_the_boxplot_summary_carries_the_statistics_matplotlib_draws(log_y: bool) -> None:
+    """Quartiles, whisker ends and fliers are matplotlib's own, from every value."""
+    import numpy as np
+    from matplotlib import cbook
+
+    records = _boxplot_fixture_records()
+
+    summary = summarize_quality_boxplot(records, variant_type="SNP", log_y=log_y)
+
+    positive = [record.qual for record in records if record.qual > 0]
+    assert summary.log_floor == max(min(positive) * 0.5, 1e-3)
+    assert summary.coverages == (5.0, 30.0, 300.0)
+    assert [axis.caller for axis in summary.caller_axes] == [
+        caller for caller in CALLER_ORDER if caller in {"gatk", "freebayes", "join_per_sample"}
+    ]
+    keys = {(box.caller, box.coverage, box.status) for box in summary.boxes}
+    assert ("gatk", 5.0, "FP") not in keys
+    assert ("freebayes", 300.0, "TP") not in keys
+    assert len(summary.boxes) == 15
+    for box in summary.boxes:
+        values = _raw_box_values(
+            records,
+            caller=box.caller,
+            coverage=box.coverage,
+            status=box.status,
+            log_floor=summary.log_floor,
+            log_y=log_y,
+        )
+        [expected] = cbook.boxplot_stats([values], whis=BOXPLOT_WHISKER_IQR_MULTIPLE)
+        assert box.count == len(values)
+        assert box.q1 == expected["q1"] == np.percentile(values, 25)
+        assert box.median == expected["med"]
+        assert box.q3 == expected["q3"] == np.percentile(values, 75)
+        assert box.mean == expected["mean"]
+        assert box.whisker_low == expected["whislo"]
+        assert box.whisker_high == expected["whishi"]
+        assert list(box.fliers) == list(expected["fliers"])
+        assert box.minimum == min(values)
+        assert box.maximum == max(values)
+        iqr = box.q3 - box.q1
+        inside = [
+            value
+            for value in values
+            if box.q1 - BOXPLOT_WHISKER_IQR_MULTIPLE * iqr
+            <= value
+            <= box.q3 + BOXPLOT_WHISKER_IQR_MULTIPLE * iqr
+        ]
+        assert box.whisker_low == min(inside)
+        assert box.whisker_high == max(inside)
+        assert all(not box.whisker_low <= value <= box.whisker_high for value in box.fliers)
+        assert all(type(value) is float for value in (box.q1, box.median, box.whisker_high))
+    single = next(
+        box
+        for box in summary.boxes
+        if (box.caller, box.coverage, box.status) == ("join_per_sample", 30.0, "FP")
+    )
+    assert single.count == 1
+    assert single.whisker_low == single.whisker_high == single.median
+
+
+def test_the_boxplot_summary_names_what_it_pooled() -> None:
+    records = _boxplot_fixture_records()
+
+    summary = summarize_quality_boxplot(records, variant_type="SNP", log_y=False)
+
+    box = next(
+        box
+        for box in summary.boxes
+        if (box.caller, box.coverage, box.status) == ("gatk", 30.0, "TP")
+    )
+    assert box.sample_ids == ("HG002", "HG003", "HG004")
+    assert box.run_count == 3
+
+
+def test_the_boxplot_summary_axes_are_the_raw_value_axes() -> None:
+    records = _boxplot_fixture_records()
+    for log_y in (False, True):
+        summary = summarize_quality_boxplot(records, variant_type="SNP", log_y=log_y)
+        for caller_axis in summary.caller_axes:
+            quals = [record.qual for record in records if record.caller == caller_axis.caller]
+            for quantile, expected_axis in (
+                (summary.cap_quantile, caller_axis.capped),
+                (None, caller_axis.full),
+            ):
+                assert expected_axis == boxplot_qual_axis(
+                    quals, quantile=quantile, log_y=log_y, log_floor=summary.log_floor
+                )
+            assert caller_axis.has_nonpositive_qual == any(value <= 0 for value in quals)
+
+
+def _figure_pixels(figure) -> bytes:
+    figure.canvas.draw()
+    return bytes(figure.canvas.buffer_rgba())
+
+
+@pytest.mark.parametrize("log_y", [False, True], ids=["linear", "log"])
+@pytest.mark.parametrize("show_fliers", [True, False], ids=["fliers", "no-fliers"])
+@pytest.mark.parametrize("capped", [True, False], ids=["capped", "full-range"])
+def test_a_boxplot_drawn_from_its_summary_is_the_raw_value_boxplot(
+    log_y: bool, show_fliers: bool, capped: bool
+) -> None:
+    """The figure from precomputed statistics is the figure from every raw value.
+
+    Same boxes, whiskers, caps, medians and fliers (the same line data), same
+    axes, titles and notes -- and the same pixels, which is what a reader sees.
+    """
+    records = _boxplot_fixture_records()
+    raw = plot_quality_by_coverage_status_boxplot(
+        records,
+        variant_type="SNP",
+        show_fliers=show_fliers,
+        log_y=log_y,
+        y_max_quantile=0.99 if capped else None,
+    )
+    summary = summarize_quality_boxplot(records, variant_type="SNP", log_y=log_y)
+
+    drawn = plot_quality_boxplot_summary(summary, show_fliers=show_fliers, capped=capped)
+
+    assert len(drawn.axes) == len(raw.axes) == 3
+    for raw_axis, drawn_axis in zip(raw.axes, drawn.axes, strict=True):
+        assert [line.get_xydata().tolist() for line in drawn_axis.lines] == [
+            line.get_xydata().tolist() for line in raw_axis.lines
+        ]
+        assert [patch.get_path().vertices.tolist() for patch in drawn_axis.patches] == [
+            patch.get_path().vertices.tolist() for patch in raw_axis.patches
+        ]
+        assert drawn_axis.get_ylim() == raw_axis.get_ylim()
+        assert drawn_axis.get_yscale() == raw_axis.get_yscale()
+        assert drawn_axis.get_ylabel() == raw_axis.get_ylabel()
+        assert drawn_axis.get_title(loc="left") == raw_axis.get_title(loc="left")
+        assert [text.get_text() for text in drawn_axis.texts] == [
+            text.get_text() for text in raw_axis.texts
+        ]
+    assert _figure_pixels(drawn) == _figure_pixels(raw)
+
+
+def test_a_boxplot_summary_refuses_a_variant_type_it_has_no_rows_for() -> None:
+    with pytest.raises(ReportingError, match="INDEL"):
+        summarize_quality_boxplot(_boxplot_fixture_records(), variant_type="INDEL", log_y=False)

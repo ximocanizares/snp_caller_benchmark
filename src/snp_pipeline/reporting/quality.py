@@ -865,6 +865,61 @@ def summarize_fp_quality_by_coverage(
     )
 
 
+# The whisker rule of the TP/FP QUAL box plot: matplotlib's default, whiskers
+# at the most extreme values within 1.5 IQR of the box. Named because the
+# precomputed statistics below must use the rule the drawing would.
+BOXPLOT_WHISKER_IQR_MULTIPLE = 1.5
+# Where a log axis draws QUAL 0: half the smallest positive QUAL, never
+# below this floor.
+BOXPLOT_LOG_FLOOR_MIN = 1e-3
+BOXPLOT_LOG_FLOOR_FRACTION = 0.5
+BOXPLOT_STATUS_STYLES = {
+    "TP": ("TP", "#009E73", -0.18),
+    "FP": ("FP", "#D55E00", 0.18),
+}
+BOXPLOT_RC_PARAMS = {
+    "font.family": "sans-serif",
+    "font.size": 9,
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+    "svg.fonttype": "none",
+    "figure.dpi": 150,
+    "savefig.dpi": 300,
+}
+
+
+def _boxplot_width(statuses: tuple[str, ...]) -> float:
+    return 0.28 if len(statuses) > 1 else 0.52
+
+
+def _boxplot_log_floor(positive_quals: list[float]) -> float:
+    return (
+        max(min(positive_quals) * BOXPLOT_LOG_FLOOR_FRACTION, BOXPLOT_LOG_FLOOR_MIN)
+        if positive_quals
+        else BOXPLOT_LOG_FLOOR_MIN
+    )
+
+
+def _boxplot_artist_props(color: str) -> dict[str, dict[str, object]]:
+    return {
+        "medianprops": {"color": "white", "linewidth": 1.4},
+        "boxprops": {
+            "facecolor": color,
+            "edgecolor": color,
+            "alpha": 0.62,
+        },
+        "whiskerprops": {"color": color, "linewidth": 1.2},
+        "capprops": {"color": color, "linewidth": 1.2},
+        "flierprops": {
+            "marker": "o",
+            "markersize": 2.5,
+            "markerfacecolor": color,
+            "markeredgecolor": "none",
+            "alpha": 0.35,
+        },
+    }
+
+
 def plot_quality_by_coverage_status_boxplot(
     records: list[QualityRecord],
     *,
@@ -893,29 +948,12 @@ def plot_quality_by_coverage_status_boxplot(
         f"{coverage:g}x" if coverage <= 100 else f"{coverage:g}x"
         for coverage in coverages
     ]
-    status_styles = {
-        "TP": ("TP", "#009E73", -0.18),
-        "FP": ("FP", "#D55E00", 0.18),
-    }
-    position_width = 0.28 if len(statuses) > 1 else 0.52
+    status_styles = BOXPLOT_STATUS_STYLES
+    position_width = _boxplot_width(statuses)
     positive_quals = sorted(record.qual for record in selected if record.qual > 0)
-    log_floor = (
-        max(min(positive_quals) * 0.5, 1e-3)
-        if positive_quals
-        else 1e-3
-    )
+    log_floor = _boxplot_log_floor(positive_quals)
 
-    with plt.rc_context(
-        {
-            "font.family": "sans-serif",
-            "font.size": 9,
-            "axes.spines.top": False,
-            "axes.spines.right": False,
-            "svg.fonttype": "none",
-            "figure.dpi": 150,
-            "savefig.dpi": 300,
-        }
-    ):
+    with plt.rc_context(BOXPLOT_RC_PARAMS):
         fig, axes = plt.subplots(
             len(callers),
             1,
@@ -953,21 +991,7 @@ def plot_quality_by_coverage_status_boxplot(
                         widths=position_width,
                         patch_artist=True,
                         showfliers=show_fliers,
-                        medianprops={"color": "white", "linewidth": 1.4},
-                        boxprops={
-                            "facecolor": color,
-                            "edgecolor": color,
-                            "alpha": 0.62,
-                        },
-                        whiskerprops={"color": color, "linewidth": 1.2},
-                        capprops={"color": color, "linewidth": 1.2},
-                        flierprops={
-                            "marker": "o",
-                            "markersize": 2.5,
-                            "markerfacecolor": color,
-                            "markeredgecolor": "none",
-                            "alpha": 0.35,
-                        },
+                        **_boxplot_artist_props(color),
                     )
                     for patch in boxplot["boxes"]:
                         patch.set_facecolor(color)
@@ -1016,6 +1040,281 @@ def plot_quality_by_coverage_status_boxplot(
         axes[-1][0].set_xticks(range(1, len(coverages) + 1), coverage_labels)
         axes[-1][0].set_xlabel("Coverage")
         fig.suptitle(f"{variant_type} QUAL distributions by coverage and status")
+        fig.tight_layout()
+        return fig
+
+
+@dataclass(frozen=True)
+class QualBox:
+    """One box of the TP/FP QUAL box plot: what matplotlib draws, from every value.
+
+    The values are a caller's alleles of one status at one coverage, pooled
+    over the samples and runs named here. On a log axis they are the values
+    as drawn -- QUAL 0 moved to the axis floor -- so these statistics are the
+    ones the log panel draws, which differ from the linear panel's wherever a
+    box holds a QUAL 0. ``fliers`` are in matplotlib's order (those below the
+    low whisker, then those above the high one, each in input order).
+    """
+
+    caller: str
+    coverage: float
+    status: str
+    count: int
+    mean: float
+    median: float
+    q1: float
+    q3: float
+    whisker_low: float
+    whisker_high: float
+    minimum: float
+    maximum: float
+    fliers: tuple[float, ...]
+    sample_ids: tuple[str, ...]
+    run_count: int
+
+    def bxp_stats(self) -> dict[str, object]:
+        """The statistics in the shape ``Axes.bxp`` draws."""
+        return {
+            "med": self.median,
+            "q1": self.q1,
+            "q3": self.q3,
+            "whislo": self.whisker_low,
+            "whishi": self.whisker_high,
+            "mean": self.mean,
+            "fliers": list(self.fliers),
+        }
+
+
+@dataclass(frozen=True)
+class QualBoxplotCallerAxis:
+    """One caller panel's y axis, capped and full range, and its QUAL 0 note."""
+
+    caller: str
+    capped: BoxplotQualAxis
+    full: BoxplotQualAxis
+    has_nonpositive_qual: bool
+
+
+@dataclass(frozen=True)
+class QualBoxplotSummary:
+    """Everything the TP/FP QUAL box plot of one variant type and y scale draws.
+
+    Built from every allele by ``summarize_quality_boxplot``; drawn by
+    ``plot_quality_boxplot_summary`` without the alleles. ``coverages`` are
+    the x positions shared by every caller panel, ``caller_axes`` the panels
+    in caller order.
+    """
+
+    variant_type: str
+    log_y: bool
+    log_floor: float
+    cap_quantile: float
+    statuses: tuple[str, ...]
+    coverages: tuple[float, ...]
+    boxes: tuple[QualBox, ...]
+    caller_axes: tuple[QualBoxplotCallerAxis, ...]
+
+
+def _check_boxplot_statuses(statuses: tuple[str, ...]) -> None:
+    for status in statuses:
+        if status not in {"TP", "FP"}:
+            raise ReportingError(f"Unsupported quality status: {status}")
+
+
+def summarize_quality_boxplot(
+    records: Iterable[QualityRecord],
+    *,
+    variant_type: str,
+    log_y: bool,
+    statuses: tuple[str, ...] = ("TP", "FP"),
+    cap_quantile: float = DISTRIBUTION_AXIS_PERCENTILE,
+) -> QualBoxplotSummary:
+    """The statistics ``plot_quality_by_coverage_status_boxplot`` draws, per box.
+
+    Each box's statistics are ``matplotlib.cbook.boxplot_stats`` -- the
+    function ``Axes.boxplot`` itself calls -- over the box's values with the
+    whisker rule of ``BOXPLOT_WHISKER_IQR_MULTIPLE``, so a figure drawn from
+    them with ``Axes.bxp`` is the figure drawn from the values. The per-caller
+    axes are ``boxplot_qual_axis`` over the caller's values, capped at
+    ``cap_quantile`` and full range. The coverages and the log floor come from
+    every selected allele, as in the raw-value figure.
+    """
+    from matplotlib import cbook
+
+    _check_boxplot_statuses(statuses)
+    if not 0 < cap_quantile <= 1:
+        raise ReportingError("cap_quantile must be greater than zero and at most one.")
+    selected = [
+        record
+        for record in records
+        if record.variant_type == variant_type and record.status in statuses
+    ]
+    callers = [caller for caller in CALLER_ORDER if any(r.caller == caller for r in selected)]
+    if not callers:
+        raise ReportingError(f"No quality rows for variant type {variant_type}.")
+    coverages = tuple(sorted({record.coverage for record in selected}))
+    log_floor = _boxplot_log_floor(sorted(record.qual for record in selected if record.qual > 0))
+
+    grouped: dict[tuple[str, float, str], list[QualityRecord]] = defaultdict(list)
+    quals_by_caller: dict[str, list[float]] = defaultdict(list)
+    for record in selected:
+        grouped[(record.caller, record.coverage, record.status)].append(record)
+        quals_by_caller[record.caller].append(record.qual)
+
+    boxes: list[QualBox] = []
+    for caller in callers:
+        for coverage in coverages:
+            for status in statuses:
+                group = grouped.get((caller, coverage, status))
+                if not group:
+                    continue
+                values = [
+                    max(record.qual, log_floor) if log_y else record.qual for record in group
+                ]
+                [stats] = cbook.boxplot_stats([values], whis=BOXPLOT_WHISKER_IQR_MULTIPLE)
+                boxes.append(
+                    QualBox(
+                        caller=caller,
+                        coverage=coverage,
+                        status=status,
+                        count=len(values),
+                        mean=float(stats["mean"]),
+                        median=float(stats["med"]),
+                        q1=float(stats["q1"]),
+                        q3=float(stats["q3"]),
+                        whisker_low=float(stats["whislo"]),
+                        whisker_high=float(stats["whishi"]),
+                        minimum=min(values),
+                        maximum=max(values),
+                        fliers=tuple(float(value) for value in stats["fliers"]),
+                        sample_ids=tuple(sorted({record.sample_id for record in group})),
+                        run_count=len({record.run_id for record in group}),
+                    )
+                )
+    caller_axes = tuple(
+        QualBoxplotCallerAxis(
+            caller=caller,
+            capped=boxplot_qual_axis(
+                quals_by_caller[caller], quantile=cap_quantile, log_y=log_y, log_floor=log_floor
+            ),
+            full=boxplot_qual_axis(
+                quals_by_caller[caller], quantile=None, log_y=log_y, log_floor=log_floor
+            ),
+            has_nonpositive_qual=any(value <= 0 for value in quals_by_caller[caller]),
+        )
+        for caller in callers
+    )
+    return QualBoxplotSummary(
+        variant_type=variant_type,
+        log_y=log_y,
+        log_floor=log_floor,
+        cap_quantile=cap_quantile,
+        statuses=statuses,
+        coverages=coverages,
+        boxes=tuple(boxes),
+        caller_axes=caller_axes,
+    )
+
+
+def plot_quality_boxplot_summary(
+    summary: QualBoxplotSummary,
+    *,
+    show_fliers: bool = True,
+    capped: bool = True,
+) -> Figure:
+    """The TP/FP QUAL box plot, drawn from precomputed statistics with ``Axes.bxp``.
+
+    The same figure ``plot_quality_by_coverage_status_boxplot`` draws from
+    the alleles -- boxes, whiskers, fliers, axes, cap notes -- with the y
+    scale the summary was built for and the y range ``capped`` at the
+    summary's ``cap_quantile`` or reaching every value.
+    """
+    if not summary.caller_axes:
+        raise ReportingError(f"No quality rows for variant type {summary.variant_type}.")
+    statuses = summary.statuses
+    log_y = summary.log_y
+    quantile = summary.cap_quantile if capped else None
+    coverage_labels = [f"{coverage:g}x" for coverage in summary.coverages]
+    coverage_index = {coverage: index for index, coverage in enumerate(summary.coverages)}
+    boxes = {(box.caller, box.coverage, box.status): box for box in summary.boxes}
+    position_width = _boxplot_width(statuses)
+
+    with plt.rc_context(BOXPLOT_RC_PARAMS):
+        fig, axes = plt.subplots(
+            len(summary.caller_axes),
+            1,
+            figsize=(8.8, 2.5 * len(summary.caller_axes)),
+            sharex=True,
+            squeeze=False,
+        )
+        for row_index, caller_axis in enumerate(summary.caller_axes):
+            caller = caller_axis.caller
+            axis = axes[row_index][0]
+            for status in statuses:
+                label, color, offset = BOXPLOT_STATUS_STYLES[status]
+                caller_boxes = [
+                    boxes[(caller, coverage, status)]
+                    for coverage in summary.coverages
+                    if (caller, coverage, status) in boxes
+                ]
+                if not caller_boxes:
+                    continue
+                artist_props = _boxplot_artist_props(color)
+                # What Axes.boxplot adds to the box properties of a patch box
+                # before handing them to bxp.
+                artist_props["boxprops"]["linestyle"] = "solid"
+                drawn = axis.bxp(
+                    [box.bxp_stats() for box in caller_boxes],
+                    positions=[
+                        coverage_index[box.coverage] + 1 + (offset if len(statuses) > 1 else 0)
+                        for box in caller_boxes
+                    ],
+                    widths=position_width,
+                    patch_artist=True,
+                    shownotches=plt.rcParams["boxplot.notch"],
+                    showmeans=plt.rcParams["boxplot.showmeans"],
+                    showcaps=plt.rcParams["boxplot.showcaps"],
+                    showbox=plt.rcParams["boxplot.showbox"],
+                    meanline=plt.rcParams["boxplot.meanline"],
+                    showfliers=show_fliers,
+                    meanprops={},
+                    **artist_props,
+                )
+                for patch in drawn["boxes"]:
+                    patch.set_facecolor(color)
+                axis.plot([], [], color=color, linewidth=6, alpha=0.62, label=label)
+            if log_y:
+                axis.set_yscale("log")
+            y_axis = caller_axis.capped if capped else caller_axis.full
+            axis.set_ylim(bottom=y_axis.lower, top=y_axis.upper)
+            cap_note = boxplot_cap_note(y_axis, quantile=quantile)
+            if cap_note:
+                axis.set_title(cap_note, loc="left", fontsize=7.5, color="#555555")
+            if log_y and caller_axis.has_nonpositive_qual:
+                axis.text(
+                    0.01,
+                    0.96,
+                    f"QUAL=0 drawn at {summary.log_floor:g}",
+                    ha="left",
+                    va="top",
+                    fontsize=7,
+                    color="#666666",
+                    transform=axis.transAxes,
+                )
+            axis.set_ylabel(
+                f"{CALLER_LABELS[caller]}\nQUAL"
+                + (
+                    f"\n({AXIS_NOT_FROM_ZERO_NOTE})"
+                    if not log_y and y_axis.lower > 0
+                    else ""
+                )
+            )
+            axis.grid(color="#D9D9D9", linewidth=0.6, axis="y")
+            axis.set_axisbelow(True)
+            axis.legend(frameon=False, fontsize=8, loc="upper right")
+        axes[-1][0].set_xticks(range(1, len(summary.coverages) + 1), coverage_labels)
+        axes[-1][0].set_xlabel("Coverage")
+        fig.suptitle(f"{summary.variant_type} QUAL distributions by coverage and status")
         fig.tight_layout()
         return fig
 
