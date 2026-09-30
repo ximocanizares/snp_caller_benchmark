@@ -52,7 +52,9 @@ import csv
 import hashlib
 import io
 import json
+import os
 import sys
+import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -698,6 +700,32 @@ def _build_id(fingerprints: Mapping[str, object], parameters: Mapping[str, objec
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _write_atomically(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` through a temporary file in the same directory.
+
+    ``os.replace`` swaps the whole file in, so a reader sees the old file or
+    the new one and never a partial write.
+    """
+    handle = tempfile.NamedTemporaryFile(
+        "w",
+        encoding="utf-8",
+        newline="",
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        delete=False,
+    )
+    try:
+        with handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(handle.name, path)
+    except BaseException:
+        Path(handle.name).unlink(missing_ok=True)
+        raise
+
+
 def build_trio_summary_tables(
     inputs: TrioSummaryInputs,
     output_dir: Path,
@@ -721,7 +749,9 @@ def build_trio_summary_tables(
     for key, spec in TRIO_SUMMARY_TABLE_SPECS.items():
         text = _tsv_text(spec, rows[key])
         path = output_dir / spec.filename
-        path.write_text(text, encoding="utf-8")
+        # The table first, its sidecar last: a reader that meets the new table
+        # beside the old sidecar refuses it on the checksum.
+        _write_atomically(path, text)
         sidecar = {
             "table": spec.key,
             "description": spec.description,
@@ -736,8 +766,8 @@ def build_trio_summary_tables(
             "command": list(command),
             "tool_versions": _tool_versions(),
         }
-        Path(f"{path}.metadata.json").write_text(
-            json.dumps(sidecar, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        _write_atomically(
+            Path(f"{path}.metadata.json"), json.dumps(sidecar, indent=2, sort_keys=True) + "\n"
         )
         written[key] = path
     return written
@@ -777,52 +807,99 @@ class LoadedTable:
     problem: str | None
 
 
+FINGERPRINT_KEYS = ("path", "present", "size_bytes", "mtime_ns", "sha256")
+
+
+def _recorded_inputs_problem(spec: TrioSummaryTableSpec, metadata: Mapping) -> str | None:
+    """Why a sidecar's input record cannot be checked, or None when it can."""
+    inputs = metadata.get("inputs")
+    if not isinstance(inputs, dict) or set(inputs) != set(spec.inputs):
+        return (
+            f"has a sidecar that does not record its inputs "
+            f"({', '.join(spec.inputs)}), so whether it is current cannot be checked"
+        )
+    for role, fingerprint in inputs.items():
+        if not isinstance(fingerprint, dict) or not set(FINGERPRINT_KEYS) <= set(fingerprint):
+            return f"has a sidecar whose record of the {role} input is incomplete"
+    return None
+
+
 def load_trio_summary_table(tables_dir: Path, spec: TrioSummaryTableSpec) -> LoadedTable:
-    """One table with its sidecar, or the reason it is refused. Never raises."""
+    """One table with its sidecar, or the reason it is refused. Never raises.
+
+    Refused: a table or sidecar that is missing or unreadable; a sidecar that
+    is not a JSON object, is of another schema, or does not record its inputs;
+    a table whose SHA-256 or row count is not the one its sidecar records (it
+    was changed or cut after it was written); a header that is not the
+    schema's; a row of another schema, with fields missing or extra, or with
+    a value that does not parse as its column's type.
+    """
     path = Path(tables_dir) / spec.filename
     sidecar_path = Path(f"{path}.metadata.json")
+
+    def refused(reason: str) -> LoadedTable:
+        return LoadedTable([], None, _refusal(spec, path, reason))
+
     if not path.is_file():
-        return LoadedTable([], None, _refusal(spec, path, "has not been built"))
+        return refused("has not been built")
     if not sidecar_path.is_file():
-        return LoadedTable([], None, _refusal(spec, path, "has no `.metadata.json` sidecar"))
+        return refused("has no `.metadata.json` sidecar")
     try:
         metadata = json.loads(sidecar_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        return LoadedTable([], None, _refusal(spec, path, f"has an unreadable sidecar: {error}"))
+    except (OSError, ValueError) as error:
+        return refused(f"has an unreadable sidecar: {error}")
+    if not isinstance(metadata, dict):
+        return refused("has a sidecar that is not a JSON object")
     if metadata.get("schema_version") != spec.schema_version:
-        return LoadedTable(
-            [],
-            None,
-            _refusal(
-                spec,
-                path,
-                f"is schema {metadata.get('schema_version')!r}, not {spec.schema_version!r}",
-            ),
+        return refused(
+            f"has a sidecar of schema {metadata.get('schema_version')!r}, "
+            f"not {spec.schema_version!r}"
         )
-    kinds = {column.name: column.kind for column in spec.columns}
+    inputs_problem = _recorded_inputs_problem(spec, metadata)
+    if inputs_problem:
+        return refused(inputs_problem)
+    if metadata.get("columns") != list(spec.fieldnames):
+        return refused("has a sidecar whose columns are not its schema's")
     try:
-        with path.open(encoding="utf-8", newline="") as handle:
-            reader = csv.DictReader(handle, delimiter="\t")
-            if tuple(reader.fieldnames or ()) != spec.fieldnames:
-                return LoadedTable(
-                    [], None, _refusal(spec, path, "has columns that are not its schema's")
-                )
-            rows = []
-            for line_number, row in enumerate(reader, start=2):
-                if row["schema_version"] != spec.schema_version:
-                    return LoadedTable(
-                        [],
-                        None,
-                        _refusal(
-                            spec,
-                            path,
-                            f"line {line_number} is schema {row['schema_version']!r}, "
-                            f"not {spec.schema_version!r}",
-                        ),
-                    )
-                rows.append({name: _parse(row[name], kind) for name, kind in kinds.items()})
-    except (OSError, ValueError, KeyError) as error:
-        return LoadedTable([], None, _refusal(spec, path, f"cannot be read: {error}"))
+        data = path.read_bytes()
+    except OSError as error:
+        return refused(f"cannot be read: {error}")
+    if hashlib.sha256(data).hexdigest() != metadata.get("sha256"):
+        return refused(
+            "does not match the checksum its sidecar records: it was changed or cut "
+            "after it was written"
+        )
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        return refused(f"is not UTF-8: {error}")
+    reader = csv.DictReader(io.StringIO(text, newline=""), delimiter="\t")
+    if tuple(reader.fieldnames or ()) != spec.fieldnames:
+        return refused("has columns that are not its schema's")
+    kinds = {column.name: column.kind for column in spec.columns}
+    rows = []
+    for line_number, row in enumerate(reader, start=2):
+        # DictReader files the extra fields of a long row under None and fills
+        # the missing fields of a short one with None.
+        extra = row.pop(None, None) or []
+        if extra or None in row.values():
+            fields = sum(value is not None for value in row.values()) + len(extra)
+            return refused(
+                f"line {line_number} has {fields} fields, not {len(spec.fieldnames)}"
+            )
+        if row["schema_version"] != spec.schema_version:
+            return refused(
+                f"line {line_number} is schema {row['schema_version']!r}, "
+                f"not {spec.schema_version!r}"
+            )
+        try:
+            rows.append({name: _parse(row[name], kind) for name, kind in kinds.items()})
+        except ValueError as error:
+            return refused(f"line {line_number} does not parse: {error}")
+    if len(rows) != metadata.get("rows"):
+        return refused(
+            f"has {len(rows)} rows where its sidecar records {metadata.get('rows')!r}"
+        )
     return LoadedTable(rows, metadata, None)
 
 
@@ -861,14 +938,20 @@ def input_changes(
             continue
         if not exists:
             continue
-        stat = resolved.stat()
-        if (stat.st_size, stat.st_mtime_ns) == (
-            fingerprint.get("size_bytes"),
-            fingerprint.get("mtime_ns"),
-        ):
+        try:
+            stat = resolved.stat()
+            if (stat.st_size, stat.st_mtime_ns) == (
+                fingerprint.get("size_bytes"),
+                fingerprint.get("mtime_ns"),
+            ):
+                continue
+            if resolved not in hashes:
+                hashes[resolved] = _sha256(resolved)
+        except OSError as error:
+            changes[role] = (
+                f"`{resolved.name}` could not be read to check whether it changed ({error})"
+            )
             continue
-        if resolved not in hashes:
-            hashes[resolved] = _sha256(resolved)
         if hashes[resolved] != fingerprint.get("sha256"):
             changes[role] = f"`{resolved.name}` changed after the summary was built"
     return changes
@@ -1023,6 +1106,16 @@ def qual_boxplot_summary_from_rows(
             total_count=int(row["value_count"]),
         )
 
+    for caller, ranges in by_caller.items():
+        for y_range in Y_RANGES:
+            if y_range not in ranges:
+                raise ReportingError(
+                    f"The {variant_type} {y_scale} box plot has no {y_range!r} axis row "
+                    f"for {caller}; the axes table is incomplete. Rebuild it with "
+                    f"`{TRIO_SUMMARY_TABLES_COMMAND}`.",
+                    code="TRIO_SUMMARY_QUAL_AXIS_MISSING",
+                    context={"caller": caller, "y_range": y_range},
+                )
     caller_axes = tuple(
         QualBoxplotCallerAxis(
             caller=caller,

@@ -373,20 +373,195 @@ def test_a_missing_summary_is_a_refusal_that_names_the_build_command(tmp_path: P
     assert tables.stale_notes == ()
 
 
-def test_a_table_of_another_schema_version_is_refused_not_read(built: Path) -> None:
+def _rewrite_consistently(path: Path, text: str) -> None:
+    """Replace a table's text and update its sidecar's checksum and row count to match.
+
+    A table that is wrong but agrees with its sidecar is what the checks
+    after the integrity check exist for.
+    """
+    import hashlib
+
+    path.write_text(text, encoding="utf-8")
+    sidecar_path = Path(f"{path}.metadata.json")
+    sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    sidecar["sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    sidecar["rows"] = len(text.splitlines()) - 1
+    sidecar_path.write_text(json.dumps(sidecar), encoding="utf-8")
+
+
+def _edit_sidecar(path: Path, **changes: object) -> None:
+    sidecar_path = Path(f"{path}.metadata.json")
+    sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    for key, value in changes.items():
+        if value is None:
+            sidecar.pop(key, None)
+        else:
+            sidecar[key] = value
+    sidecar_path.write_text(json.dumps(sidecar), encoding="utf-8")
+
+
+def _only_refused(tables, key: str, *phrases: str) -> None:
+    assert tables.rows(key) == []
+    problem = tables.problem(key)
+    assert problem is not None
+    for phrase in phrases:
+        assert phrase in problem, problem
+    assert TRIO_SUMMARY_TABLES_COMMAND in problem
+    for other in TRIO_SUMMARY_TABLE_SPECS:
+        if other != key:
+            assert tables.problem(other) is None, other
+
+
+def test_a_row_of_another_schema_version_is_refused_not_read(built: Path) -> None:
     spec = TRIO_SUMMARY_TABLE_SPECS["accuracy_trend"]
     path = built / spec.filename
-    path.write_text(
-        path.read_text(encoding="utf-8").replace(spec.schema_version, "giab-other-v0"),
-        encoding="utf-8",
-    )
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    lines[3] = lines[3].replace(spec.schema_version, "giab-other-v0")
+    _rewrite_consistently(path, "".join(lines))
+
+    _only_refused(load_trio_summary_tables(built), "accuracy_trend", "giab-other-v0", "line 4")
+
+
+def test_a_sidecar_of_another_schema_version_is_refused(built: Path) -> None:
+    path = built / TRIO_SUMMARY_TABLE_SPECS["pareto"].filename
+    _edit_sidecar(path, schema_version="giab-other-v0")
+
+    _only_refused(load_trio_summary_tables(built), "pareto", "giab-other-v0")
+
+
+def test_a_table_whose_header_is_not_its_schemas_is_refused(built: Path) -> None:
+    path = built / TRIO_SUMMARY_TABLE_SPECS["gq_dp_trend"].filename
+    text = path.read_text(encoding="utf-8")
+    _rewrite_consistently(path, text.replace("mean_gq", "mean_genotype_quality", 1))
+
+    _only_refused(load_trio_summary_tables(built), "gq_dp_trend", "columns")
+
+
+def test_a_row_with_a_field_too_many_or_too_few_is_refused(built: Path) -> None:
+    for key, edit in (("accuracy_trend", "\textra"), ("caller_output_trend", None)):
+        path = built / TRIO_SUMMARY_TABLE_SPECS[key].filename
+        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+        if edit is None:
+            lines[2] = "\t".join(lines[2].split("\t")[:5]) + "\n"
+        else:
+            lines[2] = lines[2].rstrip("\n") + edit + "\n"
+        _rewrite_consistently(path, "".join(lines))
 
     tables = load_trio_summary_tables(built)
 
-    assert tables.rows("accuracy_trend") == []
-    assert "giab-other-v0" in tables.problem("accuracy_trend")
-    assert TRIO_SUMMARY_TABLES_COMMAND in tables.problem("accuracy_trend")
-    assert tables.problem("caller_output_trend") is None
+    for key in ("accuracy_trend", "caller_output_trend"):
+        assert tables.rows(key) == []
+        assert "line 3" in tables.problem(key), tables.problem(key)
+
+
+def test_a_table_cut_mid_line_is_refused_not_raised(built: Path) -> None:
+    path = built / TRIO_SUMMARY_TABLE_SPECS["qual_boxplot"].filename
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text[: len(text) // 2], encoding="utf-8")
+
+    _only_refused(load_trio_summary_tables(built), "qual_boxplot", "checksum")
+
+
+def test_a_table_cut_at_a_line_boundary_is_refused(built: Path) -> None:
+    """Whole lines missing parse cleanly; only the sidecar can tell."""
+    path = built / TRIO_SUMMARY_TABLE_SPECS["qual_boxplot_fliers"].filename
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    path.write_text("".join(lines[:-3]), encoding="utf-8")
+
+    _only_refused(load_trio_summary_tables(built), "qual_boxplot_fliers", "checksum")
+
+
+def test_a_row_count_that_disagrees_with_the_sidecar_is_refused(built: Path) -> None:
+    path = built / TRIO_SUMMARY_TABLE_SPECS["pareto_missing"].filename
+    sidecar = json.loads(Path(f"{path}.metadata.json").read_text(encoding="utf-8"))
+    _edit_sidecar(path, rows=sidecar["rows"] + 1)
+
+    _only_refused(load_trio_summary_tables(built), "pareto_missing", "rows")
+
+
+@pytest.mark.parametrize(
+    "sidecar_text", ["[1, 2]", '"a string"', "null"], ids=["list", "string", "null"]
+)
+def test_a_sidecar_that_is_not_a_json_object_is_refused(built: Path, sidecar_text: str) -> None:
+    path = built / TRIO_SUMMARY_TABLE_SPECS["accuracy_trend"].filename
+    Path(f"{path}.metadata.json").write_text(sidecar_text, encoding="utf-8")
+
+    _only_refused(load_trio_summary_tables(built), "accuracy_trend", "JSON object")
+
+
+def test_a_sidecar_that_records_no_inputs_is_refused_not_taken_as_fresh(built: Path) -> None:
+    path = built / TRIO_SUMMARY_TABLE_SPECS["accuracy_trend"].filename
+    _edit_sidecar(path, inputs=None)
+
+    _only_refused(load_trio_summary_tables(built), "accuracy_trend", "inputs")
+
+
+def test_an_unreadable_input_is_a_note_not_an_exception(built: Path) -> None:
+    quality = built / "quality.tsv"
+    stat = quality.stat()
+    os.utime(quality, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
+    quality.chmod(0)
+    try:
+        if os.access(quality, os.R_OK):
+            pytest.skip("running with permissions that read any file")
+        tables = load_trio_summary_tables(built)
+    finally:
+        quality.chmod(0o644)
+
+    [note] = tables.stale_notes_for("qual_boxplot")
+    assert "quality.tsv" in note and "could not be read" in note
+    assert tables.stale_notes_for("accuracy_trend") == ()
+    assert tables.problem("qual_boxplot") is None
+
+
+def test_a_box_plot_axis_row_missing_a_range_is_a_typed_refusal(built: Path) -> None:
+    from snp_pipeline.errors import ReportingError
+
+    tables = load_trio_summary_tables(built)
+    axes = [row for row in tables.rows("qual_boxplot_axes") if row["y_range"] != "full"]
+
+    with pytest.raises(ReportingError, match="full") as error:
+        qual_boxplot_summary_from_rows(
+            tables.rows("qual_boxplot"),
+            tables.rows("qual_boxplot_fliers"),
+            axes,
+            variant_type="SNP",
+            y_scale="linear",
+        )
+    assert error.value.code == "TRIO_SUMMARY_QUAL_AXIS_MISSING"
+
+
+def test_each_table_is_replaced_whole_and_before_its_sidecar(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A reader never sees half a table, and never a new sidecar over an old table."""
+    tables_dir = tmp_path / "tables"
+    tables_dir.mkdir()
+    _write_inputs(tables_dir)
+    replaced: list[tuple[str, str]] = []
+    real_replace = os.replace
+
+    def recording_replace(source, target):
+        replaced.append((Path(source).name, Path(target).name))
+        real_replace(source, target)
+
+    monkeypatch.setattr(os, "replace", recording_replace)
+
+    build_trio_summary_tables(default_trio_summary_inputs(tables_dir), tables_dir, command=["t"])
+
+    targets = [target for _source, target in replaced]
+    for spec in TRIO_SUMMARY_TABLE_SPECS.values():
+        assert spec.filename in targets
+        sidecar = f"{spec.filename}.metadata.json"
+        assert targets.index(spec.filename) < targets.index(sidecar)
+    assert all(source != target for source, target in replaced)
+    leftovers = {path.name for path in tables_dir.iterdir()} - set(targets) - {
+        "accuracy.tsv",
+        "quality.tsv",
+        "mendelian.tsv",
+        "genotype_quality_summary.tsv",
+    }
+    assert leftovers == set()
 
 
 def test_an_absent_input_gives_empty_tables_that_say_it_was_absent(tmp_path: Path) -> None:
