@@ -19,12 +19,14 @@ from snp_pipeline.reporting.quality import (
     CAPPED_TICK_LABEL_GAP_POINTS,
     FRACTION_AXIS_MIN_SPAN,
     FRACTION_AXIS_PADDING,
+    PLATEAU_ZOOM_FACTOR,
     SWEEP_CURVE_ALPHA,
     SWEEP_CURVE_LINEWIDTH,
     SWEEP_REPLICATE_ALPHA,
     SWEEP_REPLICATE_LINEWIDTH,
     _make_room_for_capped_ends,
     _threshold_axis_limit,
+    f1_plateau_window,
     best_genotype_quality_thresholds,
     best_quality_thresholds,
     fraction_axis_limits,
@@ -225,7 +227,8 @@ def test_quality_plots_render() -> None:
     sweep = plot_quality_sweep(quality_sweep(records), variant_type="SNP")
 
     assert len(distribution.axes) == 1
-    assert len(sweep.axes) == 2
+    # Precision-recall, F1 by threshold, and the zoom of the F1 plateau.
+    assert len(sweep.axes) == 3
 
 
 def test_fp_quality_by_coverage_summary_and_plot_render() -> None:
@@ -1316,7 +1319,7 @@ def test_no_quality_sweep_row_or_curve_can_report_f1_above_one() -> None:
     records = make_replicated_records()
     sweep_rows = quality_sweep_by_run(records)
     figure = plot_quality_sweep(sweep_rows, variant_type="INDEL")
-    precision_recall_axis, threshold_axis = figure.axes
+    precision_recall_axis, threshold_axis, _plateau_axis = figure.axes
 
     assert sweep_rows
     for row in (*sweep_rows, *best_quality_thresholds(sweep_rows)):
@@ -1353,7 +1356,7 @@ def test_quality_sweep_panel_draws_one_curve_per_run_and_caller() -> None:
         quality_sweep_by_run(make_replicated_records()),
         variant_type="INDEL",
     )
-    precision_recall_axis, threshold_axis = figure.axes
+    precision_recall_axis, threshold_axis, _plateau_axis = figure.axes
 
     expected = {
         f"{caller}|{run_id}" for caller in SWEEP_CALLERS for run_id in SWEEP_RUNS
@@ -1394,8 +1397,11 @@ def test_quality_sweep_legend_names_the_callers_not_the_runs() -> None:
     expected = [
         CALLER_LABELS[caller] for caller in CALLER_ORDER if caller in SWEEP_CALLERS
     ]
-    for axis in figure.axes:
+    # The zoom panel repeats the curves of the panel beside it, colours and
+    # all, so it does not repeat their legend.
+    for axis in figure.axes[:2]:
         assert [text.get_text() for text in axis.get_legend().get_texts()] == expected
+    assert figure.axes[2].get_legend() is None
 
 
 def test_quality_sweep_panel_draws_a_single_run_at_full_weight() -> None:
@@ -1573,7 +1579,7 @@ def test_the_qual_sweep_fits_recall_precision_and_f1_to_their_own_ranges() -> No
 
     figure = plot_quality_sweep(rows, variant_type="SNP")
 
-    precision_recall_axis, threshold_axis = figure.axes
+    precision_recall_axis, threshold_axis, _plateau_axis = figure.axes
     assert precision_recall_axis.get_xlim() == pytest.approx(
         fraction_axis_limits([float(row["recall"]) for row in rows])
     )
@@ -1588,7 +1594,7 @@ def test_the_qual_sweep_fits_recall_precision_and_f1_to_their_own_ranges() -> No
 def test_the_qual_sweep_marks_each_metric_axis_that_does_not_start_at_zero() -> None:
     rows = quality_sweep(four_caller_qual_callset())
     figure = plot_quality_sweep(rows, variant_type="SNP")
-    precision_recall_axis, threshold_axis = figure.axes
+    precision_recall_axis, threshold_axis, _plateau_axis = figure.axes
 
     for label, limits in (
         (precision_recall_axis.get_xlabel(), precision_recall_axis.get_xlim()),
@@ -2047,3 +2053,95 @@ def test_the_depth_axis_cap_says_the_percentile_only_when_it_is_one(
     cap = depth_axis_cap(value, exact=exact)
 
     assert (cap.value, cap.description) == expected
+
+
+# The zoom of the F1 plateau. The full F1 panel has to reach the thresholds
+# where every curve falls to 0, and that squeezes the plateau -- F1 0.80-0.86
+# on the study's SNP panels, where the optimum sits -- into a thin band.
+
+
+def sweep_row(threshold: float, f1: float, *, caller: str = "gatk", run_id: str = "") -> dict:
+    return {
+        "run_id": run_id,
+        "caller": caller,
+        "caller_label": CALLER_LABELS[caller],
+        "threshold": threshold,
+        "tp": 10,
+        "fp": 1,
+        "precision": 0.9,
+        "recall": 0.8,
+        "f1": f1,
+    }
+
+
+def test_the_plateau_window_holds_every_best_threshold() -> None:
+    rows = quality_sweep_by_run(make_replicated_records())
+    best = [float(row["threshold"]) for row in best_quality_thresholds(rows)]
+
+    (lower, upper), _ylim = f1_plateau_window(rows, linthresh=0.1)
+
+    assert lower == min(float(row["threshold"]) for row in rows)
+    assert all(lower <= threshold <= upper for threshold in best)
+    assert upper == pytest.approx(max(max(best) * PLATEAU_ZOOM_FACTOR, 0.1 * 10))
+
+
+def test_the_plateau_y_axis_is_fitted_only_to_the_points_inside_the_window() -> None:
+    # A plateau at 0.80-0.86 up to QUAL 30, best at 20, then the fall to 0.
+    rows = [sweep_row(float(threshold), 0.80 + 0.06 * threshold / 30) for threshold in range(0, 31)]
+    rows[20]["f1"] = 0.87
+    rows += [sweep_row(float(threshold), 0.0) for threshold in (500.0, 1000.0, 2000.0)]
+
+    (lower, upper), ylim = f1_plateau_window(rows, linthresh=1.0)
+
+    inside = [float(row["f1"]) for row in rows if lower <= float(row["threshold"]) <= upper]
+    assert upper == pytest.approx(20.0 * PLATEAU_ZOOM_FACTOR)
+    assert ylim == pytest.approx(fraction_axis_limits(inside))
+    assert ylim[0] > 0.7
+
+
+def test_the_qual_sweep_draws_the_plateau_zoom_beside_the_full_panels() -> None:
+    rows = quality_sweep(four_caller_qual_callset())
+
+    figure = plot_quality_sweep(rows, variant_type="SNP")
+
+    _precision_recall_axis, threshold_axis, plateau_axis = figure.axes
+    xlim, ylim = f1_plateau_window(
+        rows, linthresh=threshold_axis.xaxis.get_transform().linthresh
+    )
+    assert plateau_axis.get_title() == "SNP: F1 plateau (zoom)"
+    assert plateau_axis.get_xscale() == "symlog"
+    assert plateau_axis.get_xlim() == pytest.approx(xlim)
+    assert plateau_axis.get_ylim() == pytest.approx(ylim)
+    assert (AXIS_NOT_FROM_ZERO_NOTE in plateau_axis.get_ylabel()) == (ylim[0] > 0.0)
+    def curves(axis) -> set:
+        return {line.get_gid() for line in axis.lines if line.get_linestyle() == "-"}
+
+    assert curves(plateau_axis) == curves(threshold_axis)
+    for best in best_quality_thresholds(rows):
+        assert xlim[0] <= float(best["threshold"]) <= xlim[1]
+    markers = [
+        collection for collection in plateau_axis.collections if len(collection.get_offsets())
+    ]
+    assert len(markers) == len(best_quality_thresholds(rows))
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [sweep_row(30.0, 0.667)],
+        [sweep_row(0.0, 0.5)],
+        [sweep_row(float(threshold), 0.8) for threshold in range(0, 11)],
+    ],
+    ids=["single-threshold", "single-threshold-at-zero", "all-equal-f1"],
+)
+def test_a_degenerate_sweep_still_draws_its_plateau_zoom(rows) -> None:
+    # The band is handed in, as the dashboard hands it: a sweep whose only
+    # threshold is 0 has no grid to read one from, and the panel refuses that
+    # on its own, before and apart from the zoom.
+    figure = plot_quality_sweep(rows, variant_type="SNP", linthresh=0.1)
+
+    plateau_axis = figure.axes[2]
+    lower, upper = plateau_axis.get_xlim()
+    bottom, top = plateau_axis.get_ylim()
+    assert lower < upper
+    assert 0.0 <= bottom < top <= 1.0

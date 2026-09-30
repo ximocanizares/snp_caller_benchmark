@@ -1502,6 +1502,44 @@ def _threshold_axis_limit(
     return max(1.0, max(limits, default=0.0) * 1.05)
 
 
+# The zoom of the F1 plateau ends this factor past the largest best-F1
+# threshold on the panel: 0.3 of a decade on the QUAL axis, enough to show the
+# curves turning down after their optimum without reaching their fall to 0.
+PLATEAU_ZOOM_FACTOR = 2.0
+# And never before this many times the linear band's width, so a panel whose
+# optima all sit at QUAL 0 still has a logarithmic decade to draw.
+PLATEAU_ZOOM_MIN_BAND_MULTIPLE = 10.0
+
+
+def f1_plateau_window(
+    sweep_rows: list[dict[str, object]],
+    *,
+    linthresh: float,
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """The QUAL and F1 limits of the plateau zoom beside the full F1 panel.
+
+    The full panel has to reach the thresholds where every curve falls to 0,
+    which squeezes the plateau the optima sit on into a thin band. The zoom
+    runs from the lowest swept threshold to ``PLATEAU_ZOOM_FACTOR`` times the
+    largest best-F1 threshold of any caller or replicate on the panel, so every
+    optimum is inside it, and its F1 axis is fitted with
+    ``fraction_axis_limits`` to the points inside that window alone.
+    """
+    thresholds = [float(row["threshold"]) for row in sweep_rows]
+    best = [float(row["threshold"]) for row in best_quality_thresholds(sweep_rows)]
+    lower = min(thresholds)
+    upper = max(
+        max(best) * PLATEAU_ZOOM_FACTOR,
+        linthresh * PLATEAU_ZOOM_MIN_BAND_MULTIPLE,
+    )
+    if upper <= lower:
+        upper = lower + linthresh * PLATEAU_ZOOM_MIN_BAND_MULTIPLE
+    inside = [
+        float(row["f1"]) for row in sweep_rows if lower <= float(row["threshold"]) <= upper
+    ]
+    return (lower, upper), fraction_axis_limits(inside)
+
+
 def plot_quality_sweep(
     sweep_rows: list[dict[str, object]],
     *,
@@ -1560,10 +1598,11 @@ def plot_quality_sweep(
             "savefig.dpi": 300,
         }
     ):
-        fig, (precision_recall_axis, threshold_axis) = plt.subplots(
-            1, 2, figsize=(11.5, 4.5)
+        fig, (precision_recall_axis, threshold_axis, plateau_axis) = plt.subplots(
+            1, 3, figsize=(17.0, 4.5)
         )
         best_markers = []
+        plateau_markers = []
         for caller in CALLER_ORDER:
             if not any(row["caller"] == caller for row in sweep_rows):
                 continue
@@ -1591,15 +1630,16 @@ def plot_quality_sweep(
                     label=label,
                     gid=series,
                 )
-                threshold_axis.plot(
-                    [float(row["threshold"]) for row in caller_rows],
-                    [float(row["f1"]) for row in caller_rows],
-                    color=color,
-                    linewidth=linewidth,
-                    alpha=alpha,
-                    label=label,
-                    gid=series,
-                )
+                for f1_axis in (threshold_axis, plateau_axis):
+                    f1_axis.plot(
+                        [float(row["threshold"]) for row in caller_rows],
+                        [float(row["f1"]) for row in caller_rows],
+                        color=color,
+                        linewidth=linewidth,
+                        alpha=alpha,
+                        label=label,
+                        gid=series,
+                    )
                 best = next(
                     row
                     for row in best_rows
@@ -1616,13 +1656,25 @@ def plot_quality_sweep(
                         gid=f"best|{series}",
                     )
                 )
-                threshold_axis.axvline(
-                    float(best["threshold"]),
-                    color=color,
-                    linestyle=":",
-                    linewidth=linewidth,
-                    alpha=alpha * 0.7,
-                    gid=f"best|{series}",
+                for f1_axis in (threshold_axis, plateau_axis):
+                    f1_axis.axvline(
+                        float(best["threshold"]),
+                        color=color,
+                        linestyle=":",
+                        linewidth=linewidth,
+                        alpha=alpha * 0.7,
+                        gid=f"best|{series}",
+                    )
+                plateau_markers.append(
+                    plateau_axis.scatter(
+                        [float(best["threshold"])],
+                        [float(best["f1"])],
+                        color=color,
+                        edgecolor="white",
+                        alpha=alpha,
+                        zorder=3,
+                        gid=f"best|{series}",
+                    )
                 )
 
         # Each metric gets one axis fitted over every curve the panel draws,
@@ -1677,9 +1729,29 @@ def plot_quality_sweep(
         if max(thresholds) > upper:
             title += f"\n(sweep continues past the axis, to QUAL {max(thresholds):g})"
         threshold_axis.set_title(title)
+        # The same curves again, over the stretch where the optima are.
+        (zoom_lower, zoom_upper), zoom_f1_limits = f1_plateau_window(
+            sweep_rows, linthresh=band
+        )
+        _draw_qual_axis(
+            plateau_axis,
+            linthresh=band,
+            upper=zoom_upper,
+            label="QUAL threshold",
+        )
+        plateau_axis.set_xlim(zoom_lower, zoom_upper)
+        plateau_axis.set(
+            ylabel=_axis_label("F1", zoom_f1_limits[0], vertical=True),
+            ylim=zoom_f1_limits,
+            title=f"{variant_type}: F1 plateau (zoom)",
+        )
         _settle_marker_clipping(precision_recall_axis, best_markers)
-        for axis in (precision_recall_axis, threshold_axis):
+        _settle_marker_clipping(plateau_axis, plateau_markers)
+        for axis in (precision_recall_axis, threshold_axis, plateau_axis):
             axis.grid(color="#D9D9D9", linewidth=0.6)
+        # The zoom repeats the curves beside it, colours and all, so only the
+        # two full panels carry the legend.
+        for axis in (precision_recall_axis, threshold_axis):
             axis.legend(frameon=False, fontsize=8)
         fig.tight_layout()
         return fig
