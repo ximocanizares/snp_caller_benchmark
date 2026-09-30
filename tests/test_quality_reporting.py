@@ -16,6 +16,7 @@ from snp_pipeline.benchmark.quality import (
 from snp_pipeline.errors import ReportingError
 from snp_pipeline.reporting.quality import (
     AXIS_NOT_FROM_ZERO_NOTE,
+    BOXPLOT_AXIS_HEADROOM,
     CAPPED_TICK_LABEL_GAP_POINTS,
     FRACTION_AXIS_MIN_SPAN,
     FRACTION_AXIS_PADDING,
@@ -29,6 +30,8 @@ from snp_pipeline.reporting.quality import (
     f1_plateau_window,
     best_genotype_quality_thresholds,
     best_quality_thresholds,
+    boxplot_cap_note,
+    boxplot_qual_axis,
     fraction_axis_limits,
     genotype_quality_sweep,
     plot_genotype_depth_zygosity_distributions,
@@ -40,6 +43,7 @@ from snp_pipeline.reporting.quality import (
     plot_quality_distributions,
     plot_quality_sweep,
     qual_axis_linthresh,
+    rate_axis_limits,
     quality_sweep,
     quality_sweep_by_run,
     summarize_fp_quality_by_coverage,
@@ -2170,3 +2174,141 @@ def test_a_degenerate_sweep_still_draws_its_plateau_zoom(rows) -> None:
     bottom, top = plateau_axis.get_ylim()
     assert lower < upper
     assert 0.0 <= bottom < top <= 1.0
+
+
+# The TP/FP QUAL box plot of the trio summary. With the per-caller range on,
+# its y axis ends 8% above the caller's 99th percentile, and every value above
+# that end is outside the plotting area: matplotlib does not draw it, while the
+# boxes and whiskers are still computed from every value. The note used to read
+# "Y clipped at p99", which said neither where the axis ends nor what became of
+# the values above it, and it was shown whenever the maximum passed the
+# percentile -- including when the 8% headroom still drew that maximum.
+
+
+def test_a_rate_axis_is_fitted_from_zero_upwards_without_a_ceiling() -> None:
+    lower, upper = rate_axis_limits([0.4, 1.6])
+
+    span = 1.6 - 0.4
+    assert lower == pytest.approx(0.4 - FRACTION_AXIS_PADDING * span)
+    assert upper == pytest.approx(1.6 + FRACTION_AXIS_PADDING * span)
+    assert rate_axis_limits([0.001, 2.0])[0] == 0.0
+
+
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        ([0.0], (0.0, FRACTION_AXIS_MIN_SPAN)),
+        ([3.0, 3.0], (3.0 - FRACTION_AXIS_MIN_SPAN / 2, 3.0 + FRACTION_AXIS_MIN_SPAN / 2)),
+        ([], (0.0, 1.0)),
+        ([None, float("nan")], (0.0, 1.0)),
+    ],
+    ids=["single-zero", "all-equal", "empty", "no-finite"],
+)
+def test_a_degenerate_rate_axis_still_has_a_span(values, expected) -> None:
+    lower, upper = rate_axis_limits(values)
+
+    assert (lower, upper) == pytest.approx(expected)
+    assert 0.0 <= lower < upper
+
+
+def test_the_boxplot_axis_ends_above_the_percentile_and_counts_what_it_hides() -> None:
+    quals = [float(value) for value in range(100)] + [5_000.0, 9_000.0]
+
+    axis = boxplot_qual_axis(quals, quantile=0.99, log_y=False, log_floor=1e-3)
+
+    percentile = 99.0 + 0.99 * (5_000.0 - 99.0)  # interpolated between ranks 100 and 101
+    assert axis.percentile == pytest.approx(percentile)
+    assert axis.upper == pytest.approx(percentile * (1 + BOXPLOT_AXIS_HEADROOM))
+    assert axis.hidden_count == 1
+    assert axis.total_count == len(quals)
+    assert axis.lower == 0.0
+
+
+def test_the_boxplot_axis_hides_nothing_when_the_headroom_reaches_the_maximum() -> None:
+    quals = [float(value) for value in range(1, 101)]
+
+    axis = boxplot_qual_axis(quals, quantile=0.99, log_y=False, log_floor=1e-3)
+
+    assert max(quals) <= axis.upper
+    assert axis.hidden_count == 0
+    assert boxplot_cap_note(axis, quantile=0.99) == ""
+
+
+def test_the_full_range_boxplot_axis_reaches_every_value() -> None:
+    quals = [10.0, 20.0, 9_000.0]
+
+    axis = boxplot_qual_axis(quals, quantile=None, log_y=False, log_floor=1e-3)
+
+    assert axis.percentile is None
+    assert axis.upper >= 9_000.0
+    assert axis.hidden_count == 0
+
+
+def test_the_boxplot_axis_is_fitted_to_its_lowest_value() -> None:
+    quals = [float(value) for value in range(500, 601)]
+
+    axis = boxplot_qual_axis(quals, quantile=None, log_y=False, log_floor=1e-3)
+
+    assert 0.0 < axis.lower < 500.0
+    assert axis.lower == pytest.approx(500.0 - FRACTION_AXIS_PADDING * (axis.upper - 500.0))
+
+
+@pytest.mark.parametrize("log_y", [False, True])
+@pytest.mark.parametrize("quals", [[0.0], [0.0, 0.0, 0.0], [5.0]], ids=["zero", "zeros", "one"])
+def test_a_degenerate_boxplot_axis_still_has_a_span(quals, log_y) -> None:
+    axis = boxplot_qual_axis(quals, quantile=0.99, log_y=log_y, log_floor=1e-3)
+
+    assert axis.lower < axis.upper
+    assert axis.hidden_count == 0
+
+
+def test_the_boxplot_cap_note_says_where_the_axis_ends_and_what_is_not_drawn() -> None:
+    quals = [float(value) for value in range(100)] + [5_000.0, 9_000.0]
+    axis = boxplot_qual_axis(quals, quantile=0.99, log_y=False, log_floor=1e-3)
+
+    note = boxplot_cap_note(axis, quantile=0.99)
+
+    assert "99th percentile" in note
+    assert f"{axis.percentile:.4g}" in note
+    assert "1 of 102 values" in note
+    assert "not drawn" in note
+    assert "every value" in note
+
+
+def test_the_boxplot_names_its_cap_only_on_the_callers_it_hides_values_of() -> None:
+    records = [
+        make_record("TP", float(qual), caller="gatk", coverage=30, pos=qual + 1)
+        for qual in range(100)
+    ] + [make_record("FP", 9_000.0, caller="gatk", coverage=30, pos=500)]
+    records += [
+        make_record("TP", float(qual), caller="freebayes", coverage=30, pos=qual + 1)
+        for qual in range(1, 101)
+    ]
+
+    figure = plot_quality_by_coverage_status_boxplot(records, variant_type="SNP")
+
+    titles = {
+        axis.get_ylabel().split("\n")[0]: axis.get_title(loc="left") for axis in figure.axes
+    }
+    assert "1 of 101 values" in titles[CALLER_LABELS["gatk"]]
+    assert "not drawn" in titles[CALLER_LABELS["gatk"]]
+    assert titles[CALLER_LABELS["freebayes"]] == ""
+    rendered = " ".join(text.get_text() for axis in figure.axes for text in axis.texts)
+    assert "clipped" not in rendered
+    for axis in figure.axes:
+        assert axis.get_ylim()[1] < 9_000.0 or axis.get_title(loc="left") == ""
+
+
+def test_the_full_range_boxplot_carries_no_cap_note() -> None:
+    records = [
+        make_record("TP", float(qual), caller="gatk", coverage=30, pos=qual + 1)
+        for qual in range(100)
+    ] + [make_record("FP", 9_000.0, caller="gatk", coverage=30, pos=500)]
+
+    figure = plot_quality_by_coverage_status_boxplot(
+        records, variant_type="SNP", y_max_quantile=None
+    )
+
+    [axis] = figure.axes
+    assert axis.get_title(loc="left") == ""
+    assert axis.get_ylim()[1] >= 9_000.0

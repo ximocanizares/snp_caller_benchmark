@@ -413,9 +413,16 @@ def _(mo, variant_selector):
     false positives in `quality.tsv`, aggregated across the three trio samples
     and available seeds. The box shows the interquartile range, the white line
     is the median, and whiskers/outliers summarize how caller QUAL changes
-    with coverage. The Y scale is shared between TP and FP inside each caller
+    with coverage. The y scale is shared between TP and FP inside each caller
     panel, but is fitted independently per caller so their distributions remain
     readable.
+
+    With the y range at **Cap at each caller's 99th percentile**, a caller's y
+    axis ends 8% above the 99th percentile of that caller's QUAL values. Values
+    above that end are outside the panel and **not drawn** (no marker is moved
+    to the edge), while the boxes and whiskers are still computed from every
+    value, so a box or whisker may run off the top. A panel that leaves values
+    out says how many above it; **Full range** reaches every value.
 
     This panel is independent of the hap.py region/filter selector because
     `quality.tsv` is built from exact normalized alleles after VCF
@@ -436,8 +443,8 @@ def _(mo):
         label="Show outliers",
     )
     fp_qual_y_range = mo.ui.dropdown(
-        options=["per-caller p99", "full range"],
-        value="per-caller p99",
+        options=["Cap at each caller's 99th percentile", "Full range"],
+        value="Cap at each caller's 99th percentile",
         label="TP/FP QUAL y-range",
     )
     mo.hstack(
@@ -476,7 +483,9 @@ def _(
             show_fliers=bool(fp_qual_show_outliers.value),
             log_y=fp_qual_y_scale.value == "log",
             y_max_quantile=(
-                0.99 if fp_qual_y_range.value == "per-caller p99" else None
+                0.99
+                if fp_qual_y_range.value == "Cap at each caller's 99th percentile"
+                else None
             ),
         )
         _view = mo.vstack(

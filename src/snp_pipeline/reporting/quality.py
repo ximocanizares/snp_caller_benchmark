@@ -61,25 +61,44 @@ def fraction_axis_limits(values: Iterable[float | None]) -> tuple[float, float]:
     the axis is the full 0-1 scale. The result depends only on the minimum and
     maximum, so it does not depend on the order of the values.
     """
-    floor, ceiling = FRACTION_AXIS_BOUNDS
+    return _fitted_axis_limits(values, ceiling=FRACTION_AXIS_BOUNDS[1])
+
+
+def rate_axis_limits(values: Iterable[float | None]) -> tuple[float, float]:
+    """Axis limits for a non-negative rate that may exceed 1, fitted to ``values``.
+
+    ``(FP + FN) / truth total`` is such a rate: a callset with more false
+    positives than truth variants passes 1. The fit is the one of
+    ``fraction_axis_limits`` -- the same padding, the same minimum span, the
+    floor at 0 -- without the ceiling. With no finite value the axis is 0-1.
+    """
+    return _fitted_axis_limits(values, ceiling=None)
+
+
+def _fitted_axis_limits(
+    values: Iterable[float | None],
+    *,
+    ceiling: float | None,
+) -> tuple[float, float]:
+    floor = FRACTION_AXIS_BOUNDS[0]
     finite = [
         float(value)
         for value in values
         if value is not None and math.isfinite(float(value))
     ]
     if not finite:
-        return floor, ceiling
+        return FRACTION_AXIS_BOUNDS
     low, high = min(finite), max(finite)
     padding = (high - low) * FRACTION_AXIS_PADDING
     lower = max(floor, low - padding)
-    upper = min(ceiling, high + padding)
+    upper = high + padding if ceiling is None else min(ceiling, high + padding)
     if upper - lower < FRACTION_AXIS_MIN_SPAN:
         middle = (lower + upper) / 2
         lower = middle - FRACTION_AXIS_MIN_SPAN / 2
         upper = middle + FRACTION_AXIS_MIN_SPAN / 2
         if lower < floor:
             upper, lower = upper + (floor - lower), floor
-        if upper > ceiling:
+        if ceiling is not None and upper > ceiling:
             lower, upper = lower - (upper - ceiling), ceiling
     return lower, upper
 
@@ -241,7 +260,7 @@ def _settle_marker_clipping(axis, markers) -> None:
         marker.set_clip_on(_marker_clip_on(float(x), float(y), xlim=xlim, ylim=ylim))
 
 
-def _axis_label(label: str, lower: float, *, vertical: bool) -> str:
+def fitted_axis_label(label: str, lower: float, *, vertical: bool) -> str:
     """``label``, with the not-from-zero note when the axis is zoomed."""
     if lower <= FRACTION_AXIS_BOUNDS[0]:
         return label
@@ -681,6 +700,96 @@ def _percentile(sorted_values: list[float], fraction: float) -> float:
     )
 
 
+# How far above its top the TP/FP QUAL box plot's y axis reaches: the 99th
+# percentile's box or whisker end would otherwise sit on the frame.
+BOXPLOT_AXIS_HEADROOM = 0.08
+# A log axis over values that are all at or below its floor still needs a top.
+BOXPLOT_LOG_MIN_DECADES = math.log10(2.0)
+
+
+@dataclass(frozen=True)
+class BoxplotQualAxis:
+    """The y range of one caller's TP/FP QUAL box plot, and what it leaves out.
+
+    ``percentile`` is the QUAL the axis is capped at, None when the axis
+    reaches every value. ``hidden_count`` values lie above ``upper``: they are
+    outside the plotting area and not drawn, although the boxes and whiskers
+    are computed from them like from every other value.
+    """
+
+    lower: float
+    upper: float
+    percentile: float | None
+    hidden_count: int
+    total_count: int
+
+
+def boxplot_qual_axis(
+    quals: Iterable[float],
+    *,
+    quantile: float | None,
+    log_y: bool,
+    log_floor: float,
+) -> BoxplotQualAxis:
+    """Where one caller's QUAL box plot starts and ends, and what that hides.
+
+    With ``quantile`` the top is ``BOXPLOT_AXIS_HEADROOM`` above the
+    interpolated ``quantile`` of ``quals`` (above the maximum when that
+    percentile is 0); without it, the same headroom above the maximum, so the
+    axis reaches every value. A linear axis starts at the lowest value, less
+    ``FRACTION_AXIS_PADDING`` of the range drawn, and never below 0; a log
+    axis starts under ``log_floor``, where the plot draws QUAL 0. A range that
+    would be empty -- every QUAL 0 -- still gets a span.
+    """
+    drawn = sorted(max(value, log_floor) if log_y else value for value in quals)
+    if not drawn:
+        raise ReportingError("An empty QUAL box plot has no axis.")
+    if quantile is not None and not 0 < quantile <= 1:
+        raise ReportingError("quantile must be greater than zero and at most one.")
+    top_value = _percentile(drawn, quantile) if quantile is not None else drawn[-1]
+    if top_value <= 0:
+        top_value = drawn[-1]
+    if log_y:
+        lower = log_floor * 0.8
+        upper = max(top_value * (1 + BOXPLOT_AXIS_HEADROOM), lower * 10**BOXPLOT_LOG_MIN_DECADES)
+    else:
+        upper = (
+            top_value * (1 + BOXPLOT_AXIS_HEADROOM)
+            if top_value > 0
+            else DISTRIBUTION_AXIS_FLOOR
+        )
+        lower = max(0.0, drawn[0] - FRACTION_AXIS_PADDING * (upper - drawn[0]))
+        if lower >= upper:
+            lower = 0.0
+    hidden_count = sum(1 for value in drawn if value > upper)
+    return BoxplotQualAxis(
+        lower=lower,
+        upper=upper,
+        percentile=top_value if quantile is not None and hidden_count else None,
+        hidden_count=hidden_count,
+        total_count=len(drawn),
+    )
+
+
+def _ordinal(number: int) -> str:
+    if 10 <= number % 100 <= 20:
+        return f"{number}th"
+    return f"{number}{ {1: 'st', 2: 'nd', 3: 'rd'}.get(number % 10, 'th') }"
+
+
+def boxplot_cap_note(axis: BoxplotQualAxis, *, quantile: float | None) -> str:
+    """What a capped QUAL box plot says about its axis, or "" if it hides nothing."""
+    if not axis.hidden_count or quantile is None or axis.percentile is None:
+        return ""
+    headroom = round(BOXPLOT_AXIS_HEADROOM * 100)
+    return (
+        f"(y axis ends {headroom}% above this caller's "
+        f"{_ordinal(round(quantile * 100))} percentile QUAL, {axis.percentile:.4g}: "
+        f"{axis.hidden_count} of {axis.total_count} values are above it and not drawn;\n"
+        "boxes and whiskers are computed from every value)"
+    )
+
+
 def summarize_quality_by_coverage_status(
     records: Iterable[QualityRecord],
     *,
@@ -856,36 +965,20 @@ def plot_quality_by_coverage_status_boxplot(
                     )
             if log_y:
                 axis.set_yscale("log")
-            if caller_quals and y_max_quantile is not None:
-                sorted_quals = sorted(caller_quals)
-                y_max = _percentile(sorted_quals, y_max_quantile)
-                if y_max <= 0:
-                    y_max = max(sorted_quals)
-                if y_max > 0:
-                    if log_y:
-                        positive_quals = [value for value in sorted_quals if value > 0]
-                        if positive_quals:
-                            axis.set_ylim(
-                                bottom=log_floor * 0.8,
-                                top=y_max * 1.08,
-                            )
-                    else:
-                        axis.set_ylim(bottom=0, top=y_max * 1.08)
-                    if max(sorted_quals) > y_max:
-                        axis.text(
-                            0.01,
-                            0.96,
-                            f"Y clipped at p{int(y_max_quantile * 100)}",
-                            ha="left",
-                            va="top",
-                            fontsize=7,
-                            color="#666666",
-                            transform=axis.transAxes,
-                        )
+            y_axis = boxplot_qual_axis(
+                caller_quals,
+                quantile=y_max_quantile,
+                log_y=log_y,
+                log_floor=log_floor,
+            )
+            axis.set_ylim(bottom=y_axis.lower, top=y_axis.upper)
+            cap_note = boxplot_cap_note(y_axis, quantile=y_max_quantile)
+            if cap_note:
+                axis.set_title(cap_note, loc="left", fontsize=7.5, color="#555555")
             if log_y and any(value <= 0 for value in caller_quals):
                 axis.text(
                     0.01,
-                    0.86,
+                    0.96,
                     f"QUAL=0 drawn at {log_floor:g}",
                     ha="left",
                     va="top",
@@ -893,7 +986,14 @@ def plot_quality_by_coverage_status_boxplot(
                     color="#666666",
                     transform=axis.transAxes,
                 )
-            axis.set_ylabel(f"{CALLER_LABELS[caller]}\nQUAL")
+            axis.set_ylabel(
+                f"{CALLER_LABELS[caller]}\nQUAL"
+                + (
+                    f"\n({AXIS_NOT_FROM_ZERO_NOTE})"
+                    if not log_y and y_axis.lower > 0
+                    else ""
+                )
+            )
             axis.grid(color="#D9D9D9", linewidth=0.6, axis="y")
             axis.set_axisbelow(True)
             axis.legend(frameon=False, fontsize=8, loc="upper right")
@@ -1701,14 +1801,14 @@ def plot_quality_sweep(
         )
         f1_limits = fraction_axis_limits(float(row["f1"]) for row in sweep_rows)
         precision_recall_axis.set(
-            xlabel=_axis_label("Recall", recall_limits[0], vertical=False),
-            ylabel=_axis_label("Precision", precision_limits[0], vertical=True),
+            xlabel=fitted_axis_label("Recall", recall_limits[0], vertical=False),
+            ylabel=fitted_axis_label("Precision", precision_limits[0], vertical=True),
             xlim=recall_limits,
             ylim=precision_limits,
             title=f"{variant_type}: precision-recall by QUAL threshold",
         )
         threshold_axis.set(
-            ylabel=_axis_label("F1", f1_limits[0], vertical=True),
+            ylabel=fitted_axis_label("F1", f1_limits[0], vertical=True),
             ylim=f1_limits,
         )
         thresholds = [float(row["threshold"]) for row in sweep_rows]
@@ -1757,7 +1857,7 @@ def plot_quality_sweep(
         )
         plateau_axis.set_xlim(zoom_lower, zoom_upper)
         plateau_axis.set(
-            ylabel=_axis_label("F1", zoom_f1_limits[0], vertical=True),
+            ylabel=fitted_axis_label("F1", zoom_f1_limits[0], vertical=True),
             ylim=zoom_f1_limits,
             title=f"{variant_type}: F1 plateau (zoom)",
         )
@@ -1841,7 +1941,7 @@ def plot_genotype_quality_sweep(
         concordance_limits = fraction_axis_limits(
             float(row["genotype_concordance"]) for row in compared_rows
         )
-        concordance_label = _axis_label(
+        concordance_label = fitted_axis_label(
             "Genotype concordance", concordance_limits[0], vertical=True
         )
         retention_axis.set(
