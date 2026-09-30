@@ -1522,22 +1522,38 @@ def f1_plateau_window(
     which squeezes the plateau the optima sit on into a thin band. The zoom
     runs from the lowest swept threshold to ``PLATEAU_ZOOM_FACTOR`` times the
     largest best-F1 threshold of any caller or replicate on the panel, so every
-    optimum is inside it, and its F1 axis is fitted with
-    ``fraction_axis_limits`` to the points inside that window alone.
+    optimum is inside it.
+
+    Its F1 axis is fitted with ``fraction_axis_limits`` to points inside that
+    window, and of those only to each curve's points up to its own best
+    threshold -- its plateau. The callers peak at different thresholds, so by
+    the time the last of them peaks another has already fallen: on the study's
+    SNP panel DeepVariant is near 0 at the QUAL where GATK's optimum sits, and
+    fitting to every point in the window drew that fall and left the zoom at
+    0-0.86. A curve's descent after its optimum leaves through the bottom of
+    the zoom; the full panel beside it shows where it goes.
     """
     thresholds = [float(row["threshold"]) for row in sweep_rows]
-    best = [float(row["threshold"]) for row in best_quality_thresholds(sweep_rows)]
+    best_rows = best_quality_thresholds(sweep_rows)
     lower = min(thresholds)
     upper = max(
-        max(best) * PLATEAU_ZOOM_FACTOR,
+        max(float(row["threshold"]) for row in best_rows) * PLATEAU_ZOOM_FACTOR,
         linthresh * PLATEAU_ZOOM_MIN_BAND_MULTIPLE,
     )
     if upper <= lower:
         upper = lower + linthresh * PLATEAU_ZOOM_MIN_BAND_MULTIPLE
-    inside = [
-        float(row["f1"]) for row in sweep_rows if lower <= float(row["threshold"]) <= upper
+    own_best = {
+        (str(row["caller"]), str(row.get("run_id", ""))): float(row["threshold"])
+        for row in best_rows
+    }
+    plateau = [
+        float(row["f1"])
+        for row in sweep_rows
+        if lower
+        <= float(row["threshold"])
+        <= min(upper, own_best[(str(row["caller"]), str(row.get("run_id", "")))])
     ]
-    return (lower, upper), fraction_axis_limits(inside)
+    return (lower, upper), fraction_axis_limits(plateau)
 
 
 def plot_quality_sweep(

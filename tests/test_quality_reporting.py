@@ -2087,16 +2087,41 @@ def test_the_plateau_window_holds_every_best_threshold() -> None:
 
 def test_the_plateau_y_axis_is_fitted_only_to_the_points_inside_the_window() -> None:
     # A plateau at 0.80-0.86 up to QUAL 30, best at 20, then the fall to 0.
-    rows = [sweep_row(float(threshold), 0.80 + 0.06 * threshold / 30) for threshold in range(0, 31)]
+    rows = [
+        sweep_row(float(threshold), 0.80 + 0.06 * threshold / 30) for threshold in range(0, 31)
+    ]
     rows[20]["f1"] = 0.87
     rows += [sweep_row(float(threshold), 0.0) for threshold in (500.0, 1000.0, 2000.0)]
 
     (lower, upper), ylim = f1_plateau_window(rows, linthresh=1.0)
 
-    inside = [float(row["f1"]) for row in rows if lower <= float(row["threshold"]) <= upper]
+    plateau = [float(row["f1"]) for row in rows if float(row["threshold"]) <= 20.0]
     assert upper == pytest.approx(20.0 * PLATEAU_ZOOM_FACTOR)
-    assert ylim == pytest.approx(fraction_axis_limits(inside))
+    assert ylim == pytest.approx(fraction_axis_limits(plateau))
     assert ylim[0] > 0.7
+
+
+def test_a_curve_that_falls_after_its_own_optimum_does_not_unzoom_the_plateau() -> None:
+    """Callers peak at different thresholds, so one has collapsed where another peaks.
+
+    On the study's SNP panel DeepVariant's optimum sits near QUAL 12 and its F1
+    is near 0 by QUAL 30, where GATK's optimum is. Fitting to every point in
+    the window drew that fall and put the zoom back at 0-0.86; the F1 axis is
+    fitted to each curve up to its own optimum instead, which is the plateau.
+    """
+    early = [
+        sweep_row(float(threshold), 0.84 if threshold <= 12 else 0.05, caller="deepvariant")
+        for threshold in (*range(0, 13), *range(25, 40))
+    ]
+    late = [
+        sweep_row(float(threshold), 0.82 + threshold / 1000, caller="gatk")
+        for threshold in range(0, 36)
+    ]
+
+    (lower, upper), ylim = f1_plateau_window(early + late, linthresh=1.0)
+
+    assert upper == pytest.approx(35.0 * PLATEAU_ZOOM_FACTOR)
+    assert ylim[0] > 0.75
 
 
 def test_the_qual_sweep_draws_the_plateau_zoom_beside_the_full_panels() -> None:

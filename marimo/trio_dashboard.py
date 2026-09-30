@@ -1773,8 +1773,9 @@ def _(mo):
     at 0-1, and each label says so when its axis does not start at 0:
     differences between callers look larger on a zoomed axis. The third panel
     zooms the F1 curves onto their plateau -- from the lowest threshold to
-    twice the highest best-F1 threshold shown, with F1 fitted to that stretch
-    alone -- where the full panel squeezes it into a thin band.
+    twice the highest best-F1 threshold shown, with F1 fitted to each curve up
+    to its own optimum -- where the full panel squeezes it into a thin band;
+    a curve that falls after its optimum leaves through the bottom of the zoom.
     """)
     return
 
