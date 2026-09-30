@@ -111,7 +111,8 @@ def _cap_title_suffix(
     if not any(value > cap for value in values):
         return ""
     where = f"{cap_description}, {cap:g}" if cap_description else f"{cap:g}"
-    return f" (x axis capped at {where}; higher values drawn in the last bin)"
+    # On a line of its own: on a two-column figure it is as wide as the title.
+    return f"\n(x axis capped at {where}; higher values drawn in the last bin)"
 
 
 def _label_capped_axis_end(axis, cap: float) -> None:
@@ -1167,7 +1168,9 @@ def plot_genotype_quality_zygosity_distributions(
                         f"{'Density' if density else 'Count'}",
                         color=CALLER_COLORS[caller],
                     )
-                axis.set_xlabel(GQ_AXIS_LABEL)
+                # The columns share their x axis, so only the bottom row names it.
+                if row_index == len(callers) - 1:
+                    axis.set_xlabel(GQ_AXIS_LABEL)
                 if cap_suffix:
                     _label_capped_axis_end(axis, gq_max)
                 axis.grid(color="#D9D9D9", linewidth=0.6)
@@ -1305,7 +1308,9 @@ def plot_genotype_depth_zygosity_distributions(
                         f"{'Density' if density else 'Count'}",
                         color=CALLER_COLORS[caller],
                     )
-                axis.set_xlabel(DEPTH_AXIS_LABEL)
+                # The columns share their x axis, so only the bottom row names it.
+                if row_index == len(callers) - 1:
+                    axis.set_xlabel(DEPTH_AXIS_LABEL)
                 if cap_suffix:
                     _label_capped_axis_end(axis, depth_max)
                 axis.grid(color="#D9D9D9", linewidth=0.6)

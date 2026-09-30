@@ -1705,8 +1705,11 @@ def test_the_depth_axis_is_labelled_as_read_depth() -> None:
         capped_depth_records(), variant_type="SNP", bins=20
     )
 
-    for axis in figure.axes:
-        assert axis.get_xlabel() == "Read depth at the genotype call (FORMAT/DP, reads)"
+    # One caller, so one row, which is the bottom row: both zygosity columns
+    # name their axis.
+    assert [axis.get_xlabel() for axis in figure.axes] == [
+        "Read depth at the genotype call (FORMAT/DP, reads)"
+    ] * 2
     assert "genotype depth" not in figure._suptitle.get_text()
 
 
@@ -1717,6 +1720,11 @@ def test_the_gq_axes_are_labelled_as_genotype_quality() -> None:
     zygosity = plot_genotype_quality_zygosity_distributions(records, variant_type="SNP")
     sweep = plot_genotype_quality_sweep(genotype_quality_sweep(records), variant_type="SNP")
 
-    for axis in (*distribution.axes, *zygosity.axes):
+    for axis in distribution.axes:
         assert axis.get_xlabel() == "Genotype quality (FORMAT/GQ, Phred scale)"
+    # Two callers stacked over one shared axis, named once under the bottom row.
+    assert [axis.get_xlabel() for axis in zygosity.axes] == [
+        "",
+        "Genotype quality (FORMAT/GQ, Phred scale)",
+    ]
     assert sweep.axes[1].get_xlabel() == "Genotype quality threshold (FORMAT/GQ)"
