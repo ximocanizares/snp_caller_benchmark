@@ -53,6 +53,17 @@ GENOTYPE_QUALITY_SUMMARY_COLUMNS = (
     "mean_dp",
 )
 SAMPLES = (("HG002", "child"), ("HG003", "father"), ("HG004", "mother"))
+# The trio run called over one shared BED, as in the study: its accuracy and
+# its Mendelian rows carry two labels that the build declares the same regions.
+TRIO_RUN = "trio_common_100"
+TRIO_ACCURACY_STRATUM = "GIAB_CONFIDENT_TRIO_COMMON_100"
+TRIO_MENDELIAN_STRATUM = "GIAB_TRIO_COMMON"
+SWEEP_STRATUM = "GIAB_CONFIDENT_SELECTED_100"
+
+
+def _trio_run_fn(index: int) -> int:
+    """The trio run's false negatives per sample: unlike any of the sweep's."""
+    return 11 + index
 
 
 def _write_summary_tables(results_root: Path) -> None:
@@ -61,6 +72,7 @@ def _write_summary_tables(results_root: Path) -> None:
     The Mendelian table carries one coverage, as the study's does: its rows
     come from the trio called over one shared BED, which was done at full
     coverage only, so the 10x points are the ones the page has to account for.
+    That run's own accuracy, over the same BED, is the Pareto's.
     """
     from snp_pipeline.benchmark.accuracy import AccuracyRecord, write_accuracy_tsv
     from snp_pipeline.benchmark.mendelian import MendelianRecord, write_mendelian_tsv
@@ -118,17 +130,48 @@ def _write_summary_tables(results_root: Path) -> None:
         for filter_mode in ("PASS", "ALL")
     ]
     write_mendelian_tsv(mendelian, tables / "mendelian.tsv")
-    _build_summary(results_root)
+    write_accuracy_tsv(
+        [
+            AccuracyRecord(
+                run_id=TRIO_RUN,
+                caller=caller,
+                sample_id=sample_id,
+                family_role=role,
+                variant_type=variant_type,
+                region_stratum=TRIO_ACCURACY_STRATUM,
+                filter_mode=filter_mode,
+                coverage=300.0,
+                replicate=1,
+                truth_tp=100 - _trio_run_fn(index),
+                query_tp=100 - _trio_run_fn(index),
+                fp=1,
+                fn=_trio_run_fn(index),
+            )
+            for index, caller in enumerate(CALLERS)
+            for sample_id, role in SAMPLES
+            for variant_type in ("SNP", "INDEL")
+            for filter_mode in ("PASS", "ALL")
+        ],
+        results_root / TRIO_RUN / "tables" / "accuracy.tsv",
+    )
+    _build_summary(
+        results_root, pareto_same_regions={TRIO_ACCURACY_STRATUM: TRIO_MENDELIAN_STRATUM}
+    )
 
 
-def _build_summary(results_root: Path) -> None:
+def _build_summary(results_root: Path, *, pareto_same_regions=None) -> None:
     from snp_pipeline.reporting.trio_summary_tables import (
         build_trio_summary_tables,
         default_trio_summary_inputs,
     )
 
     tables = results_root / "trio_benchmark" / "tables"
-    build_trio_summary_tables(default_trio_summary_inputs(tables), tables, command=["test"])
+    build_trio_summary_tables(
+        default_trio_summary_inputs(tables),
+        tables,
+        command=["test"],
+        pareto_same_regions=pareto_same_regions,
+    )
 
 
 @pytest.fixture(scope="module")
@@ -234,6 +277,53 @@ def test_the_pareto_is_drawn_and_says_it_is_one_point_per_caller(summary_page: s
     assert any("without a Mendelian row" in label for label in labels), labels
 
 
+def test_the_pareto_says_which_regions_both_axes_cover(summary_page: str) -> None:
+    """Under the figure, from the strata its rows carry, not from the page's dropdown."""
+    index, html = _section(summary_page, "Pareto: GIAB error vs Mendelian violation rate")
+
+    drawn = _readable(_outside_tabs(html)) + _readable(
+        html[html.index("Drawn:") :] if "Drawn:" in html else ""
+    )
+    assert f"GIAB error over {TRIO_ACCURACY_STRATUM}" in drawn
+    assert f"Mendelian rate over {TRIO_MENDELIAN_STRATUM}" in drawn
+    assert "declared the same regions" in drawn
+
+
+def _pareto_points(page: str) -> list[dict]:
+    [points] = [
+        rows
+        for rows in _rendered_tables(page)
+        if rows and "mendelian_violation_rate" in rows[0]
+    ]
+    return points
+
+
+def test_the_pareto_draws_the_accuracy_of_the_trio_run_not_the_sweep(summary_page: str) -> None:
+    points = _pareto_points(summary_page)
+
+    assert {row["caller"] for row in points} == set(CALLERS)
+    for row in points:
+        index = CALLERS.index(row["caller"])
+        assert row["run_ids"] == TRIO_RUN
+        assert row["region_stratum"] == TRIO_ACCURACY_STRATUM
+        assert row["mendelian_region_stratum"] == TRIO_MENDELIAN_STRATUM
+        # Summed over the trio: 3 samples of the trio run's own false negatives.
+        assert int(row["fn"]) == 3 * _trio_run_fn(index), row
+
+
+def test_the_accuracy_trends_still_draw_the_coverage_sweep(summary_page: str) -> None:
+    [trend] = [
+        rows
+        for rows in _rendered_tables(summary_page)
+        if rows and "genotype_concordance" in rows[0]
+    ]
+
+    assert {row["coverage"] for row in trend} == {"10x", "300x"}
+    for row in trend:
+        if row["coverage"] == "300x":
+            assert int(row["fn"]) == 3 * (6 - CALLERS.index(row["caller"])), row
+
+
 def test_the_coverage_points_without_a_mendelian_row_say_why(summary_page: str) -> None:
     [missing] = [
         rows
@@ -241,11 +331,17 @@ def test_the_coverage_points_without_a_mendelian_row_say_why(summary_page: str) 
         if rows and set(rows[0]) >= {"caller", "coverage", "reason"}
     ]
 
-    assert {row["coverage"] for row in missing} == {"10x"}
-    assert len(missing) == len(CALLERS)
+    assert {row["coverage"] for row in missing} == {"10x", "300x"}
+    assert {row["accuracy_input"] for row in missing} == {"accuracy"}
+    assert {row["region_stratum"] for row in missing} == {SWEEP_STRATUM}
+    assert len(missing) == 2 * len(CALLERS)
     for row in missing:
-        assert "shared BED" in row["reason"], row
-        assert "300x" in row["reason"], row
+        if row["coverage"] == "10x":
+            assert "shared BED" in row["reason"], row
+            assert "300x" in row["reason"], row
+        else:
+            assert "different regions" in row["reason"], row
+            assert TRIO_MENDELIAN_STRATUM in row["reason"], row
 
 
 def test_caller_output_vs_truth_draws_its_five_panels(summary_page: str) -> None:
@@ -576,6 +672,11 @@ def test_the_page_header_counts_the_inputs_the_summary_read(summary_page: str) -
     # 4 callers x 2 variant types x 40 alleles
     assert "quality.tsv</code>: <strong>320 alleles" in visible
     assert "mendelian.tsv</code>: <strong>24 rows" in visible
+    # The Pareto's own accuracy: 4 callers x 3 samples x 2 variant types x 2 filter modes
+    assert (
+        f"{TRIO_RUN}/tables/accuracy.tsv</code>: <strong>48 rows</strong>, "
+        "<strong>3 samples</strong>" in visible
+    )
 
 
 def test_an_empty_page_says_the_inputs_are_not_available(empty_summary_page: str) -> None:

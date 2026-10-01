@@ -14,8 +14,13 @@ Eight tables, under the trio benchmark's tables directory:
   one row per variant type, region stratum, filter mode, caller and coverage
   point (``accuracy_trend_rows`` and ``caller_output_trend_rows``).
 - ``trio_summary_pareto.tsv`` and ``trio_summary_pareto_missing.tsv``: the
-  accuracy points of every selection matched with their Mendelian row, and
-  every point without one with its reason (``match_pareto_rows``).
+  accuracy points matched with the Mendelian rows of the same calls over the
+  same regions, and every point without one with its reason
+  (``match_pareto_rows``). The Pareto's accuracy is its own input: the hap.py
+  accuracy of the run that produced the Mendelian rows, by default
+  ``<results>/<run_id>/tables/accuracy.tsv`` for the one ``run_id`` of
+  ``mendelian.tsv``. The coverage sweep's points are matched too, by the same
+  rule, so the page can say why each of them has no Mendelian rate.
 - ``trio_summary_gq_dp_trend.tsv``: mean GQ and DP per variant type, caller and
   coverage (``genotype_quality_trend_rows``).
 - ``trio_summary_qual_boxplot.tsv``, ``..._fliers.tsv`` and ``..._axes.tsv``:
@@ -82,6 +87,7 @@ from snp_pipeline.reporting.quality import (
     summarize_quality_boxplot,
 )
 from snp_pipeline.reporting.trio_summary import (
+    accuracy_point_run_ids,
     accuracy_trend_rows,
     caller_output_trend_rows,
     genotype_quality_trend_rows,
@@ -236,16 +242,20 @@ TRIO_SUMMARY_TABLE_SPECS: dict[str, TrioSummaryTableSpec] = {
         TrioSummaryTableSpec(
             key="pareto",
             filename="trio_summary_pareto.tsv",
-            schema_version="giab-trio-summary-pareto-v1",
+            schema_version="giab-trio-summary-pareto-v2",
             description=(
-                "Accuracy coverage points of every selection matched with the pooled "
-                "Mendelian violation rate of their caller, coverage, variant type and "
-                "filter mode."
+                "Accuracy coverage points matched with the pooled Mendelian violation "
+                "rate of the same calls over the same regions: the Mendelian rows of "
+                "their runs, caller, coverage, variant type, filter mode and region "
+                "stratum (or of the stratum declared to name the same regions). "
+                "accuracy_input names the accuracy table a point comes from."
             ),
-            inputs=("accuracy", "mendelian"),
+            inputs=("accuracy", "pareto_accuracy", "mendelian"),
             columns=_columns(
                 *_SELECTION,
+                "accuracy_input",
                 *_POINT,
+                "run_ids",
                 "giab_error_1_minus_f1:float",
                 "giab_error_fp_fn_normalized:float",
                 "truth_total:count_mean",
@@ -259,18 +269,28 @@ TRIO_SUMMARY_TABLE_SPECS: dict[str, TrioSummaryTableSpec] = {
                 "mendelian_violations:int",
                 "mendelian_replicate_count:int",
                 "mendelian_region_stratum",
+                "region_pairing",
             ),
         ),
         TrioSummaryTableSpec(
             key="pareto_missing",
             filename="trio_summary_pareto_missing.tsv",
-            schema_version="giab-trio-summary-pareto-missing-v1",
+            schema_version="giab-trio-summary-pareto-missing-v2",
             description=(
-                "Accuracy coverage points of every selection that have no Mendelian "
-                "row, with the reason."
+                "Accuracy coverage points of the Pareto's accuracy table and of the "
+                "coverage sweep's that have no Mendelian row of the same calls over the "
+                "same regions, with the reason."
             ),
-            inputs=("accuracy", "mendelian"),
-            columns=_columns(*_SELECTION, "caller", "caller_label", "coverage", "reason"),
+            inputs=("accuracy", "pareto_accuracy", "mendelian"),
+            columns=_columns(
+                *_SELECTION,
+                "accuracy_input",
+                "caller",
+                "caller_label",
+                "coverage",
+                "run_ids",
+                "reason",
+            ),
         ),
         TrioSummaryTableSpec(
             key="gq_dp_trend",
@@ -387,6 +407,7 @@ TRIO_SUMMARY_TABLE_SPECS: dict[str, TrioSummaryTableSpec] = {
 
 INPUT_TABLE_NAMES = {
     "accuracy": ACCURACY_TABLE,
+    "pareto_accuracy": ACCURACY_TABLE,
     "quality": QUALITY_TABLE,
     "mendelian": MENDELIAN_TABLE,
     "genotype_quality_summary": GENOTYPE_QUALITY_SUMMARY_TABLE,
@@ -398,34 +419,109 @@ INPUT_TABLE_NAMES = {
 
 @dataclass(frozen=True)
 class TrioSummaryInputs:
+    """The canonical tables the summary is built from.
+
+    ``accuracy`` is the coverage sweep's, which every accuracy figure draws.
+    ``pareto_accuracy`` is the Pareto's own: the accuracy of the run that
+    produced the Mendelian rows, over its regions. None when no table could be
+    chosen for it; the Pareto then has no point of its own to draw.
+    """
+
     accuracy: Path
+    pareto_accuracy: Path | None
     quality: Path
     mendelian: Path
     genotype_quality_summary: Path
 
-    def by_role(self) -> dict[str, Path]:
+    def by_role(self) -> dict[str, Path | None]:
         return {
             "accuracy": self.accuracy,
+            "pareto_accuracy": self.pareto_accuracy,
             "quality": self.quality,
             "mendelian": self.mendelian,
             "genotype_quality_summary": self.genotype_quality_summary,
         }
 
 
+def mendelian_run_ids(mendelian: Path) -> tuple[str, ...]:
+    """The distinct ``run_id`` values of a Mendelian table; none if it cannot be read.
+
+    Only the column is read: the build reads and validates the whole table.
+    """
+    try:
+        with Path(mendelian).open(encoding="utf-8", newline="") as handle:
+            reader = csv.DictReader(handle, delimiter="\t")
+            if "run_id" not in (reader.fieldnames or ()):
+                return ()
+            return tuple(sorted({row["run_id"] for row in reader if row.get("run_id")}))
+    except (OSError, UnicodeDecodeError, csv.Error):
+        return ()
+
+
+def default_pareto_accuracy(mendelian: Path, results_dir: Path) -> Path | None:
+    """The accuracy table of the run that produced the Mendelian rows, by the results layout.
+
+    Every run writes its canonical tables to ``<results>/<run_id>/tables``, so
+    the run of the Mendelian rows has its accuracy at
+    ``<results_dir>/<run_id>/tables/accuracy.tsv``. None unless the Mendelian
+    table names exactly one run: with none there is nothing to pair, and with
+    several the table to read has to be named.
+    """
+    runs = mendelian_run_ids(mendelian)
+    if len(runs) != 1:
+        return None
+    return Path(results_dir) / runs[0] / "tables" / ACCURACY_TABLE
+
+
 def default_trio_summary_inputs(tables_dir: Path) -> TrioSummaryInputs:
     """The canonical tables the page summarizes, as the page chose them.
 
     The accuracy table that carries the previous caller binary as its own
-    series is preferred where it has been built; the plain one otherwise.
+    series is preferred where it has been built; the plain one otherwise. The
+    Pareto's accuracy is that of the Mendelian table's run, beside the trio
+    benchmark's own tables: ``tables_dir`` is ``<results>/trio_benchmark/tables``,
+    so the run's is ``<results>/<run_id>/tables/accuracy.tsv``.
     """
     tables_dir = Path(tables_dir)
     with_baseline = tables_dir / ACCURACY_WITH_BASELINE_TABLE
+    mendelian = tables_dir / MENDELIAN_TABLE
     return TrioSummaryInputs(
         accuracy=with_baseline if with_baseline.is_file() else tables_dir / ACCURACY_TABLE,
+        pareto_accuracy=default_pareto_accuracy(mendelian, tables_dir.parent.parent),
         quality=tables_dir / QUALITY_TABLE,
-        mendelian=tables_dir / MENDELIAN_TABLE,
+        mendelian=mendelian,
         genotype_quality_summary=tables_dir / GENOTYPE_QUALITY_SUMMARY_TABLE,
     )
+
+
+def parse_pareto_same_regions(values: Iterable[str]) -> dict[str, str]:
+    """``ACCURACY_STRATUM=MENDELIAN_STRATUM`` declarations, as accuracy -> Mendelian stratum.
+
+    Each says that an accuracy stratum and a Mendelian stratum carry different
+    labels for the same regions (the same BED), so the Pareto may pair them.
+    An accuracy stratum declared twice with different counterparts is refused:
+    pairing it with both would pool two sets of regions.
+    """
+    declared: dict[str, str] = {}
+    for value in values:
+        accuracy_stratum, separator, mendelian_stratum = value.partition("=")
+        accuracy_stratum, mendelian_stratum = accuracy_stratum.strip(), mendelian_stratum.strip()
+        if not separator or not accuracy_stratum or not mendelian_stratum:
+            raise InputValidationError(
+                f"--pareto-same-regions {value!r} is not ACCURACY_STRATUM=MENDELIAN_STRATUM.",
+                code="TRIO_SUMMARY_SAME_REGIONS_INVALID",
+                context={"value": value},
+            )
+        if declared.get(accuracy_stratum, mendelian_stratum) != mendelian_stratum:
+            raise InputValidationError(
+                f"--pareto-same-regions declares the accuracy stratum {accuracy_stratum} the "
+                f"same regions as both {declared[accuracy_stratum]} and {mendelian_stratum}; "
+                "a Pareto point is paired with one Mendelian stratum.",
+                code="TRIO_SUMMARY_SAME_REGIONS_INVALID",
+                context={"accuracy_region_stratum": accuracy_stratum},
+            )
+        declared[accuracy_stratum] = mendelian_stratum
+    return declared
 
 
 def _sha256(path: Path) -> str:
@@ -436,8 +532,19 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def file_fingerprint(path: Path) -> dict[str, object]:
-    """What a summary records about one input: where, whether, and exactly what."""
+def file_fingerprint(path: Path | None) -> dict[str, object]:
+    """What a summary records about one input: where, whether, and exactly what.
+
+    ``None`` is an input no table was chosen for: recorded absent, at no path.
+    """
+    if path is None:
+        return {
+            "path": None,
+            "present": False,
+            "size_bytes": None,
+            "mtime_ns": None,
+            "sha256": None,
+        }
     resolved = Path(path).resolve()
     if not resolved.is_file():
         return {
@@ -460,6 +567,7 @@ def file_fingerprint(path: Path) -> dict[str, object]:
 @dataclass
 class LoadedInputs:
     accuracy: list[AccuracyRecord]
+    pareto_accuracy: list[AccuracyRecord]
     quality: list[QualityRecord]
     mendelian: list[MendelianRecord]
     genotype_quality_summary: list[dict[str, str]]
@@ -500,9 +608,10 @@ def load_trio_summary_inputs(
     if not any(fingerprint["present"] for fingerprint in fingerprints.values()):
         raise InputValidationError(
             "None of the trio summary tables' inputs exists: "
-            + ", ".join(str(path) for path in paths.values())
+            + ", ".join(str(path) for path in paths.values() if path is not None)
             + ". Nothing is written; build the canonical tables first, or name them "
-            "with --accuracy, --quality, --mendelian and --genotype-quality-summary.",
+            "with --accuracy, --pareto-accuracy, --quality, --mendelian and "
+            "--genotype-quality-summary.",
             code="TRIO_SUMMARY_NO_INPUTS",
         )
 
@@ -522,6 +631,11 @@ def _read_trio_summary_inputs(paths, fingerprints, reported, present) -> LoadedI
     accuracy = (
         [r for r in load_accuracy_tsv(paths["accuracy"]) if r.caller in reported]
         if present("accuracy")
+        else []
+    )
+    pareto_accuracy = (
+        [r for r in load_accuracy_tsv(paths["pareto_accuracy"]) if r.caller in reported]
+        if present("pareto_accuracy")
         else []
     )
     quality = (
@@ -545,11 +659,16 @@ def _read_trio_summary_inputs(paths, fingerprints, reported, present) -> LoadedI
     )
     fingerprints["accuracy"]["records"] = len(accuracy)
     fingerprints["accuracy"]["samples"] = len({record.sample_id for record in accuracy})
+    fingerprints["pareto_accuracy"]["records"] = len(pareto_accuracy)
+    fingerprints["pareto_accuracy"]["samples"] = len(
+        {record.sample_id for record in pareto_accuracy}
+    )
     fingerprints["quality"]["records"] = len(quality)
     fingerprints["mendelian"]["records"] = len(mendelian)
     fingerprints["genotype_quality_summary"]["records"] = len(genotype)
     return LoadedInputs(
         accuracy=accuracy,
+        pareto_accuracy=pareto_accuracy,
         quality=quality,
         mendelian=mendelian,
         genotype_quality_summary=genotype,
@@ -643,23 +762,65 @@ def qual_boxplot_rows(
     return boxes, fliers, axes
 
 
+def _pareto_sources(loaded: LoadedInputs) -> list[tuple[str, list[AccuracyRecord]]]:
+    """The accuracy tables whose points the Pareto matches, by input role.
+
+    The Pareto's own first; then the coverage sweep's, so each of its points
+    says why it has no Mendelian rate -- unless both roles are one file, whose
+    points would otherwise be listed twice.
+    """
+    sources = [("pareto_accuracy", loaded.pareto_accuracy)]
+    pareto_path = loaded.fingerprints["pareto_accuracy"]["path"]
+    if pareto_path is None or pareto_path != loaded.fingerprints["accuracy"]["path"]:
+        sources.append(("accuracy", loaded.accuracy))
+    return sources
+
+
+def pareto_table_rows(
+    loaded: LoadedInputs,
+    *,
+    callers: Sequence[str] = TRIO_SUMMARY_CALLERS,
+    pareto_same_regions: Mapping[str, str] | None = None,
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    """The Pareto points and the points without a Mendelian rate, of every accuracy source."""
+    same_regions = dict(pareto_same_regions or {})
+    matched_rows: list[dict[str, object]] = []
+    missing_rows: list[dict[str, object]] = []
+    for role, records in _pareto_sources(loaded):
+        for key, selected in _selections(records).items():
+            variant_type, stratum, filter_mode = key
+            matched, missing = match_pareto_rows(
+                accuracy_trend_rows(selected, callers=callers),
+                loaded.mendelian,
+                variant_type=variant_type,
+                filter_mode=filter_mode,
+                region_stratum=stratum,
+                mendelian_region_stratum=same_regions.get(stratum, stratum),
+                point_run_ids=accuracy_point_run_ids(selected),
+            )
+            source = {"accuracy_input": role}
+            matched_rows.extend(_with_selection(key, ({**source, **row} for row in matched)))
+            missing_rows.extend(_with_selection(key, ({**source, **row} for row in missing)))
+    return matched_rows, missing_rows
+
+
 def build_trio_summary_rows(
-    loaded: LoadedInputs, *, callers: Sequence[str] = TRIO_SUMMARY_CALLERS
+    loaded: LoadedInputs,
+    *,
+    callers: Sequence[str] = TRIO_SUMMARY_CALLERS,
+    pareto_same_regions: Mapping[str, str] | None = None,
 ) -> dict[str, list[dict[str, object]]]:
     """Every table's rows, keyed like ``TRIO_SUMMARY_TABLE_SPECS``."""
     rows: dict[str, list[dict[str, object]]] = {key: [] for key in TRIO_SUMMARY_TABLE_SPECS}
     for key, selected in _selections(loaded.accuracy).items():
-        variant_type, _stratum, filter_mode = key
         trend = accuracy_trend_rows(selected, callers=callers)
         rows["accuracy_trend"].extend(_with_selection(key, trend))
         rows["caller_output_trend"].extend(
             _with_selection(key, caller_output_trend_rows(selected, callers=callers))
         )
-        matched, missing = match_pareto_rows(
-            trend, loaded.mendelian, variant_type=variant_type, filter_mode=filter_mode
-        )
-        rows["pareto"].extend(_with_selection(key, matched))
-        rows["pareto_missing"].extend(_with_selection(key, missing))
+    rows["pareto"], rows["pareto_missing"] = pareto_table_rows(
+        loaded, callers=callers, pareto_same_regions=pareto_same_regions
+    )
     for variant_type in sorted({row["variant_type"] for row in loaded.genotype_quality_summary}):
         rows["gq_dp_trend"].extend(
             {"variant_type": variant_type, **row}
@@ -725,9 +886,28 @@ def _tool_versions() -> dict[str, str | None]:
     return versions
 
 
-def build_parameters(callers: Sequence[str] = TRIO_SUMMARY_CALLERS) -> dict[str, object]:
+# What a Pareto point and its Mendelian rows must share to be paired.
+PARETO_PAIRING_KEYS = (
+    "run_id",
+    "caller",
+    "coverage",
+    "variant_type",
+    "filter_mode",
+    "region_stratum",
+)
+
+
+def build_parameters(
+    callers: Sequence[str] = TRIO_SUMMARY_CALLERS,
+    pareto_same_regions: Mapping[str, str] | None = None,
+) -> dict[str, object]:
     return {
         "callers": list(callers),
+        "pareto_pairing_keys": list(PARETO_PAIRING_KEYS),
+        "pareto_same_regions": [
+            {"accuracy_region_stratum": accuracy, "mendelian_region_stratum": mendelian}
+            for accuracy, mendelian in sorted((pareto_same_regions or {}).items())
+        ],
         "qual_boxplot_statuses": list(QUAL_BOXPLOT_STATUSES),
         "qual_boxplot_whisker_iqr_multiple": BOXPLOT_WHISKER_IQR_MULTIPLE,
         "qual_boxplot_cap_quantile": DISTRIBUTION_AXIS_PERCENTILE,
@@ -850,15 +1030,21 @@ def build_trio_summary_tables(
     *,
     command: Sequence[str],
     callers: Sequence[str] = TRIO_SUMMARY_CALLERS,
+    pareto_same_regions: Mapping[str, str] | None = None,
 ) -> dict[str, Path]:
     """Read the inputs, build every table, and write each with its sidecar.
 
-    Returns the path of each table by key. The TSVs depend only on the
-    inputs and parameters; the sidecars also carry the build time.
+    ``pareto_same_regions`` maps an accuracy stratum to the Mendelian stratum
+    the study declares to be the same regions under another label; it is
+    recorded in every sidecar's parameters. Returns the path of each table by
+    key. The TSVs depend only on the inputs and parameters; the sidecars also
+    carry the build time.
     """
     loaded = load_trio_summary_inputs(inputs, callers=callers)
-    rows = build_trio_summary_rows(loaded, callers=callers)
-    parameters = build_parameters(callers)
+    rows = build_trio_summary_rows(
+        loaded, callers=callers, pareto_same_regions=pareto_same_regions
+    )
+    parameters = build_parameters(callers, pareto_same_regions)
     builder = builder_fingerprint()
     build_id = _build_id(loaded.fingerprints, parameters, builder)
     git_commit = _git_commit()
@@ -1054,12 +1240,13 @@ def input_changes(
         if path is None:
             continue
         resolved = Path(path).resolve()
-        recorded_path = str(fingerprint.get("path"))
-        where = (
-            f"`{resolved}`, built from `{recorded_path}`"
-            if str(resolved) != recorded_path
-            else f"`{resolved.name}`"
-        )
+        recorded_path = fingerprint.get("path")
+        if recorded_path is None:
+            where = f"`{resolved}`, which no table was chosen for when the summary was built,"
+        elif str(resolved) != str(recorded_path):
+            where = f"`{resolved}`, built from `{recorded_path}`"
+        else:
+            where = f"`{resolved.name}`"
         exists = resolved.is_file()
         if exists != bool(fingerprint.get("present")):
             changes[role] = (
@@ -1304,6 +1491,20 @@ def qual_boxplot_summary_from_rows(
 # -- command line ------------------------------------------------------------------------
 
 
+def _default_pareto_accuracy_or_fail(mendelian: Path, results_dir: Path) -> Path | None:
+    """``default_pareto_accuracy``, refusing to guess when the Mendelian rows name several runs."""
+    runs = mendelian_run_ids(mendelian)
+    if len(runs) > 1:
+        raise InputValidationError(
+            f"{mendelian} holds Mendelian rows of {len(runs)} runs ({', '.join(runs)}), so "
+            "which run's accuracy the Pareto pairs them with cannot be chosen. Name it "
+            "with --pareto-accuracy.",
+            code="TRIO_SUMMARY_PARETO_ACCURACY_AMBIGUOUS",
+            context={"mendelian": str(mendelian), "run_ids": list(runs)},
+        )
+    return default_pareto_accuracy(mendelian, results_dir)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -1336,6 +1537,29 @@ def main(argv: list[str] | None = None) -> int:
             f"if it exists, else {ACCURACY_TABLE})."
         ),
     )
+    parser.add_argument(
+        "--pareto-accuracy",
+        type=Path,
+        help=(
+            "Accuracy table of the Pareto's GIAB-error axis: the hap.py accuracy of the run "
+            "that produced the Mendelian rows, over the regions they were measured on "
+            f"(default: <tables-dir>/../../<run_id>/tables/{ACCURACY_TABLE}, i.e. "
+            f"<results>/<run_id>/tables/{ACCURACY_TABLE}, for the one run_id of the "
+            "Mendelian table; required when it holds rows of several runs)."
+        ),
+    )
+    parser.add_argument(
+        "--pareto-same-regions",
+        action="append",
+        default=[],
+        metavar="ACCURACY_STRATUM=MENDELIAN_STRATUM",
+        help=(
+            "Declare that an accuracy region stratum and a Mendelian region stratum are two "
+            "labels for the same regions (the same BED), so the Pareto may pair them. "
+            "Repeatable; recorded in the tables' parameters. Without it a Pareto point is "
+            "paired only with Mendelian rows of its own stratum label."
+        ),
+    )
     parser.add_argument("--quality", type=Path, help=f"Default: {QUALITY_TABLE} in --tables-dir.")
     parser.add_argument(
         "--mendelian", type=Path, help=f"Default: {MENDELIAN_TABLE} in --tables-dir."
@@ -1353,24 +1577,43 @@ def main(argv: list[str] | None = None) -> int:
 
         tables_dir = load_machine_config(args.config).results("trio_benchmark", "tables")
     defaults = default_trio_summary_inputs(tables_dir)
+    mendelian = args.mendelian or defaults.mendelian
+    try:
+        pareto_same_regions = parse_pareto_same_regions(args.pareto_same_regions)
+        pareto_accuracy = args.pareto_accuracy or _default_pareto_accuracy_or_fail(
+            mendelian, Path(tables_dir).parent.parent
+        )
+    except PipelineError as error:
+        print(f"ERROR [{error.code}]: {error}", file=sys.stderr)
+        return error.exit_code
     inputs = TrioSummaryInputs(
         accuracy=args.accuracy or defaults.accuracy,
+        pareto_accuracy=pareto_accuracy,
         quality=args.quality or defaults.quality,
-        mendelian=args.mendelian or defaults.mendelian,
+        mendelian=mendelian,
         genotype_quality_summary=args.genotype_quality_summary
         or defaults.genotype_quality_summary,
     )
     output_dir = args.output_dir or tables_dir
     command = ["build_trio_summary_tables.py", *(argv if argv is not None else sys.argv[1:])]
     for role, path in inputs.by_role().items():
-        if not Path(path).is_file():
+        if path is None:
+            print(
+                f"WARNING: no {role} input could be chosen ({mendelian} names no run); "
+                "its tables are written empty and record it as absent.",
+                file=sys.stderr,
+            )
+        elif not Path(path).is_file():
             print(
                 f"WARNING: the {role} input {path} does not exist; its tables are written "
                 "empty and record it as absent.",
                 file=sys.stderr,
             )
+    print(f"Pareto accuracy: {pareto_accuracy}", file=sys.stderr)
     try:
-        written = build_trio_summary_tables(inputs, output_dir, command=command)
+        written = build_trio_summary_tables(
+            inputs, output_dir, command=command, pareto_same_regions=pareto_same_regions
+        )
     except PipelineError as error:
         print(f"ERROR [{error.code}]: {error}", file=sys.stderr)
         return error.exit_code

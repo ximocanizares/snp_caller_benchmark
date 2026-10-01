@@ -12,6 +12,7 @@ the build is reported as such.
 from __future__ import annotations
 
 import csv
+import dataclasses
 import json
 import os
 import random
@@ -24,6 +25,7 @@ from snp_pipeline.benchmark.mendelian import MendelianRecord, write_mendelian_ts
 from snp_pipeline.benchmark.quality import QualityRecord, load_quality_tsv, write_quality_tsv
 from snp_pipeline.reporting.quality import summarize_quality_boxplot
 from snp_pipeline.reporting.trio_summary import (
+    accuracy_point_run_ids,
     accuracy_trend_rows,
     caller_output_trend_rows,
     match_pareto_rows,
@@ -43,6 +45,53 @@ from snp_pipeline.reporting.trio_summary_tables import (
 
 SAMPLES = (("HG002", "child"), ("HG003", "father"), ("HG004", "mother"))
 CALLERS = ("freebayes", "gatk", "deepvariant", "join_per_sample")
+# The run that called the trio over one shared BED: its Mendelian rows, and the
+# hap.py accuracy of the same calls over the same BED in its own tables.
+TRIO_RUN = "trio_common_100"
+TRIO_STRATUM = "GIAB_TRIO_COMMON"
+SWEEP_STRATUM = "GIAB_CONFIDENT_SELECTED_100"
+
+
+def _tables(root: Path) -> Path:
+    """The trio benchmark's tables directory of a results root under ``root``."""
+    tables = root / "results" / "trio_benchmark" / "tables"
+    tables.mkdir(parents=True)
+    return tables
+
+
+def _pareto_accuracy_path(tables: Path) -> Path:
+    """Where the trio run's own accuracy table sits beside the trio benchmark's tables."""
+    return tables.parent.parent / TRIO_RUN / "tables" / "accuracy.tsv"
+
+
+def _pareto_accuracy_records(
+    *, region_stratum: str = TRIO_STRATUM, run_id: str = TRIO_RUN
+) -> list[AccuracyRecord]:
+    """The trio run's accuracy at 300x: F1 distinct from the sweep's, per caller."""
+    records = []
+    for index, caller in enumerate((*CALLERS, "join_per_sample_no_dust")):
+        for sample_id, role in SAMPLES:
+            for variant_type in ("SNP", "INDEL"):
+                for filter_mode in ("PASS", "ALL"):
+                    fn = 1 + index
+                    records.append(
+                        AccuracyRecord(
+                            run_id=run_id,
+                            caller=caller,
+                            sample_id=sample_id,
+                            family_role=role,
+                            variant_type=variant_type,
+                            region_stratum=region_stratum,
+                            filter_mode=filter_mode,
+                            coverage=300.0,
+                            replicate=1,
+                            truth_tp=200 - fn,
+                            query_tp=200 - fn,
+                            fp=index,
+                            fn=fn,
+                        )
+                    )
+    return records
 GQ_SUMMARY_COLUMNS = (
     "schema_version",
     "run_id",
@@ -67,7 +116,12 @@ GQ_SUMMARY_COLUMNS = (
 )
 
 
-def _write_inputs(tables: Path, *, mendelian: bool = True, gq: bool = True) -> None:
+def _write_inputs(
+    tables: Path, *, mendelian: bool = True, gq: bool = True, pareto_accuracy: bool = True
+) -> None:
+    # The trio run's accuracy is written beside these tables, so they must be
+    # a results root's own: never a directory whose grandparent is shared.
+    assert tables.parent.name == "trio_benchmark", tables
     generator = random.Random(7)
     accuracy = []
     for index, caller in enumerate(CALLERS):
@@ -167,9 +221,9 @@ def _write_inputs(tables: Path, *, mendelian: bool = True, gq: bool = True) -> N
         write_mendelian_tsv(
             [
                 MendelianRecord(
-                    run_id="trio_common_100",
+                    run_id=TRIO_RUN,
                     caller=caller,
-                    region_stratum="GIAB_TRIO_COMMON",
+                    region_stratum=TRIO_STRATUM,
                     filter_mode=filter_mode,
                     coverage=300.0,
                     replicate=1,
@@ -190,6 +244,10 @@ def _write_inputs(tables: Path, *, mendelian: bool = True, gq: bool = True) -> N
             ],
             tables / "mendelian.tsv",
         )
+    if pareto_accuracy:
+        path = _pareto_accuracy_path(tables)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_accuracy_tsv(_pareto_accuracy_records(), path)
     if gq:
         with (tables / "genotype_quality_summary.tsv").open("w", encoding="utf-8") as handle:
             writer = csv.DictWriter(handle, fieldnames=GQ_SUMMARY_COLUMNS, delimiter="\t")
@@ -225,8 +283,7 @@ def _write_inputs(tables: Path, *, mendelian: bool = True, gq: bool = True) -> N
 
 @pytest.fixture
 def built(tmp_path: Path) -> Path:
-    tables = tmp_path / "tables"
-    tables.mkdir()
+    tables = _tables(tmp_path)
     _write_inputs(tables)
     build_trio_summary_tables(default_trio_summary_inputs(tables), tables, command=["test"])
     return tables
@@ -258,7 +315,8 @@ def test_a_table_records_only_the_inputs_it_is_built_from(built: Path) -> None:
 
     assert inputs_of("qual_boxplot") == {"quality"}
     assert inputs_of("accuracy_trend") == {"accuracy"}
-    assert inputs_of("pareto") == {"accuracy", "mendelian"}
+    assert inputs_of("pareto") == {"accuracy", "pareto_accuracy", "mendelian"}
+    assert inputs_of("pareto_missing") == {"accuracy", "pareto_accuracy", "mendelian"}
     assert inputs_of("gq_dp_trend") == {"genotype_quality_summary"}
 
 
@@ -317,27 +375,289 @@ def test_a_missing_genotype_concordance_comes_back_as_none(built: Path) -> None:
     assert all(isinstance(row["f1"], float) for row in rows)
 
 
-def test_the_pareto_tables_carry_the_matched_and_the_missing_points(built: Path) -> None:
+def _expected_pareto(records, mendelian_records, *, variant_type, filter_mode, stratum,
+                     mendelian_region_stratum=None):
+    selected = [
+        record
+        for record in records
+        if record.caller in TRIO_SUMMARY_CALLERS
+        and (record.variant_type, record.region_stratum, record.filter_mode)
+        == (variant_type, stratum, filter_mode)
+    ]
+    return match_pareto_rows(
+        accuracy_trend_rows(selected, callers=TRIO_SUMMARY_CALLERS),
+        mendelian_records,
+        variant_type=variant_type,
+        filter_mode=filter_mode,
+        region_stratum=stratum,
+        mendelian_region_stratum=mendelian_region_stratum,
+        point_run_ids=accuracy_point_run_ids(selected),
+    )
+
+
+def test_the_pareto_reads_the_accuracy_of_the_run_that_produced_the_mendelian_rows(
+    built: Path,
+) -> None:
+    """Both axes are the trio run's calls over its BED, not the sweep's per-sample regions."""
+    from snp_pipeline.benchmark.mendelian import load_mendelian_tsv
+
+    tables = load_trio_summary_tables(built)
+    mendelian_records = load_mendelian_tsv(built / "mendelian.tsv")
+    pareto_records = load_accuracy_tsv(_pareto_accuracy_path(built))
+
+    for variant_type in ("SNP", "INDEL"):
+        for filter_mode in ("PASS", "ALL"):
+            expected, expected_missing = _expected_pareto(
+                pareto_records,
+                mendelian_records,
+                variant_type=variant_type,
+                filter_mode=filter_mode,
+                stratum=TRIO_STRATUM,
+            )
+            assert len(expected) == len(CALLERS) and expected_missing == []
+            selection = {
+                "variant_type": variant_type,
+                "region_stratum": TRIO_STRATUM,
+                "filter_mode": filter_mode,
+            }
+            loaded = select_rows(tables.rows("pareto"), **selection)
+            assert {row["accuracy_input"] for row in loaded} == {"pareto_accuracy"}
+            assert _approx_rows(
+                [{k: v for k, v in row.items() if k != "accuracy_input"} for row in loaded]
+            ) == _approx_rows(expected)
+    assert {row["region_stratum"] for row in tables.rows("pareto")} == {TRIO_STRATUM}
+    assert {row["run_ids"] for row in tables.rows("pareto")} == {TRIO_RUN}
+
+
+def test_the_sweep_points_are_listed_without_a_mendelian_row_and_say_why(built: Path) -> None:
+    """The sweep's 10x has no Mendelian row; its 300x is over other regions and runs."""
     tables = load_trio_summary_tables(built)
     selection = {
         "variant_type": "SNP",
-        "region_stratum": "GIAB_CONFIDENT_SELECTED_100",
+        "region_stratum": SWEEP_STRATUM,
         "filter_mode": "PASS",
     }
-    trend = select_rows(tables.rows("accuracy_trend"), **selection)
+
+    missing = select_rows(tables.rows("pareto_missing"), **selection)
+
+    assert select_rows(tables.rows("pareto"), **selection) == []
+    assert {row["accuracy_input"] for row in missing} == {"accuracy"}
+    by_coverage = {}
+    for row in missing:
+        by_coverage.setdefault(row["coverage"], []).append(row["reason"])
+    assert set(by_coverage) == {"10x", "300x"}
+    assert all("shared BED" in reason for reason in by_coverage["10x"])
+    assert all(
+        "different regions" in reason and TRIO_STRATUM in reason
+        for reason in by_coverage["300x"]
+    )
+    assert len(missing) == 2 * len(CALLERS)
+
+
+def test_the_pareto_pairs_two_labels_only_when_they_are_declared_the_same_regions(
+    tmp_path: Path,
+) -> None:
     from snp_pipeline.benchmark.mendelian import load_mendelian_tsv
 
-    expected, expected_missing = match_pareto_rows(
-        trend,
-        load_mendelian_tsv(built / "mendelian.tsv"),
+    tables_dir = _tables(tmp_path)
+    _write_inputs(tables_dir)
+    write_accuracy_tsv(
+        _pareto_accuracy_records(region_stratum="GIAB_CONFIDENT_TRIO_COMMON_100"),
+        _pareto_accuracy_path(tables_dir),
+    )
+    inputs = default_trio_summary_inputs(tables_dir)
+
+    build_trio_summary_tables(inputs, tables_dir, command=["t"])
+    undeclared = load_trio_summary_tables(tables_dir)
+    build_trio_summary_tables(
+        inputs,
+        tables_dir,
+        command=["t"],
+        pareto_same_regions={"GIAB_CONFIDENT_TRIO_COMMON_100": TRIO_STRATUM},
+    )
+    declared = load_trio_summary_tables(tables_dir)
+
+    assert undeclared.rows("pareto") == []
+    trio_gaps = [
+        row
+        for row in undeclared.rows("pareto_missing")
+        if row["accuracy_input"] == "pareto_accuracy"
+    ]
+    assert trio_gaps and all("different regions" in row["reason"] for row in trio_gaps)
+    expected, _ = _expected_pareto(
+        load_accuracy_tsv(_pareto_accuracy_path(tables_dir)),
+        load_mendelian_tsv(tables_dir / "mendelian.tsv"),
         variant_type="SNP",
         filter_mode="PASS",
+        stratum="GIAB_CONFIDENT_TRIO_COMMON_100",
+        mendelian_region_stratum=TRIO_STRATUM,
+    )
+    loaded = select_rows(
+        declared.rows("pareto"),
+        variant_type="SNP",
+        region_stratum="GIAB_CONFIDENT_TRIO_COMMON_100",
+        filter_mode="PASS",
+        accuracy_input="pareto_accuracy",
+    )
+    assert expected and _approx_rows(loaded) == _approx_rows(expected)
+    assert {row["region_pairing"] for row in loaded} == {"declared same regions"}
+    sidecar = declared.tables["pareto"].metadata
+    assert sidecar["parameters"]["pareto_same_regions"] == [
+        {
+            "accuracy_region_stratum": "GIAB_CONFIDENT_TRIO_COMMON_100",
+            "mendelian_region_stratum": TRIO_STRATUM,
+        }
+    ]
+    assert sidecar["build_id"] != undeclared.tables["pareto"].metadata["build_id"]
+
+
+def test_the_pareto_accuracy_defaults_to_the_tables_of_the_mendelian_run(tmp_path: Path) -> None:
+    tables_dir = _tables(tmp_path)
+    assert default_trio_summary_inputs(tables_dir).pareto_accuracy is None
+    _write_inputs(tables_dir)
+
+    assert default_trio_summary_inputs(tables_dir).pareto_accuracy == (
+        tmp_path / "results" / TRIO_RUN / "tables" / "accuracy.tsv"
     )
 
-    assert _approx_rows(select_rows(tables.rows("pareto"), **selection)) == _approx_rows(expected)
-    missing = select_rows(tables.rows("pareto_missing"), **selection)
-    assert missing == expected_missing
-    assert {row["coverage"] for row in missing} == {"10x"}
+
+def test_mendelian_rows_of_several_runs_leave_the_pareto_accuracy_to_be_named(
+    tmp_path: Path, capsys
+) -> None:
+    from snp_pipeline.benchmark.mendelian import load_mendelian_tsv
+
+    tables_dir = _tables(tmp_path)
+    _write_inputs(tables_dir)
+    records = load_mendelian_tsv(tables_dir / "mendelian.tsv")
+    write_mendelian_tsv(
+        [*records, dataclasses.replace(records[0], run_id="another_trio_run")],
+        tables_dir / "mendelian.tsv",
+    )
+
+    assert default_trio_summary_inputs(tables_dir).pareto_accuracy is None
+    assert main(["--tables-dir", str(tables_dir)]) == 2
+    assert "TRIO_SUMMARY_PARETO_ACCURACY_AMBIGUOUS" in capsys.readouterr().err
+    assert not (tables_dir / TRIO_SUMMARY_TABLE_SPECS["pareto"].filename).exists()
+    named = tmp_path / "named_accuracy.tsv"
+    write_accuracy_tsv(_pareto_accuracy_records(), named)
+    assert main(["--tables-dir", str(tables_dir), "--pareto-accuracy", str(named)]) == 0
+    sidecar = json.loads(
+        (tables_dir / f"{TRIO_SUMMARY_TABLE_SPECS['pareto'].filename}.metadata.json").read_text()
+    )
+    assert sidecar["inputs"]["pareto_accuracy"]["path"] == str(named.resolve())
+
+
+def test_the_pareto_accuracy_is_recorded_on_the_pareto_tables_only(built: Path) -> None:
+    def inputs_of(key: str) -> dict:
+        spec = TRIO_SUMMARY_TABLE_SPECS[key]
+        return json.loads((built / f"{spec.filename}.metadata.json").read_text())["inputs"]
+
+    recorded = inputs_of("pareto")["pareto_accuracy"]
+    assert recorded["path"] == str(_pareto_accuracy_path(built).resolve())
+    assert recorded["present"] is True
+    for key in TRIO_SUMMARY_TABLE_SPECS:
+        if key not in {"pareto", "pareto_missing"}:
+            assert "pareto_accuracy" not in inputs_of(key), key
+
+
+def test_a_changed_pareto_accuracy_is_named_stale_on_the_pareto_only(built: Path) -> None:
+    path = _pareto_accuracy_path(built)
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text + text.splitlines()[-1] + "\n", encoding="utf-8")
+
+    tables = load_trio_summary_tables(built)
+
+    for key in ("pareto", "pareto_missing"):
+        [note] = tables.stale_notes_for(key)
+        assert "accuracy.tsv" in note and "changed" in note
+    assert tables.stale_notes_for("accuracy_trend") == ()
+
+
+def test_the_pareto_accuracy_given_as_the_trend_accuracy_is_paired_once(tmp_path: Path) -> None:
+    tables_dir = _tables(tmp_path)
+    _write_inputs(tables_dir)
+    defaults = default_trio_summary_inputs(tables_dir)
+    inputs = dataclasses.replace(defaults, pareto_accuracy=defaults.accuracy)
+
+    build_trio_summary_tables(inputs, tables_dir, command=["t"])
+    tables = load_trio_summary_tables(tables_dir, inputs=inputs)
+
+    keys = [
+        (row["variant_type"], row["region_stratum"], row["filter_mode"], row["caller"],
+         row["coverage"])
+        for row in tables.rows("pareto_missing")
+    ]
+    assert keys and len(keys) == len(set(keys))
+    assert {row["accuracy_input"] for row in tables.rows("pareto_missing")} == {
+        "pareto_accuracy"
+    }
+
+
+@pytest.mark.parametrize(
+    ("values", "fragment"),
+    [
+        (["NO_EQUALS_SIGN"], "ACCURACY_STRATUM=MENDELIAN_STRATUM"),
+        (["=GIAB_TRIO_COMMON"], "ACCURACY_STRATUM=MENDELIAN_STRATUM"),
+        (["A=B", "A=C"], "A"),
+    ],
+)
+def test_a_malformed_same_regions_declaration_is_a_typed_error(values, fragment) -> None:
+    from snp_pipeline.errors import InputValidationError
+    from snp_pipeline.reporting.trio_summary_tables import parse_pareto_same_regions
+
+    with pytest.raises(InputValidationError, match=fragment) as error:
+        parse_pareto_same_regions(values)
+    assert error.value.code == "TRIO_SUMMARY_SAME_REGIONS_INVALID"
+
+
+def test_the_command_line_declares_the_same_regions(tmp_path: Path) -> None:
+    tables_dir = _tables(tmp_path)
+    _write_inputs(tables_dir)
+    write_accuracy_tsv(
+        _pareto_accuracy_records(region_stratum="GIAB_CONFIDENT_TRIO_COMMON_100"),
+        _pareto_accuracy_path(tables_dir),
+    )
+
+    assert main(
+        [
+            "--tables-dir",
+            str(tables_dir),
+            "--pareto-same-regions",
+            f"GIAB_CONFIDENT_TRIO_COMMON_100={TRIO_STRATUM}",
+        ]
+    ) == 0
+    assert main(["--tables-dir", str(tables_dir), "--pareto-same-regions", "broken"]) == 2
+
+    rows = load_trio_summary_tables(tables_dir).rows("pareto")
+    assert rows and {row["region_pairing"] for row in rows} == {"declared same regions"}
+
+
+def test_tables_of_the_previous_pareto_schema_are_refused_and_the_rest_stale(
+    built: Path,
+) -> None:
+    """Tables built before the Pareto read the trio run's accuracy say so on the page."""
+    import snp_pipeline.reporting.trio_summary_tables as module
+
+    old_versions = {
+        **module.builder_fingerprint()["schema_versions"],
+        "pareto": "giab-trio-summary-pareto-v1",
+        "pareto_missing": "giab-trio-summary-pareto-missing-v1",
+    }
+    for key, spec in TRIO_SUMMARY_TABLE_SPECS.items():
+        path = built / spec.filename
+        sidecar = json.loads(Path(f"{path}.metadata.json").read_text(encoding="utf-8"))
+        _edit_sidecar(path, builder={**sidecar["builder"], "schema_versions": old_versions})
+    for key in ("pareto", "pareto_missing"):
+        _edit_sidecar(built / TRIO_SUMMARY_TABLE_SPECS[key].filename,
+                      schema_version=old_versions[key])
+
+    tables = load_trio_summary_tables(built)
+
+    for key in ("pareto", "pareto_missing"):
+        assert tables.rows(key) == []
+        assert old_versions[key] in tables.problem(key)
+    [note] = tables.stale_notes_for("accuracy_trend")
+    assert "schema versions" in note
 
 
 def test_the_qual_boxplot_comes_back_as_the_summary_it_was_built_from(built: Path) -> None:
@@ -413,6 +733,12 @@ def test_each_input_records_how_many_rows_the_summary_read_from_it(built: Path) 
     assert tables.input_state("accuracy")["samples"] == 3
     assert tables.input_state("quality")["records"] == count("quality.tsv") > 0
     assert tables.input_state("mendelian")["records"] == count("mendelian.tsv") > 0
+    with _pareto_accuracy_path(built).open(encoding="utf-8", newline="") as handle:
+        pareto_count = sum(
+            row["caller"] in reported for row in csv.DictReader(handle, delimiter="\t")
+        )
+    assert tables.input_state("pareto_accuracy")["records"] == pareto_count > 0
+    assert tables.input_state("pareto_accuracy")["samples"] == 3
     assert (
         tables.input_state("genotype_quality_summary")["records"]
         == count("genotype_quality_summary.tsv")
@@ -636,8 +962,7 @@ def test_each_table_is_replaced_whole_and_before_its_sidecar(
     tmp_path: Path, monkeypatch
 ) -> None:
     """A reader never sees half a table, and never a new sidecar over an old table."""
-    tables_dir = tmp_path / "tables"
-    tables_dir.mkdir()
+    tables_dir = _tables(tmp_path)
     _write_inputs(tables_dir)
     replaced: list[tuple[str, str]] = []
     real_replace = os.replace
@@ -666,8 +991,7 @@ def test_each_table_is_replaced_whole_and_before_its_sidecar(
 
 
 def test_an_absent_input_gives_empty_tables_that_say_it_was_absent(tmp_path: Path) -> None:
-    tables_dir = tmp_path / "tables"
-    tables_dir.mkdir()
+    tables_dir = _tables(tmp_path)
     _write_inputs(tables_dir, mendelian=False, gq=False)
 
     build_trio_summary_tables(default_trio_summary_inputs(tables_dir), tables_dir, command=["t"])
@@ -677,6 +1001,9 @@ def test_an_absent_input_gives_empty_tables_that_say_it_was_absent(tmp_path: Pat
     assert tables.rows("gq_dp_trend") == []
     assert tables.input_state("genotype_quality_summary")["present"] is False
     assert tables.input_state("mendelian")["present"] is False
+    # No Mendelian run to take the Pareto's accuracy from: recorded as unnamed.
+    assert tables.input_state("pareto_accuracy")["present"] is False
+    assert tables.input_state("pareto_accuracy")["path"] is None
     assert tables.rows("pareto") == []
     assert all(
         "mendelian.tsv" in row["reason"] for row in tables.rows("pareto_missing")
@@ -716,8 +1043,7 @@ def test_a_stale_input_is_named_on_the_tables_built_from_it_only(built: Path) ->
 
 
 def test_an_input_that_appeared_after_the_build_is_named_stale(tmp_path: Path) -> None:
-    tables_dir = tmp_path / "tables"
-    tables_dir.mkdir()
+    tables_dir = _tables(tmp_path)
     _write_inputs(tables_dir, mendelian=False)
     build_trio_summary_tables(default_trio_summary_inputs(tables_dir), tables_dir, command=["t"])
     _write_inputs(tables_dir)
@@ -728,8 +1054,7 @@ def test_an_input_that_appeared_after_the_build_is_named_stale(tmp_path: Path) -
 
 
 def test_tables_from_two_builds_are_named(built: Path, tmp_path: Path) -> None:
-    other = tmp_path / "other"
-    other.mkdir()
+    other = _tables(tmp_path / "other")
     _write_inputs(other, mendelian=False)
     build_trio_summary_tables(default_trio_summary_inputs(other), other, command=["t"])
     spec = TRIO_SUMMARY_TABLE_SPECS["caller_output_trend"]
@@ -745,8 +1070,7 @@ def test_tables_from_two_builds_are_named(built: Path, tmp_path: Path) -> None:
 
 def test_tables_from_two_builds_carry_their_own_inputs_notes(built: Path, tmp_path: Path) -> None:
     """With mixed builds, each table is checked against the inputs it records itself."""
-    other = tmp_path / "other"
-    other.mkdir()
+    other = _tables(tmp_path / "other")
     _write_inputs(other)
     quality = other / "quality.tsv"
     quality.write_text(
@@ -772,14 +1096,15 @@ def test_tables_moved_with_their_inputs_are_not_stale(built: Path, tmp_path: Pat
     """A study moved, or mounted at /workspace, is the same study: inputs compare by content."""
     import shutil
 
-    moved = tmp_path / "moved" / "tables"
-    shutil.copytree(built, moved)
-    assert load_trio_summary_tables(moved).stale_notes == ()
+    moved = tmp_path / "moved" / "results"
+    shutil.copytree(built.parent.parent, moved)
+    assert load_trio_summary_tables(moved / "trio_benchmark" / "tables").stale_notes == ()
 
-    rewritten = tmp_path / "rewritten"
-    rewritten.mkdir()
+    rewritten = _tables(tmp_path / "rewritten")
     for path in built.iterdir():
         (rewritten / path.name).write_bytes(path.read_bytes())
+    _pareto_accuracy_path(rewritten).parent.mkdir(parents=True)
+    _pareto_accuracy_path(rewritten).write_bytes(_pareto_accuracy_path(built).read_bytes())
     assert load_trio_summary_tables(rewritten).stale_notes == ()
 
 
@@ -832,8 +1157,7 @@ def test_a_sidecar_without_its_builder_version_is_refused(built: Path) -> None:
 def test_the_build_id_changes_with_the_builder(tmp_path: Path, monkeypatch) -> None:
     import snp_pipeline.reporting.trio_summary_tables as module
 
-    tables_dir = tmp_path / "tables"
-    tables_dir.mkdir()
+    tables_dir = _tables(tmp_path)
     _write_inputs(tables_dir)
 
     def build_id() -> str:
@@ -871,14 +1195,17 @@ def test_a_build_with_every_input_absent_is_refused(tmp_path: Path) -> None:
 def test_an_unreadable_input_fails_the_build_with_a_typed_error(tmp_path: Path) -> None:
     from snp_pipeline.errors import InputValidationError
 
-    _write_inputs(tmp_path)
-    quality = tmp_path / "quality.tsv"
+    tables_dir = _tables(tmp_path)
+    _write_inputs(tables_dir)
+    quality = tables_dir / "quality.tsv"
     quality.chmod(0)
     try:
         if os.access(quality, os.R_OK):
             pytest.skip("running with permissions that read any file")
         with pytest.raises(InputValidationError, match="quality.tsv"):
-            build_trio_summary_tables(default_trio_summary_inputs(tmp_path), tmp_path, command=["t"])
+            build_trio_summary_tables(
+                default_trio_summary_inputs(tables_dir), tables_dir, command=["t"]
+            )
     finally:
         quality.chmod(0o644)
 
@@ -894,8 +1221,7 @@ def test_the_accuracy_input_prefers_the_table_with_the_previous_binary(tmp_path:
 
 
 def test_the_command_line_builds_into_the_output_directory(tmp_path: Path) -> None:
-    tables_dir = tmp_path / "tables"
-    tables_dir.mkdir()
+    tables_dir = _tables(tmp_path)
     _write_inputs(tables_dir)
     output = tmp_path / "out"
 
@@ -910,11 +1236,11 @@ def test_the_command_line_builds_into_the_output_directory(tmp_path: Path) -> No
 
 
 def test_the_inputs_can_be_named_one_by_one(tmp_path: Path) -> None:
-    tables_dir = tmp_path / "tables"
-    tables_dir.mkdir()
+    tables_dir = _tables(tmp_path)
     _write_inputs(tables_dir)
     inputs = TrioSummaryInputs(
         accuracy=tables_dir / "accuracy.tsv",
+        pareto_accuracy=_pareto_accuracy_path(tables_dir),
         quality=tables_dir / "quality.tsv",
         mendelian=tables_dir / "absent_mendelian.tsv",
         genotype_quality_summary=tables_dir / "genotype_quality_summary.tsv",

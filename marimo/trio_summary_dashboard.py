@@ -19,7 +19,10 @@ def _():
         plot_quality_boxplot_summary,
         rate_axis_limits,
     )
-    from snp_pipeline.reporting.trio_summary import pareto_coverage_statement
+    from snp_pipeline.reporting.trio_summary import (
+        pareto_coverage_statement,
+        pareto_regions_statement,
+    )
     from snp_pipeline.reporting.trio_summary_tables import (
         TRIO_SUMMARY_CALLERS,
         TRIO_SUMMARY_TABLE_SPECS,
@@ -48,6 +51,7 @@ def _():
         load_trio_summary_tables,
         mo,
         pareto_coverage_statement,
+        pareto_regions_statement,
         plot_quality_boxplot_summary,
         plt,
         qual_boxplot_summary_from_rows,
@@ -76,8 +80,9 @@ def _(mo):
 
     The page draws the precomputed `trio_summary_*.tsv` tables that
     `build_trio_summary_tables.py` writes from `accuracy.tsv`, `quality.tsv`,
-    `mendelian.tsv` and `genotype_quality_summary.tsv`; it reduces nothing
-    itself, and says so when those tables are missing or out of date.
+    `mendelian.tsv`, `genotype_quality_summary.tsv` and the accuracy table of
+    the run that produced the Mendelian rows; it reduces nothing itself, and
+    says so when those tables are missing or out of date.
 
     [Back to the per-sample dashboard](http://{_dashboard_host}:2718)
     """)
@@ -86,6 +91,8 @@ def _(mo):
 
 @app.cell
 def _(TRIO_SUMMARY_TABLE_SPECS, TRIO_SUMMARY_TABLES_COMMAND, load_trio_summary_tables, mo):
+    from pathlib import Path
+
     from snp_pipeline.project_config import results_root
 
     tables_dir = results_root("trio_benchmark", "tables")
@@ -100,6 +107,13 @@ def _(TRIO_SUMMARY_TABLE_SPECS, TRIO_SUMMARY_TABLES_COMMAND, load_trio_summary_t
 
     def input_path(role, default_name):
         return input_state(role).get("path") or str(tables_dir / default_name)
+
+    def pareto_accuracy_name():
+        """The Pareto's accuracy table as ``<run>/tables/accuracy.tsv``, as the summary recorded it."""
+        path = input_state("pareto_accuracy").get("path")
+        if not path:
+            return "accuracy.tsv of the Mendelian run"
+        return "/".join(Path(path).parts[-3:])
 
     def stale_callouts(key):
         """The staleness warnings of one figure's table, to put above the figure."""
@@ -134,6 +148,13 @@ def _(TRIO_SUMMARY_TABLE_SPECS, TRIO_SUMMARY_TABLES_COMMAND, load_trio_summary_t
             f"**{input_records('genotype_quality_summary')} rows**",
         ),
         _input_callout("mendelian", "mendelian.tsv", f"**{input_records('mendelian')} rows**"),
+        _input_callout(
+            "pareto_accuracy",
+            pareto_accuracy_name(),
+            f"**{input_records('pareto_accuracy')} rows**, "
+            f"**{int(input_state('pareto_accuracy').get('samples') or 0)} samples** "
+            "(the Pareto's GIAB error)",
+        ),
     ]
     _notes = []
     if len(_built) < len(TRIO_SUMMARY_TABLE_SPECS):
@@ -159,7 +180,14 @@ def _(TRIO_SUMMARY_TABLE_SPECS, TRIO_SUMMARY_TABLES_COMMAND, load_trio_summary_t
             *_notes,
         ]
     )
-    return input_path, input_records, input_state, stale_callouts, summary
+    return (
+        input_path,
+        input_records,
+        input_state,
+        pareto_accuracy_name,
+        stale_callouts,
+        summary,
+    )
 
 
 @app.cell
@@ -232,7 +260,28 @@ def _(mo, summary):
 
 
 @app.cell
-def _(filter_selector, select_rows, stratum_selector, summary, variant_selector):
+def _(mo, summary):
+    # The Pareto's points are over the regions of the run that produced the
+    # Mendelian rows, not over the accuracy trends' stratum, so it has a
+    # stratum of its own: the strata its table holds.
+    pareto_stratum_options = sorted({row["region_stratum"] for row in summary.rows("pareto")})
+    pareto_stratum_selector = mo.ui.dropdown(
+        options=pareto_stratum_options or ["(no Pareto points)"],
+        value=(pareto_stratum_options or ["(no Pareto points)"])[0],
+        label="Pareto region stratum",
+    )
+    return pareto_stratum_options, pareto_stratum_selector
+
+
+@app.cell
+def _(
+    filter_selector,
+    pareto_stratum_selector,
+    select_rows,
+    stratum_selector,
+    summary,
+    variant_selector,
+):
     # Every selection is materialized by the builder; the page picks its rows.
     _selection = {
         "variant_type": variant_selector.value,
@@ -241,8 +290,17 @@ def _(filter_selector, select_rows, stratum_selector, summary, variant_selector)
     }
     metric_trend_rows = select_rows(summary.rows("accuracy_trend"), **_selection)
     caller_output_trend_rows = select_rows(summary.rows("caller_output_trend"), **_selection)
-    pareto_rows = select_rows(summary.rows("pareto"), **_selection)
-    missing_pareto_rows = select_rows(summary.rows("pareto_missing"), **_selection)
+    # The Pareto keeps its stratum column: the figure names the regions from it.
+    _pareto_selection = {
+        "variant_type": variant_selector.value,
+        "filter_mode": filter_selector.value,
+    }
+    pareto_rows = [
+        row
+        for row in select_rows(summary.rows("pareto"), **_pareto_selection)
+        if row["region_stratum"] == pareto_stratum_selector.value
+    ]
+    missing_pareto_rows = select_rows(summary.rows("pareto_missing"), **_pareto_selection)
     return caller_output_trend_rows, metric_trend_rows, missing_pareto_rows, pareto_rows
 
 
@@ -685,31 +743,50 @@ def _(
 
 
 @app.cell
-def _(filter_selector, mo, stratum_selector, variant_selector):
-    mo.md(f"""
+def _(
+    filter_selector,
+    mo,
+    pareto_accuracy_name,
+    pareto_regions_statement,
+    pareto_rows,
+    pareto_stratum_options,
+    pareto_stratum_selector,
+    variant_selector,
+):
+    _regions = pareto_regions_statement(pareto_rows)
+    _heading = mo.md(f"""
     ## Pareto: GIAB error vs Mendelian violation rate
 
-    `GIAB error` is shown two ways from the selected GIAB accuracy table:
-    `1 - F1` and normalized error burden `(FP + FN) / truth_total`.
-    The Mendelian violation rate comes from `mendelian.tsv`, matched by caller,
-    coverage, filter mode, and variant type, with replicates pooled
-    (violations over testable sites).
+    Both axes describe **the same calls on the same regions**. A Mendelian row
+    needs the three samples called over **one shared BED**, so the GIAB error
+    here is not the accuracy trends' above: it is the hap.py accuracy of the
+    run that produced the Mendelian rows, over that BED
+    (`{pareto_accuracy_name()}`). A point is paired with the Mendelian rows of
+    its runs, caller, coverage, variant type, filter mode and region stratum,
+    with replicates pooled (violations over testable sites). Rows over other
+    regions are never pooled in; two stratum labels are paired only when the
+    tables were built declaring them the same regions.
 
-    The two sides are measured on different regions. Accuracy uses
-    `{stratum_selector.value}`; a Mendelian row needs the three samples called
-    over **one shared BED**, and `mendelian.tsv` carries such rows only at the
-    coverages where that was done. In this study that is the single
-    full-coverage run, so the figure has **at most one point per caller, at
+    `GIAB error` is shown two ways: `1 - F1` and normalized error burden
+    `(FP + FN) / truth_total`. In this study the shared BED was called at full
+    coverage only, so the figure has **at most one point per caller, at
     300x** -- it is not a coverage curve. Every accuracy coverage point without
-    a Mendelian row is listed in its own tab, with the reason, instead of
-    being imputed.
+    a Mendelian row of the same calls and regions, the coverage sweep's
+    included, is listed in its own tab, with the reason, instead of being
+    imputed.
 
     Both axes are fitted to the points drawn, from 0 unless the points are far
     from it; the two panels share the Mendelian axis, which spans at least
     0.002.
 
-    Current selection: **{variant_selector.value}**, **{filter_selector.value}**.
+    Current selection: **{variant_selector.value}**, **{filter_selector.value}**;
+    regions: **{_regions or "no Pareto point"}**.
     """)
+    mo.vstack(
+        [_heading, pareto_stratum_selector]
+        if len(pareto_stratum_options) > 1
+        else [_heading]
+    )
     return
 
 
@@ -717,7 +794,6 @@ def _(filter_selector, mo, stratum_selector, variant_selector):
 def _(
     CALLER_COLORS,
     CALLER_LABELS,
-    accuracy_empty_note,
     figure_table_tabs,
     figure_to_svg_bytes,
     MENDELIAN_RATE_AXIS_MIN_SPAN,
@@ -725,10 +801,11 @@ def _(
     fraction_axis_limits,
     input_path,
     input_records,
-    metric_trend_rows,
     missing_pareto_rows,
     mo,
+    pareto_accuracy_name,
     pareto_coverage_statement,
+    pareto_regions_statement,
     pareto_rows,
     plt,
     rate_axis_limits,
@@ -749,6 +826,7 @@ def _(
     pareto_figure = None
     if pareto_rows:
         _statement = pareto_coverage_statement(pareto_rows)
+        _regions = pareto_regions_statement(pareto_rows)
         _several_coverages = len({row["coverage"] for row in pareto_rows}) > 1
         _figure, _axes = plt.subplots(1, 2, figsize=(13.0, 5.0), sharey=True)
         _x_metrics = (
@@ -808,7 +886,8 @@ def _(
         )
         _axes[1].legend(frameon=False, fontsize=8)
         _figure.suptitle(
-            f"Pareto: GIAB error vs Mendelian violation rate\n({_statement})"
+            f"Pareto: GIAB error vs Mendelian violation rate\n({_statement})\n"
+            f"Regions: {_regions}"
         )
         _figure.tight_layout()
         pareto_figure = _figure
@@ -824,7 +903,7 @@ def _(
                         label="Download Pareto SVG",
                     ),
                     mo.md(
-                        f"Drawn: {_statement}. "
+                        f"Drawn: {_statement}. Regions: {_regions}. "
                         + (
                             "The table of the coverage points without a Mendelian row "
                             "cannot be read; its tab says why."
@@ -852,16 +931,26 @@ def _(
             ),
             kind="warn",
         )
-    elif not metric_trend_rows:
-        _view = accuracy_empty_note("accuracy_trend")
+    elif not input_records("pareto_accuracy"):
+        _view = mo.callout(
+            mo.md(
+                f"No rows in the Pareto's accuracy table (`{pareto_accuracy_name()}`): "
+                "it was missing, empty or could not be chosen when the summary tables "
+                "were built, so there is no GIAB error of the calls the Mendelian rows "
+                "describe. It is the hap.py accuracy of the run that produced "
+                "`mendelian.tsv`, over the same BED; name it with "
+                "`build_trio_summary_tables.py --pareto-accuracy`."
+            ),
+            kind="warn",
+        )
     else:
         _view = mo.vstack(
             [
                 mo.callout(
                     mo.md(
-                        "No accuracy coverage point of this selection has a matching "
-                        "Mendelian row, so there is no point to draw. The table says "
-                        "why for each."
+                        "No accuracy coverage point of this selection has a Mendelian "
+                        "row of the same calls over the same regions, so there is no "
+                        "point to draw. The table says why for each."
                     ),
                     kind="warn",
                 ),

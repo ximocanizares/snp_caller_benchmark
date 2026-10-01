@@ -4,14 +4,22 @@ import pytest
 
 from snp_pipeline.benchmark.accuracy import AccuracyRecord
 from snp_pipeline.benchmark.mendelian import MendelianRecord
+from snp_pipeline.errors import ReportingError
 from snp_pipeline.reporting.trio_summary import (
+    REGION_PAIRING_DECLARED,
+    REGION_PAIRING_SAME_STRATUM,
+    accuracy_point_run_ids,
     accuracy_trend_rows,
     caller_output_trend_rows,
     genotype_quality_trend_rows,
     match_pareto_rows,
     pareto_coverage_statement,
+    pareto_regions_statement,
     trio_coverage_label,
 )
+
+TRIO_COMMON = "GIAB_TRIO_COMMON"
+TRIO_RUN = "trio_common_100"
 
 
 def trend_row(caller: str, coverage: float, *, f1: float = 0.9) -> dict[str, object]:
@@ -39,11 +47,13 @@ def mendelian(
     testable: int = 1_000,
     violations: int = 4,
     replicate: int = 1,
+    run_id: str = TRIO_RUN,
+    region_stratum: str = TRIO_COMMON,
 ) -> MendelianRecord:
     return MendelianRecord(
-        run_id="trio_common_100",
+        run_id=run_id,
         caller=caller,
-        region_stratum="GIAB_TRIO_COMMON",
+        region_stratum=region_stratum,
         filter_mode=filter_mode,
         coverage=coverage,
         replicate=replicate,
@@ -60,6 +70,28 @@ def mendelian(
     )
 
 
+def match(
+    trend_rows,
+    mendelian_records,
+    *,
+    variant_type: str = "SNP",
+    filter_mode: str = "PASS",
+    region_stratum: str = TRIO_COMMON,
+    mendelian_region_stratum: str | None = None,
+    run_ids: tuple[str, ...] = (TRIO_RUN,),
+):
+    """match_pareto_rows over points that each aggregate the runs ``run_ids``."""
+    return match_pareto_rows(
+        trend_rows,
+        mendelian_records,
+        variant_type=variant_type,
+        filter_mode=filter_mode,
+        region_stratum=region_stratum,
+        mendelian_region_stratum=mendelian_region_stratum,
+        point_run_ids={(str(row["caller"]), str(row["coverage"])): run_ids for row in trend_rows},
+    )
+
+
 @pytest.mark.parametrize(
     ("coverage", "label"),
     [(5.0, "5x"), (30.0, "30x"), (7.5, "7.5x"), (300.0, "300x"), (287.4, "300x")],
@@ -69,11 +101,9 @@ def test_the_trio_coverage_label_names_the_full_coverage_run_300x(coverage, labe
 
 
 def test_a_coverage_point_with_a_mendelian_row_becomes_a_pareto_point() -> None:
-    rows, missing = match_pareto_rows(
+    rows, missing = match(
         [trend_row("gatk", 300.0, f1=0.8)],
         [mendelian("gatk", testable=1_000, violations=4)],
-        variant_type="SNP",
-        filter_mode="PASS",
     )
 
     assert missing == []
@@ -87,14 +117,12 @@ def test_a_coverage_point_with_a_mendelian_row_becomes_a_pareto_point() -> None:
 
 
 def test_replicates_are_pooled_into_one_rate() -> None:
-    rows, _ = match_pareto_rows(
+    rows, _ = match(
         [trend_row("gatk", 300.0)],
         [
             mendelian("gatk", testable=1_000, violations=4, replicate=1),
             mendelian("gatk", testable=500, violations=5, replicate=2),
         ],
-        variant_type="SNP",
-        filter_mode="PASS",
     )
 
     [row] = rows
@@ -103,11 +131,9 @@ def test_replicates_are_pooled_into_one_rate() -> None:
 
 
 def test_a_coverage_point_without_a_row_says_which_coverages_have_one() -> None:
-    rows, missing = match_pareto_rows(
+    rows, missing = match(
         [trend_row("gatk", 10.0), trend_row("gatk", 300.0)],
         [mendelian("gatk", coverage=300.0)],
-        variant_type="SNP",
-        filter_mode="PASS",
     )
 
     assert [row["coverage"] for row in rows] == ["300x"]
@@ -118,11 +144,9 @@ def test_a_coverage_point_without_a_row_says_which_coverages_have_one() -> None:
 
 
 def test_a_caller_without_any_row_is_named_as_such() -> None:
-    _, missing = match_pareto_rows(
+    _, missing = match(
         [trend_row("freebayes", 300.0)],
         [mendelian("gatk")],
-        variant_type="SNP",
-        filter_mode="PASS",
     )
 
     [gap] = missing
@@ -130,11 +154,9 @@ def test_a_caller_without_any_row_is_named_as_such() -> None:
 
 
 def test_rows_of_another_selection_do_not_match() -> None:
-    rows, missing = match_pareto_rows(
+    rows, missing = match(
         [trend_row("gatk", 300.0)],
         [mendelian("gatk", variant_type="INDEL"), mendelian("gatk", filter_mode="ALL")],
-        variant_type="SNP",
-        filter_mode="PASS",
     )
 
     assert rows == []
@@ -143,11 +165,9 @@ def test_rows_of_another_selection_do_not_match() -> None:
 
 
 def test_an_empty_mendelian_table_is_the_reason_for_every_gap() -> None:
-    _, missing = match_pareto_rows(
+    _, missing = match(
         [trend_row("gatk", 10.0), trend_row("gatk", 300.0)],
         [],
-        variant_type="SNP",
-        filter_mode="PASS",
     )
 
     assert len(missing) == 2
@@ -155,11 +175,9 @@ def test_an_empty_mendelian_table_is_the_reason_for_every_gap() -> None:
 
 
 def test_zero_testable_sites_give_no_rate_rather_than_a_perfect_one() -> None:
-    rows, missing = match_pareto_rows(
+    rows, missing = match(
         [trend_row("gatk", 300.0)],
         [mendelian("gatk", testable=0, violations=0)],
-        variant_type="SNP",
-        filter_mode="PASS",
     )
 
     assert rows == []
@@ -168,11 +186,9 @@ def test_zero_testable_sites_give_no_rate_rather_than_a_perfect_one() -> None:
 
 
 def test_the_pareto_says_when_every_point_is_at_one_coverage() -> None:
-    rows, _ = match_pareto_rows(
+    rows, _ = match(
         [trend_row("gatk", 300.0), trend_row("freebayes", 300.0)],
         [mendelian("gatk"), mendelian("freebayes")],
-        variant_type="SNP",
-        filter_mode="PASS",
     )
 
     statement = pareto_coverage_statement(rows)
@@ -184,17 +200,186 @@ def test_the_pareto_says_when_every_point_is_at_one_coverage() -> None:
 
 
 def test_the_pareto_names_every_coverage_when_there_are_several() -> None:
-    rows, _ = match_pareto_rows(
+    rows, _ = match(
         [trend_row("gatk", 30.0), trend_row("gatk", 300.0)],
         [mendelian("gatk", coverage=30.0), mendelian("gatk")],
-        variant_type="SNP",
-        filter_mode="PASS",
     )
 
     statement = pareto_coverage_statement(rows)
 
     assert "30x" in statement and "300x" in statement
     assert "one point per caller" not in statement
+
+
+# -- the same calls on the same regions ---------------------------------------------------
+
+
+def test_a_point_is_paired_only_with_the_mendelian_rows_of_its_own_stratum() -> None:
+    """Rows over other regions at the same caller and coverage are not pooled in."""
+    rows, missing = match(
+        [trend_row("gatk", 300.0)],
+        [
+            mendelian("gatk", testable=1_000, violations=4),
+            mendelian("gatk", testable=1_000, violations=50, region_stratum="OTHER_REGIONS"),
+        ],
+    )
+
+    assert missing == []
+    [row] = rows
+    assert row["mendelian_violation_rate"] == pytest.approx(0.004)
+    assert row["mendelian_testable_sites"] == 1_000
+    assert row["mendelian_region_stratum"] == TRIO_COMMON
+    assert row["region_pairing"] == REGION_PAIRING_SAME_STRATUM
+
+
+def test_a_point_over_other_regions_is_not_paired_and_says_so() -> None:
+    rows, missing = match(
+        [trend_row("gatk", 300.0)],
+        [mendelian("gatk")],
+        region_stratum="GIAB_CONFIDENT_SELECTED_100",
+    )
+
+    assert rows == []
+    [gap] = missing
+    assert gap["coverage"] == "300x"
+    assert "GIAB_CONFIDENT_SELECTED_100" in gap["reason"]
+    assert TRIO_COMMON in gap["reason"]
+    assert "different regions" in gap["reason"]
+
+
+def test_a_declared_counterpart_stratum_is_the_only_one_paired() -> None:
+    """A declared counterpart replaces the point's own label; the two are not pooled."""
+    rows, missing = match(
+        [trend_row("gatk", 300.0)],
+        [
+            mendelian("gatk", testable=1_000, violations=4),
+            mendelian("gatk", testable=1_000, violations=50, region_stratum="ACCURACY_LABEL"),
+        ],
+        region_stratum="ACCURACY_LABEL",
+        mendelian_region_stratum=TRIO_COMMON,
+    )
+
+    assert missing == []
+    [row] = rows
+    assert row["mendelian_violation_rate"] == pytest.approx(0.004)
+    assert row["mendelian_region_stratum"] == TRIO_COMMON
+    assert row["region_pairing"] == REGION_PAIRING_DECLARED
+
+
+def test_a_point_without_its_declared_counterpart_names_both_strata() -> None:
+    _, missing = match(
+        [trend_row("gatk", 300.0)],
+        [mendelian("gatk", region_stratum="ACCURACY_LABEL")],
+        region_stratum="ACCURACY_LABEL",
+        mendelian_region_stratum=TRIO_COMMON,
+    )
+
+    [gap] = missing
+    assert TRIO_COMMON in gap["reason"]
+    assert "ACCURACY_LABEL" in gap["reason"]
+    assert "declared" in gap["reason"]
+
+
+def test_a_point_is_paired_only_with_the_mendelian_rows_of_its_own_runs() -> None:
+    rows, missing = match(
+        [trend_row("gatk", 300.0)],
+        [
+            mendelian("gatk", testable=1_000, violations=4),
+            mendelian("gatk", testable=1_000, violations=50, run_id="another_run", replicate=2),
+        ],
+    )
+
+    assert missing == []
+    [row] = rows
+    assert row["mendelian_violation_rate"] == pytest.approx(0.004)
+    assert row["mendelian_replicate_count"] == 1
+    assert row["run_ids"] == TRIO_RUN
+
+
+def test_a_point_of_other_runs_is_not_paired_and_names_the_runs() -> None:
+    rows, missing = match(
+        [trend_row("gatk", 300.0)],
+        [mendelian("gatk")],
+        run_ids=("coverage_hg002_300x", "coverage_hg003_300x"),
+    )
+
+    assert rows == []
+    [gap] = missing
+    assert TRIO_RUN in gap["reason"]
+    assert "coverage_hg002_300x" in gap["reason"]
+    assert gap["run_ids"] == "coverage_hg002_300x,coverage_hg003_300x"
+
+
+def test_a_point_whose_runs_have_mendelian_rows_only_in_part_is_not_paired() -> None:
+    """Half the calls on one axis and all of them on the other are not the same calls."""
+    rows, missing = match(
+        [trend_row("gatk", 300.0)],
+        [mendelian("gatk", run_id="run_a")],
+        run_ids=("run_a", "run_b"),
+    )
+
+    assert rows == []
+    [gap] = missing
+    assert "run_b" in gap["reason"]
+
+
+def test_a_point_with_no_recorded_runs_is_a_typed_error() -> None:
+    with pytest.raises(ReportingError) as error:
+        match_pareto_rows(
+            [trend_row("gatk", 300.0)],
+            [mendelian("gatk")],
+            variant_type="SNP",
+            filter_mode="PASS",
+            region_stratum=TRIO_COMMON,
+            point_run_ids={},
+        )
+    assert error.value.code == "TRIO_SUMMARY_PARETO_POINT_RUNS_MISSING"
+
+
+def test_the_run_ids_of_a_point_are_those_of_its_records() -> None:
+    records = [
+        accuracy("gatk", "HG002", coverage=300.0),
+        accuracy("gatk", "HG003", coverage=300.0),
+        accuracy("gatk", "HG002", coverage=10.0, replicate=2),
+        accuracy("freebayes", "HG002", coverage=300.0),
+    ]
+
+    assert accuracy_point_run_ids(records) == {
+        ("gatk", "300x"): ("coverage_hg002_300x_seed42", "coverage_hg003_300x_seed42"),
+        ("gatk", "10x"): ("coverage_hg002_10x_seed43",),
+        ("freebayes", "300x"): ("coverage_hg002_300x_seed42",),
+    }
+
+
+def test_the_regions_statement_names_the_one_stratum_both_axes_cover() -> None:
+    rows, _ = match(
+        [trend_row("gatk", 300.0), trend_row("freebayes", 300.0)],
+        [mendelian("gatk"), mendelian("freebayes")],
+    )
+
+    statement = pareto_regions_statement(
+        [{**row, "region_stratum": TRIO_COMMON} for row in rows]
+    )
+
+    assert statement == f"both axes over {TRIO_COMMON}"
+    assert pareto_regions_statement([]) == ""
+
+
+def test_the_regions_statement_names_both_labels_of_declared_same_regions() -> None:
+    rows, _ = match(
+        [trend_row("gatk", 300.0)],
+        [mendelian("gatk")],
+        region_stratum="ACCURACY_LABEL",
+        mendelian_region_stratum=TRIO_COMMON,
+    )
+
+    statement = pareto_regions_statement(
+        [{**row, "region_stratum": "ACCURACY_LABEL"} for row in rows]
+    )
+
+    assert "GIAB error over ACCURACY_LABEL" in statement
+    assert f"Mendelian rate over {TRIO_COMMON}" in statement
+    assert "declared the same regions" in statement
 
 
 # -- the coverage trends, reduced once for every selection -------------------------------
