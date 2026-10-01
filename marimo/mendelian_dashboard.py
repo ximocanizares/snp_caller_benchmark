@@ -133,11 +133,9 @@ def _(CALLER_ORDER, load_mendelian_tsv, mendelian_parts_root, mo):
         record.run_id for record in mendelian_records if record.caller in callers
     }
     run_id = next(iter(run_ids)) if len(run_ids) == 1 else "trio_common_100"
-    region_strata = {record.region_stratum for record in mendelian_records}
+    # The strata the table carries, as it names them: none assumed.
     region_stratum = (
-        "GIAB_CONFIDENT_SELECTED_100"
-        if "GIAB_CONFIDENT_SELECTED_100" in region_strata
-        else "GIAB_TRIO_COMMON"
+        ", ".join(sorted({record.region_stratum for record in mendelian_records})) or "none"
     )
 
     mo.callout(

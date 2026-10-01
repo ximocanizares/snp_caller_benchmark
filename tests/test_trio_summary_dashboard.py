@@ -54,10 +54,9 @@ GENOTYPE_QUALITY_SUMMARY_COLUMNS = (
 )
 SAMPLES = (("HG002", "child"), ("HG003", "father"), ("HG004", "mother"))
 # The trio run called over one shared BED, as in the study: its accuracy and
-# its Mendelian rows carry two labels that the build declares the same regions.
+# its Mendelian rows carry the one label of that BED.
 TRIO_RUN = "trio_common_100"
-TRIO_ACCURACY_STRATUM = "GIAB_CONFIDENT_TRIO_COMMON_100"
-TRIO_MENDELIAN_STRATUM = "GIAB_TRIO_COMMON"
+TRIO_STRATUM = "GIAB_CONFIDENT_TRIO_COMMON_100"
 SWEEP_STRATUM = "GIAB_CONFIDENT_SELECTED_100"
 
 
@@ -110,7 +109,7 @@ def _write_summary_tables(results_root: Path) -> None:
         MendelianRecord(
             run_id="trio_common_100",
             caller=caller,
-            region_stratum="GIAB_TRIO_COMMON",
+            region_stratum=TRIO_STRATUM,
             filter_mode=filter_mode,
             coverage=300.0,
             replicate=1,
@@ -138,7 +137,7 @@ def _write_summary_tables(results_root: Path) -> None:
                 sample_id=sample_id,
                 family_role=role,
                 variant_type=variant_type,
-                region_stratum=TRIO_ACCURACY_STRATUM,
+                region_stratum=TRIO_STRATUM,
                 filter_mode=filter_mode,
                 coverage=300.0,
                 replicate=1,
@@ -154,24 +153,17 @@ def _write_summary_tables(results_root: Path) -> None:
         ],
         results_root / TRIO_RUN / "tables" / "accuracy.tsv",
     )
-    _build_summary(
-        results_root, pareto_same_regions={TRIO_ACCURACY_STRATUM: TRIO_MENDELIAN_STRATUM}
-    )
+    _build_summary(results_root)
 
 
-def _build_summary(results_root: Path, *, pareto_same_regions=None) -> None:
+def _build_summary(results_root: Path) -> None:
     from snp_pipeline.reporting.trio_summary_tables import (
         build_trio_summary_tables,
         default_trio_summary_inputs,
     )
 
     tables = results_root / "trio_benchmark" / "tables"
-    build_trio_summary_tables(
-        default_trio_summary_inputs(tables),
-        tables,
-        command=["test"],
-        pareto_same_regions=pareto_same_regions,
-    )
+    build_trio_summary_tables(default_trio_summary_inputs(tables), tables, command=["test"])
 
 
 @pytest.fixture(scope="module")
@@ -284,9 +276,8 @@ def test_the_pareto_says_which_regions_both_axes_cover(summary_page: str) -> Non
     drawn = _readable(_outside_tabs(html)) + _readable(
         html[html.index("Drawn:") :] if "Drawn:" in html else ""
     )
-    assert f"GIAB error over {TRIO_ACCURACY_STRATUM}" in drawn
-    assert f"Mendelian rate over {TRIO_MENDELIAN_STRATUM}" in drawn
-    assert "declared the same regions" in drawn
+    assert f"both axes over {TRIO_STRATUM}" in drawn
+    assert "declared" not in drawn
 
 
 def _pareto_points(page: str) -> list[dict]:
@@ -305,8 +296,8 @@ def test_the_pareto_draws_the_accuracy_of_the_trio_run_not_the_sweep(summary_pag
     for row in points:
         index = CALLERS.index(row["caller"])
         assert row["run_ids"] == TRIO_RUN
-        assert row["region_stratum"] == TRIO_ACCURACY_STRATUM
-        assert row["mendelian_region_stratum"] == TRIO_MENDELIAN_STRATUM
+        assert row["region_stratum"] == TRIO_STRATUM
+        assert row["mendelian_region_stratum"] == TRIO_STRATUM
         # Summed over the trio: 3 samples of the trio run's own false negatives.
         assert int(row["fn"]) == 3 * _trio_run_fn(index), row
 
@@ -341,7 +332,7 @@ def test_the_coverage_points_without_a_mendelian_row_say_why(summary_page: str) 
             assert "300x" in row["reason"], row
         else:
             assert "different regions" in row["reason"], row
-            assert TRIO_MENDELIAN_STRATUM in row["reason"], row
+            assert TRIO_STRATUM in row["reason"], row
 
 
 def test_caller_output_vs_truth_draws_its_five_panels(summary_page: str) -> None:

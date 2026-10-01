@@ -6,8 +6,6 @@ from snp_pipeline.benchmark.accuracy import AccuracyRecord
 from snp_pipeline.benchmark.mendelian import MendelianRecord
 from snp_pipeline.errors import ReportingError
 from snp_pipeline.reporting.trio_summary import (
-    REGION_PAIRING_DECLARED,
-    REGION_PAIRING_SAME_STRATUM,
     accuracy_point_run_ids,
     accuracy_trend_rows,
     caller_output_trend_rows,
@@ -77,7 +75,6 @@ def match(
     variant_type: str = "SNP",
     filter_mode: str = "PASS",
     region_stratum: str = TRIO_COMMON,
-    mendelian_region_stratum: str | None = None,
     run_ids: tuple[str, ...] = (TRIO_RUN,),
 ):
     """match_pareto_rows over points that each aggregate the runs ``run_ids``."""
@@ -87,7 +84,6 @@ def match(
         variant_type=variant_type,
         filter_mode=filter_mode,
         region_stratum=region_stratum,
-        mendelian_region_stratum=mendelian_region_stratum,
         point_run_ids={(str(row["caller"]), str(row["coverage"])): run_ids for row in trend_rows},
     )
 
@@ -229,7 +225,14 @@ def test_a_point_is_paired_only_with_the_mendelian_rows_of_its_own_stratum() -> 
     assert row["mendelian_violation_rate"] == pytest.approx(0.004)
     assert row["mendelian_testable_sites"] == 1_000
     assert row["mendelian_region_stratum"] == TRIO_COMMON
-    assert row["region_pairing"] == REGION_PAIRING_SAME_STRATUM
+    assert "region_pairing" not in row
+
+
+def test_a_point_is_never_paired_across_two_stratum_labels() -> None:
+    """There is no way to declare two labels the same: a label is the regions it names."""
+    import inspect
+
+    assert "mendelian_region_stratum" not in inspect.signature(match_pareto_rows).parameters
 
 
 def test_a_point_over_other_regions_is_not_paired_and_says_so() -> None:
@@ -245,39 +248,6 @@ def test_a_point_over_other_regions_is_not_paired_and_says_so() -> None:
     assert "GIAB_CONFIDENT_SELECTED_100" in gap["reason"]
     assert TRIO_COMMON in gap["reason"]
     assert "different regions" in gap["reason"]
-
-
-def test_a_declared_counterpart_stratum_is_the_only_one_paired() -> None:
-    """A declared counterpart replaces the point's own label; the two are not pooled."""
-    rows, missing = match(
-        [trend_row("gatk", 300.0)],
-        [
-            mendelian("gatk", testable=1_000, violations=4),
-            mendelian("gatk", testable=1_000, violations=50, region_stratum="ACCURACY_LABEL"),
-        ],
-        region_stratum="ACCURACY_LABEL",
-        mendelian_region_stratum=TRIO_COMMON,
-    )
-
-    assert missing == []
-    [row] = rows
-    assert row["mendelian_violation_rate"] == pytest.approx(0.004)
-    assert row["mendelian_region_stratum"] == TRIO_COMMON
-    assert row["region_pairing"] == REGION_PAIRING_DECLARED
-
-
-def test_a_point_without_its_declared_counterpart_names_both_strata() -> None:
-    _, missing = match(
-        [trend_row("gatk", 300.0)],
-        [mendelian("gatk", region_stratum="ACCURACY_LABEL")],
-        region_stratum="ACCURACY_LABEL",
-        mendelian_region_stratum=TRIO_COMMON,
-    )
-
-    [gap] = missing
-    assert TRIO_COMMON in gap["reason"]
-    assert "ACCURACY_LABEL" in gap["reason"]
-    assert "declared" in gap["reason"]
 
 
 def test_a_point_is_paired_only_with_the_mendelian_rows_of_its_own_runs() -> None:
@@ -363,23 +333,9 @@ def test_the_regions_statement_names_the_one_stratum_both_axes_cover() -> None:
 
     assert statement == f"both axes over {TRIO_COMMON}"
     assert pareto_regions_statement([]) == ""
-
-
-def test_the_regions_statement_names_both_labels_of_declared_same_regions() -> None:
-    rows, _ = match(
-        [trend_row("gatk", 300.0)],
-        [mendelian("gatk")],
-        region_stratum="ACCURACY_LABEL",
-        mendelian_region_stratum=TRIO_COMMON,
-    )
-
-    statement = pareto_regions_statement(
-        [{**row, "region_stratum": "ACCURACY_LABEL"} for row in rows]
-    )
-
-    assert "GIAB error over ACCURACY_LABEL" in statement
-    assert f"Mendelian rate over {TRIO_COMMON}" in statement
-    assert "declared the same regions" in statement
+    assert pareto_regions_statement(
+        [{"region_stratum": "A"}, {"region_stratum": "B"}, {"region_stratum": "A"}]
+    ) == "both axes over A; both axes over B"
 
 
 # -- the coverage trends, reduced once for every selection -------------------------------

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import html as html_module
 import json
 import os
 import re
@@ -494,6 +495,38 @@ def test_the_mendelian_dashboard_renders_the_numbers_its_tables_contain(
     # to keep saying so.
     assert "does not follow the controls above" in page
     assert "GIAB truth" in page
+
+
+def test_the_mendelian_dashboard_names_the_stratum_its_table_carries(tmp_path: Path) -> None:
+    """The header's stratum is read from mendelian.tsv, not a label the page assumes.
+
+    The page used to print GIAB_TRIO_COMMON for any table without
+    GIAB_CONFIDENT_SELECTED_100 rows, whatever the table said.
+    """
+    results_root = _build_two_caller_results(tmp_path)
+    mendelian = results_root / "trio_benchmark" / "tables" / "mendelian.tsv"
+    text = mendelian.read_text(encoding="utf-8")
+    assert "\tGIAB_TRIO_COMMON\t" in text
+    mendelian.write_text(
+        text.replace("\tGIAB_TRIO_COMMON\t", "\tSTUDY_TRIO_REGIONS\t"), encoding="utf-8"
+    )
+
+    page = _export_notebook(
+        Path(__file__).resolve().parents[1] / "marimo" / "mendelian_dashboard.py",
+        results_root,
+        tmp_path,
+        label="stratum",
+    )
+
+    assert failed_cells(page) == []
+    # The header is a callout, whose markdown arrives escaped inside its HTML.
+    shown = (
+        html_module.unescape("".join(_cell_html(cell) for cell in session_cells(page)))
+        .replace("\\u003c", "<")
+        .replace("\\u003e", ">")
+    )
+    assert "stratum: <strong>STUDY_TRIO_REGIONS</strong>" in shown
+    assert "stratum: <strong>GIAB_TRIO_COMMON" not in shown
 
 
 def test_the_mendelian_dashboard_reports_missing_tables_on_every_panel(

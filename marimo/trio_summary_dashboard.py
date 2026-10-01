@@ -764,8 +764,8 @@ def _(
     (`{pareto_accuracy_name()}`). A point is paired with the Mendelian rows of
     its runs, caller, coverage, variant type, filter mode and region stratum,
     with replicates pooled (violations over testable sites). Rows over other
-    regions are never pooled in; two stratum labels are paired only when the
-    tables were built declaring them the same regions.
+    regions are never pooled in, and a point is paired only with Mendelian rows
+    of its own stratum label.
 
     `GIAB error` is shown two ways: `1 - F1` and normalized error burden
     `(FP + FN) / truth_total`. In this study the shared BED was called at full

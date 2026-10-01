@@ -242,13 +242,12 @@ TRIO_SUMMARY_TABLE_SPECS: dict[str, TrioSummaryTableSpec] = {
         TrioSummaryTableSpec(
             key="pareto",
             filename="trio_summary_pareto.tsv",
-            schema_version="giab-trio-summary-pareto-v2",
+            schema_version="giab-trio-summary-pareto-v3",
             description=(
                 "Accuracy coverage points matched with the pooled Mendelian violation "
                 "rate of the same calls over the same regions: the Mendelian rows of "
                 "their runs, caller, coverage, variant type, filter mode and region "
-                "stratum (or of the stratum declared to name the same regions). "
-                "accuracy_input names the accuracy table a point comes from."
+                "stratum. accuracy_input names the accuracy table a point comes from."
             ),
             inputs=("accuracy", "pareto_accuracy", "mendelian"),
             columns=_columns(
@@ -269,13 +268,12 @@ TRIO_SUMMARY_TABLE_SPECS: dict[str, TrioSummaryTableSpec] = {
                 "mendelian_violations:int",
                 "mendelian_replicate_count:int",
                 "mendelian_region_stratum",
-                "region_pairing",
             ),
         ),
         TrioSummaryTableSpec(
             key="pareto_missing",
             filename="trio_summary_pareto_missing.tsv",
-            schema_version="giab-trio-summary-pareto-missing-v2",
+            schema_version="giab-trio-summary-pareto-missing-v3",
             description=(
                 "Accuracy coverage points of the Pareto's accuracy table and of the "
                 "coverage sweep's that have no Mendelian row of the same calls over the "
@@ -492,36 +490,6 @@ def default_trio_summary_inputs(tables_dir: Path) -> TrioSummaryInputs:
         mendelian=mendelian,
         genotype_quality_summary=tables_dir / GENOTYPE_QUALITY_SUMMARY_TABLE,
     )
-
-
-def parse_pareto_same_regions(values: Iterable[str]) -> dict[str, str]:
-    """``ACCURACY_STRATUM=MENDELIAN_STRATUM`` declarations, as accuracy -> Mendelian stratum.
-
-    Each says that an accuracy stratum and a Mendelian stratum carry different
-    labels for the same regions (the same BED), so the Pareto may pair them.
-    An accuracy stratum declared twice with different counterparts is refused:
-    pairing it with both would pool two sets of regions.
-    """
-    declared: dict[str, str] = {}
-    for value in values:
-        accuracy_stratum, separator, mendelian_stratum = value.partition("=")
-        accuracy_stratum, mendelian_stratum = accuracy_stratum.strip(), mendelian_stratum.strip()
-        if not separator or not accuracy_stratum or not mendelian_stratum:
-            raise InputValidationError(
-                f"--pareto-same-regions {value!r} is not ACCURACY_STRATUM=MENDELIAN_STRATUM.",
-                code="TRIO_SUMMARY_SAME_REGIONS_INVALID",
-                context={"value": value},
-            )
-        if declared.get(accuracy_stratum, mendelian_stratum) != mendelian_stratum:
-            raise InputValidationError(
-                f"--pareto-same-regions declares the accuracy stratum {accuracy_stratum} the "
-                f"same regions as both {declared[accuracy_stratum]} and {mendelian_stratum}; "
-                "a Pareto point is paired with one Mendelian stratum.",
-                code="TRIO_SUMMARY_SAME_REGIONS_INVALID",
-                context={"accuracy_region_stratum": accuracy_stratum},
-            )
-        declared[accuracy_stratum] = mendelian_stratum
-    return declared
 
 
 def _sha256(path: Path) -> str:
@@ -780,10 +748,8 @@ def pareto_table_rows(
     loaded: LoadedInputs,
     *,
     callers: Sequence[str] = TRIO_SUMMARY_CALLERS,
-    pareto_same_regions: Mapping[str, str] | None = None,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     """The Pareto points and the points without a Mendelian rate, of every accuracy source."""
-    same_regions = dict(pareto_same_regions or {})
     matched_rows: list[dict[str, object]] = []
     missing_rows: list[dict[str, object]] = []
     for role, records in _pareto_sources(loaded):
@@ -795,7 +761,6 @@ def pareto_table_rows(
                 variant_type=variant_type,
                 filter_mode=filter_mode,
                 region_stratum=stratum,
-                mendelian_region_stratum=same_regions.get(stratum, stratum),
                 point_run_ids=accuracy_point_run_ids(selected),
             )
             source = {"accuracy_input": role}
@@ -808,7 +773,6 @@ def build_trio_summary_rows(
     loaded: LoadedInputs,
     *,
     callers: Sequence[str] = TRIO_SUMMARY_CALLERS,
-    pareto_same_regions: Mapping[str, str] | None = None,
 ) -> dict[str, list[dict[str, object]]]:
     """Every table's rows, keyed like ``TRIO_SUMMARY_TABLE_SPECS``."""
     rows: dict[str, list[dict[str, object]]] = {key: [] for key in TRIO_SUMMARY_TABLE_SPECS}
@@ -818,9 +782,7 @@ def build_trio_summary_rows(
         rows["caller_output_trend"].extend(
             _with_selection(key, caller_output_trend_rows(selected, callers=callers))
         )
-    rows["pareto"], rows["pareto_missing"] = pareto_table_rows(
-        loaded, callers=callers, pareto_same_regions=pareto_same_regions
-    )
+    rows["pareto"], rows["pareto_missing"] = pareto_table_rows(loaded, callers=callers)
     for variant_type in sorted({row["variant_type"] for row in loaded.genotype_quality_summary}):
         rows["gq_dp_trend"].extend(
             {"variant_type": variant_type, **row}
@@ -897,17 +859,10 @@ PARETO_PAIRING_KEYS = (
 )
 
 
-def build_parameters(
-    callers: Sequence[str] = TRIO_SUMMARY_CALLERS,
-    pareto_same_regions: Mapping[str, str] | None = None,
-) -> dict[str, object]:
+def build_parameters(callers: Sequence[str] = TRIO_SUMMARY_CALLERS) -> dict[str, object]:
     return {
         "callers": list(callers),
         "pareto_pairing_keys": list(PARETO_PAIRING_KEYS),
-        "pareto_same_regions": [
-            {"accuracy_region_stratum": accuracy, "mendelian_region_stratum": mendelian}
-            for accuracy, mendelian in sorted((pareto_same_regions or {}).items())
-        ],
         "qual_boxplot_statuses": list(QUAL_BOXPLOT_STATUSES),
         "qual_boxplot_whisker_iqr_multiple": BOXPLOT_WHISKER_IQR_MULTIPLE,
         "qual_boxplot_cap_quantile": DISTRIBUTION_AXIS_PERCENTILE,
@@ -1030,21 +985,15 @@ def build_trio_summary_tables(
     *,
     command: Sequence[str],
     callers: Sequence[str] = TRIO_SUMMARY_CALLERS,
-    pareto_same_regions: Mapping[str, str] | None = None,
 ) -> dict[str, Path]:
     """Read the inputs, build every table, and write each with its sidecar.
 
-    ``pareto_same_regions`` maps an accuracy stratum to the Mendelian stratum
-    the study declares to be the same regions under another label; it is
-    recorded in every sidecar's parameters. Returns the path of each table by
-    key. The TSVs depend only on the inputs and parameters; the sidecars also
-    carry the build time.
+    Returns the path of each table by key. The TSVs depend only on the
+    inputs and parameters; the sidecars also carry the build time.
     """
     loaded = load_trio_summary_inputs(inputs, callers=callers)
-    rows = build_trio_summary_rows(
-        loaded, callers=callers, pareto_same_regions=pareto_same_regions
-    )
-    parameters = build_parameters(callers, pareto_same_regions)
+    rows = build_trio_summary_rows(loaded, callers=callers)
+    parameters = build_parameters(callers)
     builder = builder_fingerprint()
     build_id = _build_id(loaded.fingerprints, parameters, builder)
     git_commit = _git_commit()
@@ -1548,18 +1497,6 @@ def main(argv: list[str] | None = None) -> int:
             "Mendelian table; required when it holds rows of several runs)."
         ),
     )
-    parser.add_argument(
-        "--pareto-same-regions",
-        action="append",
-        default=[],
-        metavar="ACCURACY_STRATUM=MENDELIAN_STRATUM",
-        help=(
-            "Declare that an accuracy region stratum and a Mendelian region stratum are two "
-            "labels for the same regions (the same BED), so the Pareto may pair them. "
-            "Repeatable; recorded in the tables' parameters. Without it a Pareto point is "
-            "paired only with Mendelian rows of its own stratum label."
-        ),
-    )
     parser.add_argument("--quality", type=Path, help=f"Default: {QUALITY_TABLE} in --tables-dir.")
     parser.add_argument(
         "--mendelian", type=Path, help=f"Default: {MENDELIAN_TABLE} in --tables-dir."
@@ -1579,7 +1516,6 @@ def main(argv: list[str] | None = None) -> int:
     defaults = default_trio_summary_inputs(tables_dir)
     mendelian = args.mendelian or defaults.mendelian
     try:
-        pareto_same_regions = parse_pareto_same_regions(args.pareto_same_regions)
         pareto_accuracy = args.pareto_accuracy or _default_pareto_accuracy_or_fail(
             mendelian, Path(tables_dir).parent.parent
         )
@@ -1611,9 +1547,7 @@ def main(argv: list[str] | None = None) -> int:
             )
     print(f"Pareto accuracy: {pareto_accuracy}", file=sys.stderr)
     try:
-        written = build_trio_summary_tables(
-            inputs, output_dir, command=command, pareto_same_regions=pareto_same_regions
-        )
+        written = build_trio_summary_tables(inputs, output_dir, command=command)
     except PipelineError as error:
         print(f"ERROR [{error.code}]: {error}", file=sys.stderr)
         return error.exit_code

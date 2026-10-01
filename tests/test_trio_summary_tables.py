@@ -375,8 +375,7 @@ def test_a_missing_genotype_concordance_comes_back_as_none(built: Path) -> None:
     assert all(isinstance(row["f1"], float) for row in rows)
 
 
-def _expected_pareto(records, mendelian_records, *, variant_type, filter_mode, stratum,
-                     mendelian_region_stratum=None):
+def _expected_pareto(records, mendelian_records, *, variant_type, filter_mode, stratum):
     selected = [
         record
         for record in records
@@ -390,7 +389,6 @@ def _expected_pareto(records, mendelian_records, *, variant_type, filter_mode, s
         variant_type=variant_type,
         filter_mode=filter_mode,
         region_stratum=stratum,
-        mendelian_region_stratum=mendelian_region_stratum,
         point_run_ids=accuracy_point_run_ids(selected),
     )
 
@@ -454,61 +452,29 @@ def test_the_sweep_points_are_listed_without_a_mendelian_row_and_say_why(built: 
     assert len(missing) == 2 * len(CALLERS)
 
 
-def test_the_pareto_pairs_two_labels_only_when_they_are_declared_the_same_regions(
-    tmp_path: Path,
-) -> None:
-    from snp_pipeline.benchmark.mendelian import load_mendelian_tsv
-
+def test_the_pareto_pairs_no_two_stratum_labels(tmp_path: Path, capsys) -> None:
+    """Accuracy over another label than the Mendelian rows' gives no point, only reasons."""
     tables_dir = _tables(tmp_path)
     _write_inputs(tables_dir)
     write_accuracy_tsv(
         _pareto_accuracy_records(region_stratum="GIAB_CONFIDENT_TRIO_COMMON_100"),
         _pareto_accuracy_path(tables_dir),
     )
-    inputs = default_trio_summary_inputs(tables_dir)
 
-    build_trio_summary_tables(inputs, tables_dir, command=["t"])
-    undeclared = load_trio_summary_tables(tables_dir)
-    build_trio_summary_tables(
-        inputs,
-        tables_dir,
-        command=["t"],
-        pareto_same_regions={"GIAB_CONFIDENT_TRIO_COMMON_100": TRIO_STRATUM},
-    )
-    declared = load_trio_summary_tables(tables_dir)
+    assert main(["--tables-dir", str(tables_dir)]) == 0
+    tables = load_trio_summary_tables(tables_dir)
 
-    assert undeclared.rows("pareto") == []
+    assert tables.rows("pareto") == []
     trio_gaps = [
-        row
-        for row in undeclared.rows("pareto_missing")
-        if row["accuracy_input"] == "pareto_accuracy"
+        row for row in tables.rows("pareto_missing") if row["accuracy_input"] == "pareto_accuracy"
     ]
-    assert trio_gaps and all("different regions" in row["reason"] for row in trio_gaps)
-    expected, _ = _expected_pareto(
-        load_accuracy_tsv(_pareto_accuracy_path(tables_dir)),
-        load_mendelian_tsv(tables_dir / "mendelian.tsv"),
-        variant_type="SNP",
-        filter_mode="PASS",
-        stratum="GIAB_CONFIDENT_TRIO_COMMON_100",
-        mendelian_region_stratum=TRIO_STRATUM,
-    )
-    loaded = select_rows(
-        declared.rows("pareto"),
-        variant_type="SNP",
-        region_stratum="GIAB_CONFIDENT_TRIO_COMMON_100",
-        filter_mode="PASS",
-        accuracy_input="pareto_accuracy",
-    )
-    assert expected and _approx_rows(loaded) == _approx_rows(expected)
-    assert {row["region_pairing"] for row in loaded} == {"declared same regions"}
-    sidecar = declared.tables["pareto"].metadata
-    assert sidecar["parameters"]["pareto_same_regions"] == [
-        {
-            "accuracy_region_stratum": "GIAB_CONFIDENT_TRIO_COMMON_100",
-            "mendelian_region_stratum": TRIO_STRATUM,
-        }
-    ]
-    assert sidecar["build_id"] != undeclared.tables["pareto"].metadata["build_id"]
+    assert len(trio_gaps) == 4 * len(CALLERS)
+    assert all("different regions" in row["reason"] for row in trio_gaps)
+    assert "pareto_same_regions" not in tables.tables["pareto"].metadata["parameters"]
+    assert "region_pairing" not in TRIO_SUMMARY_TABLE_SPECS["pareto"].fieldnames
+    with pytest.raises(SystemExit):
+        main(["--tables-dir", str(tables_dir), "--pareto-same-regions", "A=B"])
+    capsys.readouterr()
 
 
 def test_the_pareto_accuracy_defaults_to_the_tables_of_the_mendelian_run(tmp_path: Path) -> None:
@@ -593,45 +559,6 @@ def test_the_pareto_accuracy_given_as_the_trend_accuracy_is_paired_once(tmp_path
     }
 
 
-@pytest.mark.parametrize(
-    ("values", "fragment"),
-    [
-        (["NO_EQUALS_SIGN"], "ACCURACY_STRATUM=MENDELIAN_STRATUM"),
-        (["=GIAB_TRIO_COMMON"], "ACCURACY_STRATUM=MENDELIAN_STRATUM"),
-        (["A=B", "A=C"], "A"),
-    ],
-)
-def test_a_malformed_same_regions_declaration_is_a_typed_error(values, fragment) -> None:
-    from snp_pipeline.errors import InputValidationError
-    from snp_pipeline.reporting.trio_summary_tables import parse_pareto_same_regions
-
-    with pytest.raises(InputValidationError, match=fragment) as error:
-        parse_pareto_same_regions(values)
-    assert error.value.code == "TRIO_SUMMARY_SAME_REGIONS_INVALID"
-
-
-def test_the_command_line_declares_the_same_regions(tmp_path: Path) -> None:
-    tables_dir = _tables(tmp_path)
-    _write_inputs(tables_dir)
-    write_accuracy_tsv(
-        _pareto_accuracy_records(region_stratum="GIAB_CONFIDENT_TRIO_COMMON_100"),
-        _pareto_accuracy_path(tables_dir),
-    )
-
-    assert main(
-        [
-            "--tables-dir",
-            str(tables_dir),
-            "--pareto-same-regions",
-            f"GIAB_CONFIDENT_TRIO_COMMON_100={TRIO_STRATUM}",
-        ]
-    ) == 0
-    assert main(["--tables-dir", str(tables_dir), "--pareto-same-regions", "broken"]) == 2
-
-    rows = load_trio_summary_tables(tables_dir).rows("pareto")
-    assert rows and {row["region_pairing"] for row in rows} == {"declared same regions"}
-
-
 def test_tables_of_the_previous_pareto_schema_are_refused_and_the_rest_stale(
     built: Path,
 ) -> None:
@@ -640,8 +567,8 @@ def test_tables_of_the_previous_pareto_schema_are_refused_and_the_rest_stale(
 
     old_versions = {
         **module.builder_fingerprint()["schema_versions"],
-        "pareto": "giab-trio-summary-pareto-v1",
-        "pareto_missing": "giab-trio-summary-pareto-missing-v1",
+        "pareto": "giab-trio-summary-pareto-v2",
+        "pareto_missing": "giab-trio-summary-pareto-missing-v2",
     }
     for key, spec in TRIO_SUMMARY_TABLE_SPECS.items():
         path = built / spec.filename

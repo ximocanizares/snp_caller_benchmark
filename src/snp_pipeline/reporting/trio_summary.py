@@ -2,8 +2,8 @@
 
 The Pareto pairs accuracy with Mendelian consistency, and pairs them only
 where both describe the same calls on the same regions: a point's GIAB error
-and its Mendelian rate must come from the same runs and from one region
-stratum (or from two labels the study declared to name the same regions).
+and its Mendelian rate must come from the same runs and carry the same region
+stratum label.
 A Mendelian row needs the three samples called over one shared BED, so it
 exists only at the coverages where that was done -- in the first study, the
 single full-coverage run. The join therefore says, for every coverage point
@@ -27,12 +27,6 @@ from snp_pipeline.reporting.accuracy import CALLER_LABELS
 FULL_COVERAGE_LABEL = "300x"
 SUBSAMPLED_COVERAGE_MAX = 100.0
 FULL_COVERAGE_X = 300.0
-
-# How a Pareto point's two axes were found to cover the same regions: the
-# accuracy and Mendelian rows carry one stratum label, or the study declared
-# that two labels name the same regions (the same BED) when it built the tables.
-REGION_PAIRING_SAME_STRATUM = "same stratum"
-REGION_PAIRING_DECLARED = "declared same regions"
 
 
 def trio_coverage_label(coverage: float) -> str:
@@ -71,7 +65,6 @@ def match_pareto_rows(
     filter_mode: str,
     region_stratum: str,
     point_run_ids: Mapping[tuple[str, str], Iterable[str]],
-    mendelian_region_stratum: str | None = None,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     """Pair each accuracy coverage point with the Mendelian rows of the same calls, or say why not.
 
@@ -80,10 +73,10 @@ def match_pareto_rows(
     paired with the Mendelian rows of its caller, coverage label, variant type
     and filter mode that are also over its regions and of its runs:
 
-    - regions: rows of ``mendelian_region_stratum``, which is the point's own
-      ``region_stratum`` unless the study declared another label to name the
-      same regions. Rows of any other stratum are never pooled in; a point
-      whose Mendelian rows are all over other regions is not paired.
+    - regions: rows of the point's own ``region_stratum``. Rows of any other
+      stratum are never pooled in, and a point whose Mendelian rows are all
+      over another stratum is not paired: two labels are two sets of regions
+      unless the tables are written with one label for one BED.
     - runs: ``point_run_ids[(caller, coverage)]`` are the runs the point's
       accuracy rows come from, and the paired rows must come from exactly
       those runs. A run with no Mendelian row would leave one axis measuring
@@ -102,12 +95,6 @@ def match_pareto_rows(
     them, or no testable sites. A point with no recorded runs is a
     ``ReportingError``: it is a caller's bug, not a gap in the data.
     """
-    target_stratum = mendelian_region_stratum or region_stratum
-    pairing = (
-        REGION_PAIRING_SAME_STRATUM
-        if target_stratum == region_stratum
-        else REGION_PAIRING_DECLARED
-    )
     records = list(mendelian_records)
     selected = [
         record
@@ -135,7 +122,7 @@ def match_pareto_rows(
             )
         run_ids = tuple(sorted(set(point_run_ids[(caller, coverage)])))
         at_point = grouped.get((caller, coverage), [])
-        in_stratum = [record for record in at_point if record.region_stratum == target_stratum]
+        in_stratum = [record for record in at_point if record.region_stratum == region_stratum]
         paired = [record for record in in_stratum if record.run_id in run_ids]
         testable = sum(record.testable_sites for record in paired)
         paired_runs = {record.run_id for record in paired}
@@ -156,7 +143,6 @@ def match_pareto_rows(
                         paired=paired,
                         run_ids=run_ids,
                         region_stratum=region_stratum,
-                        target_stratum=target_stratum,
                         variant_type=variant_type,
                         filter_mode=filter_mode,
                     ),
@@ -185,8 +171,7 @@ def match_pareto_rows(
                 "mendelian_replicate_count": len(
                     {(record.run_id, record.replicate) for record in paired}
                 ),
-                "mendelian_region_stratum": target_stratum,
-                "region_pairing": pairing,
+                "mendelian_region_stratum": region_stratum,
             }
         )
     return matched, missing
@@ -207,7 +192,6 @@ def _missing_reason(
     paired: Sequence[MendelianRecord],
     run_ids: Sequence[str],
     region_stratum: str,
-    target_stratum: str,
     variant_type: str,
     filter_mode: str,
 ) -> str:
@@ -224,26 +208,21 @@ def _missing_reason(
             f"{_coverage_list(caller_coverages)}"
         )
     if not in_stratum:
-        regions = (
-            f"{target_stratum}, declared the same regions as this point's {region_stratum}"
-            if target_stratum != region_stratum
-            else region_stratum
-        )
         return (
             f"the Mendelian rows at {coverage} are over "
-            f"{_listing(record.region_stratum for record in at_point)}, not {regions}: "
+            f"{_listing(record.region_stratum for record in at_point)}, not {region_stratum}: "
             "points on different regions are not paired"
         )
     if not paired:
         return (
-            f"the Mendelian rows at {coverage} over {target_stratum} are of run(s) "
+            f"the Mendelian rows at {coverage} over {region_stratum} are of run(s) "
             f"{_listing(record.run_id for record in in_stratum)}, not this point's "
             f"{_listing(run_ids)}: they are not the same calls"
         )
     unpaired = set(run_ids) - {record.run_id for record in paired}
     if unpaired:
         return (
-            f"the Mendelian rows at {coverage} over {target_stratum} cover only run(s) "
+            f"the Mendelian rows at {coverage} over {region_stratum} cover only run(s) "
             f"{_listing(record.run_id for record in paired)} of this point's "
             f"{_listing(run_ids)}; {_listing(unpaired)} has none"
         )
@@ -265,25 +244,17 @@ def pareto_coverage_statement(pareto_rows: Sequence[Mapping[str, object]]) -> st
 
 
 def pareto_regions_statement(pareto_rows: Sequence[Mapping[str, object]]) -> str:
-    """Which regions the Pareto's two axes cover, from the strata its rows carry.
+    """Which regions the Pareto's two axes cover, from the ``region_stratum`` its rows carry.
 
-    Each row needs ``region_stratum`` (the accuracy's), ``mendelian_region_stratum``
-    and ``region_pairing``.
+    A point is paired only within one stratum, so each stratum names the
+    regions of both of its axes.
     """
-    statements = []
+    strata: list[str] = []
     for row in pareto_rows:
-        accuracy_stratum = str(row["region_stratum"])
-        mendelian_stratum = str(row["mendelian_region_stratum"])
-        if row["region_pairing"] == REGION_PAIRING_SAME_STRATUM:
-            statement = f"both axes over {accuracy_stratum}"
-        else:
-            statement = (
-                f"GIAB error over {accuracy_stratum}, Mendelian rate over "
-                f"{mendelian_stratum}, declared the same regions"
-            )
-        if statement not in statements:
-            statements.append(statement)
-    return "; ".join(statements)
+        stratum = str(row["region_stratum"])
+        if stratum not in strata:
+            strata.append(stratum)
+    return "; ".join(f"both axes over {stratum}" for stratum in strata)
 
 
 def _points_by_caller(
