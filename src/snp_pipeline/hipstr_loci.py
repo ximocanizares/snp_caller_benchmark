@@ -55,6 +55,13 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
+from snp_pipeline.dev_container import (
+    in_container,
+    inspect_development_container,
+    mount_destination,  # noqa: F401 -- part of this module's interface
+    mount_source,
+    require_workspace_mount,
+)
 from snp_pipeline.errors import CallerExecutionError, InputValidationError, PipelineError
 from snp_pipeline.project_config import load_machine_config
 
@@ -1266,26 +1273,6 @@ def plan_loci_build(config, machine, *, workspace: Path) -> LociBuildPlan:
     )
 
 
-def in_container(
-    command: Sequence[str], *, container: str, workdir: str, engine: str = "podman"
-) -> list[str]:
-    return [engine, "exec", "--workdir", workdir, container, *command]
-
-
-def mount_source(mounts: Sequence[Mapping[str, str]], destination: str) -> str | None:
-    for mount in mounts:
-        if mount.get("Destination") == destination:
-            return mount.get("Source")
-    return None
-
-
-def mount_destination(mounts: Sequence[Mapping[str, str]], source: str) -> str | None:
-    for mount in mounts:
-        if mount.get("Source") == source:
-            return mount.get("Destination")
-    return None
-
-
 def host_path_of_container_file(
     mounts: Sequence[Mapping[str, str]], *, container_path: str
 ) -> Path:
@@ -1375,34 +1362,6 @@ def _run(command: Sequence[str], *, what: str, timeout: float | None = 120) -> s
     return result.stdout
 
 
-def _inspect_development_container(engine: str, name: str) -> dict[str, object]:
-    payload = json.loads(_run([engine, "inspect", name], what=f"inspect container {name}"))
-    record = payload[0] if isinstance(payload, list) else payload
-    if not record.get("State", {}).get("Running"):
-        raise InputValidationError(
-            f"Container {name} is not running. Start it with "
-            "the toolkit's scripts/container.sh up, with SNP_PIPELINE_WORKSPACE_ROOT set "
-            "to the study root.",
-            code="DEVELOPMENT_CONTAINER_NOT_RUNNING",
-            context={"container": name},
-        )
-    image_id = str(record.get("Image", ""))
-    digest = _run(
-        [engine, "image", "inspect", "--format", "{{.Digest}}", image_id],
-        what=f"inspect the image of {name}",
-    ).strip()
-    return {
-        "container_name": name,
-        "container_image": str(record.get("ImageName", "")),
-        "container_image_id": image_id,
-        "container_image_digest": digest,
-        "mounts": [
-            {"Source": str(m.get("Source", "")), "Destination": str(m.get("Destination", ""))}
-            for m in record.get("Mounts", [])
-        ],
-    }
-
-
 def _repository_state(repository: Path) -> dict[str, object]:
     commit = _run(["git", "-C", str(repository), "rev-parse", "HEAD"], what="read the commit")
     status = _run(
@@ -1490,21 +1449,19 @@ def main(argv: list[str] | None = None) -> int:
         repository = Path(os.path.realpath(repository_arg))
 
         settings = config.pop_var_caller
-        container = _inspect_development_container(args.engine, settings.container_name)
+        # _run, not the shared reader, so a failure keeps this stage's error code.
+        container = inspect_development_container(
+            args.engine, settings.container_name, run=_run
+        )
         mounts = container.pop("mounts")
+        require_workspace_mount(
+            mounts,  # type: ignore[arg-type]
+            workspace=workspace,
+            container_name=settings.container_name,
+            container_workspace=settings.container_workspace,
+            consequence="every path type-regions is handed would name a file that does not exist",
+        )
         mounted_workspace = mount_source(mounts, settings.container_workspace)  # type: ignore[arg-type]
-        if mounted_workspace is None or Path(os.path.realpath(mounted_workspace)) != Path(
-            os.path.realpath(workspace)
-        ):
-            raise InputValidationError(
-                f"Container {settings.container_name} mounts {mounted_workspace} at "
-                f"{settings.container_workspace}, not {workspace}; every path type-regions "
-                "is handed would name a file that does not exist. Recreate it with the "
-                "toolkit's scripts/container.sh down and up, with "
-                "SNP_PIPELINE_WORKSPACE_ROOT set to the study root.",
-                code="DEVELOPMENT_CONTAINER_WORKSPACE_MISMATCH",
-                context={"mounted": mounted_workspace, "workspace": str(workspace)},
-            )
         host_binary = host_path_of_container_file(
             mounts, container_path=settings.container_binary  # type: ignore[arg-type]
         )
