@@ -108,7 +108,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         for entry in accounting["unresolved_rows"][role]:
             print(
                 f"  {role:8s} {entry['caller']:32s} {entry['rows']} rows unresolved "
-                f"({entry['reason']}, {len(entry['bundles'])} bundles): {outcome}"
+                f"({entry['reason']}, {entry['bundle_count']} bundles): {outcome}"
             )
     return 0
 

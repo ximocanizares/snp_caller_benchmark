@@ -43,13 +43,29 @@ def _versions(**by_caller: str) -> RunVersions:
     )
 
 
-def _write_bundle(root: Path, relative: str, version: str, *, sample_id: str = "HG002") -> None:
+def _write_bundle(
+    root: Path,
+    relative: str,
+    version: str,
+    *,
+    sample_id: str = "HG002",
+    run_id: str | None = None,
+) -> None:
+    """Write a bundle recording the run id its writer would have recorded,
+    unless the test says otherwise."""
+    if run_id is None:
+        experiment, label = relative.split("/")[:2]
+        if experiment.startswith("coverage_"):
+            coverage, seed = experiment[len("coverage_"):].split(".seed")
+            run_id = f"coverage_{sample_id.lower()}_{coverage}_seed{seed}_{label}"
+        else:
+            run_id = experiment
     run_dir = root / relative
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "run_metadata.json").write_text(
         json.dumps(
             {
-                "run_id": "whatever_the_runner_minted",
+                "run_id": run_id,
                 "caller": "join_per_sample",
                 "sample_id": sample_id,
                 "caller_version": version,
@@ -192,6 +208,7 @@ def test_rows_left_out_are_accounted_for_by_reason() -> None:
             "caller": "gatk",
             "reason": "run_metadata_missing",
             "rows": 1,
+            "bundle_count": 1,
             "bundles": ["coverage_5x.seed42/gatk/HG002"],
         }
     ]
@@ -400,6 +417,7 @@ def test_unresolved_rows_are_counted_with_a_reason_not_dropped_silently(
             "caller": "join_per_sample",
             "reason": "run_metadata_missing",
             "rows": 1,
+            "bundle_count": 1,
             "bundles": ["hg004_selected_100/join_per_sample/HG004"],
         }
     ]
@@ -407,3 +425,194 @@ def test_unresolved_rows_are_counted_with_a_reason_not_dropped_silently(
         (tmp_path / "out" / "accuracy_with_baseline.tsv.metadata.json").read_text()
     )
     assert accuracy_sidecar["unresolved_rows"] == unresolved
+
+
+# -- Review of 2dee065 ---------------------------------------------------------
+
+
+def test_a_full_coverage_row_of_another_experiment_keeps_its_own_bundle(tmp_path: Path) -> None:
+    """`trio_common_100/tables/accuracy.tsv` has the trio accuracy schema at
+    coverage 300 but run id `trio_common_100`. Only the run ids the coverage
+    writer mints go through its layout; this one names its own experiment."""
+    _write_bundle(tmp_path, "hg002_selected_100/join_per_sample/HG002", "62a0a715")
+    _write_bundle(tmp_path, "trio_common_100/join_per_sample/HG002", "0a89532f")
+    row = _accuracy_row(run_id="trio_common_100", coverage="300.0")
+
+    assert bundle_of(row) == "trio_common_100/join_per_sample/HG002"
+    assert collect_run_versions(tmp_path, [row]).version_of(row) == "0a89532f"
+
+
+def test_a_selected_100_run_id_resolves_to_the_selected_100_layout() -> None:
+    label = "join_per_sample_no_dust_no_baq"
+    row = _accuracy_row(
+        caller=label, run_id="hg002_selected_100_no_dust_no_baq", coverage="300.0"
+    )
+
+    assert bundle_of(row) == "hg002_selected_100_no_dust_no_baq/join_per_sample/HG002"
+
+
+@pytest.mark.parametrize(
+    "run_id, coverage",
+    [
+        ("coverage_hg002_5x_seed42", "10.0"),  # the run id says another coverage
+        ("coverage_hg003_5x_seed42", "5.0"),  # ... another sample
+        ("coverage_hg002_5x", "5.0"),  # ... no seed
+    ],
+)
+def test_a_coverage_run_id_the_writer_would_not_mint_is_unaddressable(
+    run_id: str, coverage: str
+) -> None:
+    row = _accuracy_row(run_id=run_id, coverage=coverage)
+
+    assert RunVersions().resolve(row) == (None, "unknown", "run_unaddressable")
+
+
+def test_a_bundle_recording_another_run_is_not_the_rows_bundle(tmp_path: Path) -> None:
+    _write_bundle(
+        tmp_path,
+        "coverage_5x.seed42/join_per_sample/HG002",
+        "62a0a715",
+        run_id="coverage_hg002_5x_seed43_join_per_sample",
+    )
+    _write_bundle(
+        tmp_path, "hg002_selected_100/join_per_sample/HG002", "62a0a715", run_id="trio_common_100"
+    )
+    downsampled = _accuracy_row()
+    full = _accuracy_row(run_id="coverage_hg002_300x_seed42", coverage="300.0")
+
+    versions = collect_run_versions(tmp_path, [downsampled, full])
+
+    assert versions.resolve(downsampled)[1:] == ("unknown", "run_id_mismatch")
+    assert versions.resolve(full)[1:] == ("unknown", "run_id_mismatch")
+
+
+def test_a_bundle_whose_version_is_the_unknown_marker_is_unresolved(tmp_path: Path) -> None:
+    """Otherwise the row would look resolved to `unknown`, and a baseline row
+    would then be left out as if it had no bundle -- without being counted."""
+    _write_bundle(tmp_path, "coverage_5x.seed42/join_per_sample/HG002", "unknown")
+
+    versions = collect_run_versions(tmp_path, [_accuracy_row()])
+
+    assert versions.resolve(_accuracy_row())[1:] == ("unknown", "caller_version_unknown")
+    accounting = account_rows(
+        current_rows=[],
+        baseline_rows=[_accuracy_row()],
+        current_versions=RunVersions(),
+        baseline_versions=versions,
+    )
+    assert [e["reason"] for e in accounting["unresolved_rows"]["baseline"]] == [
+        "caller_version_unknown"
+    ]
+
+
+def test_merged_table_holds_no_previous_series_for_an_unchanged_binary() -> None:
+    from snp_pipeline.reporting.caller_version_comparison import accuracy_rows_with_baseline
+
+    rows = accuracy_rows_with_baseline(
+        current_rows=[_accuracy_row(caller="gatk"), _accuracy_row()],
+        baseline_rows=[_accuracy_row(caller="gatk"), _accuracy_row()],
+        current_versions=_versions(gatk="4.6.2.0", join_per_sample="6bc8b807"),
+        baseline_versions=_versions(gatk="4.6.2.0", join_per_sample="62a0a715"),
+    )
+
+    assert sorted(r["caller"] for r in rows) == [
+        "gatk",
+        "join_per_sample",
+        "join_per_sample_previous",
+    ]
+
+
+def test_merged_table_holds_no_previous_series_for_an_unresolved_baseline() -> None:
+    from snp_pipeline.reporting.caller_version_comparison import accuracy_rows_with_baseline
+
+    rows = accuracy_rows_with_baseline(
+        current_rows=[_accuracy_row()],
+        baseline_rows=[_accuracy_row()],
+        current_versions=_versions(join_per_sample="6bc8b807"),
+        baseline_versions=RunVersions(),
+    )
+
+    assert [r["caller"] for r in rows] == ["join_per_sample"]
+
+
+def test_a_previous_series_spanning_two_binaries_is_refused() -> None:
+    """One `<caller>_previous` line drawn from two binaries would claim one
+    previous version that does not exist."""
+    from snp_pipeline.errors import InputValidationError
+    from snp_pipeline.reporting.caller_version_comparison import accuracy_rows_with_baseline
+
+    downsampled = _accuracy_row()
+    full = _accuracy_row(run_id="coverage_hg002_300x_seed42", coverage="300.0")
+
+    with pytest.raises(InputValidationError) as raised:
+        accuracy_rows_with_baseline(
+            current_rows=[downsampled, full],
+            baseline_rows=[downsampled, full],
+            current_versions=RunVersions(
+                versions={bundle_of(downsampled): "6bc8b807", bundle_of(full): "6bc8b807"}
+            ),
+            baseline_versions=RunVersions(
+                versions={bundle_of(downsampled): "62a0a715", bundle_of(full): "0a89532f"}
+            ),
+        )
+
+    assert raised.value.code == "BASELINE_SERIES_MIXES_VERSIONS"
+    assert "join_per_sample_previous" in str(raised.value)
+
+
+def test_a_previous_series_of_one_binary_is_accepted() -> None:
+    from snp_pipeline.reporting.caller_version_comparison import accuracy_rows_with_baseline
+
+    downsampled = _accuracy_row()
+    full = _accuracy_row(run_id="coverage_hg002_300x_seed42", coverage="300.0")
+
+    rows = accuracy_rows_with_baseline(
+        current_rows=[downsampled, full],
+        baseline_rows=[downsampled, full],
+        current_versions=RunVersions(
+            versions={bundle_of(downsampled): "6bc8b807", bundle_of(full): "6bc8b807"}
+        ),
+        baseline_versions=RunVersions(
+            versions={bundle_of(downsampled): "62a0a715", bundle_of(full): "62a0a715"}
+        ),
+    )
+
+    assert [r["caller"] for r in rows].count("join_per_sample_previous") == 2
+
+
+def test_a_caller_the_archive_never_held_is_reported_once_not_per_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    roots = _trio_tree(tmp_path)
+    for relative in (
+        "hg004_selected_100/gatk/HG004",
+        "coverage_5x.seed42/gatk/HG004",
+    ):
+        _write_bundle(roots["current"], relative, "4.6.2.0", sample_id="HG004")
+    rows = [
+        *_read_tsv(tmp_path / "current.tsv"),
+        *(
+            dict(row, caller="gatk")
+            for row in _read_tsv(tmp_path / "current.tsv")
+        ),
+    ]
+    _write_accuracy(tmp_path / "current.tsv", rows)
+    _write_accuracy(tmp_path / "baseline.tsv", rows)
+    # A gap inside a caller the archive does hold stays a missing bundle.
+    (roots["baseline"] / "coverage_5x.seed42/join_per_sample/HG004/run_metadata.json").unlink()
+
+    _run_builder(tmp_path, monkeypatch, roots)
+
+    sidecar = json.loads(
+        (tmp_path / "out" / "caller_version_comparison.tsv.metadata.json").read_text()
+    )
+    assert sidecar["unresolved_rows"]["baseline"] == [
+        {"caller": "gatk", "reason": "caller_not_archived", "rows": 2, "bundle_count": 2},
+        {
+            "caller": "join_per_sample",
+            "reason": "run_metadata_missing",
+            "rows": 1,
+            "bundle_count": 1,
+            "bundles": ["coverage_5x.seed42/join_per_sample/HG004"],
+        },
+    ]

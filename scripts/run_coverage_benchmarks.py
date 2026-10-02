@@ -49,6 +49,7 @@ from snp_pipeline.benchmark.run_paths import (
     FULL_COVERAGE,
     FULL_COVERAGE_SEED,
     RunPaths,
+    coverage_run_id,
     coverage_run_root,
     is_full_coverage,
     seed_from_run_id,
@@ -243,7 +244,7 @@ def run_root(coverage: float, seed: int) -> Path:
 
 
 def run_id(sample_id: str, coverage: float, seed: int) -> str:
-    return f"coverage_{sample_id.lower()}_{coverage_label(coverage)}_seed{seed}"
+    return coverage_run_id(sample_id, coverage, seed)
 
 
 def query_vcf(sample_id: str, caller: str, coverage: float, seed: int) -> Path:

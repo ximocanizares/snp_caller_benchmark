@@ -252,3 +252,12 @@ def test_the_run_id_the_writer_mints_resolves_back_to_the_writer_s_paths() -> No
             assert paths.query_analysis_bcf(caller) == (
                 coverage_benchmarks.analysis_bcf_path("HG002", caller, coverage, seed)
             )
+
+
+def test_the_writer_mints_its_run_ids_through_run_paths() -> None:
+    """Readers that map a run id back to its bundle check it against
+    `coverage_run_id`; the writer must spell it the same way."""
+    from snp_pipeline.benchmark.run_paths import coverage_run_id
+
+    assert coverage_benchmarks.run_id("HG002", 300.0, 42) == coverage_run_id("HG002", 300.0, 42)
+    assert coverage_run_id("HG002", 7.5, 43) == "coverage_hg002_7p5x_seed43"

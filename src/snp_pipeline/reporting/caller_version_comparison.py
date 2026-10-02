@@ -19,7 +19,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from snp_pipeline.benchmark.run_paths import RunPaths
+from snp_pipeline.benchmark.run_paths import (
+    RunPaths,
+    coverage_run_id,
+    is_full_coverage,
+    seed_from_run_id,
+    selected_100_root,
+)
 from snp_pipeline.errors import InputValidationError
 
 CALLER_VERSION_COMPARISON_SCHEMA_VERSION = "giab-caller-version-comparison-v1"
@@ -81,10 +87,8 @@ def build_comparison_rows(
         )
 
     for row in baseline_rows:
-        baseline_version = _version_of(row, baseline_versions)
-        # A row is only worth showing as a baseline when its binary actually
-        # differs from the one the current table used for that same run.
-        if baseline_version in (UNKNOWN_VERSION, _version_of(row, current_versions)):
+        baseline_version, fate = baseline_fate(row, current_versions, baseline_versions)
+        if fate != BASELINE_SHOWN:
             continue
         rows.append(
             _comparison_row(row, version_role="baseline", caller_version=baseline_version)
@@ -95,6 +99,32 @@ def build_comparison_rows(
 
 def _version_of(row: Mapping[str, str], versions: RunVersions) -> str:
     return versions.version_of(row)
+
+
+# What becomes of a baseline row. Decided in one place, `baseline_fate`, for
+# both tables and for the accounting, so that what is shown and what is counted
+# as left out cannot drift apart.
+BASELINE_SHOWN = "shown"
+BASELINE_SAME_AS_CURRENT = "same_version_as_current"
+BASELINE_UNRESOLVED = "unresolved"
+
+
+def baseline_fate(
+    row: Mapping[str, str], current_versions: RunVersions, baseline_versions: RunVersions
+) -> tuple[str, str]:
+    """Return `(baseline_version, fate)` for one baseline row.
+
+    A row is only worth showing as a baseline when its bundle resolved and its
+    binary differs from the one the current table used for that same run. The
+    callers that were not re-run are the same binary in both trees, and a copy
+    of them would assert a version difference that does not exist.
+    """
+    baseline_version = baseline_versions.version_of(row)
+    if baseline_version == UNKNOWN_VERSION:
+        return baseline_version, BASELINE_UNRESOLVED
+    if baseline_version == current_versions.version_of(row):
+        return baseline_version, BASELINE_SAME_AS_CURRENT
+    return baseline_version, BASELINE_SHOWN
 
 
 def _comparison_row(
@@ -118,21 +148,46 @@ UNRESOLVED_RUN_METADATA_MISSING = "run_metadata_missing"
 UNRESOLVED_RUN_METADATA_UNREADABLE = "run_metadata_unreadable"
 UNRESOLVED_CALLER_VERSION_MISSING = "caller_version_missing"
 UNRESOLVED_SAMPLE_MISMATCH = "sample_mismatch"
+UNRESOLVED_RUN_ID_MISMATCH = "run_id_mismatch"
+UNRESOLVED_CALLER_VERSION_UNKNOWN = "caller_version_unknown"
+# Every bundle a caller's rows name is absent: the tree never held that
+# caller's runs, as a baseline archive of only the re-run caller does not.
+UNRESOLVED_CALLER_NOT_ARCHIVED = "caller_not_archived"
+# Reasons whose bundle list says nothing a count does not.
+COLLAPSED_REASONS = frozenset({UNRESOLVED_CALLER_NOT_ARCHIVED})
 
 
-def bundle_of(row: Mapping[str, str]) -> str:
-    """The run bundle an accuracy row was measured from, relative to a results root.
+@dataclass(frozen=True)
+class BundleAddress:
+    """Where a row's bundle is, relative to a results root, and the run ids the
+    bundle may record if it really is that row's bundle."""
 
-    Resolved through `snp_pipeline.benchmark.run_paths.RunPaths`, the mapping
-    `run_coverage_benchmarks.py` used to find the query VCF, and never through
-    the row's run id. The two differ at full coverage: those rows say
-    `coverage_<sample>_300x_seed42`, while the bundle they came from lives
-    under `<sample>_selected_100/` and records `<sample>_selected_100` as its
-    own run id. Matching run ids therefore lost every full-coverage row.
+    path: str
+    recorded_run_ids: frozenset[str]
 
-    Raises `InputValidationError` for a row that names no bundle -- a
-    downsampled run without a seed, or a coverage that is not a number.
+
+def locate_bundle(row: Mapping[str, str]) -> BundleAddress:
+    """The run bundle an accuracy row was measured from.
+
+    A run id the coverage writer mints, `coverage_<sample>_<label>_seed<N>`,
+    is resolved through `snp_pipeline.benchmark.run_paths.RunPaths`, the
+    mapping `run_coverage_benchmarks.py` used to find the query VCF. At full
+    coverage that is `<sample>_selected_100/`, whose bundle records
+    `<sample>_selected_100` as its own run id, so matching run ids lost every
+    full-coverage row. A `<sample>_selected_100` run id names that layout
+    directly. Any other run id names its own experiment directory,
+    `<run_id>/<caller>/<SAMPLE>/` -- `trio_common_100` is one, at coverage 300
+    too, which is why the coverage alone cannot pick the layout.
+
+    Raises `InputValidationError` for a row that names no bundle: a coverage
+    that is not a number, a `coverage_` run id the writer would not have
+    minted for this row's sample and coverage, or a run id, caller or sample
+    that is not a single path component.
     """
+    run_id = str(row.get("run_id", ""))
+    caller = str(row.get("caller", ""))
+    sample_id = str(row.get("sample_id", ""))
+    context = {"run_id": run_id, "caller": caller, "sample_id": sample_id}
     try:
         coverage = float(row.get("coverage", ""))
     except ValueError as error:
@@ -140,15 +195,54 @@ def bundle_of(row: Mapping[str, str]) -> str:
             f"Accuracy row coverage {row.get('coverage')!r} is not a number, so the "
             "row names no run bundle.",
             code="RUN_COVERAGE_INVALID",
-            context={"run_id": row.get("run_id", ""), "caller": row.get("caller", "")},
+            context=context,
         ) from error
-    paths = RunPaths.for_run_id(
-        run_id=str(row.get("run_id", "")),
-        sample_id=str(row.get("sample_id", "")),
-        coverage=coverage,
-        results_root=Path(),
+    for value in (run_id, caller, sample_id):
+        if not _is_path_component(value):
+            raise InputValidationError(
+                f"Accuracy row field {value!r} is not a directory name, so the row "
+                "names no run bundle.",
+                code="RUN_UNADDRESSABLE",
+                context=context,
+            )
+
+    full_coverage_run_id = selected_100_root(sample_id, caller).name
+    if run_id.startswith("coverage_"):
+        seed = seed_from_run_id(run_id)
+        if seed is None or coverage_run_id(sample_id, coverage, seed) != run_id:
+            raise InputValidationError(
+                f"Run id {run_id} is not the one the coverage benchmark mints for "
+                f"{sample_id} at {coverage:g}x, so the row names no run bundle.",
+                code="RUN_UNADDRESSABLE",
+                context=context,
+            )
+        paths = RunPaths(sample_id=sample_id, coverage=coverage, seed=seed, results_root=Path())
+        path = paths.caller_run_dir(caller).as_posix()
+        if paths.is_full_coverage:
+            return BundleAddress(path, frozenset({full_coverage_run_id}))
+        return BundleAddress(path, frozenset({run_id, f"{run_id}_{caller}"}))
+    if run_id == full_coverage_run_id:
+        if not is_full_coverage(coverage):
+            raise InputValidationError(
+                f"Run id {run_id} names the full-coverage layout, but the row is at "
+                f"{coverage:g}x.",
+                code="RUN_UNADDRESSABLE",
+                context=context,
+            )
+        paths = RunPaths(sample_id=sample_id, coverage=coverage, results_root=Path())
+        return BundleAddress(paths.caller_run_dir(caller).as_posix(), frozenset({run_id}))
+    return BundleAddress(
+        f"{run_id}/{caller}/{sample_id}", frozenset({run_id, f"{run_id}_{caller}"})
     )
-    return paths.caller_run_dir(str(row.get("caller", ""))).as_posix()
+
+
+def bundle_of(row: Mapping[str, str]) -> str:
+    """The bundle path of `locate_bundle`, relative to a results root."""
+    return locate_bundle(row).path
+
+
+def _is_path_component(value: str) -> bool:
+    return bool(value) and value not in (".", "..") and "/" not in value and "\\" not in value
 
 
 @dataclass(frozen=True)
@@ -182,8 +276,8 @@ class RunVersions:
 def collect_run_versions(results_root: Path, rows: Iterable[Mapping[str, str]]) -> RunVersions:
     """Read the revision of the bundle each row was measured from.
 
-    Only the bundles the rows name are read, each through `bundle_of`, so a
-    row resolves to exactly one bundle or to a reason it could not. The
+    Only the bundles the rows name are read, each through `locate_bundle`, so
+    a row resolves to exactly one bundle or to a reason it could not. The
     revision is pinned to the bundle rather than to the caller label because
     one label legitimately spans several binaries: this project's own archive
     holds `join_per_sample` runs of the coverage matrix and of the
@@ -192,24 +286,34 @@ def collect_run_versions(results_root: Path, rows: Iterable[Mapping[str, str]]) 
     results_root = Path(results_root)
     versions: dict[str, str] = {}
     unresolved: dict[str, str] = {}
+    bundles_by_caller: defaultdict[str, set[str]] = defaultdict(set)
     for row in rows:
         try:
-            bundle = bundle_of(row)
+            address = locate_bundle(row)
         except InputValidationError:
             continue
-        if bundle in versions or bundle in unresolved:
+        bundles_by_caller[str(row.get("caller", ""))].add(address.path)
+        if address.path in versions or address.path in unresolved:
             continue
         version, reason = _read_bundle_version(
-            results_root / bundle / "run_metadata.json", str(row.get("sample_id", ""))
+            results_root / address.path / "run_metadata.json",
+            sample_id=str(row.get("sample_id", "")),
+            recorded_run_ids=address.recorded_run_ids,
         )
         if version is None:
-            unresolved[bundle] = reason
+            unresolved[address.path] = reason
         else:
-            versions[bundle] = version
+            versions[address.path] = version
+    for bundles in bundles_by_caller.values():
+        if all(unresolved.get(b) == UNRESOLVED_RUN_METADATA_MISSING for b in bundles):
+            for bundle in bundles:
+                unresolved[bundle] = UNRESOLVED_CALLER_NOT_ARCHIVED
     return RunVersions(versions=versions, unresolved=unresolved)
 
 
-def _read_bundle_version(metadata_path: Path, sample_id: str) -> tuple[str | None, str]:
+def _read_bundle_version(
+    metadata_path: Path, *, sample_id: str, recorded_run_ids: frozenset[str]
+) -> tuple[str | None, str]:
     if not metadata_path.is_file():
         return None, UNRESOLVED_RUN_METADATA_MISSING
     try:
@@ -218,14 +322,20 @@ def _read_bundle_version(metadata_path: Path, sample_id: str) -> tuple[str | Non
         return None, UNRESOLVED_RUN_METADATA_UNREADABLE
     if not isinstance(metadata, dict):
         return None, UNRESOLVED_RUN_METADATA_UNREADABLE
-    # A bundle that says it is another sample's is not this row's bundle, and
-    # its revision would be a claim about the wrong run.
+    # A bundle that says it is another sample's, or another run's, is not this
+    # row's bundle, and its revision would be a claim about the wrong run.
     recorded_sample = metadata.get("sample_id")
     if isinstance(recorded_sample, str) and recorded_sample and recorded_sample != sample_id:
         return None, UNRESOLVED_SAMPLE_MISMATCH
+    if metadata.get("run_id") not in recorded_run_ids:
+        return None, UNRESOLVED_RUN_ID_MISMATCH
     version = metadata.get("caller_version")
     if not isinstance(version, str) or not version:
         return None, UNRESOLVED_CALLER_VERSION_MISSING
+    # The table's own marker for "no revision". Taken as a revision, the row
+    # would look resolved and then be left out as unresolved, uncounted.
+    if version == UNKNOWN_VERSION:
+        return None, UNRESOLVED_CALLER_VERSION_UNKNOWN
     return version, ""
 
 
@@ -249,9 +359,8 @@ def account_rows(
     baseline_rows = list(baseline_rows)
     unchanged: Counter[str] = Counter()
     for row in baseline_rows:
-        baseline_version = baseline_versions.version_of(row)
-        current_version = current_versions.version_of(row)
-        if baseline_version != UNKNOWN_VERSION and baseline_version == current_version:
+        _version, fate = baseline_fate(row, current_versions, baseline_versions)
+        if fate == BASELINE_SAME_AS_CURRENT:
             unchanged[str(row.get("caller", ""))] += 1
     return {
         "unresolved_rows": {
@@ -275,15 +384,18 @@ def _unresolved_summary(
         counts[key] += 1
         if bundle is not None:
             bundles[key].add(bundle)
-    return [
-        {
+    summary: list[dict[str, Any]] = []
+    for (caller, reason), count in sorted(counts.items()):
+        entry: dict[str, Any] = {
             "caller": caller,
             "reason": reason,
             "rows": count,
-            "bundles": sorted(bundles[(caller, reason)]),
+            "bundle_count": len(bundles[(caller, reason)]),
         }
-        for (caller, reason), count in sorted(counts.items())
-    ]
+        if reason not in COLLAPSED_REASONS:
+            entry["bundles"] = sorted(bundles[(caller, reason)])
+        summary.append(entry)
+    return summary
 
 
 def write_comparison_table(
@@ -335,17 +447,33 @@ def accuracy_rows_with_baseline(
     """Return accuracy-schema rows holding both binaries as separate series.
 
     Rows keep the accuracy table's own schema and column names, so every loader
-    and plot that already reads that table accepts them without change.
+    and plot that already reads that table accepts them without change. These
+    rows carry no version column, so a `<caller>_previous` series must be one
+    binary: one drawn from two would claim a previous version that does not
+    exist, and is refused.
     """
     merged = [dict(row) for row in current_rows]
+    series_versions: defaultdict[str, set[str]] = defaultdict(set)
 
     for row in baseline_rows:
-        baseline_version = _version_of(row, baseline_versions)
-        if baseline_version in (UNKNOWN_VERSION, _version_of(row, current_versions)):
+        baseline_version, fate = baseline_fate(row, current_versions, baseline_versions)
+        if fate != BASELINE_SHOWN:
             continue
         relabelled = dict(row)
         relabelled["caller"] = f"{row.get('caller', '')}{BASELINE_CALLER_SUFFIX}"
+        series_versions[relabelled["caller"]].add(baseline_version)
         merged.append(relabelled)
+
+    for label, found in sorted(series_versions.items()):
+        if len(found) > 1:
+            raise InputValidationError(
+                f"The baseline series {label} would mix {len(found)} caller revisions "
+                f"({', '.join(sorted(found))}), and accuracy_with_baseline.tsv has no "
+                "column to tell them apart. Compare one archive revision at a time, or "
+                "read caller_version_comparison.tsv, which carries the revision per row.",
+                code="BASELINE_SERIES_MIXES_VERSIONS",
+                context={"caller": label, "caller_versions": sorted(found)},
+            )
 
     return merged
 

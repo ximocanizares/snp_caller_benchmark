@@ -60,6 +60,16 @@ def is_full_coverage(coverage: float) -> bool:
     return float(coverage) == FULL_COVERAGE
 
 
+def coverage_run_id(sample_id: str, coverage: float, seed: int) -> str:
+    """The run id `run_coverage_benchmarks.py` gives every record of one run.
+
+    Full-coverage records included, although their bundle lives under
+    `<sample>_selected_100/` and records that name as its own run id. Readers
+    that map a run id back to a bundle check it against this spelling.
+    """
+    return f"coverage_{sample_id.lower()}_{coverage_label(float(coverage))}_seed{seed}"
+
+
 def seed_from_run_id(run_id: str) -> int | None:
     """Read the downsampling seed a run id carries, or None when it carries none.
 
