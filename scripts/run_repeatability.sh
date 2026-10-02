@@ -10,12 +10,22 @@ project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # interpreter, which a study's host need not have. Same defect, same fix as
 # container.sh and run_trio_dashboards.sh.
 workspace_root="${SNP_PIPELINE_WORKSPACE_ROOT:-$project_root}"
+
+fail() { printf 'ERROR %s\n' "$*" >&2; exit 1; }
+
+# Both paths are made absolute here, against the caller's directory, because
+# they are checked here and used after the `cd` below: a relative one would pass
+# the check and then name a different file.
+[[ -d "$workspace_root" ]] \
+  || fail "SNP_PIPELINE_WORKSPACE_ROOT is not a directory: ${workspace_root}"
+workspace_root="$(cd "$workspace_root" && pwd)"
 # The workspace's own interpreter, the one the study's host-side launchers use.
 # A study declares this toolkit as an editable dependency, so its venv imports
 # the same code a run from here would.
 host_python="${SNP_PIPELINE_HOST_PYTHON:-${workspace_root}/.venv/bin/python}"
-
-fail() { printf 'ERROR %s\n' "$*" >&2; exit 1; }
+# Prefixed, not resolved: a venv's python is a symlink, and the venv is found
+# through the path it was started by.
+[[ "$host_python" == /* ]] || host_python="${PWD}/${host_python}"
 
 # The runner starts every caller through podman -- `podman exec` into the
 # development container, or `podman run` for DeepVariant -- and the container

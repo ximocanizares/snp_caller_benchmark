@@ -160,3 +160,35 @@ def test_refuses_to_run_inside_the_development_container(tmp_path: Path, study: 
     assert completed.returncode != 0
     assert calls == []
     assert "host" in completed.stderr
+
+
+def test_a_relative_workspace_is_taken_from_the_callers_directory(
+    tmp_path: Path, study: Path
+) -> None:
+    """A relative root names the same directory before and after the `cd`.
+
+    Resolved after it instead, `study/.venv/bin/python` passes the check in the
+    caller's directory and then names `study/study/.venv/bin/python`."""
+    completed, calls = _run(
+        tmp_path, {"SNP_PIPELINE_WORKSPACE_ROOT": "study"}, ["--seed", "42"], cwd=tmp_path
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert calls[:2] == ["program=study-python", f"cwd={study}"]
+    assert calls[-2:] == ["arg=--seed", "arg=42"]
+
+
+def test_a_relative_interpreter_is_taken_from_the_callers_directory(
+    tmp_path: Path, study: Path
+) -> None:
+    _stub(tmp_path / "tools" / "python", "relative-python")
+
+    completed, calls = _run(
+        tmp_path,
+        {"SNP_PIPELINE_WORKSPACE_ROOT": str(study), "SNP_PIPELINE_HOST_PYTHON": "tools/python"},
+        [],
+        cwd=tmp_path,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert calls[:2] == ["program=relative-python", f"cwd={study}"]
