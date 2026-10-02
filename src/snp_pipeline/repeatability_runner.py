@@ -3,10 +3,11 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
+import sys
 from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Callable, Iterable, Mapping
 
 import yaml
 
@@ -30,12 +31,32 @@ BASE_MANIFEST_SUFFIXES = {
     "deepvariant": "deepvariant",
     "join_per_sample": "join_per_sample",
 }
-CALLER_SCRIPTS = {
-    "freebayes": Path("scripts/run_freebayes.sh"),
-    "gatk": Path("scripts/run_gatk.sh"),
-    "deepvariant": Path("scripts/run_deepvariant.sh"),
-    "join_per_sample": Path("scripts/run_join_per_sample.sh"),
-}
+# How each caller is started, the way the study's working launchers start them.
+# The runner runs on the host, in the workspace -- the study, not this toolkit --
+# and the study carries none of the toolkit's scripts: its `scripts/run_<caller>.sh`
+# are symlinks whose managed mode execs `./scripts/run_caller.sh`, which it does
+# not have. So no command here names a toolkit script by a workspace-relative
+# path; each names the module. DeepVariant ships as its own image that
+# run_caller starts with `podman run`, so it runs on the host; the other three
+# run inside the development container, which has their binaries and no podman.
+HOST_CALLERS = frozenset({"deepvariant"})
+CONTAINER_WORKSPACE = "/workspace"
+DEFAULT_CONTAINER_PYTHON = "/opt/snp-pipeline-venv/bin/python"
+
+
+@dataclass(frozen=True)
+class ContainerIdentity:
+    """The development container a run executes in, measured on the host.
+
+    run_caller records the image's identity in provenance and asks podman for it
+    when these are not handed in -- which inside the container, where podman is
+    not installed, it cannot. So it is measured here and passed through --env.
+    """
+
+    name: str
+    image: str
+    image_id: str
+    image_digest: str
 
 
 @dataclass(frozen=True)
@@ -47,7 +68,23 @@ class RepeatabilityJob:
     seed: int
     manifest_path: Path
     output_dir: Path
-    command: tuple[str, ...]
+
+    @property
+    def runs_on_host(self) -> bool:
+        return self.caller in HOST_CALLERS
+
+    @property
+    def run_caller_args(self) -> tuple[str, ...]:
+        return (
+            "-m",
+            "snp_pipeline.run_caller",
+            "--caller",
+            self.caller,
+            "--manifest",
+            str(self.manifest_path),
+            "--output-dir",
+            str(self.output_dir),
+        )
 
 
 def experiment_root(machine: MachineConfig, coverage: float, seed: int) -> Path:
@@ -157,13 +194,6 @@ def build_repeatability_jobs(
                     yaml.safe_dump(manifest, sort_keys=False),
                     encoding="utf-8",
                 )
-                command = (
-                    str(CALLER_SCRIPTS[caller]),
-                    "--manifest",
-                    str(manifest_path),
-                    "--output-dir",
-                    str(output_dir),
-                )
                 jobs.append(
                     RepeatabilityJob(
                         sample_id=sample_id,
@@ -173,10 +203,138 @@ def build_repeatability_jobs(
                         seed=seed,
                         manifest_path=manifest_path,
                         output_dir=output_dir,
-                        command=command,
                     )
                 )
     return jobs
+
+
+def run_caller_invocation(
+    job: RepeatabilityJob,
+    *,
+    container: ContainerIdentity | None,
+    container_python: str,
+) -> list[str]:
+    """The command that runs one replicate.
+
+    Manifest and output paths are handed over as the runner holds them. With a
+    relative results root they are workspace-relative, and name the same files
+    on the host and under the container's /workspace mount; a results root
+    outside the workspace is not mounted in the container, as for every other
+    launcher that execs into it.
+    """
+    if job.runs_on_host:
+        # This interpreter: the launcher runs the runner with the workspace's
+        # own venv, which imports this toolkit and runs where podman exists.
+        return [sys.executable, *job.run_caller_args]
+    if container is None:
+        raise InputValidationError(
+            f"{job.caller} runs inside the development container, and no container "
+            "identity was measured for it.",
+            code="REPEATABILITY_CONTAINER_UNKNOWN",
+            context={"caller": job.caller},
+        )
+    return [
+        "podman",
+        "exec",
+        "--workdir",
+        CONTAINER_WORKSPACE,
+        "--env",
+        f"SNP_PIPELINE_CONTAINER_IMAGE={container.image}",
+        "--env",
+        f"SNP_PIPELINE_CONTAINER_IMAGE_ID={container.image_id}",
+        "--env",
+        f"SNP_PIPELINE_CONTAINER_IMAGE_DIGEST={container.image_digest}",
+        container.name,
+        container_python,
+        *job.run_caller_args,
+    ]
+
+
+def _podman_output(command: list[str]) -> str:
+    try:
+        completed = subprocess.run(command, check=True, capture_output=True, text=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        stderr = getattr(exc, "stderr", "") or ""
+        raise InputValidationError(
+            f"{' '.join(command)} failed: {stderr.strip() or exc}",
+            code="REPEATABILITY_CONTAINER_UNAVAILABLE",
+            context={"command": command},
+        ) from exc
+    return completed.stdout
+
+
+def measure_container_identity(
+    container_name: str,
+    *,
+    read_output: Callable[[list[str]], str] = _podman_output,
+) -> ContainerIdentity:
+    """Measure the image the running container was started from, not a tag that
+    may have been rebuilt since."""
+
+    def inspect(*command: str) -> str:
+        value = read_output(list(command)).strip()
+        if not value:
+            raise InputValidationError(
+                f"{' '.join(command)} reported nothing.",
+                code="REPEATABILITY_CONTAINER_UNAVAILABLE",
+                context={"command": list(command)},
+            )
+        return value
+
+    image = inspect("podman", "container", "inspect", "--format", "{{.ImageName}}", container_name)
+    image_id = inspect("podman", "container", "inspect", "--format", "{{.Image}}", container_name)
+    digest = inspect("podman", "image", "inspect", "--format", "{{.Digest}}", image_id)
+    return ContainerIdentity(
+        name=container_name, image=image, image_id=image_id, image_digest=digest
+    )
+
+
+def mounted_workspace(
+    container_name: str,
+    *,
+    read_output: Callable[[list[str]], str] = _podman_output,
+) -> str:
+    return read_output(
+        [
+            "podman",
+            "inspect",
+            "-f",
+            "{{range .Mounts}}{{if eq .Destination \"%s\"}}{{.Source}}{{end}}{{end}}"
+            % CONTAINER_WORKSPACE,
+            container_name,
+        ]
+    ).strip()
+
+
+def require_workspace_mount(*, mounted: str, workspace: Path, container_name: str) -> None:
+    """Fail unless the container mounts this workspace at /workspace.
+
+    Every input a manifest names reaches the caller as /workspace/<path>, so a
+    container mounting another tree there makes each one a missing file -- and
+    the error would name the file, not the mount.
+    """
+    hint = (
+        f'Recreate it: SNP_PIPELINE_WORKSPACE_ROOT="{workspace}" '
+        "../snp_caller_benchmark/scripts/container.sh up "
+        "(after container.sh down)."
+    )
+    if not mounted:
+        raise InputValidationError(
+            f"Container {container_name} has nothing mounted at {CONTAINER_WORKSPACE}. {hint}",
+            code="REPEATABILITY_WORKSPACE_MISMATCH",
+            context={"container": container_name, "workspace": str(workspace)},
+        )
+    if Path(mounted).resolve() != workspace.resolve():
+        raise InputValidationError(
+            f"Container {container_name} mounts {mounted} at {CONTAINER_WORKSPACE}, not "
+            f"{workspace}; every input these runs name would be missing inside it. {hint}",
+            code="REPEATABILITY_WORKSPACE_MISMATCH",
+            context={
+                "container": container_name,
+                "mounted": mounted,
+                "workspace": str(workspace),
+            },
+        )
 
 
 def prepare_alignment_command(
@@ -186,19 +344,24 @@ def prepare_alignment_command(
     coverage: float,
     seed: int,
     container_name: str,
+    container_python: str,
     threads: int,
 ) -> list[str]:
     dataset = machine.dataset(DATASET)
     sample = dataset.sample(sample_id)
     reference = machine.reference(dataset.reference)
+    # The module, in the workspace: scripts/build_coverage_crams.sh lives in the
+    # toolkit and `cd`s there, so neither /workspace/scripts/... (absent from a
+    # study) nor the script itself would write where this run reads back from.
     return [
         "podman",
         "exec",
+        "--workdir",
+        CONTAINER_WORKSPACE,
         container_name,
-        "bash",
-        "-lc",
-        'cd /workspace && ./scripts/build_coverage_crams.sh "$@"',
-        "_",
+        container_python,
+        "-m",
+        "snp_pipeline.coverage",
         "--input-cram",
         str(sample["source_alignment"]),
         "--reference-fasta",
@@ -229,6 +392,7 @@ def ensure_alignments(
     coverage: float,
     seed: int,
     container_name: str,
+    container_python: str,
     threads: int,
     prepare_missing: bool,
 ) -> dict[str, Path]:
@@ -248,6 +412,7 @@ def ensure_alignments(
                 coverage=coverage,
                 seed=seed,
                 container_name=container_name,
+                container_python=container_python,
                 threads=threads,
             )
             try:
@@ -305,6 +470,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--caller", action="append", choices=REPEATABILITY_CALLERS)
     parser.add_argument("--output-root", type=Path)
     parser.add_argument("--container-name", default="snp-pipeline-dev")
+    parser.add_argument(
+        "--container-python",
+        default=DEFAULT_CONTAINER_PYTHON,
+        help=f"Interpreter inside the development container (default: {DEFAULT_CONTAINER_PYTHON}).",
+    )
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--no-prepare-alignments", action="store_true")
     parser.add_argument("--manifests-only", action="store_true")
@@ -326,6 +496,7 @@ def main(argv: list[str] | None = None) -> int:
         coverage=args.coverage,
         seed=args.seed,
         container_name=args.container_name,
+        container_python=args.container_python,
         threads=args.threads,
         prepare_missing=not args.no_prepare_alignments,
     )
@@ -346,18 +517,34 @@ def main(argv: list[str] | None = None) -> int:
         callers=callers,
         alignments=alignments,
     )
+    if args.manifests_only:
+        for job in jobs:
+            where = "host" if job.runs_on_host else f"container {args.container_name}"
+            print(f"[{where}] python {' '.join(job.run_caller_args)}", flush=True)
+        return 0
+
+    # Checked before the first run rather than discovered by it.
+    container: ContainerIdentity | None = None
+    if any(not job.runs_on_host for job in jobs):
+        require_workspace_mount(
+            mounted=mounted_workspace(args.container_name),
+            workspace=Path.cwd(),
+            container_name=args.container_name,
+        )
+        container = measure_container_identity(args.container_name)
     for job in jobs:
-        print(" ".join(job.command), flush=True)
-        if args.manifests_only:
-            continue
+        command = run_caller_invocation(
+            job, container=container, container_python=args.container_python
+        )
+        print(" ".join(command), flush=True)
         try:
-            subprocess.run(job.command, check=True)
+            subprocess.run(command, check=True)
         except (OSError, subprocess.CalledProcessError) as exc:
             raise PipelineError(
                 f"Repeatability caller failed for {job.sample_id}/{job.caller}/"
                 f"replicate {job.replicate}: {exc}",
                 code="REPEATABILITY_CALLER_FAILED",
-                context={"command": list(job.command)},
+                context={"command": command},
             ) from exc
     return 0
 
