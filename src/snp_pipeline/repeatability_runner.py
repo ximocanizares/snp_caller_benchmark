@@ -7,11 +7,12 @@ import sys
 from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
-from typing import Callable, Iterable, Mapping
+from typing import Iterable, Mapping
 
 import yaml
 
 from snp_pipeline.benchmark.repeatability import REPEATABILITY_CALLERS, REPLICATES
+from snp_pipeline import dev_container
 from snp_pipeline.coverage import coverage_label
 from snp_pipeline.errors import InputValidationError, PipelineError
 from snp_pipeline.project_config import MachineConfig, load_machine_config
@@ -35,10 +36,17 @@ BASE_MANIFEST_SUFFIXES = {
 # The runner runs on the host, in the workspace -- the study, not this toolkit --
 # and the study carries none of the toolkit's scripts: its `scripts/run_<caller>.sh`
 # are symlinks whose managed mode execs `./scripts/run_caller.sh`, which it does
-# not have. So no command here names a toolkit script by a workspace-relative
-# path; each names the module. DeepVariant ships as its own image that
-# run_caller starts with `podman run`, so it runs on the host; the other three
-# run inside the development container, which has their binaries and no podman.
+# not have. So the commands built here name modules, not workspace-relative
+# toolkit scripts. DeepVariant ships as its own image that run_caller starts
+# with `podman run`, so it runs on the host; the other three run inside the
+# development container, which has their binaries and no podman.
+#
+# run_caller itself still depends on `./scripts/run_<caller>.sh` relative to
+# /workspace: it builds the caller's command from it and asks it for the
+# caller's version. In a study those are symlinks into the toolkit, which
+# resolve inside the container only when the toolkit is mounted at
+# /snp_caller_benchmark -- otherwise every job dies with
+# CALLER_VERSION_UNAVAILABLE. main() checks that before the first job.
 HOST_CALLERS = frozenset({"deepvariant"})
 CONTAINER_WORKSPACE = "/workspace"
 DEFAULT_CONTAINER_PYTHON = "/opt/snp-pipeline-venv/bin/python"
@@ -250,91 +258,68 @@ def run_caller_invocation(
     ]
 
 
-def _podman_output(command: list[str]) -> str:
-    try:
-        completed = subprocess.run(command, check=True, capture_output=True, text=True)
-    except (OSError, subprocess.CalledProcessError) as exc:
-        stderr = getattr(exc, "stderr", "") or ""
+def require_output_inside_workspace(root: Path, *, workspace: Path) -> None:
+    """Container jobs see the workspace only, through its /workspace mount."""
+    resolved = (workspace / root).resolve()
+    if not resolved.is_relative_to(workspace.resolve()):
         raise InputValidationError(
-            f"{' '.join(command)} failed: {stderr.strip() or exc}",
-            code="REPEATABILITY_CONTAINER_UNAVAILABLE",
-            context={"command": command},
-        ) from exc
-    return completed.stdout
+            f"Output root {root} is outside the workspace {workspace}. The container "
+            f"callers see only the workspace, mounted at {CONTAINER_WORKSPACE}, so they "
+            "could read none of these manifests and write none of these runs. Choose a "
+            "root inside the workspace, or select only host callers (deepvariant).",
+            code="REPEATABILITY_OUTPUT_OUTSIDE_WORKSPACE",
+            context={"output_root": str(root), "workspace": str(workspace)},
+        )
 
 
-def measure_container_identity(
-    container_name: str,
-    *,
-    read_output: Callable[[list[str]], str] = _podman_output,
+def preflight_container(
+    container_name: str, *, workspace: Path, callers: Iterable[str]
 ) -> ContainerIdentity:
-    """Measure the image the running container was started from, not a tag that
-    may have been rebuilt since."""
+    """Check the container before anything is run in it.
 
-    def inspect(*command: str) -> str:
-        value = read_output(list(command)).strip()
-        if not value:
-            raise InputValidationError(
-                f"{' '.join(command)} reported nothing.",
-                code="REPEATABILITY_CONTAINER_UNAVAILABLE",
-                context={"command": list(command)},
-            )
-        return value
-
-    image = inspect("podman", "container", "inspect", "--format", "{{.ImageName}}", container_name)
-    image_id = inspect("podman", "container", "inspect", "--format", "{{.Image}}", container_name)
-    digest = inspect("podman", "image", "inspect", "--format", "{{.Digest}}", image_id)
-    return ContainerIdentity(
-        name=container_name, image=image, image_id=image_id, image_digest=digest
-    )
-
-
-def mounted_workspace(
-    container_name: str,
-    *,
-    read_output: Callable[[list[str]], str] = _podman_output,
-) -> str:
-    return read_output(
-        [
-            "podman",
-            "inspect",
-            "-f",
-            "{{range .Mounts}}{{if eq .Destination \"%s\"}}{{.Source}}{{end}}{{end}}"
-            % CONTAINER_WORKSPACE,
-            container_name,
-        ]
-    ).strip()
-
-
-def require_workspace_mount(*, mounted: str, workspace: Path, container_name: str) -> None:
-    """Fail unless the container mounts this workspace at /workspace.
-
-    Every input a manifest names reaches the caller as /workspace/<path>, so a
-    container mounting another tree there makes each one a missing file -- and
-    the error would name the file, not the mount.
+    It has to be running, mount this workspace at /workspace, and resolve
+    `./scripts/run_<caller>.sh` there for every caller about to run in it.
     """
-    hint = (
-        f'Recreate it: SNP_PIPELINE_WORKSPACE_ROOT="{workspace}" '
-        "../snp_caller_benchmark/scripts/container.sh up "
-        "(after container.sh down)."
+    found = dev_container.inspect_development_container("podman", container_name)
+    dev_container.require_workspace_mount(
+        found["mounts"],  # type: ignore[arg-type]
+        workspace=workspace,
+        container_name=container_name,
+        container_workspace=CONTAINER_WORKSPACE,
+        consequence="every input these runs name would be a file that does not exist",
     )
-    if not mounted:
-        raise InputValidationError(
-            f"Container {container_name} has nothing mounted at {CONTAINER_WORKSPACE}. {hint}",
-            code="REPEATABILITY_WORKSPACE_MISMATCH",
-            context={"container": container_name, "workspace": str(workspace)},
+    for caller in callers:
+        script = f"./scripts/run_{caller}.sh"
+        command = dev_container.in_container(
+            ["test", "-x", script], container=container_name, workdir=CONTAINER_WORKSPACE
         )
-    if Path(mounted).resolve() != workspace.resolve():
-        raise InputValidationError(
-            f"Container {container_name} mounts {mounted} at {CONTAINER_WORKSPACE}, not "
-            f"{workspace}; every input these runs name would be missing inside it. {hint}",
-            code="REPEATABILITY_WORKSPACE_MISMATCH",
-            context={
-                "container": container_name,
-                "mounted": mounted,
-                "workspace": str(workspace),
-            },
-        )
+        try:
+            dev_container.run_podman(command, what=f"find {script} in {container_name}")
+        except InputValidationError as exc:
+            raise InputValidationError(
+                f"{script} does not resolve to an executable inside {container_name}, and "
+                "run_caller needs it for the caller's command and version. In a study it is "
+                "a relative symlink into the toolkit, which has to be mounted at "
+                f"/snp_caller_benchmark. {dev_container.RECREATE_HINT}",
+                code="REPEATABILITY_CALLER_SCRIPT_UNRESOLVED",
+                context={"caller": caller, "container": container_name},
+            ) from exc
+    return ContainerIdentity(
+        name=container_name,
+        image=str(found["container_image"]),
+        image_id=str(found["container_image_id"]),
+        image_digest=str(found["container_image_digest"]),
+    )
+
+
+def missing_alignments(
+    machine: MachineConfig, samples: Iterable[str], coverage: float, seed: int
+) -> list[str]:
+    return [
+        sample_id
+        for sample_id in samples
+        if not all(p.exists() for p in alignment_paths(machine, sample_id, coverage, seed))
+    ]
 
 
 def prepare_alignment_command(
@@ -353,16 +338,12 @@ def prepare_alignment_command(
     # The module, in the workspace: scripts/build_coverage_crams.sh lives in the
     # toolkit and `cd`s there, so neither /workspace/scripts/... (absent from a
     # study) nor the script itself would write where this run reads back from.
-    return [
-        "podman",
-        "exec",
-        "--workdir",
-        CONTAINER_WORKSPACE,
-        container_name,
-        container_python,
-        "-m",
-        "snp_pipeline.coverage",
-        "--input-cram",
+    return dev_container.in_container(
+        [
+            container_python,
+            "-m",
+            "snp_pipeline.coverage",
+            "--input-cram",
         str(sample["source_alignment"]),
         "--reference-fasta",
         str(reference.fasta),
@@ -382,7 +363,10 @@ def prepare_alignment_command(
         str(threads),
         "--output-format",
         "bam",
-    ]
+        ],
+        container=container_name,
+        workdir=CONTAINER_WORKSPACE,
+    )
 
 
 def ensure_alignments(
@@ -490,6 +474,27 @@ def main(argv: list[str] | None = None) -> int:
     machine = load_machine_config(args.config)
     machine.require_existing()
     root = args.output_root or experiment_root(machine, args.coverage, args.seed)
+    workspace = Path.cwd()
+    container_callers = [caller for caller in callers if caller not in HOST_CALLERS]
+    if container_callers:
+        require_output_inside_workspace(root, workspace=workspace)
+
+    # Everything that will run in the container is checked before anything does,
+    # alignment preparation included: a container mounting another tree would
+    # otherwise surface there as a missing input file, not as the mount. A dry
+    # run that prepares nothing touches no container at all.
+    will_run = not args.manifests_only
+    will_prepare = not args.no_prepare_alignments and bool(
+        missing_alignments(machine, samples, args.coverage, args.seed)
+    )
+    container: ContainerIdentity | None = None
+    if (will_run and container_callers) or will_prepare:
+        container = preflight_container(
+            args.container_name,
+            workspace=workspace,
+            callers=container_callers if will_run else (),
+        )
+
     alignments = ensure_alignments(
         machine=machine,
         samples=samples,
@@ -523,15 +528,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[{where}] python {' '.join(job.run_caller_args)}", flush=True)
         return 0
 
-    # Checked before the first run rather than discovered by it.
-    container: ContainerIdentity | None = None
-    if any(not job.runs_on_host for job in jobs):
-        require_workspace_mount(
-            mounted=mounted_workspace(args.container_name),
-            workspace=Path.cwd(),
-            container_name=args.container_name,
-        )
-        container = measure_container_identity(args.container_name)
     for job in jobs:
         command = run_caller_invocation(
             job, container=container, container_python=args.container_python

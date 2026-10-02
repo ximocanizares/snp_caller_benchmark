@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -12,9 +16,8 @@ from snp_pipeline.repeatability_runner import (
     build_repeatability_jobs,
     build_repeatability_manifest,
     experiment_root,
-    measure_container_identity,
+    main,
     prepare_alignment_command,
-    require_workspace_mount,
     run_caller_invocation,
 )
 
@@ -136,8 +139,10 @@ def test_repeatability_paths_come_from_the_machine_configuration(tmp_path) -> No
 # scripts: `scripts/run_<caller>.sh` there are symlinks into the toolkit whose
 # managed mode execs `./scripts/run_caller.sh`, which the study does not have,
 # and `/workspace/scripts/build_coverage_crams.sh` does not exist inside a
-# container that mounts the study at /workspace. So no command the runner builds
-# may name a toolkit script by a workspace-relative path; it names the module.
+# container that mounts the study at /workspace. So the commands the runner
+# builds name modules, not workspace-relative toolkit scripts. run_caller itself
+# still runs `./scripts/run_<caller>.sh` relative to /workspace, though -- which
+# is why main() checks, before any job, that those resolve inside the container.
 
 
 def _job(tmp_path: Path, machine, caller: str, monkeypatch):
@@ -205,8 +210,6 @@ def test_container_callers_run_run_caller_inside_the_workspace_mount(
 def test_deepvariant_runs_on_the_host_with_this_interpreter(
     tmp_path: Path, machine, monkeypatch
 ) -> None:
-    import sys
-
     job = _job(tmp_path, machine, "deepvariant", monkeypatch)
 
     command = run_caller_invocation(job, container=None, container_python="/unused")
@@ -257,30 +260,256 @@ def test_prepare_alignment_runs_the_module_not_a_workspace_script(machine) -> No
     assert not any("scripts/" in part for part in command)
 
 
-def test_container_must_mount_the_workspace_the_runner_runs_in(tmp_path: Path) -> None:
-    study = tmp_path / "study"
-    other = tmp_path / "toolkit"
-    study.mkdir()
-    other.mkdir()
+# --- main(): what is checked before the first job, and in which order ---------
+#
+# A study tree of empty files, a stand-in for every podman call, and a recorder
+# in place of subprocess.run: no container, no caller and no data.
 
-    require_workspace_mount(mounted=str(study), workspace=study, container_name="pipeline")
-    with pytest.raises(InputValidationError, match="SNP_PIPELINE_WORKSPACE_ROOT"):
-        require_workspace_mount(mounted=str(other), workspace=study, container_name="pipeline")
-    with pytest.raises(InputValidationError):
-        require_workspace_mount(mounted="", workspace=study, container_name="pipeline")
+CONTAINER = "dev"
+CONTAINER_CALLERS = ("freebayes", "gatk", "join_per_sample")
+
+STUDY_CONFIG = """
+machine:
+  id: fixture
+roots:
+  source: source
+  data: data
+  results: results
+references:
+  grch38_giab:
+    fasta: ${source}/ref.fa
+datasets:
+  giab_trio:
+    reference: grch38_giab
+    samples:
+      HG002:
+        confident_bed: ${source}/HG002.bed
+        source_alignment: ${source}/HG002.src.bam
+    templates:
+      coverage_alignment: ${source}/coverage/{sample}/{sample}.{label}.seed{seed}.bam
+"""
 
 
-def test_container_identity_is_measured_from_the_running_container() -> None:
-    answers = {
-        ("podman", "container", "inspect", "--format", "{{.ImageName}}", "pipeline"):
-            "localhost/snp-pipeline:test\n",
-        ("podman", "container", "inspect", "--format", "{{.Image}}", "pipeline"):
-            "0123456789abcdef\n",
-        ("podman", "image", "inspect", "--format", "{{.Digest}}", "0123456789abcdef"):
-            "sha256:feedface\n",
-    }
+@pytest.fixture
+def study(tmp_path: Path, monkeypatch) -> Path:
+    root = (tmp_path / "study").resolve()
+    (root / "config" / "manifests").mkdir(parents=True)
+    (root / "config" / "machine.local.yaml").write_text(STUDY_CONFIG, encoding="utf-8")
+    for name in ("ref.fa", "ref.fa.fai", "HG002.bed", "HG002.src.bam"):
+        (root / "source" / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / "source" / name).touch()
+    for caller in ("freebayes", "gatk", "deepvariant", "join_per_sample"):
+        (root / "config" / "manifests" / f".coverage.hg002.30x.{caller}.yaml").write_text(
+            yaml.safe_dump(base_manifest()), encoding="utf-8"
+        )
+    monkeypatch.chdir(root)
+    return root
 
-    def fake_output(command: list[str]) -> str:
-        return answers[tuple(command)]
 
-    assert measure_container_identity("pipeline", read_output=fake_output) == IDENTITY
+def _with_alignment(study: Path) -> None:
+    alignment = study / "source" / "coverage" / "HG002" / "HG002.30x.seed42.bam"
+    alignment.parent.mkdir(parents=True, exist_ok=True)
+    alignment.touch()
+    Path(f"{alignment}.bai").touch()
+
+
+class Podman:
+    """Answers the podman questions the runner asks, and records them."""
+
+    def __init__(
+        self,
+        *,
+        workspace: Path,
+        running: bool = True,
+        unresolved: tuple[str, ...] = (),
+        forbidden: bool = False,
+    ) -> None:
+        self.workspace = workspace
+        self.running = running
+        self.unresolved = unresolved
+        self.forbidden = forbidden
+        self.calls: list[list[str]] = []
+
+    def __call__(self, command, *, what: str, timeout: float | None = 120) -> str:
+        command = list(command)
+        self.calls.append(command)
+        if self.forbidden:
+            raise AssertionError(f"podman was called: {command}")
+        if command == ["podman", "inspect", CONTAINER]:
+            return json.dumps(
+                [
+                    {
+                        "ImageName": "localhost/snp-pipeline:test",
+                        "Image": "0123456789abcdef",
+                        "State": {"Running": self.running},
+                        "Mounts": [
+                            {"Source": str(self.workspace), "Destination": "/workspace"}
+                        ],
+                    }
+                ]
+            )
+        if command[:3] == ["podman", "image", "inspect"]:
+            return "sha256:feedface\n"
+        if command[:5] == ["podman", "exec", "--workdir", "/workspace", CONTAINER] and command[
+            5:7
+        ] == ["test", "-x"]:
+            if any(command[7] == f"./scripts/run_{c}.sh" for c in self.unresolved):
+                raise InputValidationError("exit 1", code="DEVELOPMENT_CONTAINER_UNAVAILABLE")
+            return ""
+        raise AssertionError(f"unexpected podman call: {command}")
+
+
+@pytest.fixture
+def launched(monkeypatch):
+    """Everything the runner hands to subprocess.run: callers and preparation."""
+    commands: list[list[str]] = []
+
+    def run(command, check=False, **_kwargs):
+        commands.append(list(command))
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(
+        "snp_pipeline.repeatability_runner.subprocess",
+        SimpleNamespace(run=run, CalledProcessError=subprocess.CalledProcessError),
+    )
+    return commands
+
+
+def _podman(monkeypatch, podman: Podman) -> Podman:
+    monkeypatch.setattr("snp_pipeline.dev_container.run_podman", podman)
+    return podman
+
+
+def _main(*args: str) -> int:
+    return main(["--container-name", CONTAINER, "--sample", "HG002", *args])
+
+
+def test_manifests_only_without_preparation_calls_no_podman_and_runs_nothing(
+    study: Path, monkeypatch, launched
+) -> None:
+    _with_alignment(study)
+    podman = _podman(monkeypatch, Podman(workspace=study, forbidden=True))
+
+    assert _main("--manifests-only", "--no-prepare-alignments") == 0
+
+    assert podman.calls == []
+    assert launched == []
+    written = sorted(study.glob("results/repeatability/30x.seed42/manifests/HG002/*/*.yaml"))
+    assert len(written) == 12
+
+
+def test_a_run_checks_the_container_then_starts_every_replicate(
+    study: Path, monkeypatch, launched
+) -> None:
+    _with_alignment(study)
+    podman = _podman(monkeypatch, Podman(workspace=study))
+
+    assert _main("--no-prepare-alignments") == 0
+
+    assert ["podman", "inspect", CONTAINER] in podman.calls
+    checked = [call[7] for call in podman.calls if call[5:7] == ["test", "-x"]]
+    assert checked == [f"./scripts/run_{c}.sh" for c in CONTAINER_CALLERS]
+    assert len(launched) == 12
+    on_host = [c for c in launched if c[0] == sys.executable]
+    assert len(on_host) == 3 and all("deepvariant" in c for c in on_host)
+    in_container = [c for c in launched if c[:2] == ["podman", "exec"]]
+    assert len(in_container) == 9
+    assert all(
+        "SNP_PIPELINE_CONTAINER_IMAGE_DIGEST=sha256:feedface" in c for c in in_container
+    )
+
+
+def test_a_container_mounting_another_tree_stops_the_run_before_any_job(
+    study: Path, tmp_path: Path, monkeypatch, launched
+) -> None:
+    _with_alignment(study)
+    elsewhere = tmp_path / "toolkit"
+    elsewhere.mkdir()
+    _podman(monkeypatch, Podman(workspace=elsewhere))
+
+    with pytest.raises(InputValidationError) as raised:
+        _main("--no-prepare-alignments")
+
+    assert raised.value.code == "DEVELOPMENT_CONTAINER_WORKSPACE_MISMATCH"
+    assert launched == []
+
+
+def test_the_mount_is_checked_before_alignments_are_prepared(
+    study: Path, tmp_path: Path, monkeypatch, launched
+) -> None:
+    """Preparation runs in the container too; a wrong mount there would surface
+    as a missing input file rather than as the mount."""
+    elsewhere = tmp_path / "toolkit"
+    elsewhere.mkdir()
+    _podman(monkeypatch, Podman(workspace=elsewhere))
+
+    with pytest.raises(InputValidationError) as raised:
+        _main("--manifests-only")
+
+    assert raised.value.code == "DEVELOPMENT_CONTAINER_WORKSPACE_MISMATCH"
+    assert launched == []
+
+
+def test_a_stopped_container_stops_the_run_before_any_job(
+    study: Path, monkeypatch, launched
+) -> None:
+    _with_alignment(study)
+    _podman(monkeypatch, Podman(workspace=study, running=False))
+
+    with pytest.raises(InputValidationError) as raised:
+        _main("--no-prepare-alignments")
+
+    assert raised.value.code == "DEVELOPMENT_CONTAINER_NOT_RUNNING"
+    assert launched == []
+
+
+def test_a_caller_script_that_does_not_resolve_in_the_container_stops_the_run(
+    study: Path, monkeypatch, launched
+) -> None:
+    _with_alignment(study)
+    _podman(monkeypatch, Podman(workspace=study, unresolved=("gatk",)))
+
+    with pytest.raises(InputValidationError) as raised:
+        _main("--no-prepare-alignments")
+
+    assert raised.value.code == "REPEATABILITY_CALLER_SCRIPT_UNRESOLVED"
+    assert "run_gatk.sh" in str(raised.value)
+    assert "/snp_caller_benchmark" in str(raised.value)
+    assert launched == []
+
+
+def test_an_output_root_outside_the_workspace_is_refused_for_container_callers(
+    study: Path, tmp_path: Path, monkeypatch, launched
+) -> None:
+    _with_alignment(study)
+    _podman(monkeypatch, Podman(workspace=study, forbidden=True))
+    outside = tmp_path / "scratch"
+
+    with pytest.raises(InputValidationError) as raised:
+        _main("--manifests-only", "--no-prepare-alignments", "--output-root", str(outside))
+
+    assert raised.value.code == "REPEATABILITY_OUTPUT_OUTSIDE_WORKSPACE"
+    assert not outside.exists()
+
+    # DeepVariant runs on the host, where any root is visible.
+    assert (
+        _main(
+            "--manifests-only",
+            "--no-prepare-alignments",
+            "--caller",
+            "deepvariant",
+            "--output-root",
+            str(outside),
+        )
+        == 0
+    )
+    # And a root inside the workspace is fine whichever way it is written.
+    assert (
+        _main(
+            "--manifests-only",
+            "--no-prepare-alignments",
+            "--output-root",
+            str(study / "results" / "elsewhere"),
+        )
+        == 0
+    )
