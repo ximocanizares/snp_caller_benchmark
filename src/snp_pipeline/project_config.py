@@ -19,8 +19,9 @@ regions an experiment measured even though the file itself lives outside.
 
 from __future__ import annotations
 
+import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
@@ -32,6 +33,12 @@ DEFAULT_CONFIG_PATH = Path("config/machine.local.yaml")
 EXAMPLE_CONFIG_PATH = Path("config/machine.example.yaml")
 
 _PLACEHOLDER = re.compile(r"\$\{(source|data|results)\}")
+
+# Where the development container sees the join_per_sample_vcfs checkout. The
+# container's SNP_PIPELINE_JOIN_REPO_DIR names this path.
+JOIN_REPO_CONTAINER_PATH = "/opt/join_per_sample_vcfs"
+_CONTAINER_KEYS = frozenset({"join_repo", "data_mounts"})
+_DATA_MOUNT_KEYS = frozenset({"root", "writable"})
 
 
 @dataclass(frozen=True)
@@ -95,6 +102,24 @@ class Dataset:
 
 
 @dataclass(frozen=True)
+class DataMount:
+    """A data disk the development container sees read-only, at the same path
+    as the host, with the directories it may write declared inside it."""
+
+    name: str
+    root: Path
+    writable: tuple[Path, ...] = ()
+
+
+@dataclass(frozen=True)
+class ContainerMount:
+    key: str
+    host: Path
+    destination: str
+    mode: str
+
+
+@dataclass(frozen=True)
 class MachineConfig:
     """One machine's answer to "where is everything"."""
 
@@ -106,6 +131,8 @@ class MachineConfig:
     references: dict[str, Reference]
     datasets: dict[str, Dataset]
     intervals: dict[str, Path]
+    join_repo: Path | None = None
+    data_mounts: dict[str, DataMount] = field(default_factory=dict)
 
     def reference(self, name: str) -> Reference:
         try:
@@ -151,6 +178,73 @@ class MachineConfig:
             found.extend(dataset.inputs())
         found.extend((f"intervals.{name}", path) for name, path in sorted(self.intervals.items()))
         return found
+
+    def container_mounts(self, base: Path | None = None) -> list[ContainerMount]:
+        """What the development container mounts besides the workspace.
+
+        Every entry is optional: a machine without a disk declares none, and
+        none is mounted. One that is declared has to exist, because a container
+        started without it fails later, inside a run, naming a file rather than
+        the configuration that promised it. Relative paths resolve against
+        ``base`` -- the workspace -- like the rest of the configuration.
+        """
+        where = base if base is not None else Path.cwd()
+
+        def absolute(path: Path) -> Path:
+            return Path(os.path.normpath(where / path))
+
+        mounts: list[ContainerMount] = []
+        missing: list[tuple[str, Path]] = []
+        for name, data_mount in sorted(self.data_mounts.items()):
+            key = f"container.data_mounts.{name}"
+            root = absolute(data_mount.root)
+            outputs: list[ContainerMount] = []
+            for index, writable in enumerate(data_mount.writable):
+                output = absolute(root / writable)
+                if root not in output.parents:
+                    raise InputValidationError(
+                        f"{key}.writable[{index}] is {output}, which is not inside "
+                        f"{key}.root ({root}). Writable outputs are carved out of a "
+                        f"read-only data root; declare them inside it.",
+                        code="MACHINE_CONFIG_INVALID",
+                        context={"config": str(self.path), "key": f"{key}.writable[{index}]"},
+                    )
+                outputs.append(
+                    ContainerMount(f"{key}.writable[{index}]", output, str(output), "rw")
+                )
+            if not root.is_dir():
+                missing.append((f"{key}.root", root))
+                continue
+            mounts.append(ContainerMount(f"{key}.root", root, str(root), "ro"))
+            mounts.extend(outputs)
+        if self.join_repo is not None:
+            join_repo = absolute(self.join_repo)
+            if join_repo.is_dir():
+                mounts.append(
+                    ContainerMount("container.join_repo", join_repo, JOIN_REPO_CONTAINER_PATH, "rw")
+                )
+            else:
+                missing.append(("container.join_repo", join_repo))
+
+        if missing:
+            listing = "\n".join(f"  {key}: {path}" for key, path in missing)
+            raise InputValidationError(
+                f"{self.path} declares {len(missing)} container mount(s) this "
+                f"machine does not have:\n{listing}\n"
+                "Mount or create them, or remove the entries from the `container` "
+                "section if this machine has no such data.",
+                code="MACHINE_CONFIG_MOUNT_MISSING",
+                context={"config": str(self.path), "missing": [key for key, _ in missing]},
+            )
+        for mount in mounts:
+            if any(character in str(mount.host) for character in "\t\n\0"):
+                raise InputValidationError(
+                    f"{mount.key} is {mount.host!r}, which contains a tab, newline or "
+                    "NUL; the container helper cannot pass it on.",
+                    code="MACHINE_CONFIG_INVALID",
+                    context={"config": str(self.path), "key": mount.key},
+                )
+        return mounts
 
     def require_existing(self) -> None:
         """Fail now, naming every absent input, rather than mid-run."""
@@ -233,6 +327,8 @@ def load_machine_config(path: Path | None = None) -> MachineConfig:
         for name, value in sorted((raw.get("intervals") or {}).items())
     }
 
+    join_repo, data_mounts = _container(raw.get("container"), expand, config_path)
+
     return MachineConfig(
         path=config_path,
         machine_id=str((raw.get("machine") or {}).get("id", "unnamed")),
@@ -242,7 +338,59 @@ def load_machine_config(path: Path | None = None) -> MachineConfig:
         references=references,
         datasets=datasets,
         intervals=intervals,
+        join_repo=join_repo,
+        data_mounts=data_mounts,
     )
+
+
+def _container(
+    body: object, expand, config_path: Path
+) -> tuple[Path | None, dict[str, DataMount]]:
+    """The optional `container` section. Its keys are checked, because a
+    misspelt one would otherwise be a mount that silently is not there."""
+    if body is None:
+        return None, {}
+
+    def invalid(message: str) -> InputValidationError:
+        return InputValidationError(
+            f"{config_path}: {message}",
+            code="MACHINE_CONFIG_INVALID",
+            context={"config": str(config_path)},
+        )
+
+    if not isinstance(body, dict):
+        raise invalid("`container` must be a mapping.")
+    unknown = sorted(set(body) - _CONTAINER_KEYS)
+    if unknown:
+        raise invalid(
+            f"container has unknown key(s) {', '.join(map(str, unknown))}; "
+            f"it takes {', '.join(sorted(_CONTAINER_KEYS))}."
+        )
+    join_repo = expand(str(body["join_repo"])) if body.get("join_repo") else None
+
+    data_mounts: dict[str, DataMount] = {}
+    raw_mounts = body.get("data_mounts") or {}
+    if not isinstance(raw_mounts, dict):
+        raise invalid("container.data_mounts must be a mapping of name to mount.")
+    for name, mount in sorted(raw_mounts.items()):
+        key = f"container.data_mounts.{name}"
+        if not isinstance(mount, dict) or not mount.get("root"):
+            raise invalid(f"{key} must be a mapping that declares `root`.")
+        unknown = sorted(set(mount) - _DATA_MOUNT_KEYS)
+        if unknown:
+            raise invalid(
+                f"{key} has unknown key(s) {', '.join(map(str, unknown))}; "
+                f"it takes {', '.join(sorted(_DATA_MOUNT_KEYS))}."
+            )
+        writable = mount.get("writable") or []
+        if not isinstance(writable, list):
+            raise invalid(f"{key}.writable must be a list of directories.")
+        data_mounts[str(name)] = DataMount(
+            name=str(name),
+            root=expand(str(mount["root"])),
+            writable=tuple(expand(str(entry)) for entry in writable),
+        )
+    return join_repo, data_mounts
 
 
 def _expander(source: Path, data: Path, results: Path):
@@ -352,7 +500,27 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--config", type=Path, default=None)
     parser.add_argument("--check", action="store_true", help="validate and report")
+    parser.add_argument(
+        "--container-mounts",
+        action="store_true",
+        help="print the development container's configured mounts, one per line: "
+        "host path, container path and ro|rw, separated by tabs",
+    )
     args = parser.parse_args(argv)
+
+    if args.container_mounts:
+        import sys
+
+        # Read by scripts/container.sh: plain lines on stdout, and an error that
+        # names the key on stderr rather than a traceback.
+        try:
+            mounts = load_machine_config(args.config).container_mounts()
+        except InputValidationError as exc:
+            print(f"ERROR [{exc.code}] {exc}", file=sys.stderr)
+            return exc.exit_code
+        for mount in mounts:
+            print(f"{mount.host}\t{mount.destination}\t{mount.mode}")
+        return 0
 
     config = load_machine_config(args.config)
     print(f"machine:   {config.machine_id}")

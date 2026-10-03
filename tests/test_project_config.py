@@ -206,3 +206,203 @@ print(",".join(failures))
 
     offenders = [n for n in result.stdout.strip().split(",") if n]
     assert offenders == [], f"modules that read configuration at import: {offenders}"
+
+
+# --- What the development container mounts ---------------------------------
+#
+# The container helper used to carry one machine's disks as defaults. The
+# mounts are configuration now: optional per machine, each one checked.
+
+
+def _container_config(tmp_path: Path, body: str) -> Path:
+    config = tmp_path / "machine.local.yaml"
+    config.write_text("machine:\n  id: test-box\n" + body, encoding="utf-8")
+    return config
+
+
+def test_a_machine_without_a_container_section_mounts_nothing_extra(tmp_path: Path) -> None:
+    config = load_machine_config(_write(tmp_path))
+
+    assert config.container_mounts(base=tmp_path) == []
+
+
+def test_container_mounts_follow_the_declared_roots(tmp_path: Path) -> None:
+    root = tmp_path / "giab"
+    root.mkdir()
+    join_repo = tmp_path / "join"
+    join_repo.mkdir()
+    config = load_machine_config(
+        _container_config(
+            tmp_path,
+            f"""
+container:
+  join_repo: {join_repo}
+  data_mounts:
+    giab:
+      root: {root}
+      writable:
+        - coverage_regions
+        - {root}/absolute_output
+""",
+        )
+    )
+
+    mounts = config.container_mounts(base=tmp_path)
+
+    assert [(m.key, m.host, m.destination, m.mode) for m in mounts] == [
+        ("container.data_mounts.giab.root", root, str(root), "ro"),
+        (
+            "container.data_mounts.giab.writable[0]",
+            root / "coverage_regions",
+            str(root / "coverage_regions"),
+            "rw",
+        ),
+        (
+            "container.data_mounts.giab.writable[1]",
+            root / "absolute_output",
+            str(root / "absolute_output"),
+            "rw",
+        ),
+        ("container.join_repo", join_repo, "/opt/join_per_sample_vcfs", "rw"),
+    ]
+
+
+def test_container_roots_resolve_against_the_base_and_expand_placeholders(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "study"
+    (workspace / "data" / "cohort").mkdir(parents=True)
+    (tmp_path / "join").mkdir()
+    config = load_machine_config(
+        _container_config(
+            tmp_path,
+            """
+roots:
+  data: data
+container:
+  join_repo: ../join
+  data_mounts:
+    cohort:
+      root: ${data}/cohort
+""",
+        )
+    )
+
+    mounts = config.container_mounts(base=workspace)
+
+    assert [m.host for m in mounts] == [workspace / "data" / "cohort", tmp_path / "join"]
+    assert mounts[0].destination == str(workspace / "data" / "cohort")
+
+
+def test_a_configured_container_root_that_is_absent_is_named(tmp_path: Path) -> None:
+    config = load_machine_config(
+        _container_config(
+            tmp_path,
+            f"""
+container:
+  join_repo: {tmp_path / "no_join"}
+  data_mounts:
+    cohort:
+      root: {tmp_path / "no_disk"}
+""",
+        )
+    )
+
+    with pytest.raises(InputValidationError) as raised:
+        config.container_mounts(base=tmp_path)
+
+    assert raised.value.code == "MACHINE_CONFIG_MOUNT_MISSING"
+    assert "container.data_mounts.cohort.root" in str(raised.value)
+    assert "container.join_repo" in str(raised.value)
+    assert str(tmp_path / "no_disk") in str(raised.value)
+
+
+@pytest.mark.parametrize("writable", ["../escaped", "/elsewhere/output", "."])
+def test_a_writable_output_must_lie_inside_its_root(tmp_path: Path, writable: str) -> None:
+    root = tmp_path / "giab"
+    root.mkdir()
+    config = load_machine_config(
+        _container_config(
+            tmp_path,
+            f"""
+container:
+  data_mounts:
+    giab:
+      root: {root}
+      writable:
+        - {writable}
+""",
+        )
+    )
+
+    with pytest.raises(InputValidationError) as raised:
+        config.container_mounts(base=tmp_path)
+
+    assert raised.value.code == "MACHINE_CONFIG_INVALID"
+    assert "container.data_mounts.giab.writable[0]" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "container:\n  join_rep: /x\n",
+        "container:\n  data_mounts:\n    giab:\n      roots: /x\n",
+        "container:\n  data_mounts:\n    giab:\n      root: /x\n      writable: out\n",
+        "container: [1]\n",
+    ],
+)
+def test_a_misspelt_container_section_is_refused_not_ignored(tmp_path: Path, body: str) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        load_machine_config(_container_config(tmp_path, body))
+
+    assert raised.value.code == "MACHINE_CONFIG_INVALID"
+
+
+def test_container_mounts_cli_prints_tab_separated_lines(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from snp_pipeline.project_config import main
+
+    root = tmp_path / "giab"
+    root.mkdir()
+    config = _container_config(
+        tmp_path,
+        f"container:\n  data_mounts:\n    giab:\n      root: {root}\n"
+        "      writable: [coverage_regions]\n",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    assert main(["--config", str(config), "--container-mounts"]) == 0
+
+    assert capsys.readouterr().out.splitlines() == [
+        f"{root}\t{root}\tro",
+        f"{root}/coverage_regions\t{root}/coverage_regions\trw",
+    ]
+
+
+def test_container_mounts_cli_reports_errors_without_a_traceback(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from snp_pipeline.project_config import main
+
+    config = _container_config(
+        tmp_path, f"container:\n  join_repo: {tmp_path / 'absent'}\n"
+    )
+    monkeypatch.chdir(tmp_path)
+
+    assert main(["--config", str(config), "--container-mounts"]) == 2
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "MACHINE_CONFIG_MOUNT_MISSING" in captured.err
+    assert "container.join_repo" in captured.err
+
+
+def test_the_example_declares_a_parseable_container_section() -> None:
+    example = Path(__file__).resolve().parents[1] / "config" / "machine.example.yaml"
+
+    config = load_machine_config(example)
+
+    assert config.join_repo == Path("../join_per_sample_vcfs")
+    assert sorted(config.data_mounts) == ["giab", "thousand_genomes_ibs"]
+    assert config.data_mounts["giab"].writable == (Path("coverage_regions"),)

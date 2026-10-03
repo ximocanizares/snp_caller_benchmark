@@ -25,6 +25,32 @@ roots:
   # nothing else in the project assumes it sits inside the checkout.
   results: "results"
 
+container:
+  # What scripts/container.sh mounts into the development container besides the
+  # workspace (/workspace) and this toolkit (/snp_caller_benchmark). Every entry
+  # is optional: leave out what this machine does not have, and it is not
+  # mounted. One that is declared must exist, or `up` refuses and names it.
+  # Relative paths resolve against the workspace; ${source}, ${data} and
+  # ${results} expand as everywhere else.
+  #
+  # The join_per_sample_vcfs checkout, mounted at /opt/join_per_sample_vcfs.
+  join_repo: "../join_per_sample_vcfs"
+  # Data disks, each mounted read-only at its own host path so that symlinks
+  # and absolute paths into it work unchanged inside the container. `writable`
+  # lists the output directories carved out of it, read-write; they must lie
+  # inside `root`, are relative to it unless absolute, and are created on `up`.
+  data_mounts:
+    thousand_genomes_ibs:
+      root: "/mnt/1000genomes_IBS"
+      writable:
+        - "1000genomes/bams/bams_to_test_imputation"
+        - "1000genomes/bams/bams_coverage_azar/selected_bed"
+        - "1000genomes/bams/bams_coverage_contamination/selected_bed"
+    giab:
+      root: "/mnt/genome_bottle"
+      writable:
+        - "coverage_regions"
+
 references:
   # A reference is named here and referred to by name everywhere else, so
   # moving one is a one-line change.

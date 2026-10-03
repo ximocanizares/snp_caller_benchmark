@@ -125,3 +125,123 @@ def require_workspace_mount(
             code="DEVELOPMENT_CONTAINER_WORKSPACE_MISMATCH",
             context={"mounted": mounted, "workspace": str(workspace)},
         )
+
+
+def container_mounts(
+    engine: str, name: str, *, run: Reader | None = None
+) -> list[dict[str, object]]:
+    """The mounts of a container, running or not.
+
+    ``inspect_development_container`` refuses a stopped container because a
+    stage cannot exec into one. The container helper restarts stopped ones,
+    so it asks only what they mount.
+    """
+    read = _reader(run)
+    payload = json.loads(read([engine, "inspect", name], what=f"inspect container {name}"))
+    record = payload[0] if isinstance(payload, list) else payload
+    return [
+        {
+            "Type": str(m.get("Type", "")),
+            "Source": str(m.get("Source", "")),
+            "Destination": str(m.get("Destination", "")),
+            "RW": m.get("RW"),
+        }
+        for m in record.get("Mounts", [])
+    ]
+
+
+def _same_path(left: str, right: str) -> bool:
+    return Path(os.path.realpath(left)) == Path(os.path.realpath(right))
+
+
+def mount_differences(
+    actual: Sequence[Mapping[str, object]],
+    expected: Sequence[tuple[str, str, str]],
+) -> list[str]:
+    """How a container's bind mounts differ from ``(host, destination, ro|rw)``.
+
+    Empty when they agree. Paths are compared through symlinks, the way
+    podman resolved them when it bound them. Only bind mounts count: volumes
+    the image declares are not the helper's to compare.
+    """
+    binds = [m for m in actual if m.get("Type") in (None, "", "bind")]
+    differences: list[str] = []
+    for host, destination, mode in expected:
+        found = next((m for m in binds if m.get("Destination") == destination), None)
+        if found is None:
+            differences.append(f"{destination}: not mounted; would mount {host} ({mode})")
+            continue
+        source = str(found.get("Source", ""))
+        if not _same_path(source, host):
+            differences.append(f"{destination}: mounts {source}; would mount {host}")
+            continue
+        rw = found.get("RW")
+        if isinstance(rw, bool) and ("rw" if rw else "ro") != mode:
+            differences.append(
+                f"{destination}: mounted {'rw' if rw else 'ro'}; would be mounted {mode}"
+            )
+    wanted = {destination for _, destination, _ in expected}
+    for mount in binds:
+        if mount.get("Destination") not in wanted:
+            differences.append(
+                f"{mount.get('Destination')}: mounts {mount.get('Source')}; "
+                "would no longer be mounted"
+            )
+    return differences
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """`check-mounts`: does an existing container mount what would be created now?
+
+    The expected mounts arrive on stdin, one per line: host path, container
+    path and ro|rw, separated by tabs -- what ``scripts/container.sh`` would
+    hand ``podman run``. Exit 0 on a match; otherwise name each difference and
+    exit non-zero.
+    """
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(description="Compare a container's mounts.")
+    parser.add_argument("action", choices=["check-mounts"])
+    parser.add_argument("--engine", default="podman")
+    parser.add_argument("--name", required=True)
+    parser.add_argument("--workspace-path", default="/workspace")
+    args = parser.parse_args(argv)
+
+    expected: list[tuple[str, str, str]] = []
+    for line in sys.stdin.read().splitlines():
+        if line:
+            host, destination, mode = line.split("\t")
+            expected.append((host, destination, mode))
+
+    try:
+        mounts = container_mounts(args.engine, args.name)
+        workspace = next(
+            (host for host, destination, _ in expected if destination == args.workspace_path),
+            None,
+        )
+        if workspace is not None:
+            require_workspace_mount(
+                mounts,
+                workspace=Path(workspace),
+                container_name=args.name,
+                container_workspace=args.workspace_path,
+                consequence="every path a manifest names would resolve in the wrong tree",
+            )
+        differences = mount_differences(mounts, expected)
+        if differences:
+            listing = "\n".join(f"  {line}" for line in differences)
+            raise InputValidationError(
+                f"Container {args.name} exists, but does not mount what the machine "
+                f"configuration now declares:\n{listing}\n{RECREATE_HINT}",
+                code="DEVELOPMENT_CONTAINER_MOUNTS_MISMATCH",
+                context={"container": args.name, "differences": differences},
+            )
+    except InputValidationError as exc:
+        print(f"ERROR [{exc.code}] {exc}", file=sys.stderr)
+        return exc.exit_code
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

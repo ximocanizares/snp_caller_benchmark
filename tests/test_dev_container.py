@@ -114,3 +114,88 @@ def test_the_hipstr_loci_build_uses_the_shared_helpers() -> None:
     assert hipstr_loci.in_container is dev_container.in_container
     assert hipstr_loci.mount_source is dev_container.mount_source
     assert hipstr_loci.mount_destination is dev_container.mount_destination
+
+
+# --- Whether an existing container mounts what would be created now ---------
+
+
+def _bind(source: str, destination: str, rw: bool = True) -> dict[str, object]:
+    return {"Type": "bind", "Source": source, "Destination": destination, "RW": rw}
+
+
+def test_mounts_are_read_from_a_stopped_container_too() -> None:
+    """`up` restarts stopped containers, so it cannot require a running one."""
+    record = _record(running=False)
+
+    found = dev_container.container_mounts("podman", "dev", run=Reader(record))
+
+    assert [(m["Source"], m["Destination"]) for m in found] == [
+        ("/home/u/study", "/workspace"),
+        ("/home/u/toolkit", "/snp_caller_benchmark"),
+    ]
+
+
+def test_matching_mounts_have_no_differences(tmp_path: Path) -> None:
+    study = tmp_path / "study"
+    study.mkdir()
+    (tmp_path / "link").symlink_to(study)
+
+    assert (
+        dev_container.mount_differences(
+            [_bind(str(tmp_path / "link"), "/workspace"), _bind("/d", "/d", rw=False)],
+            [(str(study), "/workspace", "rw"), ("/d", "/d", "ro")],
+        )
+        == []
+    )
+
+
+def test_every_kind_of_difference_is_named() -> None:
+    actual = [
+        _bind("/old/join", "/opt/join_per_sample_vcfs"),
+        _bind("/data", "/data", rw=True),
+        _bind("/gone", "/gone", rw=False),
+        {"Type": "volume", "Source": "/var/lib/x", "Destination": "/cache"},
+    ]
+    expected = [
+        ("/new/join", "/opt/join_per_sample_vcfs", "rw"),
+        ("/data", "/data", "ro"),
+        ("/added", "/added", "rw"),
+    ]
+
+    differences = dev_container.mount_differences(actual, expected)
+
+    text = "\n".join(differences)
+    assert len(differences) == 4
+    assert "/old/join" in text and "/new/join" in text
+    assert "/data" in text and "ro" in text
+    assert "/added" in text
+    assert "/gone" in text
+    assert "/cache" not in text
+
+
+def test_check_mounts_cli_names_both_workspaces(tmp_path: Path, monkeypatch, capsys) -> None:
+    record = _record(running=False, workspace="/home/u/toolkit")
+    monkeypatch.setattr(dev_container, "run_podman", Reader(record))
+    monkeypatch.setattr(
+        "sys.stdin",
+        __import__("io").StringIO("/home/u/study\t/workspace\trw\n"),
+    )
+
+    assert dev_container.main(["check-mounts", "--engine", "podman", "--name", "dev"]) != 0
+
+    err = capsys.readouterr().err
+    assert "/home/u/toolkit" in err and "/home/u/study" in err
+    assert "down" in err and "up" in err
+
+
+def test_check_mounts_cli_accepts_a_match(tmp_path: Path, monkeypatch) -> None:
+    record = _record(running=False)
+    monkeypatch.setattr(dev_container, "run_podman", Reader(record))
+    monkeypatch.setattr(
+        "sys.stdin",
+        __import__("io").StringIO(
+            "/home/u/study\t/workspace\trw\n/home/u/toolkit\t/snp_caller_benchmark\trw\n"
+        ),
+    )
+
+    assert dev_container.main(["check-mounts", "--engine", "podman", "--name", "dev"]) == 0
