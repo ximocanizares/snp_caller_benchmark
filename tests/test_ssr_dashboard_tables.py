@@ -54,7 +54,7 @@ def built_tables(tmp_path: Path, **kwargs) -> Path:
 
 def test_every_ssr_tool_has_its_own_colour_label_and_marker() -> None:
     assert CALLER_LABELS["hipstr"] == "HipSTR"
-    assert CALLER_LABELS["join_per_sample"] == "Pop_var_caller"
+    assert CALLER_LABELS["join_per_sample"] == "pop_var_caller"
     colours = [CALLER_COLORS[tool].lower() for tool in TOOL_ORDER]
     assert len(set(colours)) == len(colours)
     markers = [SSR_TOOL_MARKERS[tool] for tool in TOOL_ORDER]

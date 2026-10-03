@@ -13,12 +13,16 @@ def _():
 
     from snp_pipeline.config_loader import load_config
     from snp_pipeline.errors import PipelineError
+    from snp_pipeline.reporting.caller_labels import caller_label
+    from snp_pipeline.reporting.dashboard_views import caller_table
     from snp_pipeline.run_caller import build_contig_compatibility_report
 
     return (
         Path,
         PipelineError,
         build_contig_compatibility_report,
+        caller_label,
+        caller_table,
         json,
         load_config,
         mo,
@@ -113,7 +117,7 @@ def _(mo, selected_manifest, validation_error):
 
 
 @app.cell
-def _(manifest, mo, report, validation_error):
+def _(caller_label, manifest, mo, report, validation_error):
     if validation_error is None and manifest:
         run = manifest["run"]
         inputs = manifest["inputs"]
@@ -124,7 +128,7 @@ def _(manifest, mo, report, validation_error):
                     kind="neutral",
                 ),
                 mo.callout(
-                    mo.md(f"**Caller**\n\n`{run['caller']}`"),
+                    mo.md(f"**Caller**\n\n`{caller_label(run['caller'])}`"),
                     kind="neutral",
                 ),
                 mo.callout(
@@ -157,8 +161,8 @@ def _(mo):
 
 
 @app.cell
-def _(mo, report, validation_error):
-    mo.ui.table(report["sources"], pagination=True) if validation_error is None else mo.md(
+def _(caller_table, mo, report, validation_error):
+    caller_table(report["sources"], pagination=True) if validation_error is None else mo.md(
         "_El resumen no está disponible hasta corregir la incompatibilidad._"
     )
     return
@@ -176,8 +180,8 @@ def _(mo):
 
 
 @app.cell
-def _(mo, report, validation_error):
-    mo.ui.table(report["contigs"], pagination=True) if validation_error is None else mo.md(
+def _(caller_table, mo, report, validation_error):
+    caller_table(report["contigs"], pagination=True) if validation_error is None else mo.md(
         "_No hay tabla de contigs porque la validación ha fallado._"
     )
     return

@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+from snp_pipeline.reporting.caller_labels import caller_label
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_marimo_smoke import (  # noqa: E402
     _cell_html,
@@ -30,6 +32,9 @@ from test_marimo_smoke import (  # noqa: E402
 
 NOTEBOOK = Path(__file__).resolve().parents[1] / "marimo" / "trio_summary_dashboard.py"
 CALLERS = ("freebayes", "gatk", "deepvariant", "join_per_sample")
+# The page names each caller by its label; the tables it reads, and the TSVs
+# it exports, by the key above.
+CALLER_LABELS_SHOWN = tuple(caller_label(caller) for caller in CALLERS)
 GENOTYPE_QUALITY_SUMMARY_COLUMNS = (
     "schema_version",
     "run_id",
@@ -292,9 +297,9 @@ def _pareto_points(page: str) -> list[dict]:
 def test_the_pareto_draws_the_accuracy_of_the_trio_run_not_the_sweep(summary_page: str) -> None:
     points = _pareto_points(summary_page)
 
-    assert {row["caller"] for row in points} == set(CALLERS)
+    assert {row["caller"] for row in points} == set(CALLER_LABELS_SHOWN)
     for row in points:
-        index = CALLERS.index(row["caller"])
+        index = CALLER_LABELS_SHOWN.index(row["caller"])
         assert row["run_ids"] == TRIO_RUN
         assert row["region_stratum"] == TRIO_STRATUM
         assert row["mendelian_region_stratum"] == TRIO_STRATUM
@@ -312,7 +317,7 @@ def test_the_accuracy_trends_still_draw_the_coverage_sweep(summary_page: str) ->
     assert {row["coverage"] for row in trend} == {"10x", "300x"}
     for row in trend:
         if row["coverage"] == "300x":
-            assert int(row["fn"]) == 3 * (6 - CALLERS.index(row["caller"])), row
+            assert int(row["fn"]) == 3 * (6 - CALLER_LABELS_SHOWN.index(row["caller"])), row
 
 
 def test_the_coverage_points_without_a_mendelian_row_say_why(summary_page: str) -> None:

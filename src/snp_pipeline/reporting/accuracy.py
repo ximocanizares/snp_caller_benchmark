@@ -12,6 +12,11 @@ from snp_pipeline.benchmark.accuracy import CALLER_ORDER, AccuracyRecord
 from snp_pipeline.benchmark.quality import QualityRecord
 from snp_pipeline.errors import ReportingError
 
+# Re-exported: the figures here, the table builders and every dashboard name a
+# caller through this one mapping. It lives with the rest of the display-name
+# rules, and is the same object, not a copy.
+from snp_pipeline.reporting.caller_labels import CALLER_LABELS
+
 
 CALLER_COLORS = {
     "freebayes": "#D55E00",
@@ -28,16 +33,6 @@ CALLER_COLORS = {
     # figure surface: every HipSTR pair is at least 18.1 OKLab delta-E under
     # simulated protan/deutan vision and 19.3 unsimulated, 8.6:1 contrast.
     "hipstr": "#991111",
-}
-CALLER_LABELS = {
-    "freebayes": "FreeBayes",
-    "gatk": "GATK",
-    "deepvariant": "DeepVariant",
-    "join_per_sample": "Pop_var_caller",
-    "join_per_sample_no_dust": "Pop_var_caller (no DUST)",
-    "join_per_sample_no_dust_no_baq": "Pop_var_caller (no DUST, no BAQ)",
-    "join_per_sample_previous": "Pop_var_caller (previous version)",
-    "hipstr": "HipSTR",
 }
 # The error-count chart compares callers on a shared axis, so colour there
 # encodes the *error type*, not caller identity: the caller is already the x

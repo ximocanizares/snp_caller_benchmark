@@ -76,4 +76,4 @@ def test_runtime_metadata_accepts_no_dust_configuration_alias(tmp_path: Path) ->
 
     rows = load_runtime_rows({"join_per_sample_no_dust": metadata_path})
 
-    assert rows[0]["caller_label"] == "Pop_var_caller (no DUST)"
+    assert rows[0]["caller_label"] == "pop_var_caller (no DUST)"

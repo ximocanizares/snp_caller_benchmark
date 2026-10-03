@@ -13,6 +13,8 @@ def _():
     from snp_pipeline.benchmark.mendelian import load_mendelian_tsv
     from snp_pipeline.errors import ComparisonError
     from snp_pipeline.reporting.accuracy import CALLER_COLORS, CALLER_LABELS
+    from snp_pipeline.reporting.caller_labels import caller_label
+    from snp_pipeline.reporting.dashboard_views import caller_table
     from snp_pipeline.reporting.export import figure_to_svg_bytes, rows_to_tsv_bytes
     from snp_pipeline.reporting.mendelian_tables import (
         MENDELIAN_TABLE_COMMAND,
@@ -40,6 +42,8 @@ def _():
         CALLER_ORDER,
         ComparisonError,
         MENDELIAN_TABLE_COMMAND,
+        caller_label,
+        caller_table,
         denovo_rows_at,
         figure_to_svg_bytes,
         genotype_pattern_rows_at,
@@ -78,9 +82,9 @@ def _(mo):
 
 
 @app.cell
-def _(mo):
+def _(CALLER_LABELS, mo):
     mo.callout(
-        mo.md("""
+        mo.md(f"""
     **The testable denominator changed, and with it every number on this page.**
 
     A site is testable when child, father and mother all have a genotype. This
@@ -95,9 +99,9 @@ def _(mo):
 
     What the old reading did was not shift the rates: it shrank three of the
     four denominators until no violation survived in them. freebayes, gatk and
-    Pop_var_caller each scored exactly 0.0000, and only DeepVariant, at
+    {CALLER_LABELS["join_per_sample"]} each scored exactly 0.0000, and only DeepVariant, at
     0.0142, had a rate to report at all. Under the standard reading every
-    caller has one — DeepVariant 0.0070, Pop_var_caller 0.0040, gatk 0.0013,
+    caller has one — DeepVariant 0.0070, {CALLER_LABELS["join_per_sample"]} 0.0040, gatk 0.0013,
     freebayes 0.0006.
 
     The ranking does not reverse; DeepVariant is the highest under both
@@ -199,7 +203,7 @@ def _(
 
 
 @app.cell
-def _(MENDELIAN_TABLE_COMMAND, missing_tables, mo, table_errors):
+def _(MENDELIAN_TABLE_COMMAND, caller_label, missing_tables, mo, table_errors):
     _blocks = []
     if missing_tables:
         _blocks.append(
@@ -219,7 +223,7 @@ def _(MENDELIAN_TABLE_COMMAND, missing_tables, mo, table_errors):
             mo.md(
                 "### Tables that cannot be joined\n\n"
                 + "\n".join(
-                    f"- **{_caller}**: {_message}"
+                    f"- **{caller_label(_caller)}**: {_message}"
                     for _caller, _message in sorted(table_errors.items())
                 )
             )
@@ -243,7 +247,7 @@ def _(mendelian_records, mo):
 
 
 @app.cell
-def _(CALLER_LABELS, filter_selector, mo, panel_callers, table_sets):
+def _(CALLER_LABELS, caller_label, filter_selector, mo, panel_callers, table_sets):
     threshold_elements = {}
     callers_without_grid = []
     for _caller in panel_callers:
@@ -265,16 +269,24 @@ def _(CALLER_LABELS, filter_selector, mo, panel_callers, table_sets):
         threshold_elements,
         label="Caller-specific QUAL thresholds, from each table's own grid",
     )
+    # Laid out from the dictionary's own elements rather than rendered as the
+    # dictionary: `mo.ui.dictionary` shows each key beside its element, so the
+    # page read `"join_per_sample"` next to a control already labelled
+    # "pop_var_caller minimum QUAL". The elements are the dictionary's, so
+    # moving one still updates `threshold_selector.value`, keyed by caller.
     mo.vstack(
         [
-            threshold_selector,
+            mo.md("**Caller-specific QUAL thresholds, from each table's own grid**"),
+            threshold_selector.vstack(),
             *(
                 [
                     mo.md(
                         "_No swept grid for `"
                         + filter_selector.value
                         + "` for: "
-                        + ", ".join(f"`{_name}`" for _name in callers_without_grid)
+                        + ", ".join(
+                            f"`{caller_label(_name)}`" for _name in callers_without_grid
+                        )
                         + ". Their tables were written for other filter modes._"
                     )
                 ]
@@ -289,6 +301,7 @@ def _(CALLER_LABELS, filter_selector, mo, panel_callers, table_sets):
 @app.cell
 def _(
     ComparisonError,
+    caller_label,
     filter_selector,
     mo,
     panel_callers,
@@ -306,7 +319,7 @@ def _(
         try:
             quality_thresholds[_caller] = require_grid_threshold(_grid, float(_value))
         except (ComparisonError, TypeError, ValueError) as _exc:
-            off_grid_thresholds.append(f"`{_caller}`: {_exc}")
+            off_grid_thresholds.append(f"`{caller_label(_caller)}`: {_exc}")
             quality_thresholds[_caller] = _grid[0]
     mo.callout(
         mo.md("\n".join(f"- {_message}" for _message in off_grid_thresholds)),
@@ -652,7 +665,7 @@ def _(
 
 
 @app.cell
-def _(mo, quality_filter_rows):
+def _(caller_table, mo, quality_filter_rows):
     mo.vstack(
         [
             mo.md("## QUAL filter effect"),
@@ -663,7 +676,7 @@ def _(mo, quality_filter_rows):
                 "trio member passes. `sites_removed_by_qual = 0` means the "
                 "selected threshold did not remove any trio allele sites."
             ),
-            mo.ui.table(quality_filter_rows)
+            caller_table(quality_filter_rows)
             if quality_filter_rows
             else mo.md("_No sweep rows for the current selection._"),
         ]
@@ -672,7 +685,7 @@ def _(mo, quality_filter_rows):
 
 
 @app.cell
-def _(mo, summary_table_rows):
+def _(caller_table, mo, summary_table_rows):
     mo.vstack(
         [
             mo.md("## Violation statistics"),
@@ -681,7 +694,7 @@ def _(mo, summary_table_rows):
                 "members have a genotype under the standard reading: a member "
                 "with no VCF row at the position is `0/0`."
             ),
-            mo.ui.table(summary_table_rows)
+            caller_table(summary_table_rows)
             if summary_table_rows
             else mo.md("_No summary rows for the current selection._"),
         ]
@@ -805,7 +818,7 @@ def _(CALLER_LABELS, all_records, mo, plt):
 
 
 @app.cell
-def _(denovo_review_rows, mo):
+def _(caller_table, denovo_review_rows, mo):
     _rows = sorted(
         denovo_review_rows,
         key=lambda _row: (
@@ -833,7 +846,7 @@ def _(denovo_review_rows, mo):
                 "likely missed parental allele by the caller; "
                 "`child_truth_lacks_allele` is a likely child false positive."
             ),
-            mo.ui.table(_rows)
+            caller_table(_rows)
             if _rows
             else mo.md("_No de novo candidates for the current selection._"),
         ]
@@ -842,7 +855,7 @@ def _(denovo_review_rows, mo):
 
 
 @app.cell
-def _(mo, testability_rows):
+def _(caller_table, mo, testability_rows):
     _rows = sorted(
         testability_rows,
         key=lambda _row: (
@@ -861,7 +874,7 @@ def _(mo, testability_rows):
                 "are equal, all non-retained truth-testable sites are absent from "
                 "the caller rather than present with unusable trio genotypes."
             ),
-            mo.ui.table(_rows)
+            caller_table(_rows)
             if _rows
             else mo.md("_No testability rows for the current selection._"),
         ]
@@ -870,7 +883,7 @@ def _(mo, testability_rows):
 
 
 @app.cell
-def _(genotype_quality_table_rows, mo):
+def _(caller_table, genotype_quality_table_rows, mo):
     _rows = sorted(
         genotype_quality_table_rows,
         key=lambda _row: (
@@ -897,7 +910,7 @@ def _(genotype_quality_table_rows, mo):
                 "becomes the complaint, this is the family to precompute "
                 "next."
             ),
-            mo.ui.table(_rows)
+            caller_table(_rows)
             if _rows
             else mo.md("_No per-variant quality table read._"),
         ]
@@ -906,7 +919,7 @@ def _(genotype_quality_table_rows, mo):
 
 
 @app.cell
-def _(CALLER_LABELS, gq_rows, mo, plt):
+def _(CALLER_LABELS, caller_table, gq_rows, mo, plt):
     _rows = [
         _row
         for _row in gq_rows
@@ -939,13 +952,13 @@ def _(CALLER_LABELS, gq_rows, mo, plt):
         _axis.set_ylim(bottom=0)
         _axis.legend()
         _figure.tight_layout()
-        _gq_body = mo.vstack([_figure, mo.ui.table(_rows)])
+        _gq_body = mo.vstack([_figure, caller_table(_rows)])
     mo.vstack([mo.md("## Violation rate by minimum trio GQ"), _gq_body])
     return
 
 
 @app.cell
-def _(genotype_pattern_rows, mo):
+def _(caller_table, genotype_pattern_rows, mo):
     _rows = sorted(
         [_row for _row in genotype_pattern_rows if _row["is_testable"]],
         key=lambda _row: (
@@ -963,7 +976,7 @@ def _(genotype_pattern_rows, mo):
                 "means the caller genotypes are Mendelian-compatible within the "
                 "trio; it does not mean they match the GIAB truth genotypes."
             ),
-            mo.ui.table(_rows)
+            caller_table(_rows)
             if _rows
             else mo.md("_No genotype-pattern rows for the current selection._"),
         ]
@@ -972,7 +985,7 @@ def _(genotype_pattern_rows, mo):
 
 
 @app.cell
-def _(load_violation_sites, mo, panel_callers, parts_root):
+def _(caller_table, load_violation_sites, mo, panel_callers, parts_root):
     violation_rows = []
     _violation_problems = []
     for _caller in panel_callers:
@@ -985,7 +998,7 @@ def _(load_violation_sites, mo, panel_callers, parts_root):
         "add `--violations-output` to the run that writes them._"
     )
     if violation_rows:
-        _violation_body = mo.ui.table(violation_rows)
+        _violation_body = caller_table(violation_rows)
     mo.vstack(
         [
             mo.md("## Violation sites"),

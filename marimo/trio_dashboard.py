@@ -43,6 +43,7 @@ def _():
         quality_panel_points,
         select_histogram_rows,
     )
+    from snp_pipeline.reporting.dashboard_views import folded_table
     from snp_pipeline.reporting.export import (
         figure_to_svg_bytes,
         metadata_to_json_bytes,
@@ -88,6 +89,7 @@ def _():
         depth_axis_cap,
         depth_panel_points,
         figure_to_svg_bytes,
+        folded_table,
         genotype_depth_axis_max,
         genotype_depth_points,
         genotype_quality_axis_max,
@@ -135,35 +137,18 @@ def _():
 
 
 @app.cell
-def _(mo, os):
+def _(CALLER_LABELS, mo, os):
     _dashboard_host = os.environ.get("GIAB_DASHBOARD_HOST", "localhost")
     mo.md(f"""
     # GIAB caller benchmark
 
-    Comparison of FreeBayes, GATK, DeepVariant, and Pop_var_caller
+    Comparison of FreeBayes, GATK, DeepVariant, and {CALLER_LABELS["join_per_sample"]}
     with both DUST and BAQ disabled and no additional QUAL filter.
     Every section shows **SNP and INDEL simultaneously**.
 
     [Open the joint trio summary](http://{_dashboard_host}:2719)
     """)
     return
-
-
-@app.cell
-def _(mo):
-    def folded_table(name, rows):
-        """A data table behind a control that names it, closed until opened.
-
-        Every table on this page is drawn this way, so the figures read as
-        one page and a reader opens the numbers she wants. The download
-        buttons stay outside, beside the figure they belong to, and so do the
-        notes that say a panel has no data: those are never folded away.
-        """
-        return mo.accordion(
-            {f"Show table: {name} ({len(rows)} rows)": mo.ui.table(rows)}
-        )
-
-    return (folded_table,)
 
 
 @app.cell
@@ -448,7 +433,7 @@ def _(CALLER_LABELS, CALLER_ORDER, mo, selected_quality_records):
     # Laid out from the dictionary's own elements rather than rendered as the
     # dictionary: `mo.ui.dictionary` shows each key beside its element, so the
     # page read `"join_per_sample"` next to a control already labelled
-    # "Pop_var_caller minimum SNP QUAL". The elements are the dictionary's, so
+    # "pop_var_caller minimum SNP QUAL". The elements are the dictionary's, so
     # moving one still updates `snp_quality_selector.value`, keyed by caller.
     _threshold_controls = (
         snp_quality_selector.vstack()
@@ -856,8 +841,8 @@ def _(
 
 
 @app.cell
-def _(mo):
-    mo.md("""
+def _(CALLER_LABELS, mo):
+    mo.md(f"""
     ---
     ## Runtime and memory
 
@@ -865,7 +850,7 @@ def _(mo):
     the maximum RSS observed at the telemetry interval recorded for each run.
     CPU percentages can exceed 100% when several cores are active.
 
-    For Pop_var_caller (no DUST, no BAQ), wall time includes pileup,
+    For {CALLER_LABELS["join_per_sample_no_dust_no_baq"]}, wall time includes pileup,
     variant calling, and the Rust release compilation performed by its wrapper.
     """)
     return

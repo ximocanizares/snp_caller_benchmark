@@ -13,6 +13,7 @@ def _():
 
     from snp_pipeline.benchmark.run_paths import FULL_COVERAGE
     from snp_pipeline.reporting.accuracy import CALLER_COLORS
+    from snp_pipeline.reporting.dashboard_views import caller_table
     from snp_pipeline.reporting.export import figure_to_svg_bytes, rows_to_tsv_bytes
     from snp_pipeline.reporting.ssr_dashboard_tables import (
         BUILD_COMMAND,
@@ -57,6 +58,7 @@ def _():
         SSR_TOOL_MARKERS,
         STRATUM_LABELS,
         TABLE_DEFINITIONS,
+        caller_table,
         coverage_series,
         coverage_series_rows,
         coverage_text,
@@ -118,7 +120,15 @@ def _(load_ssr_build_manifest, load_ssr_dashboard_tables, ssr_dashboard_root):
 
 
 @app.cell
-def _(LENGTH_ONLY_CAVEAT, build_manifest, dashboard_tables, mo, ssr_build_status, tables_root):
+def _(
+    LENGTH_ONLY_CAVEAT,
+    build_manifest,
+    dashboard_tables,
+    mo,
+    ssr_build_status,
+    tables_root,
+    tool_label,
+):
     _banners = ssr_build_status(dashboard_tables, build_manifest)
     _manifest = build_manifest.manifest or {}
     _study = (_manifest.get("study") or {}).get("id")
@@ -136,7 +146,7 @@ def _(LENGTH_ONLY_CAVEAT, build_manifest, dashboard_tables, mo, ssr_build_status
 
     {_subject}
 
-    Short tandem repeat (SSR) loci are the `ssr_locus` rows Pop_var_caller's
+    Short tandem repeat (SSR) loci are the `ssr_locus` rows {tool_label("join_per_sample")}'s
     `type-regions` finds in each sample's BED. At each locus the genotype is
     the unordered pair of per-haplotype allele **length** differences from the
     reference tract, in bp, read by one rule for the truth, HipSTR and every
@@ -320,10 +330,11 @@ def _(PERIOD_CLASS_LABELS, coverage_text, loci_rows, mo, truth_concordance_rows)
 
 @app.cell
 def _(
+    caller_table,
     dashboard_tables,
     empty_panel_note,
-    locus_overview_rows,
     loci_rows,
+    locus_overview_rows,
     mo,
     rows_to_tsv_bytes,
     truth_genotype_rows,
@@ -354,7 +365,7 @@ def _(
                     "change counts as reference length."
                 ),
                 _truth_note,
-                mo.ui.table(_overview, selection=None, page_size=25),
+                caller_table(_overview, selection=None, page_size=25),
                 mo.download(
                     data=lambda: rows_to_tsv_bytes(_overview),
                     filename="ssr_loci_overview.tsv",
@@ -374,7 +385,7 @@ def _(
                     "rows inside one BED interval were genotyped; every other kind is "
                     "excluded, with its reason, as the loci manifest records it."
                 ),
-                mo.ui.table(typed_region_rows, selection=None, page_size=25),
+                caller_table(typed_region_rows, selection=None, page_size=25),
             ]
         )
         if typed_region_rows
@@ -466,6 +477,7 @@ def _(
 @app.cell
 def _(
     TABLE_DEFINITIONS,
+    caller_table,
     coverage_series,
     coverage_series_rows,
     empty_panel_note,
@@ -566,10 +578,10 @@ def _(
             ),
             mo.accordion(
                 {
-                    "Per-seed rows": mo.ui.table(_table, selection=None, page_size=15)
+                    "Per-seed rows": caller_table(_table, selection=None, page_size=15)
                     if _table
                     else empty_panel_note("No truth concordance rows.", "truth_concordance"),
-                    "Seed means and ranges plotted": mo.ui.table(
+                    "Seed means and ranges plotted": caller_table(
                         _series_rows, selection=None, page_size=15
                     )
                     if _series_rows
@@ -584,7 +596,7 @@ def _(
                                 "`flagged_loci` counts the loci where the truth or the tool "
                                 "has either flag: the ones the switch leaves out."
                             ),
-                            mo.ui.table(_flags, selection=None, page_size=15),
+                            caller_table(_flags, selection=None, page_size=15),
                             mo.download(
                                 data=lambda: rows_to_tsv_bytes(_flags),
                                 filename="ssr_edge_flags.tsv",
@@ -730,6 +742,7 @@ def _(
     ERROR_TYPES,
     ERROR_TYPE_LABELS,
     TABLE_DEFINITIONS,
+    caller_table,
     empty_panel_note,
     error_rows,
     fig_error_types,
@@ -776,7 +789,7 @@ def _(
                 ],
                 justify="start",
             ),
-            mo.ui.table(_table, selection=None)
+            caller_table(_table, selection=None)
             if _table
             else empty_panel_note("No truth concordance rows.", "truth_concordance"),
         ]
@@ -866,6 +879,7 @@ def _(
 @app.cell
 def _(
     TABLE_DEFINITIONS,
+    caller_table,
     consistency_metrics,
     coverage_consistency_rows,
     coverage_series,
@@ -933,7 +947,7 @@ def _(
             ),
             mo.accordion(
                 {
-                    "Seed means and ranges plotted": mo.ui.table(
+                    "Seed means and ranges plotted": caller_table(
                         _series_rows, selection=None, page_size=15
                     )
                     if _series_rows
@@ -1073,7 +1087,11 @@ def _(
                     elinewidth=1.0,
                     capsize=2.5 if _emphasized else 0,
                     zorder=3 if _emphasized else 2,
-                    label="HipSTR vs Pop_var_caller" if _emphasized else None,
+                    label=(
+                        f"{tool_label(EMPHASIZED_PAIR[0])} vs {tool_label(EMPHASIZED_PAIR[1])}"
+                        if _emphasized
+                        else None
+                    ),
                 )
             _lines.plot([], [], color="#B5B3AA", linewidth=1.0, label="Every other pair")
             style_coverage_axis(_lines, _coverages)
@@ -1097,6 +1115,7 @@ def _(
 @app.cell
 def _(
     TABLE_DEFINITIONS,
+    caller_table,
     concordance_matrix,
     empty_panel_note,
     fig_concordance,
@@ -1125,8 +1144,8 @@ def _(
                 "loci both called "
                 f"(`agreement_rate` = {TABLE_DEFINITIONS['tool_concordance']['agreement_rate']}); "
                 f"counts pooled over seeds in the heatmap; locus set **{selected_locus_set}**. "
-                "HipSTR against Pop_var_caller is outlined and drawn in colour; every other "
-                "pair is grey."
+                f"{tool_label('hipstr')} against {tool_label('join_per_sample')} is outlined "
+                "and drawn in colour; every other pair is grey."
             ),
             fig_concordance,
             mo.hstack(
@@ -1148,7 +1167,7 @@ def _(
                 ],
                 justify="start",
             ),
-            mo.ui.table(_table, selection=None, page_size=10)
+            caller_table(_table, selection=None, page_size=10)
             if _table
             else empty_panel_note("No tool concordance rows.", "tool_concordance"),
         ]
@@ -1279,6 +1298,7 @@ def _(
 @app.cell
 def _(
     TABLE_DEFINITIONS,
+    caller_table,
     empty_panel_note,
     fig_strata,
     figure_to_svg_bytes,
@@ -1286,6 +1306,7 @@ def _(
     rows_to_tsv_bytes,
     stratum_metric_selector,
     stratum_rows,
+    tool_label,
 ):
     _table = [
         {
@@ -1305,7 +1326,7 @@ def _(
         for _variant, _rows in stratum_rows.items()
         for _row in _rows
     ]
-    # Pop_var_caller's calls in the two strata it does not call in by design.
+    # pop_var_caller's calls in the two strata it does not call in by design.
     _out_of_scope = sum(
         int(_row["query_tp"]) + int(_row["query_fp"])
         for _rows in stratum_rows.values()
@@ -1332,18 +1353,22 @@ def _(
             ),
             mo.callout(
                 mo.md(
-                    "**Pop_var_caller makes no calls in `ssr_bundle` and `satellite` "
-                    "regions, by design** -- its zero there is scope, not error. A "
+                    f"**{tool_label('join_per_sample')} makes no calls in `ssr_bundle` and "
+                    "`satellite` regions, by design** -- its zero there is scope, not error. A "
                     "satellite region is recorded as out of scope when it begins "
                     "(`GeneratorSet::begin_region`, `src/locus_generation/mod.rs`), and the "
                     "bundle generator's slot is unfilled (`Unfilled(NotImplemented)`, "
                     "`src/run/walker.rs`; the generator is deferred, `mod.rs` "
-                    "`ssr_bundle_counts`), as of Pop_var_caller commit 6bc8b807; the "
+                    f"`ssr_bundle_counts`), as of {tool_label('join_per_sample')} commit "
+                    "6bc8b807; the "
                     "commit that ran is under *Provenance*. "
                     + (
                         f"In this cell it made {_out_of_scope} call(s) in those strata."
                         if _scope_rows
-                        else "This cell has no Pop_var_caller rows for those strata."
+                        else (
+                            f"This cell has no {tool_label('join_per_sample')} rows for "
+                            "those strata."
+                        )
                     )
                 ),
                 kind="info",
@@ -1369,7 +1394,7 @@ def _(
                 ],
                 justify="start",
             ),
-            mo.ui.table(_table, selection=None, page_size=15)
+            caller_table(_table, selection=None, page_size=15)
             if _table
             else empty_panel_note("No small-variant stratum rows.", "small_variant_strata"),
         ]
@@ -1409,14 +1434,15 @@ def _(PERIOD_CLASS_LABELS, coverage_text, genotype_rows, loci_rows, mo):
 
 @app.cell
 def _(
+    caller_table,
     empty_panel_note,
     explorer_cell,
     explorer_discordant,
     explorer_period,
     explorer_sample,
     genotype_rows,
-    locus_explorer_rows,
     loci_rows,
+    locus_explorer_rows,
     mo,
     rows_to_tsv_bytes,
     truth_genotype_rows,
@@ -1453,7 +1479,7 @@ def _(
             ),
             mo.vstack(
                 [
-                    mo.ui.table(explorer_rows, selection=None, page_size=20),
+                    caller_table(explorer_rows, selection=None, page_size=20),
                     mo.download(
                         data=lambda: rows_to_tsv_bytes(explorer_rows),
                         filename=(
@@ -1479,6 +1505,7 @@ def _(
 def _(
     BUILD_COMMAND,
     build_manifest,
+    caller_table,
     dashboard_tables,
     empty_panel_note,
     input_run_rows,
@@ -1549,13 +1576,14 @@ def _(
         f"Truth: {(_manifest.get('truth') or {}).get('label')}",
         f"HipSTR: {_joined(_hipstr.get('tool_versions'))}, image digest "
         f"`{_joined(_hipstr.get('image_digests'), '-')}`",
-        f"Pop_var_caller: called at commit `{_joined(_pop.get('tool_versions'))}`; loci "
+        f"{tool_label('join_per_sample')}: called at commit "
+        f"`{_joined(_pop.get('tool_versions'))}`; loci "
         f"typed at commit `{_joined(_typed_by)}`; repeat catalog sha256 `{_joined(_catalogs)}`",
         f"Normalization: `{' '.join(_normalization.get('command') or [])}`, checked against "
         f"{_normalization.get('checked_against')}",
         "Tools measured: `"
         + "; ".join(
-            f"{_name}: {_version}"
+            f"{tool_label(_name)}: {_version}"
             for _name, _version in (_manifest.get("tool_versions") or {}).items()
         )
         + "`",
@@ -1591,17 +1619,17 @@ def _(
             mo.md("## Provenance"),
             _summary,
             mo.md("### Tools, versions and images"),
-            mo.ui.table(_identity_rows, selection=None)
+            caller_table(_identity_rows, selection=None)
             if _identity_rows
             else mo.md("_No run identities: the build manifest is absent._"),
             mo.md("### Loci provenance"),
-            mo.ui.table(_loci_rows, selection=None)
+            caller_table(_loci_rows, selection=None)
             if _loci_rows
             else mo.md("_No loci provenance: the build manifest is absent._"),
             mo.md("### Input runs"),
             mo.vstack(
                 [
-                    mo.ui.table(input_run_rows, selection=None, page_size=10),
+                    caller_table(input_run_rows, selection=None, page_size=10),
                     mo.download(
                         data=lambda: rows_to_tsv_bytes(input_run_rows),
                         filename="ssr_input_runs.tsv",
@@ -1613,7 +1641,7 @@ def _(
             if input_run_rows
             else empty_panel_note("No input-run table.", "input_runs"),
             mo.md("### Tables this page read"),
-            mo.ui.table(_table_audit, selection=None),
+            caller_table(_table_audit, selection=None),
             _rules_view,
         ]
     )

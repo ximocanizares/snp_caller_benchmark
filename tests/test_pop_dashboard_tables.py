@@ -188,6 +188,7 @@ def write_pop_dashboard_fixture(
     distance_metrics_schema_version: str = POP_DISTANCE_METRICS_SCHEMA_VERSION,
     refuse: tuple[str, ...] = (),
     omit: tuple[str, ...] = (),
+    callers: tuple[str, ...] = FIXTURE_CALLERS,
 ) -> Path:
     """A results root carrying the nine tables the dashboard reads.
 
@@ -201,6 +202,9 @@ def write_pop_dashboard_fixture(
     table of its own: they rewrite what the eight blocks below produced, so a
     ninth table added to ``POP_DASHBOARD_TABLES`` is refusable and omittable
     the moment it is written here, without a second place to keep in step.
+
+    ``callers`` names the callsets every table carries, by the key the
+    pipeline writes into their ``caller`` column and their directory names.
     """
     tables = root / "tables"
     structure = root / "population_structure" / "union"
@@ -223,7 +227,7 @@ def write_pop_dashboard_fixture(
                     "query_only_fraction": "0.1",
                 },
             )
-            for caller in FIXTURE_CALLERS
+            for caller in callers
             for variant_type in ("SNP", "INDEL")
         ],
     )
@@ -245,7 +249,7 @@ def write_pop_dashboard_fixture(
                     "genotype_concordance": "0.944",
                 },
             )
-            for caller in FIXTURE_CALLERS
+            for caller in callers
             for variant_type in ("SNP", "INDEL")
         ],
     )
@@ -269,7 +273,7 @@ def write_pop_dashboard_fixture(
                     "genotype_discordance_rate": "0.034",
                 },
             )
-            for caller in FIXTURE_CALLERS
+            for caller in callers
             for sample_id in FIXTURE_SAMPLES
         ],
     )
@@ -292,7 +296,7 @@ def write_pop_dashboard_fixture(
                     "spearman_af_correlation": "0.96",
                 },
             )
-            for caller in FIXTURE_CALLERS
+            for caller in callers
         ],
     )
     write_tsv(
@@ -316,7 +320,7 @@ def write_pop_dashboard_fixture(
                     "max_qual": "200",
                 },
             )
-            for caller in FIXTURE_CALLERS
+            for caller in callers
         ],
     )
     write_tsv(
@@ -345,13 +349,13 @@ def write_pop_dashboard_fixture(
                     "mean_dp": "25",
                 },
             )
-            for caller in FIXTURE_CALLERS
+            for caller in callers
         ],
     )
     write_tsv(
         structure / "distance_metrics.tsv",
         DISTANCE_FIELDNAMES,
-        distance_rows(distance_metrics_schema_version),
+        distance_rows(distance_metrics_schema_version, callers=callers),
     )
     write_tsv(
         structure / "distance_matrix_correlation.tsv",
@@ -372,10 +376,10 @@ def write_pop_dashboard_fixture(
                     "rmse": "0.02",
                 },
             )
-            for caller in FIXTURE_CALLERS
+            for caller in callers
         ],
     )
-    for caller in FIXTURE_CALLERS:
+    for caller in callers:
         write_tsv(
             root / "comparisons" / caller / "allele_frequency.tsv",
             ALLELE_FREQUENCY_FIELDNAMES,
@@ -390,7 +394,7 @@ def write_pop_dashboard_fixture(
         # refusal empties the panel, not that it drops a caller.
         if spec.location == COMPARISON_DETAIL:
             paths = [
-                root / "comparisons" / caller / spec.filename for caller in FIXTURE_CALLERS
+                root / "comparisons" / caller / spec.filename for caller in callers
             ]
         elif spec.location == COMPARISON_TABLES:
             paths = [tables / spec.filename]

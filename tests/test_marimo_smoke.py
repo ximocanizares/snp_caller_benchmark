@@ -333,6 +333,27 @@ def _rendered_table_with(tables: list[list[dict]], keys: set[str]) -> list[dict]
     raise AssertionError(f"no rendered table carrying {sorted(keys)}")
 
 
+def _as_shown(rows: list[dict]) -> list[dict]:
+    """``rows`` as a page's ``caller_table`` draws them: every caller by its label.
+
+    The module's rows keep the caller's key, and so does the file a table's
+    download writes; what is drawn reads each caller column through its label.
+    """
+    from snp_pipeline.reporting.caller_labels import (  # noqa: PLC0415
+        CALLER_NAME_COLUMNS,
+        caller_label,
+        display_rows,
+    )
+
+    return [
+        {
+            column: caller_label(value) if column in CALLER_NAME_COLUMNS else value
+            for column, value in row.items()
+        }
+        for row in display_rows(rows)
+    ]
+
+
 def _build_two_caller_results(tmp_path: Path) -> Path:
     """A results root with two callers whose tables genuinely differ.
 
@@ -443,23 +464,27 @@ def test_the_mendelian_dashboard_renders_the_numbers_its_tables_contain(
         "testability": _rendered_table_with(tables, {"truth_testable_retained_rate"}),
     }
 
+    from snp_pipeline.reporting.caller_labels import caller_label  # noqa: PLC0415
+
     for caller in ("freebayes", "gatk"):
         caller_tables = load_mendelian_table_set(parts_root, caller)
         expected = {
-            "summary": summary_rows(
-                summary_records_at(caller_tables, **selection), min_qual=0.0
+            "summary": _as_shown(
+                summary_rows(summary_records_at(caller_tables, **selection), min_qual=0.0)
             ),
-            "gq": [
-                row
-                for row in gq_rows_at(caller_tables, **selection)
-                # The GQ panel plots only these.
-                if row["variant_type"] == "ALL" and row["sites_with_complete_gq"] > 0
-            ],
-            "testability": testability_rows_at(caller_tables, **selection),
+            "gq": _as_shown(
+                [
+                    row
+                    for row in gq_rows_at(caller_tables, **selection)
+                    # The GQ panel plots only these.
+                    if row["variant_type"] == "ALL" and row["sites_with_complete_gq"] > 0
+                ]
+            ),
+            "testability": _as_shown(testability_rows_at(caller_tables, **selection)),
         }
         for family, expected_rows in expected.items():
             shown = [
-                row for row in rendered[family] if row.get("caller") == caller
+                row for row in rendered[family] if row.get("caller") == caller_label(caller)
             ]
             assert expected_rows, (caller, family)
             assert shown, (caller, family)
@@ -471,7 +496,7 @@ def test_the_mendelian_dashboard_renders_the_numbers_its_tables_contain(
         # The two families that fit in one page are compared whole.
         for family in ("summary", "testability"):
             assert [
-                row for row in rendered[family] if row.get("caller") == caller
+                row for row in rendered[family] if row.get("caller") == caller_label(caller)
             ] == expected[family], (caller, family)
 
     # The two callers must actually disagree, or reading one caller's tables
@@ -479,7 +504,7 @@ def test_the_mendelian_dashboard_renders_the_numbers_its_tables_contain(
     for family in rendered:
         by_caller = {
             caller: [
-                row for row in rendered[family] if row.get("caller") == caller
+                row for row in rendered[family] if row.get("caller") == caller_label(caller)
             ]
             for caller in ("freebayes", "gatk")
         }
@@ -706,7 +731,7 @@ def test_the_repeatability_page_draws_each_caller_from_its_own_tables(
         (select_repeatability_pairs(tables.pairs, **selection), {"jaccard", "replicate_a"}),
     ):
         shown = _rendered_table_with(rendered, keys)
-        expected = [record.as_row() for record in expected_records]
+        expected = _as_shown([record.as_row() for record in expected_records])
         assert expected
         # `mo.ui.table` embeds one page of rows, so the prefix is what arrives;
         # comparing it still pins every rendered value, in order, per caller.
@@ -1511,11 +1536,13 @@ def test_the_trio_dashboard_finds_a_run_where_its_writer_put_it(
     page_tables = _rendered_tables(page)
     assert page_tables, "no table payload parsed out of the page"
     runtime = _rendered_table_with(page_tables, {"duration_seconds", "max_rss_mb"})
+    from snp_pipeline.reporting.caller_labels import caller_label  # noqa: PLC0415
+
     shown = {row["caller"]: row for row in runtime}
-    assert set(shown) == set(expected)
+    assert set(shown) == {caller_label(caller) for caller in expected}
     for caller, values in expected.items():
-        assert shown[caller]["duration_seconds"] == values["duration_seconds"]
-        assert shown[caller]["max_rss_mb"] == values["max_rss_mb"]
+        assert shown[caller_label(caller)]["duration_seconds"] == values["duration_seconds"]
+        assert shown[caller_label(caller)]["max_rss_mb"] == values["max_rss_mb"]
 
 
 def _qual_sweep_rows(page: str) -> list[dict]:
@@ -1809,7 +1836,7 @@ def test_the_snp_qual_filter_shows_caller_labels_not_caller_keys(
 
     labels = [
         f"{name} minimum SNP QUAL"
-        for name in ("FreeBayes", "GATK", "DeepVariant", "Pop_var_caller")
+        for name in ("FreeBayes", "GATK", "DeepVariant", "pop_var_caller")
     ]
     # In the order every figure on the page draws the callers, not by key.
     positions = [section.index(label) for label in labels]
@@ -2004,3 +2031,333 @@ def test_the_population_page_reads_a_caller_run_normalized_again(tmp_path: Path)
     overview = _rendered_table_with(_rendered_tables(page), {"canonical_label", "normalization"})
     (row,) = [row for row in overview if row["canonical_label"] == "freebayes"]
     assert row["normalization"] == "split+left-align"
+
+
+# Appended to tests/test_marimo_smoke.py: the caller's name on screen and in
+# what leaves the page.
+#
+# The caller is `pop_var_caller` to a reader and `join_per_sample` to every
+# file, flag and table that identifies it. A page shows the first and exports
+# the second; the renders below hold both halves of that on the IBS page and
+# on the GIAB trio summary.
+
+CALLER_KEY = "join_per_sample"
+CALLER_NAME = "pop_var_caller"
+
+
+def _without_paths(text: str) -> str:
+    """``text`` with every token that holds a ``/`` taken out.
+
+    A path names a directory, and a run's directory keeps the caller's key:
+    ``comparisons/join_per_sample/allele_frequency.tsv`` is where the file is.
+    """
+    return re.sub(r"\S*/\S*", " ", text)
+
+
+# Attributes that are not read on screen: a table's rows, which
+# `_caller_keys_on_screen` reads as data, and the name a download is saved
+# under, which is part of the export and keeps the caller's key like the file.
+_UNREAD_ATTRIBUTES = frozenset({"data-data", "data-raw-data", "data-filename"})
+
+
+def _visible_text(markup: str) -> str:
+    """The text of ``markup``, and of every element attribute a reader sees.
+
+    marimo carries a control's label, an accordion's titles and a tab's names
+    as JSON in ``data-*`` attributes, often holding HTML themselves, so those
+    are decoded and read the same way, all the way down.
+    """
+    from html.parser import HTMLParser  # noqa: PLC0415
+
+    parts: list[str] = []
+
+    def strings(value: object) -> list[str]:
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, list):
+            return [text for item in value for text in strings(item)]
+        if isinstance(value, dict):
+            return [text for item in value.values() for text in strings(item)]
+        return []
+
+    class _Reader(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            for name, value in attrs:
+                if not value or not name.startswith("data-") or name in _UNREAD_ATTRIBUTES:
+                    continue
+                try:
+                    decoded = json.loads(value)
+                except json.JSONDecodeError:
+                    decoded = value
+                parts.extend(_visible_text(text) for text in strings(decoded))
+
+        def handle_data(self, data):
+            parts.append(data)
+
+    reader = _Reader(convert_charrefs=True)
+    reader.feed(markup)
+    reader.close()
+    return " ".join(parts)
+
+
+def _page_text(page: str) -> str:
+    """Every word the page renders outside its tables.
+
+    Both the ``text/html`` and ``text/markdown`` outputs: a lone ``mo.md`` is
+    filed under the second, and a heading that named the caller would sit
+    there.
+    """
+    return " ".join(
+        _visible_text(output["data"].get(mimetype, ""))
+        for cell in session_cells(page)
+        for output in cell.get("outputs") or []
+        if isinstance(output, dict) and isinstance(output.get("data"), dict)
+        for mimetype in ("text/html", "text/markdown")
+    )
+
+
+def _rendered_raw_tables(page: str) -> list[list[dict]]:
+    """The rows each table holds, as its download writes them.
+
+    A table that labels a column through its format mapping carries the
+    unformatted page beside the formatted one; marimo's own download of the
+    table is the unformatted data.
+    """
+    text = html_module.unescape(
+        html_module.unescape(page.encode().decode("unicode_escape", "ignore"))
+    )
+    tables = []
+    for match in re.finditer(r"data-raw-data='\"(\[.*?\])\"'", text, re.S):
+        payload = match.group(1).replace('\\"', '"').replace("\\\\", "\\")
+        try:
+            tables.append(json.loads(payload))
+        except json.JSONDecodeError:
+            continue
+    return tables
+
+
+def _caller_keys_on_screen(page: str) -> list[str]:
+    """Every place the page shows the caller's key other than as an identifier.
+
+    Identifiers are paths, and the columns ``CALLER_IDENTIFIER_COLUMNS`` names
+    -- the canonical key shown beside its label, a run's directory -- whose
+    whole point is to show what is on disk.
+    """
+    from snp_pipeline.reporting.caller_labels import (  # noqa: PLC0415
+        CALLER_IDENTIFIER_COLUMNS,
+    )
+
+    found = []
+    text = _without_paths(_page_text(page))
+    for match in re.finditer(CALLER_KEY, text):
+        found.append("text: " + " ".join(text[match.start() - 60 : match.end() + 20].split()))
+    for rows in _rendered_tables(page):
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            for column, value in row.items():
+                if CALLER_KEY in column:
+                    found.append(f"column header: {column}")
+                if column in CALLER_IDENTIFIER_COLUMNS:
+                    continue
+                if isinstance(value, str) and CALLER_KEY in _without_paths(value):
+                    found.append(f"{column}: {value}")
+    return found
+
+
+def _shown_caller_cells(page: str) -> list[str]:
+    return [
+        row["caller"]
+        for rows in _rendered_tables(page)
+        for row in rows
+        if isinstance(row, dict) and isinstance(row.get("caller"), str)
+    ]
+
+
+def _figure_texts(defs: dict) -> list[str]:
+    """Every string drawn in the figures a page binds to a name: titles, ticks, legends.
+
+    Laid out first, because a categorical axis names its ticks only when drawn.
+    """
+    import matplotlib  # noqa: PLC0415
+    from matplotlib.figure import Figure  # noqa: PLC0415
+
+    figures = [value for value in defs.values() if isinstance(value, Figure)]
+    assert figures, sorted(defs)
+    texts = []
+    for figure in figures:
+        figure.draw_without_rendering()
+        texts.extend(
+            text.get_text() for text in figure.findobj(matplotlib.text.Text) if text.get_text()
+        )
+    return texts
+
+
+def _run_in_process(
+    notebook: Path,
+    *,
+    monkeypatch: pytest.MonkeyPatch,
+    cwd: Path,
+    env: dict[str, str],
+) -> tuple[dict, list[dict]]:
+    """Run ``notebook`` here: its definitions, and what each download button would hand over.
+
+    A download's data is a callable the button calls when pressed, so a static
+    export has nothing to read back. Running the page in this process and
+    keeping every ``mo.download`` it builds is the way to read the exports the
+    page itself makes, rather than a reconstruction of them.
+    """
+    import importlib.util  # noqa: PLC0415
+
+    import marimo  # noqa: PLC0415
+
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.chdir(cwd)
+    downloads: list[dict] = []
+    real_download = marimo.download
+
+    def keep(*args, **kwargs):
+        downloads.append(kwargs)
+        return real_download(*args, **kwargs)
+
+    monkeypatch.setattr(marimo, "download", keep)
+    spec = importlib.util.spec_from_file_location(f"page_{notebook.stem}", notebook)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _outputs, defs = module.app.run()
+    return dict(defs), [
+        {
+            "filename": download.get("filename", ""),
+            "data": download["data"]() if callable(download["data"]) else download["data"],
+        }
+        for download in downloads
+    ]
+
+
+def _write_ibs_caller_run(root: Path) -> None:
+    """One run of the caller under its key's directory, with a manifest and a stage."""
+    caller_dir = root / "callers" / CALLER_KEY
+    caller_dir.mkdir(parents=True)
+    output = caller_dir / "normalized.vcf.gz"
+    output.write_bytes(b"x" * 100)
+    (caller_dir / "run_manifest.json").write_text(
+        json.dumps(
+            {
+                "caller": CALLER_KEY,
+                "sample_count": 2,
+                "outputs": {"normalized_vcf": str(output)},
+                "resources": {"requested_memory_gb": 8, "declared_threads": 4},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (caller_dir / "runtime.tsv").write_text(
+        "caller\tstage\twall_seconds\texit_code\tpeak_rss_mb\toutput_path\n"
+        f"{CALLER_KEY}\tcall\t12.5\t0\t300\t{output}\n",
+        encoding="utf-8",
+    )
+
+
+def test_the_ibs_page_names_the_caller_pop_var_caller_and_exports_its_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tables, headings and figures say `pop_var_caller`; a table's download says its key.
+
+    The fixture's caller is keyed `join_per_sample` everywhere it is written:
+    every table's caller column, its comparison directory, its run directory
+    and manifest. The page used to print that key in every panel, because the
+    label it looked the caller up in did not list it.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from test_pop_dashboard_tables import write_pop_dashboard_fixture  # noqa: PLC0415
+
+    root = write_pop_dashboard_fixture(
+        tmp_path / "ibs", callers=(CALLER_KEY, "freebayes")
+    )
+    _write_ibs_caller_run(root)
+    page = _population_page(root, tmp_path, "caller_labels")
+    assert failed_cells(page) == [], failed_cells(page)
+
+    assert _caller_keys_on_screen(page) == []
+    shown = _shown_caller_cells(page)
+    assert CALLER_NAME in shown, sorted(set(shown))
+    assert "FreeBayes" in shown
+
+    # What a table hands its download button is the column as stored.
+    raw_callers = {
+        row.get("caller")
+        for rows in _rendered_raw_tables(page)
+        for row in rows
+        if isinstance(row, dict)
+    }
+    assert CALLER_KEY in raw_callers, sorted(map(str, raw_callers))
+
+    # Figures are PNG in an export, so the page is run here to read their text.
+    defs, downloads = _run_in_process(
+        Path(__file__).resolve().parents[1] / "marimo" / "population_dashboard.py",
+        monkeypatch=monkeypatch,
+        cwd=tmp_path,
+        env={"IBS_DASHBOARD_ROOT": str(root)},
+    )
+    drawn = _figure_texts(defs)
+    assert any(CALLER_NAME in text for text in drawn), drawn
+    assert not [text for text in drawn if CALLER_KEY in text]
+    [svg] = [download["data"] for download in downloads if download["filename"].endswith(".svg")]
+    assert CALLER_NAME.encode() in svg
+    assert CALLER_KEY.encode() not in svg
+
+
+def test_the_trio_summary_names_the_caller_pop_var_caller_and_exports_its_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The GIAB trio summary: labels on screen and in SVG, keys in every TSV.
+
+    Its tables carry the caller twice -- the key in ``caller`` and, written by
+    the summary builder, a ``caller_label``. The page shows both as the label
+    and exports the key in ``caller``, so a downloaded TSV still joins against
+    every other table of the run.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from test_trio_summary_dashboard import (  # noqa: PLC0415
+        NOTEBOOK as TRIO_SUMMARY_NOTEBOOK,
+    )
+    from test_trio_summary_dashboard import _write_summary_tables  # noqa: PLC0415
+
+    results_root = tmp_path / "results"
+    _write_summary_tables(results_root)
+    page = _export_notebook(TRIO_SUMMARY_NOTEBOOK, results_root, tmp_path, label="labels")
+    assert failed_cells(page) == [], failed_cells(page)
+
+    assert _caller_keys_on_screen(page) == []
+    shown = _shown_caller_cells(page)
+    assert CALLER_NAME in shown, sorted(set(shown))
+
+    machine = tmp_path / "render_machine.yaml"
+    _defs, downloads = _run_in_process(
+        TRIO_SUMMARY_NOTEBOOK,
+        monkeypatch=monkeypatch,
+        cwd=tmp_path,
+        env={"SNP_PIPELINE_CONFIG": str(machine), "GIAB_SAMPLE_ID": "HG002"},
+    )
+    svgs = {item["filename"]: item["data"] for item in downloads if item["filename"].endswith(".svg")}
+    tsvs = {item["filename"]: item["data"] for item in downloads if item["filename"].endswith(".tsv")}
+    assert svgs and tsvs
+    for filename, svg in svgs.items():
+        assert CALLER_KEY.encode() not in svg, filename
+    assert any(CALLER_NAME.encode() in svg for svg in svgs.values())
+    for filename, tsv in tsvs.items():
+        rows = [line.split("\t") for line in tsv.decode("utf-8").splitlines()]
+        header = rows[0]
+        if "caller" not in header:
+            continue
+        callers = {row[header.index("caller")] for row in rows[1:]}
+        assert CALLER_KEY in callers, (filename, sorted(callers))
+        assert CALLER_NAME not in callers, filename
+        if "caller_label" in header:
+            labels = {
+                row[header.index("caller_label")]
+                for row in rows[1:]
+                if row[header.index("caller")] == CALLER_KEY
+            }
+            assert labels == {CALLER_NAME}, (filename, labels)

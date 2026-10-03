@@ -11,6 +11,7 @@ def _():
 
     from snp_pipeline.errors import ReportingError
     from snp_pipeline.reporting.accuracy import CALLER_COLORS, CALLER_LABELS
+    from snp_pipeline.reporting.dashboard_views import caller_table
     from snp_pipeline.reporting.export import figure_to_svg_bytes, rows_to_tsv_bytes
     from snp_pipeline.reporting.performance import load_runtime_rows
     from snp_pipeline.reporting.quality import (
@@ -44,6 +45,7 @@ def _():
         ReportingError,
         TRIO_SUMMARY_TABLE_SPECS,
         TRIO_SUMMARY_TABLES_COMMAND,
+        caller_table,
         figure_to_svg_bytes,
         fitted_axis_label,
         fraction_axis_limits,
@@ -64,7 +66,7 @@ def _():
 
 
 @app.cell
-def _(mo):
+def _(CALLER_LABELS, mo):
     import os
 
     _dashboard_host = os.environ.get("GIAB_DASHBOARD_HOST", "localhost")
@@ -72,7 +74,7 @@ def _(mo):
     # GIAB trio joint summary
 
     Combined view of HG002, HG003, and HG004 for FreeBayes, GATK,
-    DeepVariant, and Pop_var_caller without DUST or BAQ and without an
+    DeepVariant, and {CALLER_LABELS["join_per_sample"]} without DUST or BAQ and without an
     additional QUAL filter.
 
     Every section shows its figures first; its tables are in the tabs beside
@@ -191,7 +193,7 @@ def _(TRIO_SUMMARY_TABLE_SPECS, TRIO_SUMMARY_TABLES_COMMAND, load_trio_summary_t
 
 
 @app.cell
-def _(mo, rows_to_tsv_bytes):
+def _(caller_table, mo, rows_to_tsv_bytes):
     def figure_table_tabs(figure_view, tables, *, figure_tab="Figure"):
         """The figure as the tab shown first, and each table in a tab after it.
 
@@ -215,7 +217,7 @@ def _(mo, rows_to_tsv_bytes):
                             mimetype="text/tab-separated-values",
                             label=f"Download {name} TSV",
                         ),
-                        mo.ui.table(table_rows),
+                        caller_table(table_rows),
                     ]
                 )
                 if table_rows
@@ -794,9 +796,10 @@ def _(
 def _(
     CALLER_COLORS,
     CALLER_LABELS,
+    MENDELIAN_RATE_AXIS_MIN_SPAN,
+    caller_table,
     figure_table_tabs,
     figure_to_svg_bytes,
-    MENDELIAN_RATE_AXIS_MIN_SPAN,
     fitted_axis_label,
     fraction_axis_limits,
     input_path,
@@ -959,7 +962,7 @@ def _(
                         f"Table: {name} ({len(rows)} rows)": (
                             mo.callout(mo.md(problem), kind="warn")
                             if problem
-                            else mo.ui.table(rows)
+                            else caller_table(rows)
                         )
                         for name, rows, filename, problem in _tables[1:]
                     }
@@ -1127,11 +1130,11 @@ def _(load_runtime_rows, report_callers, sample_ids):
 
 
 @app.cell
-def _(mo, runtime_rows):
+def _(caller_table, mo, runtime_rows):
     mo.vstack(
         [
             mo.md("## Runtime and memory across the trio"),
-            mo.ui.table(runtime_rows)
+            caller_table(runtime_rows)
             if runtime_rows
             else mo.md("_Runtime data are not available yet._"),
         ]

@@ -104,7 +104,7 @@ def test_a_built_study_renders_every_section_with_data(tmp_path: Path) -> None:
     locus = next(row for row in explorer if row["locus_id"] == GT_LOCUS)
     assert locus["truth"] == "-10/6"
     assert locus["HipSTR"] == "-10/6"
-    # Provenance names the HipSTR image and the Pop_var_caller commit.
+    # Provenance names the HipSTR image and the pop_var_caller commit.
     assert "sha256:" + "e" * 64 in text
     assert "abc123" in text
 

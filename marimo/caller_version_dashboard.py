@@ -8,6 +8,8 @@ app = marimo.App(width="full")
 def _():
 
     from snp_pipeline.project_config import results_root
+    from snp_pipeline.reporting.caller_labels import caller_label
+    from snp_pipeline.reporting.dashboard_views import caller_table
 
     import csv
     from collections import defaultdict
@@ -18,7 +20,7 @@ def _():
     from matplotlib import pyplot as plt
 
     TABLE = results_root("trio_benchmark", "tables", "caller_version_comparison.tsv")
-    return TABLE, csv, defaultdict, mean, mo, plt
+    return TABLE, caller_label, caller_table, csv, defaultdict, mean, mo, plt
 
 
 @app.cell
@@ -111,14 +113,16 @@ def _(defaultdict, filter_mode, mean, metric, rows, sample, variant_type):
 
 
 @app.cell
-def _(curves, metric, mo, plt, variant_type, versions):
+def _(caller_label, curves, metric, mo, plt, variant_type, versions):
     fig, ax = plt.subplots(figsize=(9, 5))
     for (caller, role), points in sorted(curves.items()):
         if not points:
             continue
         xs = [c for c, _ in points]
         ys = [v for _, v in points]
-        label = f"{caller} ({role} · {versions.get((caller, role), '?')[:8]})"
+        # Named by its label; the version beside it is what tells two series
+        # of one caller apart.
+        label = f"{caller_label(caller)} ({role} · {versions.get((caller, role), '?')[:8]})"
         ax.plot(xs, ys, marker="o", linestyle="--" if role == "baseline" else "-", label=label)
     ax.set_xscale("log")
     ax.set_xlabel("Coverage (x, log scale)")
@@ -131,7 +135,7 @@ def _(curves, metric, mo, plt, variant_type, versions):
 
 
 @app.cell
-def _(curves, mo, versions):
+def _(caller_table, curves, mo, versions):
     def delta_table():
         """Current minus baseline, per caller and coverage."""
         out = []
@@ -160,7 +164,7 @@ def _(curves, mo, versions):
         [
             mo.md("## Current minus baseline"),
             mo.md("_Only callers with both versions present appear here._"),
-            mo.ui.table(table, selection=None) if table else mo.md("No paired series."),
+            caller_table(table, selection=None) if table else mo.md("No paired series."),
         ]
     )
     return

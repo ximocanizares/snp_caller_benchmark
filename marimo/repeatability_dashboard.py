@@ -28,6 +28,7 @@ def _():
     )
     from snp_pipeline.errors import ComparisonError
     from snp_pipeline.reporting.accuracy import CALLER_COLORS, CALLER_LABELS
+    from snp_pipeline.reporting.dashboard_views import caller_table
     from snp_pipeline.reporting.export import figure_to_svg_bytes, rows_to_tsv_bytes
 
     return (
@@ -37,6 +38,7 @@ def _():
         Path,
         REPEATABILITY_CALLERS,
         REPLICATES,
+        caller_table,
         dashboard_tables_command,
         figure_to_svg_bytes,
         json,
@@ -242,7 +244,14 @@ def _(CALLER_LABELS, experiment_callers, filter_selector, mo, tables):
             _threshold_elements,
             label="Caller-specific QUAL thresholds",
         )
-        _view = quality_selector
+        # Laid out from the dictionary's own elements rather than rendered as
+        # the dictionary: `mo.ui.dictionary` shows each key beside its element,
+        # so the page read `"join_per_sample"` next to a control already
+        # labelled "pop_var_caller minimum QUAL". The elements are the
+        # dictionary's, so moving one still updates `quality_selector.value`.
+        _view = mo.vstack(
+            [mo.md("**Caller-specific QUAL thresholds**"), quality_selector.vstack()]
+        )
     _view
     return (quality_selector,)
 
@@ -450,11 +459,11 @@ def _(
 
 
 @app.cell
-def _(mo, summary_rows):
+def _(caller_table, mo, summary_rows):
     mo.vstack(
         [
             mo.md("## Repeatability summary"),
-            mo.ui.table(summary_rows) if summary_rows else mo.md("_No results yet._"),
+            caller_table(summary_rows) if summary_rows else mo.md("_No results yet._"),
         ]
     )
     return
@@ -546,17 +555,17 @@ def _(CALLER_LABELS, REPLICATES, experiment_callers, mo, pairs, plt):
 
 
 @app.cell
-def _(mo, pair_rows, unstable_rows, variant_detail_error):
+def _(caller_table, mo, pair_rows, unstable_rows, variant_detail_error):
     if variant_detail_error:
         _unstable_view = mo.callout(mo.md(variant_detail_error), kind="danger")
     elif unstable_rows:
-        _unstable_view = mo.ui.table(unstable_rows)
+        _unstable_view = caller_table(unstable_rows)
     else:
         _unstable_view = mo.md("_No unstable alleles under the current filters._")
     mo.vstack(
         [
             mo.md("## Pairwise metrics"),
-            mo.ui.table(pair_rows) if pair_rows else mo.md("_No pairwise results._"),
+            caller_table(pair_rows) if pair_rows else mo.md("_No pairwise results._"),
             mo.md("## Unstable alleles or genotypes"),
             _unstable_view,
         ]

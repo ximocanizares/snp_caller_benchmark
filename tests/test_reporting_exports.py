@@ -136,7 +136,7 @@ def test_confusion_counts_plot_shows_only_fn_and_fp_per_caller() -> None:
     assert [label.get_text() for label in axis.get_xticklabels()] == [
         "FreeBayes",
         "GATK",
-        "Pop_var_caller",
+        "pop_var_caller",
     ]
 
     containers = axis.containers
