@@ -545,6 +545,10 @@ def test_the_glnexus_rows_of_the_runtime_table_are_credited_to_glnexus(tmp_path:
 
     with result.runtime_table_path.open(encoding="utf-8", newline="") as handle:
         rows = {row["stage"]: row for row in csv.DictReader(handle, delimiter="\t")}
+    # v3 tables credited these rows to DeepVariant; the same columns mean
+    # something else now, so the version says so.
+    assert POP_RUNTIME_SCHEMA_VERSION not in {"ibs-population-runtime-v2", "ibs-population-runtime-v3"}
+    assert {row["schema_version"] for row in rows.values()} == {POP_RUNTIME_SCHEMA_VERSION}
     assert (rows["DeepVariant"]["caller_version"], rows["DeepVariant"]["container_image"]) == (
         "1.10.0",
         "docker.io/google/deepvariant:1.10.0",

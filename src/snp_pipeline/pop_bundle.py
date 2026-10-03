@@ -36,7 +36,10 @@ POP_EFFECTIVE_CONFIG_SCHEMA_VERSION = "ibs-population-effective-config-v1"
 # skipped stage and a v2 row's recorded cost are not the same measurement.
 # v3: rows carry caller_version and container_image, as GIAB's runtime.tsv
 # does, from the caller's manifest; blank for a manifest that names neither.
-POP_RUNTIME_SCHEMA_VERSION = "ibs-population-runtime-v3"
+# v4: a deepvariant_glnexus GLnexus row carries GLnexus's version and image,
+# from the manifest's "glnexus" object; in v3 the same columns named
+# DeepVariant's for it.
+POP_RUNTIME_SCHEMA_VERSION = "ibs-population-runtime-v4"
 # What a caller's run manifest records about the caller it ran. "glnexus"
 # holds the same for the GLnexus half of deepvariant_glnexus.
 CALLER_PROVENANCE_FIELDS = (

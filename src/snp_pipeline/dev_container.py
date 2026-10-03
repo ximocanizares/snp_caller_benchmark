@@ -21,6 +21,8 @@ from pathlib import Path
 from snp_pipeline.errors import InputValidationError
 
 Reader = Callable[..., str]
+# How much of a failed command's stderr an error carries.
+STDERR_KEPT_CHARACTERS = 2000
 
 RECREATE_HINT = (
     "Recreate it with the toolkit's scripts/container.sh down and up, with "
@@ -35,8 +37,10 @@ def run_podman(command: Sequence[str], *, what: str, timeout: float | None = 120
         )
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         detail = (getattr(exc, "stderr", None) or str(exc)).strip()
+        # The end, not the start: cargo and rustup print their progress first
+        # and the error last.
         raise InputValidationError(
-            f"Unable to {what}: {detail[:2000]}",
+            f"Unable to {what}: {detail[-STDERR_KEPT_CHARACTERS:]}",
             code="DEVELOPMENT_CONTAINER_UNAVAILABLE",
             context={"command": list(command)},
         ) from exc

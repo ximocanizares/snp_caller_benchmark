@@ -511,6 +511,32 @@ def test_the_build_may_not_rewrite_the_lockfile(
     assert "cargo build --release --locked" in preparation[-1]
 
 
+def test_a_run_whose_stages_were_all_reused_still_checks_its_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
+) -> None:
+    """No stage ran, so no stage checked: the end of the run is the only
+    check between the measurement and the manifest that names the checkout."""
+    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
+    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
+    executed = _install_fake_callers(monkeypatch, pop_join_per_sample)
+    _run("join_per_sample", config, output_dir)
+    manifest = output_dir / "run_manifest.json"
+    first = manifest.read_text(encoding="utf-8")
+    real_build_stages = pop_join_per_sample._build_stages
+
+    def commit_while_planning(**kwargs: Any):
+        fake_podman.commit = "b" * 40
+        return real_build_stages(**kwargs)
+
+    monkeypatch.setattr(pop_join_per_sample, "_build_stages", commit_while_planning)
+    executed.clear()
+
+    with pytest.raises(PipelineError) as raised:
+        _run("join_per_sample", config, output_dir)
+
+    assert raised.value.code == "JOIN_CHECKOUT_CHANGED_DURING_RUN"
+    assert executed == []
+    assert manifest.read_text(encoding="utf-8") == first
 
 
 @pytest.mark.parametrize("caller", CALLERS)

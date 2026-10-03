@@ -225,9 +225,6 @@ def _run_join_per_sample_population(
             budget=budget,
             provenance=provenance,
         )
-        # Again at the end: a run whose every stage was reused ran none of the
-        # checks above, and its manifest is about to name the checkout too.
-        require_unchanged_checkout(provenance)
 
     final_vcf = run_output_dir / "raw.vcf.gz"
     final_index = Path(f"{final_vcf}.tbi")
@@ -242,6 +239,10 @@ def _run_join_per_sample_population(
     )
     if not dry_run:
         validate_pop_multisample_vcf_output(config, normalization.output_vcf)
+    if provenance is not None:
+        # Again at the end, just before the manifest names the checkout: a run
+        # whose every stage was reused ran no stage's check at all.
+        require_unchanged_checkout(provenance)
     _write_run_manifest(
         config=config,
         caller_key=caller_key,

@@ -268,3 +268,22 @@ def test_check_mounts_cli_tells_a_mismatch_from_a_failed_inspect(monkeypatch, ca
     assert mismatch == dev_container.MOUNTS_MISMATCH_EXIT
     assert failed not in (0, dev_container.MOUNTS_MISMATCH_EXIT)
     assert "Error: boom" in capsys.readouterr().err
+
+
+def test_a_failed_command_reports_the_end_of_what_it_printed(monkeypatch) -> None:
+    """cargo and rustup print progress first and the error last."""
+    import subprocess
+
+    stderr = "   Compiling crate\n" * 400 + "error: the lock file needs to be updated but --locked was passed\n"
+
+    def fail(command, **kwargs):
+        raise subprocess.CalledProcessError(101, command, output="", stderr=stderr)
+
+    monkeypatch.setattr(dev_container.subprocess, "run", fail)
+
+    with pytest.raises(InputValidationError) as raised:
+        dev_container.run_podman(["podman", "exec", "dev", "cargo", "build"], what="build")
+
+    message = str(raised.value)
+    assert message.endswith("--locked was passed")
+    assert len(message) < 2200
