@@ -1372,6 +1372,17 @@ def write_derived_artifact_fingerprint(
     return fingerprint
 
 
+def _json_artifact_text_and_parameters(
+    payload: dict[str, Any], parameters: dict[str, Any] | None
+) -> tuple[str, dict[str, Any]]:
+    text = json.dumps(payload, indent=2) + "\n"
+    return text, {
+        "content_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "json_schema_version": payload.get("schema_version"),
+        **(parameters or {}),
+    }
+
+
 def json_artifact_fingerprint(
     path: Path,
     payload: dict[str, Any],
@@ -1384,17 +1395,11 @@ def json_artifact_fingerprint(
     parameters: dict[str, Any] | None = None,
     stat_in_place_of: Mapping[Path, Path] | None = None,
 ) -> tuple[str, PopDependencyFingerprint]:
-    """The text a fingerprinted JSON artifact is written as, and its fingerprint.
+    """The text write_fingerprinted_json_artifact would write, and its fingerprint.
 
-    Nothing is written: write_fingerprinted_json_artifact writes both in place,
-    and a caller that stages them writes them where it stages.
+    Nothing is written, so a caller can stage both and rename them into place.
     """
-    text = json.dumps(payload, indent=2) + "\n"
-    artifact_parameters = {
-        "content_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
-        "json_schema_version": payload.get("schema_version"),
-        **(parameters or {}),
-    }
+    text, artifact_parameters = _json_artifact_text_and_parameters(payload, parameters)
     fingerprint = build_pop_derived_artifact_fingerprint(
         artifact_type=artifact_type,
         command=("write-json", *command),
@@ -1420,21 +1425,18 @@ def write_fingerprinted_json_artifact(
 ) -> PopDependencyFingerprint:
     runtime_path = _runtime_path(project_root, path)
     runtime_path.parent.mkdir(parents=True, exist_ok=True)
-    text, fingerprint = json_artifact_fingerprint(
-        path,
-        payload,
-        artifact_type=artifact_type,
-        input_paths=input_paths,
-        project_root=project_root,
-        output_paths=output_paths,
-        command=command,
-        parameters=parameters,
-    )
+    text, artifact_parameters = _json_artifact_text_and_parameters(payload, parameters)
     runtime_path.write_text(text, encoding="utf-8")
-    write_dependency_fingerprint(
-        fingerprint_sidecar_path(path), fingerprint, project_root=project_root
+    declared_outputs = (path, *tuple(output_paths))
+    return write_derived_artifact_fingerprint(
+        primary_output_path=path,
+        artifact_type=artifact_type,
+        command=("write-json", *command),
+        input_paths=input_paths,
+        output_paths=declared_outputs,
+        parameters=artifact_parameters,
+        project_root=project_root,
     )
-    return fingerprint
 
 
 def write_fingerprinted_text_artifact(

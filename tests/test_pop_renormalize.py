@@ -773,3 +773,24 @@ def test_a_failure_after_normalizing_leaves_the_run_as_it_was(tmp_path: Path) ->
 
     assert _run_files(run_dir) == before
     assert [path.name for path in run_dir.iterdir() if path.name.startswith(".")] == []
+
+
+def test_a_staged_json_artifact_fingerprints_as_the_one_written_in_place(tmp_path: Path) -> None:
+    """The staged manifest has to be what write_fingerprinted_json_artifact would write."""
+    from snp_pipeline.population import json_artifact_fingerprint
+
+    source = tmp_path / "input.txt"
+    source.write_text("x\n", encoding="ascii")
+    payload = {"schema_version": "test-v1", "value": 1}
+    arguments = {
+        "artifact_type": "caller_run_manifest",
+        "input_paths": (source,),
+        "project_root": tmp_path,
+        "parameters": {"caller": "freebayes"},
+    }
+    written = write_fingerprinted_json_artifact(tmp_path / "manifest.json", payload, **arguments)
+
+    text, staged = json_artifact_fingerprint(tmp_path / "manifest.json", payload, **arguments)
+
+    assert text == (tmp_path / "manifest.json").read_text(encoding="utf-8")
+    assert staged == written
