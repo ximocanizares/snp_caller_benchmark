@@ -153,6 +153,9 @@ def _renormalize(
     raw_vcf, normalized_vcf = _manifest_vcfs(
         manifest, manifest_path=manifest_path, config=config, run_dir=run_dir
     )
+    _require_unchanged_inputs(
+        sidecar.payload["inputs"], manifest_path=manifest_path, project_root=config.project_root
+    )
     validate_pop_multisample_vcf_output(config, raw_vcf)
 
     toolkit = toolkit_checkout()
@@ -324,6 +327,57 @@ def _sidecar_recipe(
         # The first output is the manifest itself, which the writer declares.
         tuple(_runtime(project_root, entry) for entry in outputs[1:]),
     )
+
+
+_NANOSECONDS_PER_SECOND = 10**9
+
+
+def _require_unchanged_inputs(
+    recorded: list[dict[str, Any]], *, manifest_path: Path, project_root: Path
+) -> None:
+    """Every input the run recorded is still there and still the same file, or refuse.
+
+    The manifest is fingerprinted again over these inputs, and doing it over a
+    changed one would bless whatever is there now. Same size, same type and the
+    same whole-second mtime; the one difference allowed is a mtime that lost its
+    sub-second part, which is what copying the study's files did and nothing
+    about their content. An input recorded as absent must still be absent.
+    """
+    changes: list[str] = []
+    for entry in recorded:
+        path = _runtime(project_root, entry["path"])
+        try:
+            stat = path.stat()
+        except OSError:
+            if entry.get("exists"):
+                changes.append(f"{path}: missing")
+            continue
+        if not entry.get("exists"):
+            changes.append(f"{path}: recorded as absent, now present")
+            continue
+        if bool(entry.get("is_dir")) != path.is_dir() or bool(entry.get("is_file")) != path.is_file():
+            changes.append(f"{path}: no longer the same kind of file")
+            continue
+        if entry.get("size_bytes") != stat.st_size:
+            changes.append(f"{path}: size {entry.get('size_bytes')} -> {stat.st_size}")
+            continue
+        recorded_mtime = entry.get("mtime_ns")
+        if not isinstance(recorded_mtime, int):
+            changes.append(f"{path}: no recorded mtime to compare")
+            continue
+        truncated = recorded_mtime - recorded_mtime % _NANOSECONDS_PER_SECOND
+        if stat.st_mtime_ns not in (recorded_mtime, truncated):
+            changes.append(f"{path}: mtime {recorded_mtime} -> {stat.st_mtime_ns}")
+    if changes:
+        raise InputValidationError(
+            f"Inputs recorded by {manifest_path.name} changed since the caller run: "
+            + "; ".join(changes)
+            + ". Only a mtime that lost its sub-second part is accepted; anything else "
+            "means the run's outputs no longer describe what is on disk, and the caller "
+            "stage has to be re-run.",
+            code="IBS_RENORMALIZE_INPUT_CHANGED",
+            context={"manifest": str(manifest_path), "changes": changes},
+        )
 
 
 def _superseded_entry(

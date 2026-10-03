@@ -185,7 +185,12 @@ _OLD_NORMALIZATION = {
 
 
 def _write_caller_run(
-    config_path: Path, caller: str, *, dry_run: bool = False, manifest_caller: str | None = None
+    config_path: Path,
+    caller: str,
+    *,
+    dry_run: bool = False,
+    manifest_caller: str | None = None,
+    raw_rows: str = _RAW_ROWS,
 ) -> Path:
     """A finished caller run: raw output, the stream-normalized VCF, manifest, sidecar."""
     root = config_path.parent.parent
@@ -193,7 +198,7 @@ def _write_caller_run(
     run_dir.mkdir(parents=True)
     raw = run_dir / "raw.vcf.gz"
     normalized = run_dir / "normalized.vcf.gz"
-    _bgzip_vcf(raw, _RAW_ROWS)
+    _bgzip_vcf(raw, raw_rows)
     _stale_normalized(raw, normalized, root / "ref.fa")
     extra_input = run_dir / "inputs" / "bams.list"
     extra_input.parent.mkdir()
@@ -413,12 +418,14 @@ def test_a_run_whose_raw_vcf_is_gone_is_refused(tmp_path: Path) -> None:
 
 @needs_bcftools
 def test_a_raw_vcf_that_does_not_validate_is_refused(tmp_path: Path) -> None:
-    """The raw VCF is checked as the runner checks it: samples, index, rows."""
+    """The raw VCF is checked as the runner checks it: samples, index, rows.
+
+    Written that way by the run itself, so it is unchanged since and only the
+    validation can refuse it.
+    """
 
     def setup(config_path: Path) -> Path:
-        run_dir = _write_caller_run(config_path, "freebayes")
-        _bgzip_vcf(run_dir / "raw.vcf.gz", "")
-        return run_dir
+        return _write_caller_run(config_path, "freebayes", raw_rows="")
 
     error, _ = _refusal(tmp_path, "freebayes", setup=setup)
     assert error.code == "IBS_OUTPUT_VCF_EMPTY"
@@ -601,3 +608,65 @@ def test_a_run_dir_whose_manifest_names_files_elsewhere_is_refused(tmp_path: Pat
         for path in sorted(directory.rglob("*"))
         if path.is_file()
     } == snapshot
+
+
+def _recorded_inputs(run_dir: Path, root: Path) -> list[Path]:
+    sidecar = load_dependency_fingerprint(
+        fingerprint_sidecar_path(run_dir / "run_manifest.json"), project_root=root
+    )
+    assert sidecar is not None
+    return [
+        Path(entry["path"]) if Path(entry["path"]).is_absolute() else root / entry["path"]
+        for entry in sidecar.payload["inputs"]
+    ]
+
+
+@needs_bcftools
+def test_inputs_that_only_lost_their_sub_second_mtime_are_accepted(tmp_path: Path) -> None:
+    """The study's runs are in this state: every input copied with whole-second mtimes."""
+    import os
+
+    config_path = _write_study(tmp_path)
+    run_dir = _write_caller_run(config_path, "freebayes")
+    for path in _recorded_inputs(run_dir, tmp_path):
+        stat = path.stat()
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns - stat.st_mtime_ns % 10**9))
+
+    result = _renormalize(config_path, "freebayes")
+
+    assert result.superseded_count == 1
+
+
+@needs_bcftools
+@pytest.mark.parametrize("change", ("records_removed", "mtime_moved", "input_deleted"))
+def test_an_input_that_changed_since_the_run_is_refused(tmp_path: Path, change: str) -> None:
+    """Re-fingerprinting over a changed input would bless whatever is there now.
+
+    Review found the command accepting a raw.vcf.gz with records removed and
+    fingerprinting the manifest over it. Size and whole-second mtime have to be
+    what the run recorded, and every input it recorded has to still be there.
+    """
+    import os
+
+    config_path = _write_study(tmp_path)
+    run_dir = _write_caller_run(config_path, "freebayes")
+    raw = run_dir / "raw.vcf.gz"
+    changed = raw
+    if change == "records_removed":
+        _bgzip_vcf(raw, _RAW_ROWS.splitlines(keepends=True)[1])
+    elif change == "mtime_moved":
+        stat = raw.stat()
+        os.utime(raw, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5 * 10**9))
+    else:
+        changed = run_dir / "inputs" / "bams.list"
+        changed.unlink()
+    manifest = (run_dir / "run_manifest.json").read_bytes()
+    normalized = (run_dir / "normalized.vcf.gz").read_bytes()
+
+    with pytest.raises(InputValidationError) as raised:
+        _renormalize(config_path, "freebayes")
+
+    assert raised.value.code == "IBS_RENORMALIZE_INPUT_CHANGED"
+    assert str(changed) in str(raised.value)
+    assert (run_dir / "run_manifest.json").read_bytes() == manifest
+    assert (run_dir / "normalized.vcf.gz").read_bytes() == normalized
