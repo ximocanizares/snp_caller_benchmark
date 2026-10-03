@@ -1,0 +1,18 @@
+--- a/abuf.c
++++ b/abuf.c
+@@ -166,6 +166,7 @@
+             kputc(altb, &atom->alt);
+             atom->beg = atom->end = i;
+             atom->ial = ial;
++            atom->plen = 0;
+ 
+             if ( rlen!=alen && (i+1>=rlen || i+1>=alen) )   // the next base is an indel combined with SNV, e.g. C>GGG?
+             {
+@@ -193,6 +194,7 @@
+             kputc(altb, &atom->alt);
+             atom->beg = atom->end = i;
+             atom->ial = ial;
++            atom->plen = 0;
+         }
+     }
+ }

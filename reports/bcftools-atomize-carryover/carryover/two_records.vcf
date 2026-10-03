@@ -1,0 +1,7 @@
+##fileformat=VCFv4.2
+##contig=<ID=1,length=100>
+##contig=<ID=2,length=100>
+##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	S1	S2	S3
+1	10	.	CA	G	.	.	.	GT	0/1	0/0	0/0
+2	20	.	A	G,T	.	.	.	GT	0/1	0/2	1/2

@@ -138,7 +138,7 @@ _HEADER = (
     '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
     "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + "\t".join(_SAMPLES) + "\n"
 )
-# reports/bcftools-atomize-carryover, as the realign pass hands it to this one:
+# reports/bcftools-atomize-carryover/as_found, as the realign pass hands it to this one:
 # the first record sets the field, the second inherits it. Alone, S3 (0/5, an
 # insertion) carries no deletion; behind the first it carries the two-base one.
 _SETS = (

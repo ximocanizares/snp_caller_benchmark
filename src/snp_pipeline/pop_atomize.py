@@ -16,7 +16,7 @@ inherits a prefix it does not have. ``_atoms_overlap`` then calls two atoms at
 one offset non-overlapping when they conflict, and the record's carriers of one
 ALT are written as carriers of an atom from another: the study's FreeBayes
 record at chr11:123865154 gives HG01506 ``0/0`` normalized alone and ``0/1``
-behind a single unrelated chr8 record (``reports/bcftools-atomize-carryover``).
+behind a single unrelated chr8 record (``reports/bcftools-atomize-carryover/as_found``).
 
 So a record is atomized exactly as it would be alone provided that no record
 before it *in the same process* reached that branch. What makes that true is a

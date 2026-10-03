@@ -1,136 +1,143 @@
-# `bcftools norm -a` attributes a genotype from a record to a later, unrelated record
+# `bcftools norm --atomize`: two genotype defects, drafted as upstream issues
 
-`bcftools norm --atomize` writes different genotypes for the same record
-depending on what preceded it in the stream. A sample that carries only an
-insertion is reported as carrying a deletion it has nothing to do with, once an
-unrelated record — on a different contig — is processed before it.
+Two drafts for the bcftools issue tracker, each with a reproducer in this
+directory, followed by the case as this project found it. Nothing here has been
+filed; the drafts are written to be filed as they stand.
 
-Reproduced on **bcftools 1.21** and **1.24**, under both `--atom-overlaps '*'`
-and `--atom-overlaps .`.
+Both defects come from the same field, `atom_t.plen` in `abuf.c`, added by
+commit [bc50873c95](https://github.com/samtools/bcftools/commit/bc50873c95)
+("Fix a bug in `--atomize`", 2024-08-05, the fix for #2239) and first released
+in 1.21. Checked on 2026-10-03 against releases 1.20, 1.21 and 1.24 and the
+development branch, whose `abuf.c` is identical to 1.24's.
 
-## Why this lives in this repository
+---
 
-The IBS population pipeline normalizes with `bcftools norm -a` before it splits
-multiallelic records, so that a haplotype caller's block substitutions are not
-scored as misses against a reference that writes them as separate SNPs. That
-makes this defect one this project has to defend against. The defence is
-`snp_pipeline.pop_atomize`, which runs the atomize pass as a sequence of
-bcftools processes that each end after a record able to leave the state behind
-(see "Cause" below), and `pop_reference_tables.py`'s ploidy guard, which stays
-as detection. The reproducer is kept so the cause can be re-checked against a
-future bcftools rather than taken on trust, and so it can be sent upstream
-unchanged.
+## Draft 1 -- `norm --atomize` writes a record's genotypes from the record before it
 
-## Files
+**Versions:** 1.21 to 1.24 and `develop` (2026-10-03). Not 1.20.
 
-Everything here is synthetic: two contigs of 26 and 51 bases, three samples.
-No external reference and no real data are needed.
-
-- `ref.fa`, `ref.fa.fai` — the two contigs
-- `one_record.vcf` — the `ctg11` record alone
-- `two_records.vcf` — a `ctg8` record, then the identical `ctg11` record
-
-## Reproducing
+**Reproducer:** `carryover/`. Two unrelated records on different contigs: a
+substitution followed by a deletion (`CA>G`), then a triallelic SNP.
 
 ```sh
+bcftools norm -a carryover/one_record.vcf  | grep -v '^#'
+bcftools norm -a carryover/two_records.vcf | grep -v '^#' | awk '$1==2'
+```
+
+Expected -- the SNP atomized alone, which is also what 1.20 writes for both
+files and what 1.24 writes with the patch below:
+
+```
+2  20  .  A  G,*  .  .  .  GT  0/1  0/2  1/2
+2  20  .  A  T,*  .  .  .  GT  0/2  0/1  2/1
+```
+
+Actual, 1.21 and 1.24, when `CA>G` comes first:
+
+```
+2  20  .  A  G,*  .  .  .  GT  0/1  0/1  1/1
+2  20  .  A  T,*  .  .  .  GT  0/1  0/1  1/1
+```
+
+S2, a `0/2`, is written as carrying G; S1 as carrying T. S3, a `1/2`, comes out
+homozygous for both: four ALT alleles over one base. The records share no
+contig, position or allele. `--atom-overlaps .` does the same.
+
+**Cause.** `_abuf_split` resets `buf->natoms` for each record but reuses the
+`buf->atoms` array, and `_atomize_allele` fills a slot's `ref`, `alt`, `beg`,
+`end` and `ial` without resetting `plen`. Only the branch for "the next base is
+an indel combined with SNV" writes `plen`, and only ever to 1; `hts_expand0`
+zeroes a slot only when the array grows, and `qsort` moves atoms between slots
+with their `plen`. So once any record has taken that branch, a later record
+that reuses the slot inherits `plen = 1`, `_atoms_overlap` returns 1
+("non-overlapping") for two different atoms at one offset, and
+`_split_table_overlap` records the other ALT as carrying the atom.
+
+**Fix:** reset the field where the slot is filled,
+`carryover/abuf-reset-plen.patch` (two lines; applies to 1.24 and `develop`).
+With it, a stream of 34,876 records from five population callsets atomizes
+byte-identically to one bcftools process per record.
+
+---
+
+## Draft 2 -- `norm --atomize` gives an ALT the insertion of another ALT at the same position
+
+**Versions:** 1.21 to 1.24 and `develop` (2026-10-03). 1.20 writes something
+else wrong here (#2239). Needs no preceding record.
+
+**Reproducer:** `within_record/one_record.vcf`, one record. ALT1 `AAA` is
+`C>A` plus an insertion of one `A`; ALT2 `AAAA` is `C>A` plus an insertion of
+`AA`. S1 is homozygous for ALT1, S2 for ALT2.
+
+```sh
+bcftools norm -a within_record/one_record.vcf | grep -v '^#'
+```
+
+Expected: each sample carries the substitution and its own insertion, and not
+the other ALT's insertion -- a star, under the default `--atom-overlaps '*'`:
+
+```
+1  10  .  C  A,*    .  .  .  GT  1/1  1/1
+1  10  .  C  CA,*   .  .  .  GT  1/1  2/2
+1  10  .  C  CAA,*  .  .  .  GT  2/2  1/1
+```
+
+Actual, 1.21 and 1.24:
+
+```
+1  10  .  C  A,*    .  .  .  GT  1/1  1/1
+1  10  .  C  CA,*   .  .  .  GT  1/1  1/1
+1  10  .  C  CAA,*  .  .  .  GT  1/1  1/1
+```
+
+Both samples carry both insertions: two different insertions at one point on
+both haplotypes. (1.20 writes `2/2` on all three rows instead -- #2239.)
+
+**Cause.** The exception bc50873c95 added to `_atoms_overlap`,
+
+```c
+if ( a->plen && a->plen >= b->ref.l ) return 1;
+if ( b->plen && b->plen >= a->ref.l ) return 1;
+...
+if ( a->plen && a->plen >= b->alt.l ) return 1;
+if ( b->plen && b->plen >= a->alt.l ) return 1;
+```
+
+is meant for atoms of the *same* ALT -- the substitution next to its own indel,
+`CC>C` beside `C>T` -- but it is reached for atoms of *other* ALTs at the same
+offset too, and anything with a one-base REF or ALT satisfies it: another
+insertion, a deletion, a substitution. `_split_table_overlap` then writes 1
+("carries this atom") for that ALT, where two different indels at one point
+conflict. In a 20-sample population callset this writes a sample that is
+`1/5` -- one haplotype with ALT1's 8-base deletion, one with ALT5's 2-base
+insertion -- as homozygous for the deletion. No patch is drafted: which value
+each such pair should get, 0 or the star, is for the maintainers to decide.
+
+---
+
+## How this project found them, and why the files are kept here
+
+The IBS population benchmark in `snp_pipeline` atomizes callsets with
+`bcftools norm -a` before splitting them. In a 20-sample callset the first
+defect made 20 coordinates of one caller and 13 of another internally
+impossible, one sample reaching a total ALT dosage of 10 at one position, and
+moved hundreds of genotypes that stayed possible. The pipeline now atomizes
+each record as it would be alone (`snp_pipeline.pop_atomize`), and its ploidy
+guard (`pop_reference_tables.py`) quarantines impossible arithmetic whatever
+produced it -- which is what still catches the second defect where its result
+is impossible, and cannot where it is not.
+
+`as_found/` is the first defect as it was found: the study's FreeBayes record
+at chr11:123865154, shortened to synthetic contigs, behind an unrelated record,
+with `-f ref.fa` because the pipeline realigns before it atomizes:
+
+```sh
+cd as_found
 for f in one_record two_records; do
-  echo "== $f =="
-  bcftools norm -f ref.fa -a --atom-overlaps '*' $f.vcf \
-    | bcftools norm -f ref.fa -m -any \
+  bcftools norm -f ref.fa -a $f.vcf | bcftools norm -f ref.fa -m -any \
     | awk -F'\t' '$1=="ctg11" && $4=="CGT" && $5=="C" {print $2, $4">"$5, "S3="$12}'
 done
 ```
 
-Output:
-
-```
-== one_record ==
-5 CGT>C S3=0/0
-5 CGT>C S3=0/0
-== two_records ==
-5 CGT>C S3=0/1
-5 CGT>C S3=0/0
-```
-
-The first row is the one that changes. The second `norm -m -any` only splits;
-the difference is already present in the `-a` output.
-
-The two `CGT>C` rows are a second, separate observation from the same record,
-and they are not the subject of this report: ALT1 and ALT2 are both two bases
-shorter than the reference, so both atomize to that deletion, `-a` emits their
-atoms at different offsets, and the left-alignment in the split pass slides both
-onto the same anchor, where nothing re-merges them. One allele therefore ends up
-as two records carrying complementary halves of its carriers. That behaviour is
-the same with one record or two, so it is independent of the defect above.
-
-## Why `0/0` is the right answer
-
-The `ctg11` record is a `(GT)n` repeat with five ALTs. **S3 is `0/5`**, and ALT5
-is `C(GT)20A` — two bases *longer* than the reference, an insertion. S3 has one
-reference haplotype and one insertion haplotype, so it cannot carry the two-base
-deletion `CGT>C`, which comes from ALT1 and ALT2.
-
-Processed alone, bcftools agrees: S3 is `0/0` on that row and `0/1` on the
-insertion row `C>CGT`, which is correct. Processed after the `ctg8` record, S3
-becomes a carrier of the deletion as well — and of the eight-base deletion — so
-one alternate haplotype appears to carry three different alleles at one
-coordinate.
-
-The two records share no coordinate, no allele and no contig.
-
-## How it was found
-
-In a 20-sample cohort callset the effect is not rare: 20 coordinates for one
-caller and 13 for another became internally impossible, reaching a total ALT
-dosage of 10 for a diploid sample at one coordinate. Normalizing one record at a
-time gives the correct answer; per chromosome is not enough.
-
-The invariant that detects it without recognising the bug: summing a sample's
-ALT dosage across the alleles published at one coordinate must not exceed that
-sample's ploidy. That count is zero before atomization and non-zero after it.
-
-## Cause
-
-`abuf.c`, identical in this respect from 1.21 (where `plen` arrived with the
-fix for #2239, commit bc50873c95) to 1.24 and the development branch as of
-2026-10. `_abuf_split` resets `buf->natoms` for every record but reuses the
-`buf->atoms` array, and `_atomize_allele` fills a slot's `ref`, `alt`, `beg`,
-`end` and `ial` without resetting `plen`. Only the branch for "the next base is
-an indel combined with SNV" writes it, and only ever to 1; `hts_expand0` zeroes a
-slot when the array grows, and `qsort` moves atoms between slots without
-clearing it. So after any record that takes that branch, a later record that
-reuses the slot inherits `plen = 1`, and `_atoms_overlap` returns 1
-("non-overlapping") for two conflicting atoms at one offset, which
-`_split_table_overlap` turns into "this ALT carries that atom".
-
-Resetting the field in the two other branches removes the difference:
-
-```diff
-             atom->beg = atom->end = i;
-             atom->ial = ial;
-+            atom->plen = 0;
- 
-             if ( rlen!=alen && (i+1>=rlen || i+1>=alen) )   // the next base is an indel combined with SNV, e.g. C>GGG?
-@@
-             atom->beg = atom->end = i;
-             atom->ial = ial;
-+            atom->plen = 0;
-         }
-```
-
-Built against 1.24 and run over the study's five pilot callsets (34,876
-records), a single stream through the patched binary is byte-identical to one
-stock process per record; the stock stream differs on 544, 42 and 2 atomized
-rows of three of them.
-
-## A second observation, inside one record
-
-The same exception in `_atoms_overlap` (`a->plen >= b->ref.l`, `a->plen >=
-b->alt.l`) is meant for a substitution beside the indel of its own ALT, but it
-also fires for an atom of *another* ALT at the same offset whose REF or ALT is
-one base long -- another insertion, or a substitution -- and `_split_table_overlap`
-then marks that ALT as carrying the indel. This needs no preceding record and
-isolating records cannot change it. In the study's FreeBayes pilot,
-`CA>AAA,AAAA,CAAA,AAC` writes a sample homozygous for `AAA` as carrying `C>CAA`
-as well.
-
+S3 is `0/5`, a reference haplotype and a two-base insertion; alone it is `0/0`
+on the first `CGT>C` row, and behind the `ctg8` record it is `0/1`.

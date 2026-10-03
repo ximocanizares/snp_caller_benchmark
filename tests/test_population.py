@@ -2425,7 +2425,7 @@ def test_the_normalized_vcf_header_names_no_directory_the_run_removed(
 # `bcftools norm -a` carries state from one record to the next: the genotypes it
 # writes for a record depend on what came before it in the stream. The fixtures
 # below are synthetic and small, laid out on one contig so the records can be
-# kept in coordinate order; reports/bcftools-atomize-carryover keeps the same
+# kept in coordinate order; reports/bcftools-atomize-carryover/as_found keeps the same
 # pair as an upstream report.
 #
 # The record that leaves the state behind: an ALT whose last aligned base is a
