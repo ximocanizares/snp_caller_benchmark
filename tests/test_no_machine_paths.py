@@ -30,7 +30,7 @@ SCANNED_EXAMPLES = "config/*.example.yaml"
 # A user's or a disk's absolute path: /home, /media, /mnt (WSL's /mnt/c too) and
 # macOS's /Users, each only where a path starts -- not inside a URL or a
 # relative path -- and Windows' C:\\Users with any drive letter, either slash.
-_PATH_START = r"(?<![\w.~%/-])"
+_PATH_START = r"(?<![\w.~%/])"
 MACHINE_PATH = re.compile(
     rf"{_PATH_START}/(?:home|media|mnt|Users)/"
     r"|(?<![A-Za-z])[A-Za-z]:(?:\\|/)+Users\b"
@@ -212,6 +212,9 @@ MACHINE_PATH_FORMS = [
     "root: /mnt/c/Users/someone/data",
     "root: /mnt/1000genomes_IBS",
     "--input-dir=/media/someone/crams",
+    'input_dir="${IBS_CRAM_DIR:-/media/someone/crams}"',
+    "out=${OUT:-/mnt/disk/out}",
+    "[[ -d /home/someone ]]",
     "PATH=/usr/bin:/home/someone/bin",
 ]
 NOT_MACHINE_PATHS = [
