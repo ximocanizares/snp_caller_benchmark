@@ -14,8 +14,6 @@ from urllib.parse import urlparse
 from snp_pipeline.errors import InputValidationError, PipelineError
 
 
-DEFAULT_METADATA_DIR = Path("/home/ximo/devel/test_giab_1000/source/1000_genemes/population_data")
-DEFAULT_OUTPUT_DIR = Path("/media/ximo/1000genomes/bams/IBS")
 POPULATION_FILE = "20130606_g1k_3202_samples_ped_population.txt"
 SEQUENCE_INDEX_FILES = (
     "1000G_2504_high_coverage.sequence.index",
@@ -362,14 +360,37 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Download, verify, and index all 1000 Genomes IBS CRAM files."
     )
-    parser.add_argument("--metadata-dir", type=Path, default=DEFAULT_METADATA_DIR)
-    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    metadata_files = (POPULATION_FILE, *SEQUENCE_INDEX_FILES)
+    metadata_help = (
+        "the directory holding the 1000 Genomes metadata: "
+        f"{', '.join(metadata_files[:-1])} and {metadata_files[-1]}"
+    )
+    output_help = (
+        "the directory the CRAM files and their CRAI indexes are written to; "
+        "existing files with the expected MD5 are reused"
+    )
+    # Required, with no default: these used to name one machine's directories,
+    # which on any other machine read nothing or wrote somewhere nobody chose.
+    # Checked below rather than by argparse, so the error says what to pass.
+    required = parser.add_argument_group("required arguments")
+    required.add_argument("--metadata-dir", type=Path, help=f"{metadata_help}.")
+    required.add_argument("--output-dir", type=Path, help=f"{output_help}.")
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--retries", type=int, default=3)
     parser.add_argument("--timeout", type=float, default=60.0)
     parser.add_argument("--samtools", default="samtools")
     args = parser.parse_args(argv)
 
+    missing = [
+        f"{option} is required: {meaning}."
+        for option, value, meaning in (
+            ("--metadata-dir", args.metadata_dir, metadata_help),
+            ("--output-dir", args.output_dir, output_help),
+        )
+        if value is None
+    ]
+    if missing:
+        parser.error(" ".join(missing) + " There is no default location.")
     if args.threads < 1:
         parser.error("--threads must be at least 1")
     if args.retries < 1:

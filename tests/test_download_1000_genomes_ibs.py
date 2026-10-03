@@ -7,11 +7,13 @@ from unittest.mock import patch
 
 import pytest
 
+from snp_pipeline import download_1000_genomes_ibs
 from snp_pipeline.download_1000_genomes_ibs import (
     CramRecord,
     download_cram,
     index_cram,
     load_cram_records,
+    main,
 )
 from snp_pipeline.errors import InputValidationError
 
@@ -187,3 +189,70 @@ def test_index_cram_reports_explicit_tool_failure(tmp_path: Path) -> None:
 
     assert raised.value.code == "CRAM_INDEX_TOOL_UNAVAILABLE"
     assert raised.value.context["path"] == str(cram_path)
+
+
+
+@pytest.fixture
+def no_download(monkeypatch) -> list[Path]:
+    """Nothing in these tests may reach the network or a data disk: the CLI
+    used to default to a real metadata directory and a real output disk."""
+    asked: list[Path] = []
+
+    def records(metadata_dir: Path, population: str = "IBS") -> list[CramRecord]:
+        asked.append(metadata_dir)
+        return []
+
+    def refuse(*args: object, **kwargs: object) -> Path:
+        raise AssertionError("process_record must not run in this test")
+
+    monkeypatch.setattr(download_1000_genomes_ibs, "load_cram_records", records)
+    monkeypatch.setattr(download_1000_genomes_ibs, "process_record", refuse)
+    return asked
+
+
+@pytest.mark.parametrize(
+    ("given", "missing"),
+    [
+        ([], ["--metadata-dir", "--output-dir"]),
+        (["--output-dir", "out"], ["--metadata-dir"]),
+        (["--metadata-dir", "meta"], ["--output-dir"]),
+    ],
+)
+def test_main_has_no_default_location_and_says_what_to_pass(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+    no_download: list[Path],
+    given: list[str],
+    missing: list[str],
+) -> None:
+    """Both used to default to one machine's paths: a metadata directory inside
+    one user's checkout of the study, and a data disk only that machine has."""
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(SystemExit) as exited:
+        main(given)
+
+    assert exited.value.code == 2
+    assert no_download == []
+    error = capsys.readouterr().err
+    for option in missing:
+        assert f"{option} is required" in error
+    assert "There is no default" in error
+    # Says what the metadata directory has to hold, so it can be found.
+    if "--metadata-dir" in missing:
+        assert download_1000_genomes_ibs.POPULATION_FILE in error
+        for index_name in download_1000_genomes_ibs.SEQUENCE_INDEX_FILES:
+            assert index_name in error
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_main_reads_the_metadata_directory_it_is_given(
+    tmp_path: Path, no_download: list[Path]
+) -> None:
+    metadata = tmp_path / "metadata"
+
+    code = main(["--metadata-dir", str(metadata), "--output-dir", str(tmp_path / "crams")])
+
+    assert code == 0
+    assert no_download == [metadata]
