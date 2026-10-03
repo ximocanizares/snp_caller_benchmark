@@ -79,21 +79,41 @@ DEVELOPMENT_IMAGE = {
 }
 
 
-def _run(caller: str, config: PopulationConfig, output_dir: Path, *, dry_run: bool = False):
+def _run(
+    caller: str,
+    config: PopulationConfig,
+    output_dir: Path,
+    *,
+    dry_run: bool = False,
+    force: bool = False,
+    validate_inputs: bool = False,
+):
+    options = {
+        "output_dir": output_dir,
+        "dry_run": dry_run,
+        "force": force,
+        "validate_inputs": validate_inputs,
+    }
     if caller == "join_per_sample":
         return pop_join_per_sample.run_join_per_sample_population(
-            config,
-            caller_key="join_per_sample",
-            output_dir=output_dir,
-            dry_run=dry_run,
-            validate_inputs=False,
+            config, caller_key="join_per_sample", **options
         )
     runner: Callable[..., Any] = {
         "freebayes": pop_freebayes.run_freebayes_population,
         "gatk": pop_gatk.run_gatk_population,
         "deepvariant_glnexus": pop_deepvariant_glnexus.run_deepvariant_glnexus_population,
     }[caller]
-    return runner(config, output_dir=output_dir, dry_run=dry_run, validate_inputs=False)
+    return runner(config, **options)
+
+
+def _one_worker_config(tmp_path: Path) -> Path:
+    """The cohort walked one sample at a time, so the walks' order is fixed."""
+    path = _write_population_config(tmp_path)
+    text = path.read_text(encoding="utf-8")
+    two = "    pileup_parallelism:\n      enabled: true\n      jobs: 2\n"
+    assert two in text
+    path.write_text(text.replace(two, two.replace("jobs: 2", "jobs: 1")), encoding="utf-8")
+    return path
 
 
 def _expected_provenance(caller: str, podman: FakePodman) -> dict[str, Any]:
@@ -334,6 +354,110 @@ def test_a_checkout_that_moves_and_moves_back_is_refused(
     # Refused after the fit, so the call never ran on what B fitted.
     assert "call-from-psps" not in _stage_names(executed)
     assert not (output_dir / "run_manifest.json").exists()
+
+
+# --- Round three: what the per-stage checks still let through -------------------------
+
+
+def test_a_walk_refused_by_the_check_leaves_no_sidecar_from_an_earlier_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
+) -> None:
+    """A review's probe. Run 0 at A stamps every sidecar for A. Run 1 starts
+    at B; its first walk compiles B and the checkout goes back to A while it
+    walks, so the walk is refused -- but its output was already replaced by
+    B's and run 0's sidecar for A still lay beside it. Run 2 at A then reused
+    B's walk as A's."""
+    config = load_population_config(_one_worker_config(tmp_path), project_root=tmp_path)
+    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
+    armed: list[bool] = []
+
+    def back_to_a_during_the_first_walk(command: tuple[str, ...]) -> None:
+        if armed and "generate-psps" in command and "/workspace/S1.bam" in command:
+            armed.clear()
+            fake_podman.commit = FAKE_COMMIT
+
+    executed = _install_fake_callers(
+        monkeypatch, pop_join_per_sample, on_stage=back_to_a_during_the_first_walk
+    )
+    _run("join_per_sample", config, output_dir)
+
+    fake_podman.commit = "b" * 40
+    armed.append(True)
+    with pytest.raises(PipelineError) as raised:
+        _run("join_per_sample", config, output_dir)
+    assert raised.value.code == "JOIN_CHECKOUT_CHANGED_DURING_RUN"
+
+    executed.clear()
+    _run("join_per_sample", config, output_dir)
+    assert "generate-psps:S1" in _stage_names(executed), (
+        "S1, built from B, was reused under run 0's sidecar for A"
+    )
+
+
+def test_a_stage_started_on_a_changed_checkout_is_refused_before_it_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
+) -> None:
+    """Checked only after a stage, an edit made between two stages and reverted
+    while the second ran would pass: the second compiles the edit, and when it
+    ends the tree is clean again. So each stage is checked before it runs too."""
+    config = load_population_config(_one_worker_config(tmp_path), project_root=tmp_path)
+    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
+    real_write = pop_join_per_sample.write_dependency_fingerprint
+
+    def edit_once_the_first_walk_is_recorded(path: Path, *args: Any, **kwargs: Any) -> None:
+        real_write(path, *args, **kwargs)
+        if path.name == "S1.psp.fingerprint.json":
+            fake_podman.dirty = True
+
+    def revert_while_the_second_walk_runs(command: tuple[str, ...]) -> None:
+        if "/workspace/S2.bam" in command:
+            fake_podman.dirty = False
+
+    executed = _install_fake_callers(
+        monkeypatch, pop_join_per_sample, on_stage=revert_while_the_second_walk_runs
+    )
+    monkeypatch.setattr(
+        pop_join_per_sample, "write_dependency_fingerprint", edit_once_the_first_walk_is_recorded
+    )
+
+    with pytest.raises(PipelineError) as raised:
+        _run("join_per_sample", config, output_dir)
+
+    assert raised.value.code == "JOIN_CHECKOUT_CHANGED_DURING_RUN"
+    assert _stage_names(executed) == ["generate-psps:S1"], "S2 ran on the edited tree"
+
+
+def test_queued_walks_are_not_started_once_one_walk_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
+) -> None:
+    """A whole cohort of walks may be queued behind a refused one; none of
+    them is started, rather than each being started only to be refused."""
+    config = load_population_config(_one_worker_config(tmp_path), project_root=tmp_path)
+    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
+    entered: list[str | None] = []
+    real_run_stage = pop_join_per_sample._run_stage
+
+    def record_entry(**kwargs: Any):
+        entered.append(kwargs["stage"].sample_id)
+        return real_run_stage(**kwargs)
+
+    def edit_during_the_first_walk(command: tuple[str, ...]) -> None:
+        if "/workspace/S1.bam" in command:
+            fake_podman.dirty = True
+
+    _install_fake_callers(monkeypatch, pop_join_per_sample, on_stage=edit_during_the_first_walk)
+    monkeypatch.setattr(pop_join_per_sample, "_run_stage", record_entry)
+
+    with pytest.raises(PipelineError):
+        _run("join_per_sample", config, output_dir)
+
+    assert entered == ["S1"]
+
+
+
+
+
+
 
 
 # --- The toolchain is installed and the caller built once, before the stages ------

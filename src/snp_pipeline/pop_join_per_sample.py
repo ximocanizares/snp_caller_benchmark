@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -487,22 +488,42 @@ def _run_stages(
         )
 
     results_by_sample: dict[str | None, JoinPerSampleStageResult] = {}
-    with ThreadPoolExecutor(max_workers=budget.jobs) as executor:
-        futures = {
-            executor.submit(
-                _run_stage,
+    # Set by the first walk that fails -- a refused checkout above all -- in
+    # its own worker, before that worker takes the next walk, so no walk queued
+    # behind it is started. A cohort can queue hours of walks; each would only
+    # be refused in turn, or worse run to the end on a tree the run does not
+    # name. Walks already running finish, under their own checks.
+    stopped = threading.Event()
+
+    def walk(stage: _PlannedStage) -> JoinPerSampleStageResult | None:
+        if stopped.is_set():
+            return None
+        try:
+            return _run_stage(
                 config=config,
                 output_dir=output_dir,
                 stage=stage,
                 force=force,
                 telemetry_interval=telemetry_interval,
                 provenance=provenance,
-            ): stage
-            for stage in pileup_stages
-        }
-        for future in as_completed(futures):
-            stage = futures[future]
-            results_by_sample[stage.sample_id] = future.result()
+            )
+        except BaseException:
+            stopped.set()
+            raise
+
+    with ThreadPoolExecutor(max_workers=budget.jobs) as executor:
+        futures = {executor.submit(walk, stage): stage for stage in pileup_stages}
+        try:
+            for future in as_completed(futures):
+                stage = futures[future]
+                result = future.result()
+                assert result is not None, "a walk was skipped although none failed"
+                results_by_sample[stage.sample_id] = result
+        except BaseException:
+            stopped.set()
+            for future in futures:
+                future.cancel()
+            raise
 
     ordered_results = [results_by_sample[stage.sample_id] for stage in pileup_stages]
     # Every cohort stage runs, in planned order: the call scores with what the
@@ -564,9 +585,22 @@ def _run_stage(
             stage, runtime_seconds=reusable.runtime_seconds, exit_code=0, skipped=True
         )
 
+    # The checkout is asked before the stage runs and again after it, before
+    # its sidecar is written. Before: an edit made since the last stage would
+    # otherwise be compiled by this stage's `cargo run` and, if reverted while
+    # it ran, pass the check after. After: an edit made while it ran is what
+    # a later stage of this run would compile. What neither can see is a change
+    # made after the check before, while `cargo run` compiles, and reverted
+    # before the check after: git is asked between stages, never during one.
+    require_unchanged_checkout(provenance)
     stage.output_path.unlink(missing_ok=True)
     if stage.index_output:
         output_index.unlink(missing_ok=True)
+    # The sidecar goes with the output it described. Left behind, it would
+    # claim whatever this stage leaves if it is refused, fails or is killed --
+    # for the caller that made the old output, under which a later run would
+    # reuse a partial or foreign one.
+    fingerprint_path.unlink(missing_ok=True)
     stage.output_path.parent.mkdir(parents=True, exist_ok=True)
     log_label = _safe_token(f"{stage.stage}_{stage.sample_id or 'cohort'}")
     stdout_path = output_dir / "logs" / f"{log_label}.stdout.log"
@@ -601,8 +635,7 @@ def _run_stage(
         )
     # Before the sidecar, which claims the output for the caller measured at the
     # start: a stage built after the checkout moved must not be reused under
-    # that claim, even once the checkout is put back. Checked after each stage
-    # rather than only at the end, when every sidecar would already say so.
+    # that claim, even once the checkout is put back.
     require_unchanged_checkout(provenance)
     write_dependency_fingerprint(
         fingerprint_path,

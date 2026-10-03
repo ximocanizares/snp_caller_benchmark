@@ -365,3 +365,36 @@ def test_the_glnexus_stage_answers_to_glnexus_and_not_to_deepvariant(
     assert run(deepvariant=CALLER, glnexus=ANOTHER_CALLER).skipped is False, (
         "the GLnexus stage was reused although GLnexus changed"
     )
+
+
+STAGE_MODULES_BY_CALLER = {
+    "gatk": pop_gatk,
+    "deepvariant_glnexus": pop_deepvariant_glnexus,
+    "freebayes": pop_freebayes,
+    "join_per_sample": pop_join_per_sample,
+}
+
+
+@pytest.mark.parametrize("caller", sorted(STAGE_RUNNERS))
+def test_a_stage_that_dies_part_way_leaves_no_sidecar_to_reuse_its_output(
+    caller: str, tmp_path: Path, monkeypatch
+) -> None:
+    """Caller A makes a stage; caller B reruns it and dies part way, leaving a
+    partial output; A comes back. A's sidecar from the first run must not
+    still lie beside B's partial output, or A reuses it as its own."""
+    run_stage = STAGE_RUNNERS[caller](tmp_path, monkeypatch)
+    module = STAGE_MODULES_BY_CALLER[caller]
+    assert run_stage().skipped is False
+
+    finished = module.run_command_with_resource_telemetry
+
+    def die_part_way(command, **kwargs):
+        finished(command, **kwargs)  # writes the outputs, as a stage part way does
+        raise KeyboardInterrupt("the run was killed")
+
+    monkeypatch.setattr(module, "run_command_with_resource_telemetry", die_part_way)
+    with pytest.raises(KeyboardInterrupt):
+        run_stage(ANOTHER_CALLER)
+    monkeypatch.setattr(module, "run_command_with_resource_telemetry", finished)
+
+    assert run_stage().skipped is False, f"{caller} reused the partial output of a killed stage"

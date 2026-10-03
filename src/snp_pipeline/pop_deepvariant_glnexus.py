@@ -632,6 +632,10 @@ def _run_stage(
     _remove_output_path(stage.output_path)
     if stage.index_output:
         output_index.unlink(missing_ok=True)
+    # The sidecar goes with the output it described. Left behind, it would
+    # claim whatever this stage leaves if it fails or is killed part way, and
+    # a later run with the old fingerprint would reuse a partial output.
+    fingerprint_path.unlink(missing_ok=True)
     stage.output_path.parent.mkdir(parents=True, exist_ok=True)
     label = _safe_token(f"{stage.stage}_{stage.sample_id or 'cohort'}")
     stdout_path = part_dir / f"{label}.stdout.log"

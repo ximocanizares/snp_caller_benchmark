@@ -409,6 +409,10 @@ def _run_partition(
 
     output_vcf.unlink(missing_ok=True)
     output_index.unlink(missing_ok=True)
+    # The sidecar goes with the output it described. Left behind, it would
+    # claim whatever this stage leaves if it fails or is killed part way, and
+    # a later run with the old fingerprint would reuse a partial output.
+    fingerprint_path.unlink(missing_ok=True)
     stdout_path = part_dir / "stdout.log"
     stderr_path = part_dir / "stderr.log"
     resource_usage_path = part_dir / "resource_usage.jsonl"
