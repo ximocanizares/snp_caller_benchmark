@@ -562,3 +562,42 @@ def test_the_bcftools_version_is_read_from_bcftools_itself(tmp_path: Path) -> No
     with pytest.raises(CallerExecutionError) as raised:
         bcftools_versions(str(fake))
     assert raised.value.code == "IBS_RENORMALIZE_BCFTOOLS_VERSION_UNREADABLE"
+
+
+@needs_bcftools
+def test_a_run_dir_whose_manifest_names_files_elsewhere_is_refused(tmp_path: Path) -> None:
+    """--run-dir names where to work; it must not write the VCF another directory holds.
+
+    A copy of a run keeps a manifest naming the original's files, so normalizing
+    "the copy" would rewrite the live run's normalized.vcf.gz under the copy's
+    manifest. Every output the manifest names, and the raw VCF it reads, has to
+    be inside the run directory it was given.
+    """
+    from snp_pipeline.pop_renormalize import renormalize_pop_caller_run
+
+    config_path = _write_study(tmp_path)
+    live = _write_caller_run(config_path, "join_per_sample")
+    copy = tmp_path / "elsewhere" / "join_copy"
+    shutil.copytree(live, copy)
+    snapshot = {
+        str(path): path.read_bytes()
+        for directory in (live, copy)
+        for path in sorted(directory.rglob("*"))
+        if path.is_file()
+    }
+    config = load_population_config(config_path, project_root=tmp_path)
+
+    with (
+        patch("snp_pipeline.pop_renormalize.toolkit_checkout", return_value=dict(_TOOLKIT)),
+        pytest.raises(InputValidationError) as raised,
+    ):
+        renormalize_pop_caller_run(config, caller="join_per_sample", run_dir=copy)
+
+    assert raised.value.code == "IBS_RENORMALIZE_OUTPUT_OUTSIDE_RUN_DIR"
+    assert str(live / "normalized.vcf.gz") in str(raised.value)
+    assert {
+        str(path): path.read_bytes()
+        for directory in (live, copy)
+        for path in sorted(directory.rglob("*"))
+        if path.is_file()
+    } == snapshot

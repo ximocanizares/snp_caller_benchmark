@@ -150,7 +150,9 @@ def _renormalize(
     artifact_type, extra_command, parameters, inputs, outputs = _sidecar_recipe(
         sidecar.payload, manifest_path=manifest_path, project_root=config.project_root
     )
-    raw_vcf, normalized_vcf = _manifest_vcfs(manifest, manifest_path=manifest_path, config=config)
+    raw_vcf, normalized_vcf = _manifest_vcfs(
+        manifest, manifest_path=manifest_path, config=config, run_dir=run_dir
+    )
     validate_pop_multisample_vcf_output(config, raw_vcf)
 
     toolkit = toolkit_checkout()
@@ -243,7 +245,7 @@ def _read_manifest(path: Path, *, caller: str) -> dict[str, Any]:
 
 
 def _manifest_vcfs(
-    manifest: dict[str, Any], *, manifest_path: Path, config: PopulationConfig
+    manifest: dict[str, Any], *, manifest_path: Path, config: PopulationConfig, run_dir: Path
 ) -> tuple[Path, Path]:
     outputs = manifest.get("outputs")
     raw = outputs.get("raw_vcf") if isinstance(outputs, dict) else None
@@ -253,6 +255,26 @@ def _manifest_vcfs(
             f"{manifest_path} names no raw and normalized VCF under outputs.",
             code="IBS_RENORMALIZE_MANIFEST_INVALID",
             context={"manifest": str(manifest_path)},
+        )
+    # The run directory is what was asked for, and the manifest is what gets
+    # rewritten: a copy of a run keeps a manifest naming the original's files,
+    # and normalizing "the copy" would write the original's VCF under it.
+    assert isinstance(outputs, dict)
+    root = run_dir.resolve()
+    outside = sorted(
+        str(_runtime(config.project_root, value))
+        for value in outputs.values()
+        if isinstance(value, str)
+        and not _runtime(config.project_root, value).resolve().is_relative_to(root)
+    )
+    if outside:
+        raise InputValidationError(
+            f"{manifest_path} names files outside the run directory {run_dir}: "
+            + ", ".join(outside)
+            + ". Normalizing would rewrite them under this manifest; point --run-dir at "
+            "the run that holds them.",
+            code="IBS_RENORMALIZE_OUTPUT_OUTSIDE_RUN_DIR",
+            context={"manifest": str(manifest_path), "run_dir": str(run_dir), "outside": outside},
         )
     raw_vcf = _runtime(config.project_root, raw)
     if not raw_vcf.is_file():
