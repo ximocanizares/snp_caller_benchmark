@@ -430,6 +430,9 @@ def test_copies_from_two_alts_of_one_record_are_summed() -> None:
     (
         # Two source records: the one-unit deletion written at two offsets.
         (_source("chr1|8|CGT|C", 1), _source("chr1|12|TGT|T", 1)),
+        # Two source records reaching the allele through different ALT indices,
+        # so no ALT collides: only the records' identity refuses it.
+        (_source("chr1|8|CGT|C", 1), _source("chr1|12|TGTGT|TGT,T", 2)),
         # One record, but one ALT reaches both rows: a haplotype on both.
         (_source(_ATOMIZED_FROM, 1, 2), _source(_ATOMIZED_FROM, 1)),
         # One row without provenance: nothing says where it came from.
@@ -437,7 +440,7 @@ def test_copies_from_two_alts_of_one_record_are_summed() -> None:
         # No provenance at all, which is every VCF the normalization did not write.
         None,
     ),
-    ids=("two_records", "shared_alt", "one_unknown", "none"),
+    ids=("two_records", "two_records_distinct_alts", "shared_alt", "one_unknown", "none"),
 )
 def test_copies_the_rows_cannot_place_on_distinct_haplotypes_are_refused(sources) -> None:
     from snp_pipeline.pop_reference_tables import merge_decomposed_allele_rows
