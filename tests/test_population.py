@@ -2188,6 +2188,148 @@ def test_caller_tables_sum_a_carrier_whose_two_alts_reach_one_allele(
     assert dosages == {"S1": ("2", "1/1"), "S2": ("0", "0/0")}
 
 
+# Three of the study's FreeBayes records, on their own GRCh38 context so that
+# realigning moves them as it moved them there: the record, then the genotypes
+# of the samples that mattered.
+#
+# chr17:28427005 -- AC>C written as A>C plus AC>A at one POS. HG01506 is
+#   homozygous for it: four ALT alleles at the coordinate, two over any base.
+_CHR17_CONTEXT = (
+    "TCCCCAGAAGTCAGGCTGTACCTTATTCCCCAGGAAAACAAAACAAAACAAAAAAAAAAAACAAAAAAACAAAA"
+    "AAAAAAAAACAAGAAGAAGGCTGGTTGCAGTGGCTCATCCCGGCACTTT"
+)
+_CHR17_RECORD = (
+    48,
+    "ACAAAAAAAAAAAACAAAAAAACAAAAAAAAAAA",
+    "ACAAAAAAAAAAACAAAAAAACAAAAAAAAAAA,ACAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAA",
+    ("1/1", "0/0", "0/0"),
+)
+# chr21:43019409 -- realigned to CA>AAA,AAAA,CAAA,AAC. bcftools' second,
+#   within-record defect writes a carrier of AAA (C>A plus C>CA) as a carrier
+#   of C>CAA as well; HG01506 is homozygous for AAA, so it carries two
+#   different insertions at one point on both haplotypes.
+_CHR21_CONTEXT = (
+    "CCACAGCACTCCAGCCTGGGCAACAAGAGCAAAACTCCATCTCAAATAAAATAAAATAAACAAAAAAAAAACACA"
+    "CATTTTTTTGAGACTTTGCAAACCTAAAAATGAGTTTATTTTAATCTCATATTTGATATGCAGTC"
+)
+_CHR21_RECORD = (
+    61,
+    "CAAAAAAAAAACACACATT",
+    "CAAAAAAAAAAAAACACATT,CAAAAAAAAAAAAAACACATT,CAAAAAAAAAACAAACACATT,CAAAAAAAAAAAACCACATT",
+    ("1/1", "0/4", "0/0"),
+)
+# chr10:5596734 -- realigned to ACACACACGCAT>GCAT,...,ACACACACACGCAT. The same
+#   defect writes ALT5's carriers (an insertion) as carriers of ALT1's 8-base
+#   deletion: HG01603 is 1/5 and comes out homozygous for the deletion, beside
+#   one copy of ALT1's substitution. HG01510 is homozygous for ALT1 and right.
+_CHR10_CONTEXT = (
+    "CTCCCATCCCGTGCTCTTCTTTCTCTCTGCTGGGCGGTTGTGTGTACAGAGCGCAGGCCACCACACACACACACA"
+    "CACACACACACACACACGCATACACACATACACGCACACGCATGCACATACACACATACACACATGCACATACAC"
+    "ACATACA"
+)
+_CHR10_RECORD = (
+    61,
+    "CCACACACACACACACACACACACACACACACGCATA",
+    "CCACACACACACACACACACACACGCATA,CCACACACACACACACACACACACACACGCATA,"
+    "CCACACACACACACACACACACACACACACGCATA,CCACACACACACACACACACACACACA,"
+    "CCACACACACACACACACACACACACACACACACGCATA",
+    ("1/5", "1/1", "0/0"),
+)
+_FREEBAYES_SHAPE_SAMPLES = ("S1", "S2", "S3")
+
+
+def _normalized_and_quarantined(tmp_path: Path, context: str, record):
+    """Normalize one record on its context, build the caller tables, return both."""
+    from snp_pipeline.pop_comparison import _write_caller_tables
+
+    sequence, rows = _laid_out_fixture(((context, (record,)),))
+    config_path = _write_atomization_config(
+        tmp_path,
+        sample_ids=_FREEBAYES_SHAPE_SAMPLES,
+        contig=_CARRYOVER_CONTIG,
+        sequence=sequence,
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+    raw_vcf = tmp_path / "callers" / "freebayes" / "raw.vcf.gz"
+    _write_indexed_raw_vcf(
+        raw_vcf,
+        rows,
+        sample_ids=_FREEBAYES_SHAPE_SAMPLES,
+        contig=_CARRYOVER_CONTIG,
+        sequence=sequence,
+    )
+    normalized = write_canonical_normalized_vcf(config, raw_vcf=raw_vcf)
+    _, _, quarantine = _write_caller_tables(
+        config,
+        caller="freebayes",
+        caller_vcf=normalized.output_vcf,
+        allele_table=tmp_path / "tables" / "caller_alleles.tsv",
+        genotype_table=tmp_path / "tables" / "caller_genotypes.tsv",
+        bcftools="bcftools",
+        dry_run=False,
+    )
+    records = [entry for entry in _read_normalized_records(normalized.output_vcf) if entry[2] != "*"]
+    return records, quarantine
+
+
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
+def test_a_substitution_written_beside_its_deletion_is_not_quarantined(tmp_path: Path) -> None:
+    """chr17:28427005: four ALT alleles at one POS, two over each base, all of them right."""
+    records, quarantine = _normalized_and_quarantined(tmp_path, _CHR17_CONTEXT, _CHR17_RECORD)
+
+    shared_pos = {
+        pos for pos, ref, alt, _ in records if (ref, alt) in (("A", "C"), ("AC", "A"))
+    }
+    assert len(shared_pos) == 1, records
+    homozygous = [
+        (ref, alt) for pos, ref, alt, gts in records if pos in shared_pos and gts[0] == "1/1"
+    ]
+    assert sorted(homozygous) == [("A", "C"), ("AC", "A")]
+    assert quarantine.coordinate_count == 0
+
+
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
+def test_two_insertions_at_one_point_on_both_haplotypes_are_quarantined(tmp_path: Path) -> None:
+    """chr21:43019409: the within-record defect, where its arithmetic is impossible.
+
+    S1 (HG01506) carries AAA on both haplotypes: C>A and an insertion of A.
+    bcftools also writes it homozygous for C>CAA, another insertion at the same
+    point, so four ALT alleles share one insertion point. That is impossible,
+    and the guard says so whatever produced it.
+    """
+    records, quarantine = _normalized_and_quarantined(tmp_path, _CHR21_CONTEXT, _CHR21_RECORD)
+
+    genotypes = {(ref, alt): gts for _, ref, alt, gts in records}
+    assert genotypes[("C", "CA")][0] == "1/1"
+    assert genotypes[("C", "CAA")][0] == "1/1"
+    (coordinate,) = quarantine.coordinates
+    insertion_pos = {str(pos) for pos, ref, alt, _ in records if (ref, alt) == ("C", "CAA")}
+    assert {coordinate.pos} == insertion_pos
+    assert [str(violation) for violation in coordinate.violations if violation.sample_id == "S1"] == [
+        "S1=4/2"
+    ]
+
+
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
+def test_a_wrong_genotype_whose_arithmetic_is_possible_is_not_quarantined(
+    tmp_path: Path,
+) -> None:
+    """chr10:5596734: the same defect, where no arithmetic can see it.
+
+    S1 (HG01603, 1/5) carries ALT1's substitution once, and bcftools writes it
+    homozygous for ALT1's eight-base deletion where it carries it once: ALT5 is
+    an insertion. Two ALT alleles over each deleted base, one over the
+    substituted one -- a possible genotype that happens to be wrong, so the
+    guard publishes it. S2 (HG01510) is homozygous for ALT1 and right.
+    """
+    records, quarantine = _normalized_and_quarantined(tmp_path, _CHR10_CONTEXT, _CHR10_RECORD)
+
+    genotypes = {(ref, alt): gts for _, ref, alt, gts in records}
+    assert genotypes[("A", "G")][:2] == ("1/0", "1/1")
+    assert genotypes[("ACACACACG", "A")][:2] == ("1/1", "1/1")
+    assert quarantine.coordinate_count == 0
+
+
 # ---------------------------------------------------------------------------
 # What the shipped VCF's own header says about where it was built.
 # ---------------------------------------------------------------------------
@@ -2355,13 +2497,10 @@ def _laid_out_fixture(
 #   - a substitution beside an insertion on one ALT (C>GGG), then the inheriting
 #     record a third time;
 #   - a triallelic SNP and a multiallelic indel, which have nothing to atomize.
-# Whoever carries a substitution beside an indel (C>GGG, ATGCA>AGA, the
-# leaving record) carries it once. bcftools writes such an ALT as the
-# substitution and the indel anchored on the same base, two ALT alleles at one
-# POS on one haplotype, so a homozygous carrier puts four on a diploid
-# coordinate whatever the history of the stream, and the ploidy guard
-# quarantines a genotype that is right. That is the guard's own limit, not the
-# carry-over, and this fixture is about the carry-over.
+# S2 is homozygous for ATGCA>AGA, a substitution beside a deletion, which
+# bcftools writes as the substitution and the deletion anchored on the same
+# base: four ALT alleles at one POS and two over each base, which the guard
+# judges by the bases and passes.
 _MIXED_FIXTURE_SEGMENTS = (
     (_CARRYOVER_SOURCE_CONTEXT, (_CARRYOVER_SOURCE,)),
     (_CARRYOVER_TARGET_CONTEXT, (_CARRYOVER_TARGET,)),
@@ -2371,7 +2510,7 @@ _MIXED_FIXTURE_SEGMENTS = (
         "GCTAAAGACAATTACATAACATACACGTCGTAATCCCCATGCATGCATGAGTGTGAATCG",
         (
             (30, "GTAAT", "TTAAA", ("0/1", "1/1", "0/0")),
-            (39, "ATGCA", "AGA", ("0|1", "0/1", "0/1")),
+            (39, "ATGCA", "AGA", ("0|1", "1/1", "0/1")),
             (45, "GCATG", "TCATC,G", ("1|2", "0/1", "0/0")),
         ),
     ),
@@ -2613,10 +2752,14 @@ def test_the_ploidy_guard_finds_nothing_once_records_are_atomized_alone(
 ) -> None:
     """The guard stays, and over a correctly decomposed callset it is silent.
 
-    The same fixture decomposed as one stream trips it -- a sample with three
-    ALT alleles at one diploid coordinate -- which is the corruption the guard
-    was put there for. What the guard still catches from anywhere else is
-    tested in test_pop_ploidy_guard with hand-written impossible genotypes.
+    The same fixture decomposed as one stream trips it: at the triallelic SNP
+    the carried-over state writes the carriers of one ALT as carriers of the
+    other, and S3, homozygous for T, comes out homozygous for G as well -- four
+    ALT alleles over one base. Not every carried-over genotype is impossible:
+    the (GT)n record's spurious insertion sits beside its deletion, not inside
+    it, so that one is invisible to arithmetic, which is why the cause had to
+    go and not only the symptom. What the guard still catches from anywhere
+    else is tested in test_pop_ploidy_guard with hand-written genotypes.
     """
     from snp_pipeline.pop_comparison import _write_caller_tables
 

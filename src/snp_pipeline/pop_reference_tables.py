@@ -90,36 +90,51 @@ GENOTYPE_FIELDNAMES = (
 # would be alone.
 #
 # This stays, as detection for whatever else can produce the same arithmetic.
-# The corruption is arithmetic: a diploid sample cannot carry more than two
-# alternate alleles at one coordinate. Summing each sample's ALT dosage across
-# the non-star alleles published at a (chrom, pos) and comparing it with that
-# sample's *observed* ploidy finds it. Observed rather than a literal 2, so a
-# haploid row is judged against 1 and not quietly given a second haplotype it
-# does not have.
+# A diploid sample cannot carry more than two alternate alleles over one piece
+# of reference. The guard sums each sample's ALT dosage over the non-star
+# alleles that alter one reference base -- or insert at one point between two
+# bases -- and compares it with that sample's *observed* ploidy. Observed rather
+# than a literal 2, so a haploid row is judged against 1 and not quietly given a
+# second haplotype it does not have.
 #
-# Measured over the study's six callsets when the atomize pass was one stream:
-# freebayes 20 coordinates / 55 allele rows / 134 sample cells, join_per_sample
-# 13 / 40 / 78, deepvariant_glnexus 2 / 6 / 17, both GATK arms and the 1000
-# Genomes truth reference 0 / 0 / 0. Every one of the six is at zero before
-# atomization, so this was decomposition's arithmetic and not the callers'.
+# What an allele alters is REF and ALT with their common prefix and then their
+# common suffix trimmed (altered_span). An indel's anchor base is not altered:
+# AC>A at p deletes p+1, A>AT at p inserts between p and p+1. So the shape
+# bcftools writes for a substitution beside an indel -- FreeBayes' AC>C as A>C
+# plus AC>A, both at POS p -- is two events on two pieces of reference, and a
+# homozygous carrier is two ALT alleles over each of them, not four at p.
 #
-# What it still finds once each record is atomized alone -- 6, 1 and 1
-# coordinates of the same three callsets -- is mostly not a wrong genotype. An
-# ALT whose substitution sits beside an indel (FreeBayes' AC>C, written A>C plus
-# AC>A) comes out of bcftools as the substitution and the indel anchored on the
-# same base: two ALT alleles at one POS on one haplotype, so a homozygous carrier
-# sums to four. The rule cannot tell that from corruption, and quarantines it.
+# v1 summed over every allele at one (chrom, pos). Measured over the study's six
+# callsets when the atomize pass was one stream: freebayes 20 coordinates / 55
+# allele rows / 134 sample cells, join_per_sample 13 / 40 / 78,
+# deepvariant_glnexus 2 / 6 / 17, both GATK arms and the 1000 Genomes truth
+# reference 0 / 0 / 0, every one at zero before atomization. With each record
+# atomized alone, v1 still found 6, 1 and 1, every one of them the shape above;
+# by reference, one is left (freebayes chr21:43019420), where bcftools' second,
+# within-record defect puts two different insertions at one point on both of a
+# sample's haplotypes.
+#
+# The unit of the arithmetic is reference, not position, so alleles written at
+# different POS are summed together wherever they alter the same base: a
+# deletion at p and a substitution inside it at p+1. Coordinates are read as
+# loci -- consecutive coordinates whose alleles can reach each other's
+# reference -- and every coordinate holding an allele that counts toward an
+# impossible sum is removed whole.
 # ---------------------------------------------------------------------------
 
-POP_PLOIDY_QUARANTINE_SCHEMA_VERSION = "ibs-ploidy-quarantine-v1"
+# v2: the rule judges dosage over altered reference, not over a position. No
+# column moves, but which coordinates a table holds does, and v1 tables were
+# judged by the other rule, so they are not read as if they were these.
+POP_PLOIDY_QUARANTINE_SCHEMA_VERSION = "ibs-ploidy-quarantine-v2"
 READABLE_POP_PLOIDY_QUARANTINE_SCHEMA_VERSIONS = (POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,)
 # Named rather than spelled out at each writer, because the tables, the two
 # manifests and the dashboard all print it and three wordings would be three
 # things to keep true.
-PLOIDY_QUARANTINE_RULE = "alt_dosage_over_coordinate_above_observed_ploidy"
+PLOIDY_QUARANTINE_RULE = "alt_dosage_over_altered_reference_above_observed_ploidy"
 PLOIDY_QUARANTINE_REASON = (
-    "summed ALT dosage over the non-star alleles published at this coordinate "
-    "exceeds the sample's observed ploidy, which no genotype can do"
+    "summed ALT dosage over the non-star alleles that alter one reference base, "
+    "or insert at one point between two, exceeds the sample's observed ploidy, "
+    "which no genotype can do"
 )
 PLOIDY_QUARANTINE_FIELDNAMES = (
     "schema_version",
@@ -350,56 +365,229 @@ def _raise_unsorted(
     )
 
 
+@dataclass(frozen=True)
+class AlteredSpan:
+    """The reference one allele alters: bases ``start``..``end``, or an insertion point.
+
+    ``end == start - 1`` is an insertion between bases ``start - 1`` and
+    ``start``, which alters no base.
+    """
+
+    start: int
+    end: int
+
+    @property
+    def is_insertion(self) -> bool:
+        return self.end < self.start
+
+    @property
+    def reach(self) -> int:
+        """The last position a later allele could share with this one."""
+        return self.start if self.is_insertion else self.end
+
+
+_SEQUENCE_BASES = frozenset("ACGTNacgtn")
+
+
+def altered_span(pos: int, ref: str, alt: str) -> AlteredSpan:
+    """What ``ref>alt`` at ``pos`` alters: REF and ALT trimmed of their shared ends.
+
+    The common prefix first -- VCF's anchor base, which an indel does not
+    alter -- then the common suffix of what is left. An ALT that is not a
+    sequence (a symbolic allele) is taken to alter all of REF, which is the
+    widest thing it can mean.
+    """
+    if not alt or not set(alt) <= _SEQUENCE_BASES:
+        return AlteredSpan(start=pos, end=pos + len(ref) - 1)
+    upper_ref, upper_alt = ref.upper(), alt.upper()
+    prefix = 0
+    while (
+        prefix < min(len(ref), len(alt)) and upper_ref[prefix] == upper_alt[prefix]
+    ):
+        prefix += 1
+    suffix = 0
+    while (
+        suffix < min(len(ref), len(alt)) - prefix
+        and upper_ref[len(ref) - 1 - suffix] == upper_alt[len(alt) - 1 - suffix]
+    ):
+        suffix += 1
+    altered_ref = len(ref) - prefix - suffix
+    altered_alt = len(alt) - prefix - suffix
+    if altered_ref == 0 and altered_alt == 0:
+        return AlteredSpan(start=pos, end=pos + len(ref) - 1)
+    start = pos + prefix
+    return AlteredSpan(start=start, end=start + altered_ref - 1)
+
+
+@dataclass(frozen=True)
+class _PublishedAllele:
+    coordinate: tuple[str, str]
+    span: AlteredSpan
+    # Per sample: copies of this allele, or None where the sample is not called.
+    dosages: tuple[int | None, ...]
+
+
+def _locus_alleles(
+    locus: Sequence[Sequence[_ReferenceRecord]], *, sample_ids: tuple[str, ...]
+) -> tuple[list[_PublishedAllele], dict[str, int], dict[tuple[str, str], int]]:
+    alleles: list[_PublishedAllele] = []
+    ploidy = dict.fromkeys(sample_ids, 0)
+    allele_rows: dict[tuple[str, str], int] = {}
+    for coordinate in locus:
+        key = (coordinate[0].chrom, coordinate[0].pos)
+        allele_rows.setdefault(key, 0)
+        for record in coordinate:
+            parsed = [_parse_gt_alleles(gt) for gt in record.genotypes]
+            called = [bool(gt) and "." not in gt for gt in parsed]
+            for sample_id, gt, is_called in zip(sample_ids, parsed, called, strict=True):
+                if is_called:
+                    ploidy[sample_id] = max(ploidy[sample_id], len(gt))
+            for index, alt in enumerate(record.alts, start=1):
+                if classify_variant_type(record.ref, alt) == STAR_ALLELE_VARIANT_TYPE:
+                    continue
+                allele_rows[key] += 1
+                alleles.append(
+                    _PublishedAllele(
+                        coordinate=key,
+                        span=altered_span(int(record.pos), record.ref, alt),
+                        dosages=tuple(
+                            sum(1 for allele in gt if allele == str(index)) if is_called else None
+                            for gt, is_called in zip(parsed, called, strict=True)
+                        ),
+                    )
+                )
+    return alleles, ploidy, allele_rows
+
+
+def _covers(span: AlteredSpan, point: tuple[str, int]) -> bool:
+    kind, position = point
+    if kind == "base":
+        return not span.is_insertion and span.start <= position <= span.end
+    # An insertion point between position - 1 and position: another insertion
+    # there, or bases altered on both sides of it. An insertion at the edge of
+    # a deletion is beside it, not inside it.
+    if span.is_insertion:
+        return span.start == position
+    return span.start < position <= span.end
+
+
+def screen_locus_for_impossible_ploidy(
+    locus: Sequence[Sequence[_ReferenceRecord]],
+    *,
+    sample_ids: tuple[str, ...],
+) -> dict[tuple[str, str], QuarantinedCoordinate]:
+    """Every coordinate of a locus the rule removes, keyed by (chrom, pos).
+
+    For each sample and each reference base or insertion point some allele
+    alters, the sample's ALT dosage over the alleles that alter it. Above the
+    sample's observed ploidy -- the widest genotype it has anywhere in the
+    locus -- the sum is impossible, and every coordinate with an allele that
+    counts toward it goes. Star alleles are not summed: a star is the absence
+    of an allele, both writers skip it, and counting it would make a carrier of
+    one deletion look as if it carried two.
+    """
+    alleles, ploidy, allele_rows = _locus_alleles(locus, sample_ids=sample_ids)
+    points: set[tuple[str, int]] = set()
+    for allele in alleles:
+        if allele.span.is_insertion:
+            points.add(("point", allele.span.start))
+        else:
+            points.update(("base", base) for base in range(allele.span.start, allele.span.end + 1))
+    worst: dict[tuple[str, str], dict[str, int]] = {}
+    for sample_index, sample_id in enumerate(sample_ids):
+        if not ploidy[sample_id]:
+            # Missing on every record of the locus: no ploidy to judge against,
+            # and no dosage either.
+            continue
+        for point in points:
+            carried = [
+                allele
+                for allele in alleles
+                if _covers(allele.span, point) and allele.dosages[sample_index]
+            ]
+            total = sum(allele.dosages[sample_index] or 0 for allele in carried)
+            if total <= ploidy[sample_id]:
+                continue
+            for allele in carried:
+                by_sample = worst.setdefault(allele.coordinate, {})
+                by_sample[sample_id] = max(by_sample.get(sample_id, 0), total)
+    quarantined: dict[tuple[str, str], QuarantinedCoordinate] = {}
+    for coordinate in locus:
+        key = (coordinate[0].chrom, coordinate[0].pos)
+        if key not in worst:
+            continue
+        quarantined[key] = QuarantinedCoordinate(
+            chrom=key[0],
+            pos=key[1],
+            allele_row_count=allele_rows[key],
+            genotype_row_count=allele_rows[key] * len(sample_ids),
+            violations=tuple(
+                PloidyViolation(
+                    sample_id=sample_id,
+                    alt_dosage=worst[key][sample_id],
+                    observed_ploidy=ploidy[sample_id],
+                )
+                for sample_id in sample_ids
+                if sample_id in worst[key]
+            ),
+        )
+    return quarantined
+
+
 def scan_coordinate_for_impossible_ploidy(
     records: Sequence[_ReferenceRecord],
     *,
     sample_ids: tuple[str, ...],
 ) -> QuarantinedCoordinate | None:
-    """The coordinate's verdict, or ``None`` when its arithmetic is possible.
+    """One coordinate's verdict on its own, or ``None`` when its arithmetic is possible."""
+    verdict = screen_locus_for_impossible_ploidy((records,), sample_ids=sample_ids)
+    return verdict.get((records[0].chrom, records[0].pos))
 
-    Only the alleles the tables publish are summed: the star allele is the
-    absence of an allele, both writers skip it before writing a row, and
-    counting it would make a sample that carries one deletion look as if it
-    carried two.
+
+def iter_span_loci(
+    coordinates: Iterable[list[_ReferenceRecord]],
+) -> Iterator[list[list[_ReferenceRecord]]]:
+    """Group sorted coordinates into loci whose alleles could alter shared reference.
+
+    A coordinate joins the locus before it when its POS is no later than the
+    last position an allele of that locus alters or inserts at: every allele
+    alters reference at or after its own POS, so nothing past that can reach
+    back. Most loci are one coordinate.
     """
-    dosage = dict.fromkeys(sample_ids, 0)
-    ploidy = dict.fromkeys(sample_ids, 0)
-    allele_rows = 0
-    for record in records:
-        published = tuple(
-            index
-            for index, alt in enumerate(record.alts, start=1)
-            if classify_variant_type(record.ref, alt) != STAR_ALLELE_VARIANT_TYPE
-        )
-        allele_rows += len(published)
-        for sample_id, gt in zip(sample_ids, record.genotypes, strict=True):
-            alleles = _parse_gt_alleles(gt)
-            if not alleles or any(allele == "." for allele in alleles):
-                continue
-            ploidy[sample_id] = max(ploidy[sample_id], len(alleles))
-            for index in published:
-                dosage[sample_id] += sum(1 for allele in alleles if allele == str(index))
-    violations = tuple(
-        PloidyViolation(
-            sample_id=sample_id,
-            alt_dosage=dosage[sample_id],
-            observed_ploidy=ploidy[sample_id],
-        )
-        for sample_id in sample_ids
-        # A sample missing on every record of the coordinate has no observed
-        # ploidy to judge against, and its dosage is zero anyway.
-        if ploidy[sample_id] and dosage[sample_id] > ploidy[sample_id]
-    )
-    if not violations:
-        return None
-    first = records[0]
-    return QuarantinedCoordinate(
-        chrom=first.chrom,
-        pos=first.pos,
-        allele_row_count=allele_rows,
-        genotype_row_count=allele_rows * len(sample_ids),
-        violations=violations,
-    )
+    locus: list[list[_ReferenceRecord]] = []
+    chrom: str | None = None
+    reach = -1
+    for coordinate in coordinates:
+        first = coordinate[0]
+        if locus and (first.chrom != chrom or int(first.pos) > reach):
+            yield locus
+            locus = []
+            reach = -1
+        locus.append(coordinate)
+        chrom = first.chrom
+        for record in coordinate:
+            for alt in record.alts:
+                if classify_variant_type(record.ref, alt) == STAR_ALLELE_VARIANT_TYPE:
+                    continue
+                reach = max(reach, altered_span(int(record.pos), record.ref, alt).reach)
+    if locus:
+        yield locus
+
+
+def iter_screened_coordinates(
+    records: Iterable[_ReferenceRecord],
+    *,
+    sample_ids: tuple[str, ...],
+    path: Path,
+    context_key: str,
+) -> Iterator[tuple[list[_ReferenceRecord], QuarantinedCoordinate | None]]:
+    """Each coordinate of a sorted record stream, with the guard's verdict on it."""
+    for locus in iter_span_loci(
+        iter_coordinate_groups(records, path=path, context_key=context_key)
+    ):
+        verdicts = screen_locus_for_impossible_ploidy(locus, sample_ids=sample_ids)
+        for coordinate in locus:
+            yield coordinate, verdicts.get((coordinate[0].chrom, coordinate[0].pos))
 
 
 def write_ploidy_quarantine_table(path: Path, quarantine: PloidyQuarantine) -> None:
@@ -745,17 +933,18 @@ def _write_reference_tables(
             )
             allele_writer.writeheader()
             genotype_writer.writeheader()
-            # A coordinate at a time, not a record at a time. The guard's unit
-            # is the (chrom, pos) because that is the unit the arithmetic is
-            # impossible in: decomposition puts several alleles of one site on
-            # several records, and a sample's dosage is only impossible once
-            # they are added up.
-            for coordinate in iter_coordinate_groups(
+            # A coordinate at a time, not a record at a time, and judged with
+            # the coordinates whose alleles alter the same reference:
+            # decomposition puts several alleles of one site on several
+            # records, and a sample's dosage is only impossible once they are
+            # added up over the bases they alter.
+            for coordinate, quarantined in iter_screened_coordinates(
                 _iter_reference_records(
                     runtime_reference,
                     expected_samples=sample_ids,
                     bcftools=bcftools,
                 ),
+                sample_ids=sample_ids,
                 path=runtime_reference,
                 context_key="reference_vcf",
             ):
@@ -767,10 +956,6 @@ def _write_reference_tables(
                             "reference_vcf": str(reference_path),
                         },
                     )
-                quarantined = scan_coordinate_for_impossible_ploidy(
-                    coordinate,
-                    sample_ids=sample_ids,
-                )
                 if quarantined is not None:
                     quarantined_coordinates.append(quarantined)
                     continue

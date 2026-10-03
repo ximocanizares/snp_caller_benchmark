@@ -1292,7 +1292,8 @@ class PopPloidyQuarantineReport:
             POP_DASHBOARD_QUARANTINE_HEADING,
             "",
             "Decomposition can write genotypes no sample can carry -- more "
-            "alternate alleles at one coordinate than it has haplotypes. Each "
+            "alternate alleles over one reference base, or one insertion point, "
+            "than it has haplotypes. Each "
             "coordinate below was removed whole from every table on this page, "
             "because the corruption moves allele counts on alleles whose own "
             f"genotypes look possible. Rule: `{PLOIDY_QUARANTINE_RULE}`.",

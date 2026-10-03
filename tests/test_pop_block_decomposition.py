@@ -47,6 +47,7 @@ from snp_pipeline.pop_block_decomposition import (
 from snp_pipeline.pop_reference_tables import (
     ALLELE_FIELDNAMES,
     PLOIDY_QUARANTINE_FIELDNAMES,
+    PLOIDY_QUARANTINE_RULE,
     POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,
     POP_REFERENCE_ALLELES_SCHEMA_VERSION,
 )
@@ -507,7 +508,7 @@ def test_blocks_at_quarantined_coordinates_are_flagged_and_counted(tmp_path: Pat
                 "callset": "freebayes",
                 "chrom": "chr1",
                 "pos": "300",
-                "rule": "alt_dosage_over_coordinate_above_observed_ploidy",
+                "rule": PLOIDY_QUARANTINE_RULE,
                 "allele_row_count": "2",
                 "genotype_row_count": "4",
                 "violating_sample_count": "1",

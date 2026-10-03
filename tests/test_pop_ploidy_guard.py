@@ -11,9 +11,12 @@ reaches these tables.
 
 The guard stays, because the corruption is arithmetic and arithmetic does not
 care what produced it: a diploid sample cannot carry more than two alternate
-alleles at one coordinate. Summing each sample's ALT dosage across the
-non-star alleles published at a coordinate and comparing it with that sample's
-*observed* ploidy -- not a literal 2 -- finds it. The VCFs below are written by
+alleles over one piece of reference. Summing each sample's ALT dosage across
+the non-star alleles that alter one reference base, or insert at one point,
+and comparing it with that sample's *observed* ploidy -- not a literal 2 --
+finds it. Over reference and not over a position, because an indel's anchor
+base is not altered: VCF writes a substitution and the indel beside it at one
+POS, and a homozygous carrier of both is right. The VCFs below are written by
 hand, so what they test is the guard and not any normalization.
 
 These tests assert both halves of the property, because either alone can pass
@@ -442,3 +445,119 @@ def _write_population_config(tmp_path: Path) -> Path:
         encoding="utf-8",
     )
     return config
+
+
+# ---------------------------------------------------------------------------
+# The rule is about reference, not position: a sample's ALT dosage, summed over
+# the alleles that alter one reference base -- or insert at one point between
+# two bases -- cannot exceed its ploidy. An indel's anchor base is not altered,
+# so a substitution on the anchor and the indel beside it are two events on two
+# pieces of reference, even though VCF writes both at one POS.
+# ---------------------------------------------------------------------------
+
+_SPAN_CASES = {
+    # bcftools' atomization of FreeBayes' AC>C: A>C and AC>A at one POS. A
+    # homozygous carrier has four ALT alleles at the coordinate and at most two
+    # over any base -- the 8 coordinates the position rule quarantined.
+    "substitution_beside_a_deletion": (
+        ("chr1\t50\t.\tA\tC\t50\tPASS\t.\tGT\t1/1\t0/1\t0/0\n",
+         "chr1\t50\t.\tAC\tA\t50\tPASS\t.\tGT\t1/1\t0/1\t0/0\n"),
+        set(),
+    ),
+    # C>GGG: the substitution, and the insertion after the base it substitutes.
+    "substitution_beside_an_insertion": (
+        ("chr1\t50\t.\tA\tG\t50\tPASS\t.\tGT\t1/1\t0/0\t0/0\n",
+         "chr1\t50\t.\tA\tAT\t50\tPASS\t.\tGT\t1/1\t0/0\t0/0\n"),
+        set(),
+    ),
+    # A deletion ending where a substitution begins: adjacent, not overlapping.
+    "deletion_then_the_next_base": (
+        ("chr1\t50\t.\tAC\tA\t50\tPASS\t.\tGT\t1/1\t0/0\t0/0\n",
+         "chr1\t52\t.\tG\tT\t50\tPASS\t.\tGT\t1/1\t0/0\t0/0\n"),
+        set(),
+    ),
+    # Three ALT haplotypes over one base: still impossible.
+    "three_alts_over_one_base": (
+        ("chr1\t50\t.\tA\tC\t50\tPASS\t.\tGT\t1/1\t0/0\t0/0\n",
+         "chr1\t50\t.\tA\tG\t50\tPASS\t.\tGT\t0/1\t0/0\t0/0\n"),
+        {("chr1", "50")},
+    ),
+    # Two different insertions at one point, on both haplotypes each.
+    "two_insertions_at_one_point": (
+        ("chr1\t50\t.\tA\tAT\t50\tPASS\t.\tGT\t1/1\t0/0\t0/0\n",
+         "chr1\t50\t.\tA\tATT\t50\tPASS\t.\tGT\t1/1\t0/0\t0/0\n"),
+        {("chr1", "50")},
+    ),
+    # Two deletions from one anchor share the bases the shorter one deletes.
+    "deletions_sharing_a_base": (
+        ("chr1\t50\t.\tACG\tA\t50\tPASS\t.\tGT\t1/1\t0/0\t0/0\n",
+         "chr1\t50\t.\tAC\tA\t50\tPASS\t.\tGT\t0/1\t0/0\t0/0\n"),
+        {("chr1", "50")},
+    ),
+    # Reference, not position: a substitution inside a deletion written at an
+    # earlier POS -- the shape bcftools' split pass leaves at chr19:23561311
+    # when it left-aligns a deletion over a substitution atom of the same
+    # record. Both coordinates go, because both carry an allele over the base.
+    "substitution_inside_an_earlier_deletion": (
+        ("chr1\t50\t.\tAAGAAGG\tA\t50\tPASS\t.\tGT\t1/1\t0/0\t0/0\n",
+         "chr1\t51\t.\tA\tG\t50\tPASS\t.\tGT\t1/1\t0/0\t0/0\n"),
+        {("chr1", "50"), ("chr1", "51")},
+    ),
+    # And an insertion strictly inside a deletion.
+    "insertion_inside_an_earlier_deletion": (
+        ("chr1\t50\t.\tACGT\tA\t50\tPASS\t.\tGT\t1/1\t0/0\t0/0\n",
+         "chr1\t51\t.\tC\tCA\t50\tPASS\t.\tGT\t0/1\t0/0\t0/0\n"),
+        {("chr1", "50"), ("chr1", "51")},
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_SPAN_CASES))
+def test_the_guard_judges_dosage_over_reference_and_not_over_a_position(
+    tmp_path: Path, case: str
+) -> None:
+    rows, expected = _SPAN_CASES[case]
+    config, reference = _built_reference(tmp_path)
+    caller_vcf = tmp_path / "freebayes.normalized.vcf"
+    _write_vcf(caller_vcf, rows)
+
+    result = build_pop_caller_comparison(
+        config,
+        caller="freebayes",
+        caller_vcf=caller_vcf,
+        reference_alleles=reference.allele_table,
+        reference_genotypes=reference.genotype_table,
+    )
+
+    quarantine = _read_tsv(result.ploidy_quarantine_table)
+    assert {(row["chrom"], row["pos"]) for row in quarantine} == expected
+    published = {(row["chrom"], row["pos"]) for row in _read_tsv(result.caller_allele_table)}
+    assert published.isdisjoint(expected)
+    for row in quarantine:
+        assert row["rule"] == PLOIDY_QUARANTINE_RULE
+
+
+def test_a_violation_reports_the_dosage_over_the_base_it_happens_on(tmp_path: Path) -> None:
+    """S1 carries four ALT alleles at chr1:50 and three over its one base."""
+    config, reference = _built_reference(tmp_path)
+    caller_vcf = tmp_path / "freebayes.normalized.vcf"
+    _write_vcf(
+        caller_vcf,
+        (
+            "chr1\t50\t.\tA\tC\t50\tPASS\t.\tGT\t1/1\t0/0\t0/0\n",
+            "chr1\t50\t.\tA\tG\t50\tPASS\t.\tGT\t0/1\t0/0\t0/0\n",
+            "chr1\t50\t.\tAC\tA\t50\tPASS\t.\tGT\t0/1\t0/0\t0/0\n",
+        ),
+    )
+
+    result = build_pop_caller_comparison(
+        config,
+        caller="freebayes",
+        caller_vcf=caller_vcf,
+        reference_alleles=reference.allele_table,
+        reference_genotypes=reference.genotype_table,
+    )
+
+    (row,) = _read_tsv(result.ploidy_quarantine_table)
+    assert (row["pos"], row["violating_samples"], row["max_alt_dosage"]) == ("50", "S1=3/2", "3")
+    assert row["allele_row_count"] == "3"

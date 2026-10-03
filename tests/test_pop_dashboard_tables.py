@@ -1602,6 +1602,7 @@ def test_a_quarantine_table_at_an_unreadable_version_is_not_read_as_zero(
     tmp_path: Path,
 ) -> None:
     """A refused table costs the page that callset's count, and says so."""
+    from snp_pipeline.pop_reference_tables import POP_PLOIDY_QUARANTINE_SCHEMA_VERSION
     from snp_pipeline.reporting.pop_dashboard_tables import load_pop_ploidy_quarantine
 
     path = _write_quarantine_table(
@@ -1610,7 +1611,7 @@ def test_a_quarantine_table_at_an_unreadable_version_is_not_read_as_zero(
     )
     path.write_text(
         path.read_text(encoding="utf-8").replace(
-            "ibs-ploidy-quarantine-v1", "ibs-ploidy-quarantine-v0-unreadable"
+            POP_PLOIDY_QUARANTINE_SCHEMA_VERSION, "ibs-ploidy-quarantine-v0-unreadable"
         ),
         encoding="utf-8",
     )

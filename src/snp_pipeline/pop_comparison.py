@@ -41,12 +41,11 @@ from snp_pipeline.pop_reference_tables import (
     _write_header_only_table,
     STAR_ALLELE_VARIANT_TYPE,
     classify_variant_type,
-    iter_coordinate_groups,
+    iter_screened_coordinates,
     DecomposedRowSource,
     merge_decomposed_allele_rows,
     ploidy_quarantine_metadata,
     read_ploidy_quarantine_table,
-    scan_coordinate_for_impossible_ploidy,
     write_ploidy_quarantine_table,
 )
 
@@ -561,12 +560,13 @@ def _write_caller_tables(
             # A coordinate at a time, for the reason the reference writer
             # walks one: the impossible arithmetic only shows once the alleles
             # decomposition scattered over several records are added back up.
-            for coordinate in iter_coordinate_groups(
+            for coordinate, quarantined in iter_screened_coordinates(
                 _iter_reference_records(
                     runtime_caller_vcf,
                     expected_samples=sample_ids,
                     bcftools=bcftools,
                 ),
+                sample_ids=sample_ids,
                 path=runtime_caller_vcf,
                 context_key="caller_vcf",
             ):
@@ -579,10 +579,6 @@ def _write_caller_tables(
                             "caller_vcf": str(caller_vcf),
                         },
                     )
-                quarantined = scan_coordinate_for_impossible_ploidy(
-                    coordinate,
-                    sample_ids=sample_ids,
-                )
                 if quarantined is not None:
                     quarantined_coordinates.append(quarantined)
                     continue
