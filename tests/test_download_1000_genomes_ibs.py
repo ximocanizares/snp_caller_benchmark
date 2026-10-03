@@ -236,8 +236,11 @@ def test_main_has_no_default_location_and_says_what_to_pass(
     assert exited.value.code == 2
     assert no_download == []
     error = capsys.readouterr().err
+    assert "the following arguments are required" in error
     for option in missing:
-        assert f"{option} is required" in error
+        assert f"{option} is the directory" in error
+    for option in {"--metadata-dir", "--output-dir"} - set(missing):
+        assert f"{option} is the directory" not in error
     assert "There is no default" in error
     # Says what the metadata directory has to hold, so it can be found.
     if "--metadata-dir" in missing:
@@ -256,3 +259,14 @@ def test_main_reads_the_metadata_directory_it_is_given(
 
     assert code == 0
     assert no_download == [metadata]
+
+
+def test_the_usage_line_shows_both_directories_as_required(capsys) -> None:
+    with pytest.raises(SystemExit) as exited:
+        main(["--help"])
+
+    assert exited.value.code == 0
+    usage = " ".join(capsys.readouterr().out.split("\n\n")[0].split())
+    assert "--metadata-dir METADATA_DIR" in usage
+    assert "--output-dir OUTPUT_DIR" in usage
+    assert "[--metadata-dir" not in usage and "[--output-dir" not in usage

@@ -9,6 +9,7 @@ import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NoReturn
 from urllib.parse import urlparse
 
 from snp_pipeline.errors import InputValidationError, PipelineError
@@ -356,10 +357,26 @@ def _format_pipeline_error(error: PipelineError) -> str:
     return f"{type(error).__name__} [{error.code}]: {error}"
 
 
+class _ArgumentParser(argparse.ArgumentParser):
+    """argparse, with a missing required option explained, not only named."""
+
+    def __init__(self, *args: object, explanations: dict[str, str], **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+        self._explanations = explanations
+
+    def error(self, message: str) -> NoReturn:
+        if message.startswith("the following arguments are required"):
+            named = {name.strip() for name in message.split(":", 1)[1].split(",")}
+            explained = [
+                f"{option} is {meaning}."
+                for option, meaning in self._explanations.items()
+                if option in named
+            ]
+            message = f"{message}. {' '.join(explained)} There is no default location."
+        super().error(message)
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Download, verify, and index all 1000 Genomes IBS CRAM files."
-    )
     metadata_files = (POPULATION_FILE, *SEQUENCE_INDEX_FILES)
     metadata_help = (
         "the directory holding the 1000 Genomes metadata: "
@@ -369,28 +386,21 @@ def main(argv: list[str] | None = None) -> int:
         "the directory the CRAM files and their CRAI indexes are written to; "
         "existing files with the expected MD5 are reused"
     )
+    parser = _ArgumentParser(
+        description="Download, verify, and index all 1000 Genomes IBS CRAM files.",
+        explanations={"--metadata-dir": metadata_help, "--output-dir": output_help},
+    )
     # Required, with no default: these used to name one machine's directories,
     # which on any other machine read nothing or wrote somewhere nobody chose.
-    # Checked below rather than by argparse, so the error says what to pass.
     required = parser.add_argument_group("required arguments")
-    required.add_argument("--metadata-dir", type=Path, help=f"{metadata_help}.")
-    required.add_argument("--output-dir", type=Path, help=f"{output_help}.")
+    required.add_argument("--metadata-dir", type=Path, required=True, help=f"{metadata_help}.")
+    required.add_argument("--output-dir", type=Path, required=True, help=f"{output_help}.")
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--retries", type=int, default=3)
     parser.add_argument("--timeout", type=float, default=60.0)
     parser.add_argument("--samtools", default="samtools")
     args = parser.parse_args(argv)
 
-    missing = [
-        f"{option} is required: {meaning}."
-        for option, value, meaning in (
-            ("--metadata-dir", args.metadata_dir, metadata_help),
-            ("--output-dir", args.output_dir, output_help),
-        )
-        if value is None
-    ]
-    if missing:
-        parser.error(" ".join(missing) + " There is no default location.")
     if args.threads < 1:
         parser.error("--threads must be at least 1")
     if args.retries < 1:
