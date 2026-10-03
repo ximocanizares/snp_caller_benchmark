@@ -71,12 +71,18 @@ pins each one's SHA-256 and extent, and `--check` verifies them. A region
 file whose checksum stops matching is a different experiment, not a corrected
 one — bump the manifest entry in the same commit that regenerated it.
 
-A value that is not a location the configuration models -- where a one-off
-download or extraction writes, say -- is a required argument with no default,
-and leaving it out fails naming what to pass. The join_per_sample_vcfs
+What is never a default is a machine-specific absolute location: a data disk,
+a home directory, a checkout beside this one. Such a location comes from the
+machine configuration or, where the configuration does not model it -- where a
+one-off download or extraction writes, say -- from a required argument, and
+leaving it out fails naming what to pass. A default relative to the workspace,
+such as `results/<experiment>/...` or `data/...`, is fine: it resolves inside
+the study that runs it (`SNP_PIPELINE_WORKSPACE_ROOT`, or the working
+directory), never against the toolkit's own tree. The join_per_sample_vcfs
 checkout is `container.join_repo`; host-side stages that record its commit
-take it from what the container mounts at /opt/join_per_sample_vcfs and only
-check `SNP_PIPELINE_JOIN_REPO` against it.
+take it from what the container mounts at /opt/join_per_sample_vcfs, refuse
+to run when it mounts nothing there, and only check `SNP_PIPELINE_JOIN_REPO`
+against it.
 
 `test_no_machine_paths.py` guards the rule across the tracked source (`src/`,
 `scripts/`, `marimo/`, `config/*.example.yaml`; a walk of the same paths
