@@ -145,7 +145,7 @@ def machine_vcf_dir(root: Path, value: object, machine: MachineConfig) -> tuple[
             f"inputs.vcf_dir is {value!r}. It names where this machine keeps the "
             "1000 Genomes VCFs, so it comes from the machine configuration: write "
             "{dataset: <name>, template: <name>}, naming "
-            "datasets.<dataset>.templates.<template> in config/machine.local.yaml, "
+            f"datasets.<dataset>.templates.<template> in {machine.path}, "
             "whose value is the directory. There is no default.",
             code="REGIONAL_CONFIG_INVALID",
             context={"field": "inputs.vcf_dir", "machine_config": str(machine.path)},
@@ -168,11 +168,16 @@ def load_config(path: Path, root: Path, machine: MachineConfig) -> Config:
             f"Invalid config: {exc}", code="REGIONAL_CONFIG_INVALID"
         ) from exc
     if isinstance(raw, dict) and raw.get("schema_version") == _PREVIOUS_CONFIG_SCHEMA:
+        inputs = raw.get("inputs")
+        previous = inputs.get("vcf_dir") if isinstance(inputs, dict) else None
         raise InputValidationError(
-            f"{path} is {_PREVIOUS_CONFIG_SCHEMA}, whose inputs.vcf_dir was a path. "
-            f"Make it {CONFIG_SCHEMA}: inputs.vcf_dir names a template of the machine "
-            "configuration, {dataset: <name>, template: <name>}, whose value is that path.",
+            f"{path} is {_PREVIOUS_CONFIG_SCHEMA}, whose inputs.vcf_dir holds the path "
+            f"{previous!r}. Move that path into the machine configuration, {machine.path}, "
+            "as datasets.<dataset>.templates.<template>; then make the run configuration "
+            f"{CONFIG_SCHEMA}, with inputs.vcf_dir: {{dataset: <dataset>, template: "
+            "<template>}.",
             code="REGIONAL_CONFIG_INVALID",
+            context={"vcf_dir": str(previous), "machine_config": str(machine.path)},
         )
     if not isinstance(raw, dict) or raw.get("schema_version") != CONFIG_SCHEMA:
         raise InputValidationError(

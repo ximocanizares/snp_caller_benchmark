@@ -177,16 +177,41 @@ def test_a_vcf_directory_template_with_fields_is_refused(tmp_path: Path) -> None
     assert raised.value.code == "MACHINE_CONFIG_TEMPLATE_FIELD_MISSING"
 
 
-def test_a_v1_run_configuration_is_refused_saying_what_changed(tmp_path: Path) -> None:
+def test_a_v1_run_configuration_is_refused_saying_what_to_do_with_its_path(
+    tmp_path: Path,
+) -> None:
     raw = base_config(tmp_path)
     raw["schema_version"] = "ibs-regional-imputation-inputs-config-v1"
+    raw["inputs"]["vcf_dir"] = "/disk/1000genomes/vcfs_original"  # type: ignore[index]
 
     with pytest.raises(InputValidationError) as raised:
         write_config(tmp_path, raw)
 
     assert raised.value.code == "REGIONAL_CONFIG_INVALID"
-    assert CONFIG_SCHEMA in str(raised.value)
-    assert "inputs.vcf_dir" in str(raised.value)
+    message = str(raised.value)
+    assert CONFIG_SCHEMA in message
+    # The value it found, where it goes, and in which file.
+    assert "'/disk/1000genomes/vcfs_original'" in message
+    assert "datasets.<dataset>.templates.<template>" in message
+    assert str(tmp_path / "machine.yaml") in message
+
+
+def test_a_written_path_is_refused_naming_the_machine_configuration_in_use(
+    tmp_path: Path,
+) -> None:
+    """Not config/machine.local.yaml when --machine-config or
+    SNP_PIPELINE_CONFIG names another file."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    machine = load_machine_config(write_machine(elsewhere))
+    raw = base_config(tmp_path)
+    raw["inputs"]["vcf_dir"] = "/disk/vcfs"  # type: ignore[index]
+
+    with pytest.raises(InputValidationError) as raised:
+        write_config(tmp_path, raw, machine)
+
+    assert str(elsewhere / "machine.yaml") in str(raised.value)
+    assert "machine.local.yaml" not in str(raised.value)
 
 
 def test_main_without_a_machine_configuration_says_what_to_do(
