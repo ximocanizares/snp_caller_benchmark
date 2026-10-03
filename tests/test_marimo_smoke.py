@@ -1254,6 +1254,107 @@ def test_the_population_page_declares_the_quarantine_even_when_it_is_empty(
     assert "cannot say whether" in unchecked
     assert "That is not the same as none" in unchecked
     assert "checked, no coordinate removed" not in unchecked
+
+
+# Appended to tests/test_marimo_smoke.py: where the audit panel looks for what
+# the page read.
+
+
+@pytest.mark.parametrize("root_form", ["relative", "absolute"])
+def test_the_ibs_audit_panel_finds_the_files_the_page_read(
+    tmp_path: Path, root_form: str
+) -> None:
+    """Each audited artifact is looked up where the page read it, once.
+
+    The page's default root, ``results/ibs_population_benchmark``, is
+    relative: it resolves against the study the dashboard runs in. Every path
+    the audit panel is handed is already built from that root, and the panel
+    joined the root onto any relative path a second time -- so it looked under
+    ``results/ibs_population_benchmark/results/ibs_population_benchmark/`` and
+    listed every file as absent, with no size and no file count, beside panels
+    drawn from those very files. The other renders of this page pass an
+    absolute root, which the join leaves alone, so none of them could see it.
+
+    The render runs from a study holding the tree, as the launcher runs it,
+    and is asserted for both forms of the root.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from test_pop_dashboard_tables import (  # noqa: PLC0415
+        FIXTURE_CALLERS,
+        write_pop_dashboard_fixture,
+    )
+
+    study = tmp_path / "study"
+    relative_root = Path("results") / "ibs_population_benchmark"
+    root = write_pop_dashboard_fixture(study / relative_root)
+    # One caller run, so the directory row and the per-caller rows have
+    # something on disk to find too.
+    caller_dir = root / "callers" / "freebayes"
+    caller_dir.mkdir(parents=True)
+    (caller_dir / "run_manifest.json").write_text('{"caller": "freebayes"}\n', encoding="utf-8")
+    (caller_dir / "runtime.tsv").write_text("caller\twall_seconds\n", encoding="utf-8")
+
+    page = _export_notebook(
+        Path(__file__).resolve().parents[1] / "marimo" / "population_dashboard.py",
+        tmp_path / "unused_results",
+        study,
+        extra_env={
+            "IBS_DASHBOARD_ROOT": str(relative_root if root_form == "relative" else root)
+        },
+        label=f"audit_{root_form}",
+    )
+    assert failed_cells(page) == [], failed_cells(page)
+    audited = _rendered_table_with(
+        _rendered_tables(page), {"table", "path", "exists", "size", "files"}
+    )
+    by_path = {row["path"]: row for row in audited}
+
+    written = [
+        "callers",
+        "callers/freebayes/runtime.tsv",
+        "callers/freebayes/run_manifest.json",
+        *(
+            f"tables/{name}"
+            for name in (
+                "allele_concordance_summary.tsv",
+                "genotype_concordance_summary.tsv",
+                "sample_concordance_summary.tsv",
+                "allele_frequency_summary.tsv",
+                "quality_filter_summary.tsv",
+                "genotype_quality_summary.tsv",
+            )
+        ),
+        "population_structure/union/distance_metrics.tsv",
+        "population_structure/union/distance_matrix_correlation.tsv",
+        *(f"comparisons/{caller}/allele_frequency.tsv" for caller in FIXTURE_CALLERS),
+    ]
+    # Named relative to the root, as the panel names them; a doubled root
+    # would show up here as a path this list does not hold.
+    assert set(written) <= set(by_path), sorted(by_path)
+    for relative in written:
+        row = by_path[relative]
+        on_disk = root / relative
+        assert row["exists"] == "yes", row
+        assert row["size"] != "", row
+        expected_files = sum(1 for path in on_disk.rglob("*") if path.is_file())
+        assert row["files"] == (str(expected_files) if on_disk.is_dir() else "1"), row
+        assert "missing" not in row["notes"], row
+    for caller in FIXTURE_CALLERS:
+        detail = by_path[f"comparisons/{caller}/allele_frequency.tsv"]
+        lines = (root / "comparisons" / caller / "allele_frequency.tsv").read_text(
+            encoding="utf-8"
+        ).splitlines()
+        assert detail["rows"] == str(len(lines) - 1), detail
+
+    # And a file that is not there still says so: the panel reports the disk,
+    # it does not mark everything present.
+    for row in audited:
+        assert row["exists"] == ("yes" if (root / row["path"]).exists() else "no"), row
+    absent = by_path[f"comparisons/{FIXTURE_CALLERS[0]}/genotype_concordance.tsv"]
+    assert absent["exists"] == "no"
+    assert absent["size"] == ""
+
+
 # Appended to tests/test_marimo_smoke.py: the two panels that resolved a run
 # directory by reading its run id.
 

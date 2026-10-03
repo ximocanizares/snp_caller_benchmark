@@ -3617,23 +3617,29 @@ def _(
         artifact_format="TSV",
         notes="",
     ):
-        _path = path if path.is_absolute() else pop_root / path
+        # `path` is used as given. Every caller builds it from the roots the
+        # page read from -- pop_root, the tables root, a caller or comparison
+        # directory under them -- so a relative one is already relative to the
+        # working directory, exactly as the readers opened it. Joining pop_root
+        # onto it again looked for the default root's files under
+        # results/ibs_population_benchmark/results/ibs_population_benchmark/
+        # and reported every one of them absent.
         _rows = str(rows) if rows not in ("", None) else ""
         _notes = notes
         if not _rows and artifact_format == "TSV":
-            _rows, _count_note = _tsv_row_count(_path)
+            _rows, _count_note = _tsv_row_count(path)
             _notes = "; ".join(value for value in (_notes, _count_note) if value)
         return {
             "section": section,
             "figure_or_view": figure,
             "table": table,
             "format": artifact_format,
-            "path": _relative_path(_path),
-            "exists": "yes" if _path.exists() else "no",
+            "path": _relative_path(path),
+            "exists": "yes" if path.exists() else "no",
             "rows": _rows,
             "schema_version": schema_version,
-            "size": _artifact_size(_path),
-            "files": _artifact_file_count(_path),
+            "size": _artifact_size(path),
+            "files": _artifact_file_count(path),
             "notes": _notes,
         }
 
