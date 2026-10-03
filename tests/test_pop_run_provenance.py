@@ -387,6 +387,59 @@ def test_nothing_built_from_a_dirty_checkout_is_reused(
     assert len(executed) == planned
 
 
+def test_a_clean_run_rebuilds_what_a_dirty_run_built_at_the_same_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
+) -> None:
+    """Same commit, same image: only the dirty flag tells the two apart, so it
+    has to be in the fingerprint, or the clean run claims the dirty tree's work."""
+    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
+    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
+    executed = _install_fake_callers(monkeypatch, pop_join_per_sample)
+    fake_podman.dirty = True
+
+    _run("join_per_sample", config, output_dir)
+    planned = len(executed)
+    executed.clear()
+    fake_podman.dirty = False
+    _run("join_per_sample", config, output_dir)
+
+    assert len(executed) == planned
+
+
+def test_the_glnexus_stage_is_fingerprinted_as_glnexus(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
+) -> None:
+    """Each stage's sidecar names the tool that made its output: DeepVariant's
+    gVCFs DeepVariant, the cohort VCF GLnexus, each with the image it ran in."""
+    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
+    output_dir = tmp_path / "results" / "callers" / "deepvariant_glnexus"
+    _install_fake_callers(monkeypatch, pop_deepvariant_glnexus)
+
+    _run("deepvariant_glnexus", config, output_dir)
+
+    def recorded(sidecar: Path) -> dict[str, Any]:
+        parameters = json.loads(sidecar.read_text(encoding="utf-8"))["payload"]["parameters"]
+        return {key: parameters[key] for key in ("stage", "caller_version", "container_image_id")}
+
+    glnexus = sorted((output_dir / "parts").glob("*/raw.vcf.gz.fingerprint.json"))
+    deepvariant = sorted(
+        (output_dir / "intermediate" / "deepvariant").glob("*/*/*.g.vcf.gz.fingerprint.json")
+    )
+    assert glnexus and deepvariant
+    for sidecar in glnexus:
+        assert recorded(sidecar) == {
+            "stage": "GLnexus",
+            "caller_version": FAKE_GLNEXUS_RELEASE,
+            "container_image_id": FAKE_IMAGE_ID,
+        }
+    for sidecar in deepvariant:
+        assert recorded(sidecar) == {
+            "stage": "DeepVariant",
+            "caller_version": fake_podman.deepvariant["caller_version"],
+            "container_image_id": fake_podman.deepvariant["container_image_id"],
+        }
+
+
 def test_deepvariant_runs_the_image_it_measured(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
 ) -> None:

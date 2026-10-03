@@ -319,3 +319,49 @@ def test_a_stage_made_by_another_caller_is_made_again(
     assert run_stage(ANOTHER_CALLER).skipped is False, (
         f"{caller} reused a stage another caller made"
     )
+
+
+def test_the_glnexus_stage_answers_to_glnexus_and_not_to_deepvariant(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The cohort call is GLnexus's output. Another GLnexus makes it again;
+    another DeepVariant does not, since the gVCFs it reads would have changed
+    first and are inputs of their own."""
+    output_path = tmp_path / "part" / "raw.vcf.gz"
+    stage = pop_deepvariant_glnexus._PlannedStage(
+        stage="GLnexus",
+        sample_id=None,
+        output_path=output_path,
+        command=("run_glnexus",),
+        index_output=True,
+    )
+    monkeypatch.setattr(pop_deepvariant_glnexus, "_stage_input_paths", lambda **_: ())
+    monkeypatch.setattr(pop_deepvariant_glnexus, "_run_checked", lambda *a, **k: None)
+    monkeypatch.setattr(
+        pop_deepvariant_glnexus, "run_command_with_resource_telemetry", _telemetry(output_path)
+    )
+    budget = pop_deepvariant_glnexus.DeepVariantGlnexusBudget(
+        jobs=1, threads_per_job=1, max_total_threads=1, memory_per_job_gb=1.0, max_memory_gb=1.0
+    )
+
+    def run(*, deepvariant: CallerProvenance, glnexus: CallerProvenance):
+        return pop_deepvariant_glnexus._run_stage(
+            config=SimpleNamespace(project_root=tmp_path),
+            partition=SimpleNamespace(partition_id="0001_all_regions", chrom="all_regions"),
+            part_dir=tmp_path / "part",
+            stage=stage,
+            force=False,
+            telemetry_interval=1.0,
+            budget=budget,
+            provenance=pop_deepvariant_glnexus.DeepVariantGlnexusProvenance(
+                deepvariant=deepvariant, glnexus=glnexus
+            ),
+        )
+
+    assert run(deepvariant=CALLER, glnexus=CALLER).skipped is False
+    assert run(deepvariant=ANOTHER_CALLER, glnexus=CALLER).skipped is True, (
+        "the GLnexus stage was made again for another DeepVariant"
+    )
+    assert run(deepvariant=CALLER, glnexus=ANOTHER_CALLER).skipped is False, (
+        "the GLnexus stage was reused although GLnexus changed"
+    )
