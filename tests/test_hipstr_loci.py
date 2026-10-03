@@ -1218,11 +1218,23 @@ def test_the_checkout_is_the_one_the_container_mounts(tmp_path: Path) -> None:
     assert resolve(mounts=join_mounts(mounted)) == mounted
 
 
-def test_without_a_mount_the_checkout_is_the_configured_one(tmp_path: Path) -> None:
+def test_a_configured_checkout_the_container_does_not_mount_is_refused(
+    tmp_path: Path,
+) -> None:
+    """As run_caller.sh refuses: the configuration says what a container
+    created from it would mount, not what this one runs."""
     configured = tmp_path / "join"
     configured.mkdir()
 
-    assert resolve(configured=configured) == configured
+    with pytest.raises(InputValidationError) as raised:
+        resolve(configured=configured)
+
+    assert raised.value.code == "POP_VAR_CALLER_REPOSITORY_UNKNOWN"
+    message = str(raised.value)
+    assert f"mounts nothing at {JOIN_REPO_DESTINATION}" in message
+    assert str(configured) in message
+    assert "Declare container.join_repo" in message
+    assert "down, then up" in message
 
 
 def test_a_checkout_named_on_the_command_line_is_still_taken(tmp_path: Path) -> None:
@@ -1326,8 +1338,8 @@ def test_the_build_records_the_checkout_the_container_mounts(
 
 
 @needs_git
-def test_the_build_takes_the_configured_checkout_when_the_container_mounts_none(
-    tmp_path: Path, monkeypatch
+def test_the_build_refuses_a_configured_checkout_the_container_does_not_mount(
+    tmp_path: Path, monkeypatch, capsys
 ) -> None:
     monkeypatch.delenv("SNP_PIPELINE_JOIN_REPO", raising=False)
     project = build_loci_project(tmp_path)
@@ -1338,9 +1350,13 @@ def test_the_build_takes_the_configured_checkout_when_the_container_mounts_none(
     )
     monkeypatch.chdir(project["study"])
 
-    assert run_loci_main_naming_no_repository(project) == 0
+    code = run_loci_main_naming_no_repository(project)
 
-    assert recorded_repository(project) == str(project["repository"].resolve())
+    assert code == InputValidationError.default_exit_code
+    error = capsys.readouterr().err
+    assert "POP_VAR_CALLER_REPOSITORY_UNKNOWN" in error
+    assert "recreate the container" in error
+    assert not (project["study"] / "data" / "hipstr_loci").exists()
 
 
 @needs_git

@@ -1359,11 +1359,16 @@ def resolve_pop_var_caller_repository(
     """The Pop_var_caller checkout whose commit the loci record.
 
     It is the checkout the development container mounts at
-    JOIN_REPO_CONTAINER_PATH, as podman reports it, or else the machine
-    configuration's ``container.join_repo`` (``configured``, already resolved
-    against the workspace); ``--pop-var-caller-repo`` (``given``) may name it
-    too. Every one of them that names a checkout must name the same one,
-    through symlinks, as run_caller.sh requires for join_per_sample.
+    JOIN_REPO_CONTAINER_PATH, as podman reports it. ``--pop-var-caller-repo``
+    (``given``) may name it instead, for a container that runs the binary from
+    another mount; the binary checks that follow tie it to what runs. The
+    machine configuration's ``container.join_repo`` (``configured``, resolved
+    against the workspace) is never a source on its own: it says what a
+    container created from it would mount, not what this one does. When the
+    container mounts nothing there and no checkout is given, the build is
+    refused, as run_caller.sh refuses join_per_sample, with the same remedy.
+    Every one of these that names a checkout must name the same one, through
+    symlinks.
 
     SNP_PIPELINE_JOIN_REPO (``environment``) is checked against the result and
     never used in its place. It used to be enough on its own: a variable on the
@@ -1371,6 +1376,33 @@ def resolve_pop_var_caller_repository(
     tree's commit for a binary built from another.
     """
     mounted = mount_source(mounts, JOIN_REPO_CONTAINER_PATH)
+    if mounted is None and given is None:
+        declared = (
+            f" The machine configuration declares container.join_repo ({configured}), "
+            f"but container {container_name} was created without it."
+            if configured is not None
+            else ""
+        )
+        unused = (
+            f" {JOIN_REPOSITORY_ENV_VAR} is set, but it is only checked against the "
+            "checkout, never used in its place."
+            if environment
+            else ""
+        )
+        raise InputValidationError(
+            f"Container {container_name} mounts nothing at {JOIN_REPO_CONTAINER_PATH}, "
+            f"so there is no Pop_var_caller checkout to record.{declared} Declare "
+            "container.join_repo in the workspace's config/machine.local.yaml and "
+            "recreate the container (the toolkit's scripts/container.sh down, then up), "
+            "or name the checkout of the binary it runs with --pop-var-caller-repo. Its "
+            f"commit is part of the loci's provenance.{unused}",
+            code="POP_VAR_CALLER_REPOSITORY_UNKNOWN",
+            context={
+                "container": container_name,
+                "container_path": JOIN_REPO_CONTAINER_PATH,
+                "configured": str(configured) if configured is not None else None,
+            },
+        )
     sources = [
         (option, Path(value))
         for option, value in (
@@ -1384,31 +1416,13 @@ def resolve_pop_var_caller_repository(
         )
         if value is not None
     ]
-    if not sources:
-        unused = (
-            f" {JOIN_REPOSITORY_ENV_VAR} is set, but it is only checked against "
-            "these, never used in their place."
-            if environment
-            else ""
-        )
-        raise InputValidationError(
-            "No Pop_var_caller checkout to record: container "
-            f"{container_name} mounts nothing at {JOIN_REPO_CONTAINER_PATH}, the machine "
-            "configuration declares no container.join_repo, and --pop-var-caller-repo "
-            "was not given. Declare container.join_repo in the workspace's "
-            "config/machine.local.yaml and recreate the container (the toolkit's "
-            "scripts/container.sh down, then up), or pass --pop-var-caller-repo. Its "
-            f"commit is part of the loci's provenance.{unused}",
-            code="POP_VAR_CALLER_REPOSITORY_UNKNOWN",
-            context={"container": container_name, "container_path": JOIN_REPO_CONTAINER_PATH},
-        )
     resolved = {source: Path(os.path.realpath(path)) for source, path in sources}
     if len(set(resolved.values())) > 1:
         listing = "\n".join(f"  {source}: {path}" for source, path in sources)
         raise InputValidationError(
             f"These name different Pop_var_caller checkouts:\n{listing}\n"
             "Make them agree. If the container mounts another checkout than "
-            f"container.join_repo declares, {RECREATE_HINT}",
+            f"container.join_repo declares: {RECREATE_HINT}",
             code="POP_VAR_CALLER_REPOSITORY_MISMATCH",
             context={"sources": {source: str(path) for source, path in sources}},
         )
@@ -1492,8 +1506,9 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help=(
             "Host checkout of Pop_var_caller. Default: the checkout the development "
-            f"container mounts at {JOIN_REPO_CONTAINER_PATH}, else the machine "
-            "configuration's container.join_repo; each one given must name the same "
+            f"container mounts at {JOIN_REPO_CONTAINER_PATH}; with nothing mounted "
+            "there and no checkout given, the build is refused. The machine "
+            "configuration's container.join_repo, if declared, must name the same "
             f"checkout, and so must ${JOIN_REPOSITORY_ENV_VAR} if it is set."
         ),
     )
