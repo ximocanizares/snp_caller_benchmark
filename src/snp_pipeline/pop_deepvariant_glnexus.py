@@ -14,6 +14,11 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from snp_pipeline.errors import CallerExecutionError, InputValidationError
+from snp_pipeline.pop_caller_provenance import (
+    CallerProvenance,
+    measure_caller_provenance,
+    provenance_metadata,
+)
 from snp_pipeline.pop_freebayes import FreeBayesPartition, build_chromosome_partitions
 from snp_pipeline.population import (
     CanonicalVcfNormalizationResult,
@@ -44,8 +49,38 @@ from snp_pipeline.resources import (
 
 
 DEFAULT_OUTPUT_DIR = Path("results/ibs_population_benchmark/callers/deepvariant_glnexus")
-PARTITION_SCHEMA_VERSION = "ibs-deepvariant-glnexus-partition-v1"
-RUN_SCHEMA_VERSION = "ibs-deepvariant-glnexus-population-run-v1"
+# v2, both: the run and each partition record the callers they ran --
+# caller_version and container_image, _id and _digest for DeepVariant, which
+# runs in its own image, and the same under "glnexus" for GLnexus, which runs
+# in the development container. A v1 record names neither.
+PARTITION_SCHEMA_VERSION = "ibs-deepvariant-glnexus-partition-v2"
+RUN_SCHEMA_VERSION = "ibs-deepvariant-glnexus-population-run-v2"
+
+
+@dataclass(frozen=True)
+class DeepVariantGlnexusProvenance:
+    """The two tools this caller runs, each in its own image."""
+
+    deepvariant: CallerProvenance
+    glnexus: CallerProvenance
+
+    def for_stage(self, stage: str) -> CallerProvenance:
+        return self.glnexus if stage == "GLnexus" else self.deepvariant
+
+
+def _provenance_metadata(provenance: DeepVariantGlnexusProvenance | None) -> dict[str, Any]:
+    """DeepVariant's fields where GIAB records them, GLnexus's beside them.
+
+    Null in a dry run, which calls neither.
+    """
+    return {
+        **provenance_metadata(
+            provenance.deepvariant if provenance is not None else None, checkout=False
+        ),
+        "glnexus": provenance_metadata(
+            provenance.glnexus if provenance is not None else None, checkout=False
+        ),
+    }
 
 
 @dataclass(frozen=True)
@@ -125,6 +160,16 @@ def run_deepvariant_glnexus_population(
     glnexus_config = _glnexus_config(caller_config)
     budget = _execution_budget(config.raw, caller_config)
     telemetry_interval = telemetry_sampling_interval_seconds(config.raw)
+    # Before anything is written or called: a run that cannot name the callers
+    # it would run is refused, never recorded as unknown. A dry run calls none.
+    provenance = (
+        None
+        if dry_run
+        else DeepVariantGlnexusProvenance(
+            deepvariant=measure_caller_provenance("deepvariant", workspace=config.project_root),
+            glnexus=measure_caller_provenance("glnexus", workspace=config.project_root),
+        )
+    )
     run_output_dir = output_dir or _configured_output_dir(config.raw)
     run_output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -165,6 +210,7 @@ def run_deepvariant_glnexus_population(
             telemetry_interval=telemetry_interval,
             dry_run=dry_run,
             force=force,
+            provenance=provenance,
         )
         for partition in partitions
     ]
@@ -203,6 +249,7 @@ def run_deepvariant_glnexus_population(
         partitioning_strategy=partitioning_strategy,
         budget=budget,
         telemetry_interval=telemetry_interval,
+        provenance=provenance,
     )
     _write_runtime_tsv(run_output_dir / "runtime.tsv", partition_results)
     return DeepVariantGlnexusRunResult(
@@ -268,6 +315,7 @@ def _run_partition(
     telemetry_interval: float,
     dry_run: bool,
     force: bool,
+    provenance: DeepVariantGlnexusProvenance | None,
 ) -> DeepVariantGlnexusPartitionResult:
     part_dir = output_dir / "parts" / partition.partition_id
     part_dir.mkdir(parents=True, exist_ok=True)
@@ -292,6 +340,7 @@ def _run_partition(
         dry_run=dry_run,
         status="planned" if dry_run else "running",
         budget=budget,
+        provenance=provenance,
     )
 
     if dry_run:
@@ -309,6 +358,7 @@ def _run_partition(
             dry_run=True,
             status="dry_run",
             budget=budget,
+            provenance=provenance,
         )
         return DeepVariantGlnexusPartitionResult(
             partition=partition,
@@ -317,6 +367,7 @@ def _run_partition(
             stages=tuple(results),
         )
 
+    assert provenance is not None
     results = []
     try:
         for stage in stages:
@@ -329,6 +380,7 @@ def _run_partition(
                     force=force,
                     telemetry_interval=telemetry_interval,
                     budget=budget,
+                    provenance=provenance,
                 )
             )
     except CallerExecutionError:
@@ -340,6 +392,7 @@ def _run_partition(
             dry_run=False,
             status="failed",
             budget=budget,
+            provenance=provenance,
         )
         raise
 
@@ -351,6 +404,7 @@ def _run_partition(
         dry_run=False,
         status="success",
         budget=budget,
+        provenance=provenance,
     )
     return DeepVariantGlnexusPartitionResult(
         partition=partition,
@@ -496,18 +550,24 @@ def _build_glnexus_command(
     ]
 
 
-def _stage_environment(budget: DeepVariantGlnexusBudget) -> dict[str, str]:
-    """Carry the budget into the DeepVariant container.
+def _stage_environment(
+    budget: DeepVariantGlnexusBudget, *, deepvariant_image_id: str | None = None
+) -> dict[str, str]:
+    """Carry the budget, and the image the run measured, into the DeepVariant container.
 
     `run_deepvariant.sh` takes positional arguments and passes the rest
     straight through to the tool, so a new flag would collide; the container
     limits are read from the environment instead. Without them every
-    concurrent job may take the whole machine.
+    concurrent job may take the whole machine. It runs the image named by
+    SNP_PIPELINE_CALLER_IMAGE_ID, as run_caller hands it: the id the run
+    records, not a tag that may be pulled again mid-run.
     """
     environment = {
         **os.environ,
         "DEEPVARIANT_CPUS": str(budget.threads_per_job),
     }
+    if deepvariant_image_id is not None:
+        environment["SNP_PIPELINE_CALLER_IMAGE_ID"] = deepvariant_image_id
     if budget.memory_was_configured:
         environment["DEEPVARIANT_MEMORY_GB"] = whole_gigabytes(budget.memory_per_job_gb)
     return environment
@@ -522,6 +582,7 @@ def _run_stage(
     force: bool,
     telemetry_interval: float,
     budget: DeepVariantGlnexusBudget,
+    provenance: DeepVariantGlnexusProvenance,
 ) -> DeepVariantGlnexusStageResult:
     output_index = Path(f"{stage.output_path}.tbi")
     output_paths = (
@@ -540,6 +601,10 @@ def _run_stage(
             "stage": stage.stage,
             "sample_id": stage.sample_id,
             "index_output": stage.index_output,
+            # The tool this stage runs: another DeepVariant or GLnexus, or
+            # another image, is another caller, and what it made is not this
+            # run's to reuse.
+            **provenance.for_stage(stage.stage).fingerprint_parameters(),
         },
         project_root=config.project_root,
     )
@@ -575,7 +640,9 @@ def _run_stage(
         stderr_path=stderr_path,
         resource_usage_path=resource_usage_path,
         sampling_interval_seconds=telemetry_interval,
-        env=_stage_environment(budget),
+        env=_stage_environment(
+            budget, deepvariant_image_id=provenance.deepvariant.container_image_id
+        ),
     )
     runtime_seconds = completed.telemetry.duration_seconds
     if completed.exit_code != 0:
@@ -738,6 +805,7 @@ def _write_global_metadata(
     partitioning_strategy: str,
     budget: DeepVariantGlnexusBudget,
     telemetry_interval: float,
+    provenance: DeepVariantGlnexusProvenance | None,
 ) -> None:
     payload = {
         "schema_version": RUN_SCHEMA_VERSION,
@@ -747,6 +815,7 @@ def _write_global_metadata(
         "caller_engine": POP_CALLER_ENGINE_LABELS["deepvariant_glnexus"],
         "mode": "deepvariant_gvcf_glnexus_partitioned",
         "dry_run": dry_run,
+        **_provenance_metadata(provenance),
         "reference_fasta": _project_path(config, config.reference_fasta),
         "regions_bed": _project_path(config, config.regions_bed),
         "sample_table": _project_path(config, config.sample_table),
@@ -835,6 +904,7 @@ def _write_partition_metadata(
     dry_run: bool,
     status: str,
     budget: DeepVariantGlnexusBudget,
+    provenance: DeepVariantGlnexusProvenance | None,
 ) -> None:
     payload = {
         "schema_version": PARTITION_SCHEMA_VERSION,
@@ -844,6 +914,9 @@ def _write_partition_metadata(
         "mode": "deepvariant_gvcf_glnexus_partition",
         "dry_run": dry_run,
         "status": status,
+        # The run's callers: a reused stage was made by them too, because its
+        # fingerprint holds the tool that made it.
+        **_provenance_metadata(provenance),
         "partition": {
             "partition_id": partition.partition_id,
             "chrom": partition.chrom,

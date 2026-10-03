@@ -90,6 +90,7 @@ def test_the_derived_artifact_writer_is_the_only_deliberate_omission() -> None:
 # the production path, and then run again; whatever the second call reports has
 # to have come off the sidecar the first one wrote.
 
+from dataclasses import replace  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 
 from snp_pipeline import (  # noqa: E402
@@ -98,8 +99,23 @@ from snp_pipeline import (  # noqa: E402
     pop_gatk,
     pop_join_per_sample,
 )
+from snp_pipeline.pop_caller_provenance import CallerProvenance  # noqa: E402
 
 STAGE_DURATION_SECONDS = 741.25
+# The caller a stage is run by. What one caller made is not reused by another.
+CALLER = CallerProvenance(
+    caller_version="a" * 40,
+    container_image="localhost/snp-pipeline:test",
+    container_image_id="0" * 64,
+    container_image_digest="sha256:" + "d" * 64,
+    caller_checkout="/path/to/join_per_sample_vcfs",
+    caller_tree_dirty=False,
+)
+ANOTHER_CALLER = replace(CALLER, caller_version="b" * 40)
+
+
+def _deepvariant_glnexus(caller: CallerProvenance):
+    return pop_deepvariant_glnexus.DeepVariantGlnexusProvenance(deepvariant=caller, glnexus=CALLER)
 
 
 def _telemetry(output_path: Path):
@@ -138,13 +154,14 @@ def _gatk_stage(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(
         pop_gatk, "run_command_with_resource_telemetry", _telemetry(output_path)
     )
-    return lambda: pop_gatk._run_stage(
+    return lambda caller=CALLER: pop_gatk._run_stage(
         config=SimpleNamespace(project_root=tmp_path),
         partition=partition,
         part_dir=tmp_path / "part",
         stage=stage,
         force=False,
         telemetry_interval=1.0,
+        provenance=caller,
     )
 
 
@@ -172,7 +189,7 @@ def _deepvariant_stage(tmp_path: Path, monkeypatch):
         memory_per_job_gb=1.0,
         max_memory_gb=1.0,
     )
-    return lambda: pop_deepvariant_glnexus._run_stage(
+    return lambda caller=CALLER: pop_deepvariant_glnexus._run_stage(
         config=SimpleNamespace(project_root=tmp_path),
         partition=partition,
         part_dir=tmp_path / "part",
@@ -180,6 +197,7 @@ def _deepvariant_stage(tmp_path: Path, monkeypatch):
         force=False,
         telemetry_interval=1.0,
         budget=budget,
+        provenance=_deepvariant_glnexus(caller),
     )
 
 
@@ -198,12 +216,13 @@ def _join_per_sample_stage(tmp_path: Path, monkeypatch):
         "run_command_with_resource_telemetry",
         _telemetry(output_path),
     )
-    return lambda: pop_join_per_sample._run_stage(
+    return lambda caller=CALLER: pop_join_per_sample._run_stage(
         config=SimpleNamespace(project_root=tmp_path),
         output_dir=tmp_path,
         stage=stage,
         force=False,
         telemetry_interval=1.0,
+        provenance=caller,
     )
 
 
@@ -249,7 +268,7 @@ def _freebayes_partition(tmp_path: Path, monkeypatch):
         memory_per_job_gb=1.0,
         max_memory_gb=1.0,
     )
-    return lambda: pop_freebayes._run_partition(
+    return lambda caller=CALLER: pop_freebayes._run_partition(
         config=config,
         partition=partition,
         output_dir=tmp_path,
@@ -258,6 +277,7 @@ def _freebayes_partition(tmp_path: Path, monkeypatch):
         force=False,
         budget=budget,
         telemetry_interval=1.0,
+        provenance=caller,
     )
 
 
@@ -282,3 +302,18 @@ def test_a_reused_stage_reports_what_it_cost_when_it_ran(
     reused = run_stage()
     assert reused.skipped is True, f"{caller} did not reuse an unchanged stage"
     assert reused.runtime_seconds == STAGE_DURATION_SECONDS
+
+
+@pytest.mark.parametrize("caller", sorted(STAGE_RUNNERS))
+def test_a_stage_made_by_another_caller_is_made_again(
+    caller: str, tmp_path: Path, monkeypatch
+) -> None:
+    """The stage fingerprint holds the caller that made the output, so a run
+    of another one makes it again rather than claiming it as its own."""
+    run_stage = STAGE_RUNNERS[caller](tmp_path, monkeypatch)
+
+    assert run_stage().skipped is False
+    assert run_stage().skipped is True, f"{caller} did not reuse an unchanged stage"
+    assert run_stage(ANOTHER_CALLER).skipped is False, (
+        f"{caller} reused a stage another caller made"
+    )

@@ -12,6 +12,7 @@ promise. Stating the promise twice is the shape those tests exist to catch.
 
 from __future__ import annotations
 
+import json
 import tempfile
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -20,6 +21,7 @@ from unittest.mock import patch
 
 import pytest
 
+from snp_pipeline import dev_container, run_caller
 from snp_pipeline.project_config import MachineConfig, load_machine_config
 
 SAMPLES = ("HG002", "HG003", "HG004")
@@ -257,3 +259,131 @@ def _records_naming(root: Path, removed: Sequence[Path]) -> Iterator[tuple[Path,
             if needle in content:
                 yield path.relative_to(root), directory
                 break
+
+
+# --- The development container, as a population run measures it -------------
+#
+# A population runner runs on the host and execs every stage into the
+# development container, so what it records as its caller is what podman says
+# that container runs and mounts. These stand in for podman and git without
+# either being installed, the way every podman call already goes through
+# dev_container's replaceable reader.
+
+JOIN_CHECKOUT_MOUNT = "/opt/join_per_sample_vcfs"
+FAKE_CONTAINER = "snp-pipeline-dev"
+FAKE_COMMIT = "a" * 40
+FAKE_IMAGE = "localhost/snp-pipeline:py3.13.12"
+FAKE_IMAGE_ID = "0123456789abcdef" * 4
+FAKE_IMAGE_DIGEST = "sha256:" + "d" * 64
+FAKE_GLNEXUS_RELEASE = "v1.4.1-0-g68e25e5"
+# The line GLnexus logs first, as a population run's GLnexus stderr shows it.
+FAKE_GLNEXUS_HELP = (
+    f"[19610] [2026-09-26 11:17:52.745] [GLnexus] [info] glnexus_cli release "
+    f"{FAKE_GLNEXUS_RELEASE} Aug 13 2021\n"
+    "Usage: glnexus_cli [options] /vcf/file/1 .. /vcf/file/N\n"
+)
+
+# What a developer's shell may carry into a test and change what is measured.
+PROVENANCE_ENVIRONMENT = (
+    "SNP_PIPELINE_IN_CONTAINER",
+    "SNP_PIPELINE_CONTAINER_NAME",
+    "SNP_PIPELINE_CONTAINER_IMAGE",
+    "SNP_PIPELINE_CONTAINER_IMAGE_ID",
+    "SNP_PIPELINE_CONTAINER_IMAGE_DIGEST",
+    "SNP_PIPELINE_CALLER_VERSION",
+    "SNP_PIPELINE_CALLER_IMAGE_ID",
+    "SNP_PIPELINE_JOIN_REPO",
+    "SNP_PIPELINE_JOIN_REPO_DIR",
+)
+
+
+class FakePodman:
+    """podman and git as a host-side population run sees them, with neither.
+
+    ``calls`` records every command, so a test can say nothing was asked. git
+    answers for the checkout the container mounts and for no other tree: a run
+    that read another one would otherwise record that tree's commit.
+    """
+
+    def __init__(self, *, workspace: Path, checkout: Path) -> None:
+        self.workspace = workspace
+        self.checkout = checkout
+        self.name = FAKE_CONTAINER
+        self.running = True
+        self.commit = FAKE_COMMIT
+        self.dirty = False
+        self.mounts = {"/workspace": str(workspace), JOIN_CHECKOUT_MOUNT: str(checkout)}
+        self.glnexus_help = FAKE_GLNEXUS_HELP
+        self.versions = {
+            "freebayes": "version:  v1.3.6",
+            "gatk": "The Genome Analysis Toolkit (GATK) v4.6.2.0",
+        }
+        self.version_directories: list[Path | None] = []
+        self.deepvariant = {
+            "caller_version": "1.10.0",
+            "container_image": "docker.io/google/deepvariant:1.10.0",
+            "container_image_id": "fedcba9876543210" * 4,
+            "container_image_digest": "sha256:" + "e" * 64,
+        }
+        self.calls: list[list[str]] = []
+
+    def __call__(self, command: Sequence[str], *, what: str, timeout: float | None = None) -> str:
+        command = list(command)
+        self.calls.append(command)
+        if command == ["podman", "inspect", self.name]:
+            return json.dumps(
+                [
+                    {
+                        "ImageName": FAKE_IMAGE,
+                        "Image": FAKE_IMAGE_ID,
+                        "State": {"Running": self.running},
+                        "Mounts": [
+                            {"Source": source, "Destination": destination, "Type": "bind", "RW": True}
+                            for destination, source in self.mounts.items()
+                        ],
+                    }
+                ]
+            )
+        if command == ["podman", "image", "inspect", "--format", "{{.Digest}}", FAKE_IMAGE_ID]:
+            return FAKE_IMAGE_DIGEST + "\n"
+        if command[:2] == ["git", "-C"]:
+            assert command[2] == str(self.checkout), (
+                f"git read {command[2]}, not the checkout the container mounts ({self.checkout})"
+            )
+            question = command[3:]
+            if question == ["rev-parse", "HEAD"]:
+                return self.commit + "\n"
+            if question == ["status", "--porcelain", "--untracked-files=no"]:
+                return " M src/main.rs\n" if self.dirty else ""
+            if question == ["log", "-1", "--format=%cI"]:
+                return "2026-10-01T10:00:00+02:00\n"
+        if command[-3:] == ["bash", "-c", "glnexus_cli --help 2>&1"]:
+            return self.glnexus_help
+        raise AssertionError(f"unexpected command {command}")
+
+    def read_caller_version(self, caller: str, *, cwd: Path | None = None) -> str:
+        self.version_directories.append(cwd)
+        return self.versions[caller]
+
+    def collect_caller_provenance(self, caller: str) -> dict[str, str]:
+        assert caller == "deepvariant", caller
+        return dict(self.deepvariant)
+
+    def asked_the_container(self) -> bool:
+        return any(call[0] in {"podman", "git"} for call in self.calls)
+
+
+@pytest.fixture()
+def fake_podman(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakePodman:
+    """A running development container that mounts ``tmp_path`` as its workspace."""
+    for variable in PROVENANCE_ENVIRONMENT:
+        monkeypatch.delenv(variable, raising=False)
+    checkout = tmp_path / "pop_var_caller"
+    checkout.mkdir()
+    fake = FakePodman(workspace=tmp_path, checkout=checkout)
+    monkeypatch.setattr(dev_container, "run_podman", fake)
+    # raising=False: on a toolkit without it the test fails at its assertion,
+    # which says what is missing, rather than here.
+    monkeypatch.setattr(run_caller, "read_caller_version", fake.read_caller_version, raising=False)
+    monkeypatch.setattr(run_caller, "collect_caller_provenance", fake.collect_caller_provenance)
+    return fake

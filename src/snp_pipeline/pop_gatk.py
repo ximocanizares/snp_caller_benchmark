@@ -14,6 +14,11 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from snp_pipeline.errors import CallerExecutionError, InputValidationError
+from snp_pipeline.pop_caller_provenance import (
+    CallerProvenance,
+    measure_caller_provenance,
+    provenance_metadata,
+)
 from snp_pipeline.pop_freebayes import FreeBayesPartition, build_chromosome_partitions
 from snp_pipeline.population import (
     CanonicalVcfNormalizationResult,
@@ -45,8 +50,11 @@ from snp_pipeline.resources import (
 
 
 DEFAULT_OUTPUT_DIR = Path("results/ibs_population_benchmark/callers/gatk_combinegvcfs_by_chrom")
-PARTITION_SCHEMA_VERSION = "ibs-gatk-partition-v1"
-RUN_SCHEMA_VERSION = "ibs-gatk-population-run-v1"
+# v2, both: the run and each partition record the caller they ran --
+# caller_version, as GATK reports it inside the development container -- and
+# the container_image, _id and _digest. A v1 record names neither.
+PARTITION_SCHEMA_VERSION = "ibs-gatk-partition-v2"
+RUN_SCHEMA_VERSION = "ibs-gatk-population-run-v2"
 
 
 @dataclass(frozen=True)
@@ -117,6 +125,11 @@ def run_gatk_population(
     haplotypecaller_args = _caller_args(gatk_config)
     budget = _execution_budget(config.raw, gatk_config)
     telemetry_interval = telemetry_sampling_interval_seconds(config.raw)
+    # Before anything is written or called: a run that cannot name the caller
+    # it would run is refused, never recorded as unknown. A dry run calls none.
+    provenance = (
+        None if dry_run else measure_caller_provenance("gatk", workspace=config.project_root)
+    )
     run_output_dir = output_dir or _configured_output_dir(config.raw, caller_label=caller_label)
     run_output_dir.mkdir(parents=True, exist_ok=True)
     _validate_reference_dictionary(config.reference_fasta)
@@ -156,6 +169,7 @@ def run_gatk_population(
         telemetry_interval=telemetry_interval,
         dry_run=dry_run,
         force=force,
+        provenance=provenance,
     )
 
     final_vcf = run_output_dir / "raw.vcf.gz"
@@ -191,6 +205,7 @@ def run_gatk_population(
         telemetry_interval=telemetry_interval,
         partitioning_strategy=partitioning_strategy,
         joint_calling_method=joint_calling_method,
+        provenance=provenance,
     )
     _write_runtime_tsv(run_output_dir / "runtime.tsv", partition_results, caller_label=caller_label)
     return GatkPopulationRunResult(
@@ -215,6 +230,7 @@ def _run_partitions(
     telemetry_interval: float,
     dry_run: bool,
     force: bool,
+    provenance: CallerProvenance | None,
 ) -> list[GatkPartitionResult]:
     results_by_id: dict[str, GatkPartitionResult] = {}
     with ThreadPoolExecutor(max_workers=budget.jobs) as executor:
@@ -230,6 +246,7 @@ def _run_partitions(
                 force=force,
                 budget=budget,
                 telemetry_interval=telemetry_interval,
+                provenance=provenance,
             ): partition
             for partition in partitions
         }
@@ -290,6 +307,7 @@ def _run_partition(
     force: bool,
     budget: GatkExecutionBudget,
     telemetry_interval: float,
+    provenance: CallerProvenance | None,
 ) -> GatkPartitionResult:
     part_dir = output_dir / "parts" / partition.partition_id
     part_dir.mkdir(parents=True, exist_ok=True)
@@ -317,6 +335,7 @@ def _run_partition(
         dry_run=dry_run,
         status="planned" if dry_run else "running",
         budget=budget,
+        provenance=provenance,
     )
 
     if dry_run:
@@ -349,6 +368,7 @@ def _run_partition(
             dry_run=True,
             status="dry_run",
             budget=budget,
+            provenance=provenance,
         )
         return GatkPartitionResult(
             partition=partition,
@@ -360,6 +380,7 @@ def _run_partition(
     stage_results: list[GatkStageResult] = []
     try:
         for stage in commands:
+            assert provenance is not None
             result = _run_stage(
                 config=config,
                 partition=partition,
@@ -367,6 +388,7 @@ def _run_partition(
                 stage=stage,
                 force=force,
                 telemetry_interval=telemetry_interval,
+                provenance=provenance,
             )
             stage_results.append(result)
     except CallerExecutionError:
@@ -378,6 +400,7 @@ def _run_partition(
             dry_run=False,
             status="failed",
             budget=budget,
+            provenance=provenance,
         )
         raise
 
@@ -389,6 +412,7 @@ def _run_partition(
         dry_run=False,
         status="success",
         budget=budget,
+        provenance=provenance,
     )
     return GatkPartitionResult(
         partition=partition,
@@ -617,6 +641,7 @@ def _run_stage(
     stage: _PlannedStage,
     force: bool,
     telemetry_interval: float,
+    provenance: CallerProvenance,
 ) -> GatkStageResult:
     output_index = Path(f"{stage.output_path}.tbi")
     output_paths = (
@@ -634,6 +659,9 @@ def _run_stage(
             "stage": stage.stage,
             "sample_id": stage.sample_id,
             "index_output": stage.index_output,
+            # Another GATK, or another image, is another caller, and what it
+            # made is not this run's to reuse.
+            **provenance.fingerprint_parameters(),
         },
         project_root=config.project_root,
     )
@@ -809,6 +837,7 @@ def _write_global_metadata(
     telemetry_interval: float,
     partitioning_strategy: str,
     joint_calling_method: str,
+    provenance: CallerProvenance | None,
 ) -> None:
     mode = _mode_name(joint_calling_method, partitioned=True)
     caller_label = canonical_pop_gatk_caller_label(
@@ -824,6 +853,8 @@ def _write_global_metadata(
         "mode": mode,
         "joint_calling_method": joint_calling_method,
         "dry_run": dry_run,
+        # Null in a dry run, which calls no caller.
+        **provenance_metadata(provenance, checkout=False),
         "reference_fasta": _project_path(config, config.reference_fasta),
         "regions_bed": _project_path(config, config.regions_bed),
         "sample_table": _project_path(config, config.sample_table),
@@ -911,6 +942,7 @@ def _write_partition_metadata(
     dry_run: bool,
     status: str,
     budget: GatkExecutionBudget,
+    provenance: CallerProvenance | None,
 ) -> None:
     joint_calling_method = _joint_calling_method_from_stages(commands)
     caller_label = canonical_pop_gatk_caller_label(
@@ -926,6 +958,9 @@ def _write_partition_metadata(
         "joint_calling_method": joint_calling_method,
         "dry_run": dry_run,
         "status": status,
+        # The run's caller: a reused stage was made by it too, because its
+        # fingerprint holds the caller that made it.
+        **provenance_metadata(provenance, checkout=False),
         "partition": {
             "partition_id": partition.partition_id,
             "chrom": partition.chrom,

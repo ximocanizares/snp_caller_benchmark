@@ -15,6 +15,11 @@ from typing import Any, Iterable
 
 from snp_pipeline.benchmark.stratifications import BedInterval, load_bed
 from snp_pipeline.errors import CallerExecutionError, InputValidationError
+from snp_pipeline.pop_caller_provenance import (
+    CallerProvenance,
+    measure_caller_provenance,
+    provenance_metadata,
+)
 from snp_pipeline.population import (
     CanonicalVcfNormalizationResult,
     NO_HEADER_PROVENANCE,
@@ -44,8 +49,11 @@ from snp_pipeline.resources import (
 
 
 DEFAULT_OUTPUT_DIR = Path("results/ibs_population_benchmark/callers/freebayes")
-PARTITION_SCHEMA_VERSION = "ibs-freebayes-partition-v1"
-RUN_SCHEMA_VERSION = "ibs-freebayes-population-run-v1"
+# v2, both: the run and each partition record the caller they ran --
+# caller_version, as FreeBayes reports it inside the development container --
+# and the container_image, _id and _digest. A v1 record names neither.
+PARTITION_SCHEMA_VERSION = "ibs-freebayes-partition-v2"
+RUN_SCHEMA_VERSION = "ibs-freebayes-population-run-v2"
 
 
 @dataclass(frozen=True)
@@ -152,6 +160,11 @@ def run_freebayes_population(
     caller_args = _caller_args(freebayes_config)
     budget = _execution_budget(config.raw, freebayes_config)
     telemetry_interval = telemetry_sampling_interval_seconds(config.raw)
+    # Before anything is written or called: a run that cannot name the caller
+    # it would run is refused, never recorded as unknown. A dry run calls none.
+    provenance = (
+        None if dry_run else measure_caller_provenance("freebayes", workspace=config.project_root)
+    )
     run_output_dir = output_dir or _configured_output_dir(config.raw)
     run_output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -188,6 +201,7 @@ def run_freebayes_population(
         telemetry_interval=telemetry_interval,
         dry_run=dry_run,
         force=force,
+        provenance=provenance,
     )
 
     final_vcf = run_output_dir / "raw.vcf.gz"
@@ -221,6 +235,7 @@ def run_freebayes_population(
         caller_args=caller_args,
         budget=budget,
         telemetry_interval=telemetry_interval,
+        provenance=provenance,
     )
     _write_runtime_tsv(run_output_dir / "runtime.tsv", partition_results)
     return FreeBayesPopulationRunResult(
@@ -244,6 +259,7 @@ def _run_partitions(
     telemetry_interval: float,
     dry_run: bool,
     force: bool,
+    provenance: CallerProvenance | None,
 ) -> list[FreeBayesPartitionResult]:
     results_by_id: dict[str, FreeBayesPartitionResult] = {}
     with ThreadPoolExecutor(max_workers=budget.jobs) as executor:
@@ -258,6 +274,7 @@ def _run_partitions(
                 force=force,
                 budget=budget,
                 telemetry_interval=telemetry_interval,
+                provenance=provenance,
             ): partition
             for partition in partitions
         }
@@ -277,6 +294,7 @@ def _run_partition(
     force: bool,
     budget: FreeBayesExecutionBudget,
     telemetry_interval: float,
+    provenance: CallerProvenance | None,
 ) -> FreeBayesPartitionResult:
     part_dir = output_dir / "parts" / partition.partition_id
     part_dir.mkdir(parents=True, exist_ok=True)
@@ -311,6 +329,9 @@ def _run_partition(
             "chrom": partition.chrom,
             "caller_args": caller_args,
             "ploidy": 2,
+            # Another FreeBayes, or another image, is another caller, and what
+            # it made is not this run's to reuse. A dry run reuses nothing.
+            **(provenance.fingerprint_parameters() if provenance is not None else {}),
         },
         project_root=config.project_root,
     )
@@ -325,6 +346,7 @@ def _run_partition(
         dry_run=dry_run,
         status="planned" if dry_run else "running",
         budget=budget,
+        provenance=provenance,
     )
 
     if dry_run:
@@ -338,6 +360,7 @@ def _run_partition(
             dry_run=True,
             status="dry_run",
             budget=budget,
+            provenance=provenance,
         )
         return FreeBayesPartitionResult(
             partition=partition,
@@ -365,6 +388,7 @@ def _run_partition(
             dry_run=False,
             status="reused",
             budget=budget,
+            provenance=provenance,
             # Without this the partition metadata says "reused" and nothing
             # else, while runtime.tsv for the same partition carries a cost:
             # two artifacts of one run disagreeing about the same stage.
@@ -406,6 +430,7 @@ def _run_partition(
             runtime_seconds=runtime_seconds,
             exit_code=completed.exit_code,
             budget=budget,
+            provenance=provenance,
             telemetry=completed.telemetry,
         )
         raise CallerExecutionError(
@@ -440,6 +465,7 @@ def _run_partition(
         runtime_seconds=runtime_seconds,
         exit_code=0,
         budget=budget,
+        provenance=provenance,
         telemetry=completed.telemetry,
     )
     return FreeBayesPartitionResult(
@@ -553,6 +579,7 @@ def _write_global_metadata(
     caller_args: list[str],
     budget: FreeBayesExecutionBudget,
     telemetry_interval: float,
+    provenance: CallerProvenance | None,
 ) -> None:
     payload: dict[str, Any] = {
         "schema_version": RUN_SCHEMA_VERSION,
@@ -562,6 +589,8 @@ def _write_global_metadata(
         "caller_engine": POP_CALLER_ENGINE_LABELS["freebayes"],
         "mode": "population_multisample_partitioned",
         "dry_run": dry_run,
+        # Null in a dry run, which calls no caller.
+        **provenance_metadata(provenance, checkout=False),
         "reference_fasta": _project_path(config, config.reference_fasta),
         "regions_bed": _project_path(config, config.regions_bed),
         "sample_table": _project_path(config, config.sample_table),
@@ -656,6 +685,7 @@ def _write_partition_metadata(
     dry_run: bool,
     status: str,
     budget: FreeBayesExecutionBudget,
+    provenance: CallerProvenance | None,
     runtime_seconds: float | None = None,
     exit_code: int | None = None,
     telemetry: PopResourceTelemetry | None = None,
@@ -668,6 +698,9 @@ def _write_partition_metadata(
         "mode": "population_multisample_partition",
         "dry_run": dry_run,
         "status": status,
+        # The run's caller: a reused partition was made by it too, because its
+        # fingerprint holds the caller that made it.
+        **provenance_metadata(provenance, checkout=False),
         "partition": {
             "partition_id": partition.partition_id,
             "chrom": partition.chrom,

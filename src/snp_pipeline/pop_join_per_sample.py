@@ -12,6 +12,12 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from snp_pipeline.errors import CallerExecutionError, InputValidationError
+from snp_pipeline.pop_caller_provenance import (
+    CallerProvenance,
+    measure_caller_provenance,
+    provenance_metadata,
+    require_unchanged_checkout,
+)
 from snp_pipeline.population import (
     CanonicalVcfNormalizationResult,
     PopulationConfig,
@@ -43,7 +49,10 @@ from snp_pipeline.resources import (
 DEFAULT_OUTPUT_ROOT = Path("results/ibs_population_benchmark/callers")
 # v2: the run plans walk/fit/call over a repeat catalog instead of
 # pileup/var-calling, and records which source the model's numbers came from.
-RUN_SCHEMA_VERSION = "ibs-join-per-sample-population-run-v2"
+# v3: the run records the caller it ran -- caller_version, the commit of the
+# checkout the container mounts; caller_tree_dirty; caller_checkout -- and the
+# container_image, _id and _digest it ran in. A v2 manifest names neither.
+RUN_SCHEMA_VERSION = "ibs-join-per-sample-population-run-v3"
 # One arm. The fidelity pair named configurations of the previous caller —
 # `low` being its no-BAQ/no-complexity-filter ablation — and the rewritten
 # caller expresses neither.
@@ -116,6 +125,13 @@ def run_join_per_sample_population(
     call_args = _args(caller_config, field="call_args")
     budget = _execution_budget(config.raw, caller_config, sample_count=len(config.samples))
     telemetry_interval = telemetry_sampling_interval_seconds(config.raw)
+    # Before anything is written or called: a run that cannot name the caller
+    # it would run is refused, never recorded as unknown. A dry run calls none.
+    provenance = (
+        None
+        if dry_run
+        else measure_caller_provenance("join_per_sample", workspace=config.project_root)
+    )
     run_output_dir = output_dir or _configured_output_dir(config.raw, caller_key)
     run_output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -142,6 +158,7 @@ def run_join_per_sample_population(
                 _write_dry_run_placeholder(Path(f"{stage.output_path}.tbi"))
             results.append(_stage_result(stage, runtime_seconds=0.0, exit_code=0))
     else:
+        assert provenance is not None
         results = _run_stages(
             config=config,
             output_dir=run_output_dir,
@@ -149,7 +166,9 @@ def run_join_per_sample_population(
             force=force,
             telemetry_interval=telemetry_interval,
             budget=budget,
+            provenance=provenance,
         )
+        require_unchanged_checkout(provenance)
 
     final_vcf = run_output_dir / "raw.vcf.gz"
     final_index = Path(f"{final_vcf}.tbi")
@@ -177,6 +196,7 @@ def run_join_per_sample_population(
         budget=budget,
         telemetry_interval=telemetry_interval,
         stages=results,
+        provenance=provenance,
     )
     _write_runtime_tsv(run_output_dir / "runtime.tsv", results, caller_key=caller_key)
     return JoinPerSampleRunResult(
@@ -393,6 +413,7 @@ def _run_stages(
     force: bool,
     telemetry_interval: float,
     budget: JoinPerSampleExecutionBudget,
+    provenance: CallerProvenance,
 ) -> list[JoinPerSampleStageResult]:
     pileup_stages = [stage for stage in stages if stage.stage == "generate-psps"]
     # The fit and the call are cohort-wide and ordered: the call scores with
@@ -418,6 +439,7 @@ def _run_stages(
                 stage=stage,
                 force=force,
                 telemetry_interval=telemetry_interval,
+                provenance=provenance,
             ): stage
             for stage in pileup_stages
         }
@@ -436,6 +458,7 @@ def _run_stages(
                 stage=stage,
                 force=force,
                 telemetry_interval=telemetry_interval,
+                provenance=provenance,
             )
         )
     return ordered_results
@@ -448,6 +471,7 @@ def _run_stage(
     stage: _PlannedStage,
     force: bool,
     telemetry_interval: float,
+    provenance: CallerProvenance,
 ) -> JoinPerSampleStageResult:
     output_index = Path(f"{stage.output_path}.tbi")
     output_paths = (
@@ -463,6 +487,9 @@ def _run_stage(
             "stage": stage.stage,
             "sample_id": stage.sample_id,
             "index_output": stage.index_output,
+            # Another commit, another image or a dirty tree is another caller,
+            # and what it made is not this run's to reuse.
+            **provenance.fingerprint_parameters(),
         },
         project_root=config.project_root,
     )
@@ -472,7 +499,7 @@ def _run_stage(
         fingerprint_path=fingerprint_path,
         expected=fingerprint,
         project_root=config.project_root,
-        force=force,
+        force=force or not provenance.outputs_reusable,
     )
     if reusable is not None:
         # Not zero: the output still cost what it cost when it was produced.
@@ -775,6 +802,7 @@ def _write_run_manifest(
     budget: JoinPerSampleExecutionBudget,
     telemetry_interval: float,
     stages: Iterable[JoinPerSampleStageResult],
+    provenance: CallerProvenance | None,
 ) -> None:
     stage_list = list(stages)
     payload = {
@@ -786,6 +814,8 @@ def _write_run_manifest(
         "engine": "join_per_sample",
         "mode": "population_psp_cohort",
         "dry_run": dry_run,
+        # Null in a dry run, which calls no caller.
+        **provenance_metadata(provenance, checkout=True),
         "reference_fasta": _project_path(config, config.reference_fasta),
         "regions_bed": _project_path(config, config.regions_bed),
         "sample_table": _project_path(config, config.sample_table),

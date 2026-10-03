@@ -8,8 +8,19 @@ import pytest
 
 from snp_pipeline import pop_join_per_sample
 from snp_pipeline.errors import InputValidationError
+from snp_pipeline.pop_caller_provenance import CallerProvenance
 from snp_pipeline.pop_join_per_sample import run_join_per_sample_population
 from snp_pipeline.population import load_population_config
+
+# The caller the internal stage tests run under; a run measures it.
+CALLER = CallerProvenance(
+    caller_version="a" * 40,
+    container_image="localhost/snp-pipeline:test",
+    container_image_id="0" * 64,
+    container_image_digest="sha256:" + "d" * 64,
+    caller_checkout="/path/to/join_per_sample_vcfs",
+    caller_tree_dirty=False,
+)
 
 
 def test_join_per_sample_dry_run_plans_walk_fit_call(tmp_path: Path) -> None:
@@ -261,7 +272,7 @@ def test_every_cohort_stage_is_executed(monkeypatch) -> None:
     ]
     executed: list[str] = []
 
-    def record(*, config, output_dir, stage, force, telemetry_interval):
+    def record(*, config, output_dir, stage, force, telemetry_interval, provenance):
         executed.append(stage.stage)
         return pop_join_per_sample.JoinPerSampleStageResult(
             stage=stage.stage,
@@ -290,6 +301,7 @@ def test_every_cohort_stage_is_executed(monkeypatch) -> None:
         force=False,
         telemetry_interval=1.0,
         budget=budget,
+        provenance=CALLER,
     )
 
     assert executed.count("generate-psps") == 2
@@ -333,6 +345,7 @@ def test_a_reused_stage_reports_what_it_cost_when_it_ran(tmp_path: Path, monkeyp
             "stage": stage.stage,
             "sample_id": stage.sample_id,
             "index_output": stage.index_output,
+            **CALLER.fingerprint_parameters(),
         },
         project_root=tmp_path,
     )
@@ -349,6 +362,7 @@ def test_a_reused_stage_reports_what_it_cost_when_it_ran(tmp_path: Path, monkeyp
         stage=stage,
         force=False,
         telemetry_interval=1.0,
+        provenance=CALLER,
     )
 
     assert result.skipped is True
