@@ -1,0 +1,522 @@
+"""What `scripts/container.sh` mounts, where it learns it, and when it refuses.
+
+The development container mounts the workspace at /workspace, this toolkit
+beside it, and whatever data this machine has. That last part used to be
+defaults written into the script -- one machine's disks and one user's
+checkout -- so on any other machine it mounted nothing, or the wrong thing,
+without saying so. The mounts now come from the workspace's machine
+configuration, read through `snp_pipeline.project_config`, and a container
+that already exists is reused only when it mounts what would be created now.
+
+The script is executed the way a user runs it, with a stub `podman` first on
+PATH that records its arguments and answers `container exists` and `inspect`
+from the test. The workspace's interpreter is a stub that runs this checkout's
+`snp_pipeline` with the interpreter running the tests, so the real
+configuration code is exercised. Nothing here needs data or podman: it passes
+on an empty tree.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "container.sh"
+PROJECT_ROOT = SCRIPT.parent.parent
+SOURCE_ROOT = PROJECT_ROOT / "src"
+TOOLKIT_MOUNT = f"/{PROJECT_ROOT.name}"
+JOIN_REPO_DESTINATION = "/opt/join_per_sample_vcfs"
+
+STUB_PODMAN = """#!/usr/bin/env bash
+{
+  for arg in "$@"; do
+    printf '%s\\n' "$arg"
+  done
+  printf 'END-OF-INVOCATION\\n'
+} >> "$PODMAN_ARGS_LOG"
+case "$1 ${2:-}" in
+  "container exists") [[ -n "${STUB_PODMAN_CONTAINER:-}" ]]; exit $? ;;
+  "image exists") exit 0 ;;
+esac
+if [[ "$1" == inspect ]]; then
+  cat "$STUB_PODMAN_CONTAINER"
+fi
+exit 0
+"""
+
+STUB_PYTHON = """#!/usr/bin/env bash
+export PYTHONPATH="{source}${{PYTHONPATH:+:$PYTHONPATH}}"
+exec "{python}" "$@"
+"""
+
+# Read only by container.sh, which now takes them from the configuration.
+RETIRED_VARIABLES = (
+    "SNP_PIPELINE_1000_GENOMES_ROOT",
+    "SNP_PIPELINE_IMPUTATION_OUTPUT_ROOT",
+    "SNP_PIPELINE_RANDOM_SELECTED_BED_OUTPUT_ROOT",
+    "SNP_PIPELINE_CONTAMINATED_SELECTED_BED_OUTPUT_ROOT",
+    "GIAB_DATA_ROOT",
+    "GIAB_COVERAGE_OUTPUT_ROOT",
+)
+
+
+@dataclass
+class Outcome:
+    returncode: int
+    stdout: str
+    stderr: str
+    invocations: list[list[str]]
+
+    def runs(self) -> list[list[str]]:
+        return [args for args in self.invocations if args[:1] == ["run"]]
+
+    def starts(self) -> list[list[str]]:
+        return [args for args in self.invocations if args[:1] == ["start"]]
+
+    def everything(self) -> str:
+        return "\n".join("\n".join(args) for args in self.invocations)
+
+
+def _mounts(args: list[str]) -> list[str]:
+    return [args[index + 1] for index, value in enumerate(args) if value in ("-v", "--volume")]
+
+
+def _environment_values(args: list[str]) -> list[str]:
+    return [args[index + 1] for index, value in enumerate(args) if value in ("-e", "--env")]
+
+
+@pytest.fixture
+def home(tmp_path: Path) -> Path:
+    """A home that holds what the old script defaulted to, so a default that
+    survives shows up as a mount rather than depending on this machine."""
+    root = tmp_path / "home"
+    (root / "devel" / "join_per_sample_vcfs").mkdir(parents=True)
+    return root
+
+
+@pytest.fixture
+def study(tmp_path: Path) -> Path:
+    root = (tmp_path / "study").resolve()
+    python = root / ".venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text(STUB_PYTHON.format(source=SOURCE_ROOT, python=sys.executable))
+    python.chmod(0o755)
+    (root / "config").mkdir()
+    return root
+
+
+def _configure(study: Path, body: str = "") -> Path:
+    config = study / "config" / "machine.local.yaml"
+    config.write_text("machine:\n  id: test-box\n" + body, encoding="utf-8")
+    return config
+
+
+def _run(
+    tmp_path: Path,
+    home: Path,
+    args: list[str],
+    environment: dict[str, str] | None = None,
+    *,
+    existing: list[dict[str, object]] | None = None,
+) -> Outcome:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    stub = bin_dir / "podman"
+    stub.write_text(STUB_PODMAN, encoding="utf-8")
+    stub.chmod(0o755)
+    log = tmp_path / "podman.args"
+    log.write_text("", encoding="utf-8")
+
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key
+        not in {
+            "SNP_PIPELINE_WORKSPACE_ROOT",
+            "SNP_PIPELINE_HOST_PYTHON",
+            "SNP_PIPELINE_CONFIG",
+            "SNP_PIPELINE_IMAGE",
+            "SNP_PIPELINE_CONTAINER_NAME",
+            "SNP_PIPELINE_IN_CONTAINER",
+            "SNP_PIPELINE_JOIN_REPO",
+            *RETIRED_VARIABLES,
+        }
+    }
+    env["HOME"] = str(home)
+    env["PODMAN_ARGS_LOG"] = str(log)
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    if existing is not None:
+        record = tmp_path / "existing.json"
+        record.write_text(json.dumps(existing), encoding="utf-8")
+        env["STUB_PODMAN_CONTAINER"] = str(record)
+    env.update(environment or {})
+
+    completed = subprocess.run(
+        [shutil.which("bash") or "bash", str(SCRIPT), *args],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    invocations: list[list[str]] = []
+    current: list[str] = []
+    for line in log.read_text(encoding="utf-8").splitlines():
+        if line == "END-OF-INVOCATION":
+            invocations.append(current)
+            current = []
+        else:
+            current.append(line)
+    return Outcome(completed.returncode, completed.stdout, completed.stderr, invocations)
+
+
+def _record(mounts: list[tuple[str, str, bool]], *, running: bool = False) -> list[dict]:
+    return [
+        {
+            "Name": "snp-pipeline-dev",
+            "State": {"Running": running},
+            "Mounts": [
+                {"Type": "bind", "Source": source, "Destination": destination, "RW": rw}
+                for source, destination, rw in mounts
+            ],
+        }
+    ]
+
+
+def test_no_machine_path_is_written_into_the_script() -> None:
+    text = SCRIPT.read_text(encoding="utf-8")
+
+    assert "/media/" not in text
+    assert "${HOME}/devel" not in text
+    assert "$HOME/devel" not in text
+
+
+def test_up_without_data_configured_mounts_only_the_workspace_and_toolkit(
+    tmp_path: Path, home: Path, study: Path
+) -> None:
+    _configure(study)
+
+    outcome = _run(tmp_path, home, ["up"], {"SNP_PIPELINE_WORKSPACE_ROOT": str(study)})
+
+    assert outcome.returncode == 0, outcome.stderr
+    (args,) = outcome.runs()
+    assert _mounts(args) == [f"{study}:/workspace", f"{PROJECT_ROOT}:{TOOLKIT_MOUNT}"]
+    assert "/media/" not in outcome.everything()
+    assert JOIN_REPO_DESTINATION not in "\n".join(_mounts(args))
+
+
+def test_up_keeps_the_name_workdir_environment_and_image(
+    tmp_path: Path, home: Path, study: Path
+) -> None:
+    _configure(study)
+
+    outcome = _run(
+        tmp_path,
+        home,
+        ["up"],
+        {
+            "SNP_PIPELINE_WORKSPACE_ROOT": str(study),
+            "SNP_PIPELINE_CONTAINER_NAME": "snp-pipeline-check",
+            "SNP_PIPELINE_IMAGE": "localhost/example:tag",
+        },
+    )
+
+    assert outcome.returncode == 0, outcome.stderr
+    (args,) = outcome.runs()
+    assert args[args.index("--name") + 1] == "snp-pipeline-check"
+    assert args[args.index("--workdir") + 1] == "/workspace"
+    assert args[-1] == "localhost/example:tag"
+    assert _environment_values(args) == [
+        "SNP_PIPELINE_CONTAINER_NAME=snp-pipeline-check",
+        "SNP_PIPELINE_IN_CONTAINER=1",
+        f"SNP_PIPELINE_JOIN_REPO_DIR={JOIN_REPO_DESTINATION}",
+    ]
+
+
+def test_up_mounts_what_the_machine_configuration_declares(
+    tmp_path: Path, home: Path, study: Path
+) -> None:
+    cohort = tmp_path / "disks" / "cohort"
+    cohort.mkdir(parents=True)
+    join_repo = tmp_path / "join_per_sample_vcfs"
+    join_repo.mkdir()
+    _configure(
+        study,
+        f"""
+container:
+  join_repo: {join_repo}
+  data_mounts:
+    cohort:
+      root: {cohort}
+      writable:
+        - bams/imputation
+        - bams/selected_bed
+""",
+    )
+
+    outcome = _run(tmp_path, home, ["up"], {"SNP_PIPELINE_WORKSPACE_ROOT": str(study)})
+
+    assert outcome.returncode == 0, outcome.stderr
+    (args,) = outcome.runs()
+    assert _mounts(args) == [
+        f"{study}:/workspace",
+        f"{PROJECT_ROOT}:{TOOLKIT_MOUNT}",
+        f"{cohort}:{cohort}:ro",
+        f"{cohort}/bams/imputation:{cohort}/bams/imputation:rw",
+        f"{cohort}/bams/selected_bed:{cohort}/bams/selected_bed:rw",
+        f"{join_repo}:{JOIN_REPO_DESTINATION}:rw",
+    ]
+    # Writable outputs are created, as before, so podman has a directory to bind.
+    assert (cohort / "bams" / "imputation").is_dir()
+    assert (cohort / "bams" / "selected_bed").is_dir()
+
+
+def test_relative_mount_roots_resolve_against_the_workspace(
+    tmp_path: Path, home: Path, study: Path
+) -> None:
+    (tmp_path / "join_per_sample_vcfs").mkdir()
+    _configure(study, "container:\n  join_repo: ../join_per_sample_vcfs\n")
+
+    outcome = _run(tmp_path, home, ["up"], {"SNP_PIPELINE_WORKSPACE_ROOT": str(study)})
+
+    assert outcome.returncode == 0, outcome.stderr
+    (args,) = outcome.runs()
+    assert f"{tmp_path / 'join_per_sample_vcfs'}:{JOIN_REPO_DESTINATION}:rw" in _mounts(args)
+
+
+def test_a_configured_root_that_does_not_exist_is_refused_by_name(
+    tmp_path: Path, home: Path, study: Path
+) -> None:
+    absent = tmp_path / "unplugged_disk"
+    _configure(study, f"container:\n  data_mounts:\n    giab:\n      root: {absent}\n")
+
+    outcome = _run(tmp_path, home, ["up"], {"SNP_PIPELINE_WORKSPACE_ROOT": str(study)})
+
+    assert outcome.returncode != 0
+    assert outcome.runs() == []
+    assert "container.data_mounts.giab.root" in outcome.stderr
+    assert str(absent) in outcome.stderr
+
+
+def test_a_writable_output_outside_its_root_is_refused(
+    tmp_path: Path, home: Path, study: Path
+) -> None:
+    root = tmp_path / "giab"
+    root.mkdir()
+    _configure(
+        study,
+        f"container:\n  data_mounts:\n    giab:\n      root: {root}\n"
+        "      writable:\n        - ../escaped\n",
+    )
+
+    outcome = _run(tmp_path, home, ["up"], {"SNP_PIPELINE_WORKSPACE_ROOT": str(study)})
+
+    assert outcome.returncode != 0
+    assert outcome.runs() == []
+    assert "container.data_mounts.giab.writable" in outcome.stderr
+    assert not (tmp_path / "escaped").exists()
+
+
+def test_up_without_a_machine_configuration_says_what_to_do(
+    tmp_path: Path, home: Path, study: Path
+) -> None:
+    outcome = _run(tmp_path, home, ["up"], {"SNP_PIPELINE_WORKSPACE_ROOT": str(study)})
+
+    assert outcome.returncode != 0
+    assert [args for args in outcome.invocations if args[:1] in (["run"], ["build"])] == []
+    assert "machine.local.yaml" in outcome.stderr
+    assert "machine.example.yaml" in outcome.stderr
+
+
+def test_up_without_the_workspace_interpreter_names_it(tmp_path: Path, home: Path) -> None:
+    bare = tmp_path / "bare"
+    bare.mkdir()
+
+    outcome = _run(tmp_path, home, ["up"], {"SNP_PIPELINE_WORKSPACE_ROOT": str(bare)})
+
+    assert outcome.returncode != 0
+    assert outcome.runs() == []
+    assert str(bare / ".venv" / "bin" / "python") in outcome.stderr
+    assert "uv sync" in outcome.stderr
+
+
+@pytest.mark.parametrize("variable", RETIRED_VARIABLES)
+def test_a_retired_variable_is_refused_rather_than_ignored(
+    tmp_path: Path, home: Path, study: Path, variable: str
+) -> None:
+    _configure(study)
+
+    outcome = _run(
+        tmp_path,
+        home,
+        ["up"],
+        {"SNP_PIPELINE_WORKSPACE_ROOT": str(study), variable: str(tmp_path)},
+    )
+
+    assert outcome.returncode != 0
+    assert outcome.runs() == []
+    assert variable in outcome.stderr
+    assert "machine.local.yaml" in outcome.stderr
+
+
+def test_the_join_repo_variable_must_agree_with_the_configuration(
+    tmp_path: Path, home: Path, study: Path
+) -> None:
+    """run_caller.sh and the HipSTR loci build still read SNP_PIPELINE_JOIN_REPO
+    on the host, so it is not refused -- but the container must mount the
+    checkout it names, or the commit they record is of another tree."""
+    join_repo = tmp_path / "join_per_sample_vcfs"
+    join_repo.mkdir()
+    other = tmp_path / "other_join"
+    other.mkdir()
+    environment = {"SNP_PIPELINE_WORKSPACE_ROOT": str(study)}
+
+    _configure(study)
+    unconfigured = _run(
+        tmp_path, home, ["up"], {**environment, "SNP_PIPELINE_JOIN_REPO": str(join_repo)}
+    )
+    assert unconfigured.returncode != 0
+    assert unconfigured.runs() == []
+    assert "container.join_repo" in unconfigured.stderr
+
+    _configure(study, f"container:\n  join_repo: {join_repo}\n")
+    different = _run(
+        tmp_path, home, ["up"], {**environment, "SNP_PIPELINE_JOIN_REPO": str(other)}
+    )
+    assert different.returncode != 0
+    assert different.runs() == []
+    assert str(other) in different.stderr and str(join_repo) in different.stderr
+
+    agreeing = _run(
+        tmp_path, home, ["up"], {**environment, "SNP_PIPELINE_JOIN_REPO": str(join_repo)}
+    )
+    assert agreeing.returncode == 0, agreeing.stderr
+    (args,) = agreeing.runs()
+    assert f"{join_repo}:{JOIN_REPO_DESTINATION}:rw" in _mounts(args)
+
+
+def test_up_refuses_an_existing_container_that_mounts_another_workspace(
+    tmp_path: Path, home: Path, study: Path
+) -> None:
+    _configure(study)
+    existing = _record(
+        [(str(PROJECT_ROOT), "/workspace", True)],
+    )
+
+    outcome = _run(
+        tmp_path,
+        home,
+        ["up"],
+        {"SNP_PIPELINE_WORKSPACE_ROOT": str(study)},
+        existing=existing,
+    )
+
+    assert outcome.returncode != 0
+    assert outcome.runs() == []
+    assert outcome.starts() == []
+    assert str(PROJECT_ROOT) in outcome.stderr
+    assert str(study) in outcome.stderr
+    assert "down" in outcome.stderr and "up" in outcome.stderr
+
+
+def test_up_refuses_an_existing_container_whose_data_mounts_differ(
+    tmp_path: Path, home: Path, study: Path
+) -> None:
+    join_repo = tmp_path / "join_per_sample_vcfs"
+    join_repo.mkdir()
+    _configure(study, f"container:\n  join_repo: {join_repo}\n")
+    existing = _record(
+        [
+            (str(study), "/workspace", True),
+            (str(PROJECT_ROOT), TOOLKIT_MOUNT, True),
+        ]
+    )
+
+    outcome = _run(
+        tmp_path,
+        home,
+        ["up"],
+        {"SNP_PIPELINE_WORKSPACE_ROOT": str(study)},
+        existing=existing,
+    )
+
+    assert outcome.returncode != 0
+    assert outcome.starts() == []
+    assert JOIN_REPO_DESTINATION in outcome.stderr
+    assert "down" in outcome.stderr
+
+
+def test_up_starts_an_existing_container_that_mounts_the_same(
+    tmp_path: Path, home: Path, study: Path
+) -> None:
+    _configure(study)
+    existing = _record(
+        [
+            (str(study), "/workspace", True),
+            (str(PROJECT_ROOT), TOOLKIT_MOUNT, True),
+        ]
+    )
+
+    outcome = _run(
+        tmp_path,
+        home,
+        ["up"],
+        {"SNP_PIPELINE_WORKSPACE_ROOT": str(study)},
+        existing=existing,
+    )
+
+    assert outcome.returncode == 0, outcome.stderr
+    assert outcome.runs() == []
+    assert outcome.starts() == [["start", "snp-pipeline-dev"]]
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        (["down"], ["rm", "--force", "snp-pipeline-dev"]),
+        (["status"], ["ps", "-a"]),
+    ],
+)
+def test_commands_that_do_not_mount_need_no_configuration(
+    tmp_path: Path, home: Path, command: list[str], expected: list[str]
+) -> None:
+    bare = tmp_path / "bare"
+    bare.mkdir()
+
+    outcome = _run(tmp_path, home, command, {"SNP_PIPELINE_WORKSPACE_ROOT": str(bare)})
+
+    assert outcome.returncode == 0, outcome.stderr
+    assert outcome.invocations[0][: len(expected)] == expected
+
+
+def test_build_needs_no_configuration(tmp_path: Path, home: Path) -> None:
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    (bare / "Containerfile").write_text("FROM scratch\n", encoding="utf-8")
+
+    outcome = _run(tmp_path, home, ["build"], {"SNP_PIPELINE_WORKSPACE_ROOT": str(bare)})
+
+    assert outcome.returncode == 0, outcome.stderr
+    (args,) = outcome.invocations
+    assert args[0] == "build"
+    assert args[-1] == str(bare)
+
+
+def test_usage_names_the_configuration_and_no_retired_variable(
+    tmp_path: Path, home: Path
+) -> None:
+    outcome = _run(tmp_path, home, [])
+
+    assert outcome.returncode == 2
+    usage = outcome.stdout + outcome.stderr
+    assert "machine.local.yaml" in usage
+    assert "--container-mounts" in usage
+    for variable in RETIRED_VARIABLES:
+        assert variable not in usage

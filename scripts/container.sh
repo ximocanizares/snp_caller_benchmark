@@ -1,0 +1,264 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# What gets mounted at /workspace, which is not always this repository. The
+# callers take repo-relative paths from a study's manifest and hand them to the
+# binary as /workspace/<path>, so the workspace has to be the study's root, not
+# the toolkit's. This script lived in the study until the repositories were
+# split; moving it changed what it mounted, because the mount was derived from
+# where the file happened to sit.
+workspace_root="${SNP_PIPELINE_WORKSPACE_ROOT:-$project_root}"
+# The image is built from the workspace too, and for the same reason. Each
+# repository has its own Containerfile and its own uv.lock, and the two have to
+# come from the same place: a study's lock names this toolkit as an editable
+# path dependency, which resolves only against that study's pyproject. Building
+# this repository's Containerfile against a study's cached COPY layer fails with
+# a missing workspace member, which reads as a broken lockfile and is really a
+# build run from the wrong root.
+build_root="$workspace_root"
+image="${SNP_PIPELINE_IMAGE:-localhost/snp-pipeline:py3.13.12}"
+container_name="${SNP_PIPELINE_CONTAINER_NAME:-snp-pipeline-dev}"
+# Where the container sees join_per_sample_vcfs, when the machine has it. The
+# path is the container's, so it is fixed; the host side is configuration.
+join_repo_dir=/opt/join_per_sample_vcfs
+
+# Every other mount -- data disks, the outputs carved out of them, the
+# join_per_sample_vcfs checkout -- comes from the workspace's machine
+# configuration. These variables used to carry one machine's paths as
+# defaults, which on any other machine mounted nothing, or the wrong thing,
+# without a word. Set, they are refused rather than silently ignored.
+# SNP_PIPELINE_JOIN_REPO is not among them: run_caller.sh and the HipSTR loci
+# build still read it on the host, so it is checked against the configuration
+# instead (see check_join_repo_variable).
+retired_variables=(
+  "SNP_PIPELINE_1000_GENOMES_ROOT:container.data_mounts.<name>.root"
+  "SNP_PIPELINE_IMPUTATION_OUTPUT_ROOT:container.data_mounts.<name>.writable"
+  "SNP_PIPELINE_RANDOM_SELECTED_BED_OUTPUT_ROOT:container.data_mounts.<name>.writable"
+  "SNP_PIPELINE_CONTAMINATED_SELECTED_BED_OUTPUT_ROOT:container.data_mounts.<name>.writable"
+  "GIAB_DATA_ROOT:container.data_mounts.<name>.root"
+  "GIAB_COVERAGE_OUTPUT_ROOT:container.data_mounts.<name>.writable"
+)
+
+fail() { printf 'ERROR %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<EOF
+Usage: $0 <build|up|down|exec|shell|test|status> [arguments...]
+
+Mounted at /workspace: $workspace_root
+Image built from:      $build_root/Containerfile
+
+\`up\` also mounts what the workspace's machine configuration declares in its
+optional \`container\` section (config/machine.local.yaml in the workspace, or
+\$SNP_PIPELINE_CONFIG; see the toolkit's config/machine.example.yaml): data
+roots read-only at their own paths, the writable outputs declared inside them,
+and the join_per_sample_vcfs checkout at $join_repo_dir. To list them:
+  cd <workspace> && .venv/bin/python -m snp_pipeline.project_config --container-mounts
+\`up\` reads them with the workspace's interpreter; build, down and status do
+not need it.
+
+An existing container is started only if it mounts what \`up\` would create
+now. Otherwise \`up\` refuses: run \`down\`, then \`up\`.
+
+Environment overrides:
+  SNP_PIPELINE_WORKSPACE_ROOT   the root to mount and to build from
+                                (default: this repository)
+  SNP_PIPELINE_HOST_PYTHON      the interpreter that reads the configuration
+                                (default: <workspace>/.venv/bin/python)
+  SNP_PIPELINE_CONFIG           the machine configuration
+                                (default: <workspace>/config/machine.local.yaml)
+  SNP_PIPELINE_IMAGE
+  SNP_PIPELINE_CONTAINER_NAME
+
+Checked, not used for mounting:
+  SNP_PIPELINE_JOIN_REPO        if set, must name the checkout that
+                                container.join_repo declares
+EOF
+}
+
+build_image() {
+  local containerfile="$build_root/Containerfile"
+  [[ -f "$containerfile" ]] || {
+    echo "No Containerfile at ${containerfile}." >&2
+    echo "The image is built from the workspace root, so that its Containerfile" >&2
+    echo "and its uv.lock agree. Set SNP_PIPELINE_WORKSPACE_ROOT to a root that" >&2
+    echo "has one." >&2
+    exit 1
+  }
+  podman build -t "$image" -f "$containerfile" "$build_root"
+}
+
+refuse_retired_variables() {
+  local entry variable key
+  for entry in "${retired_variables[@]}"; do
+    variable="${entry%%:*}"
+    key="${entry#*:}"
+    if [[ -n "${!variable+set}" ]]; then
+      fail "${variable} is no longer read. Declare ${key} in the machine
+       configuration instead (config/machine.local.yaml in ${workspace_root};
+       see the toolkit's config/machine.example.yaml), and unset ${variable}."
+    fi
+  done
+}
+
+# Sets `host_python` and two lists of host<TAB>destination<TAB>ro|rw lines:
+# `base_mounts`, the workspace and this toolkit beside it, and
+# `configured_mounts`, what the machine configuration declares.
+plan_mounts() {
+  [[ -d "$workspace_root" ]] \
+    || fail "SNP_PIPELINE_WORKSPACE_ROOT is not a directory: ${workspace_root}"
+  workspace_root="$(cd "$workspace_root" && pwd)"
+  # The workspace's own interpreter, as the study's other host-side launchers
+  # use: a study declares this toolkit as an editable dependency, so its venv
+  # imports this configuration code. Prefixed, not resolved: a venv's python is
+  # a symlink, and the venv is found through the path it was started by.
+  host_python="${SNP_PIPELINE_HOST_PYTHON:-${workspace_root}/.venv/bin/python}"
+  [[ "$host_python" == /* ]] || host_python="${PWD}/${host_python}"
+  [[ -x "$host_python" ]] \
+    || fail "No interpreter at ${host_python}.
+       \`up\` reads the container's mounts from the workspace's machine
+       configuration, with the workspace's interpreter. From a study, name it
+       as the workspace:
+         SNP_PIPELINE_WORKSPACE_ROOT=\"\$PWD\" $0 up
+       and create its environment there if it has none: uv sync
+       SNP_PIPELINE_HOST_PYTHON overrides the interpreter."
+
+  base_mounts=("${workspace_root}"$'\t'/workspace$'\t'rw)
+  # A study declares this toolkit as an editable path dependency -- the lock
+  # says `../snp_caller_benchmark` -- and the entrypoint runs `uv sync` from
+  # /workspace, so that path has to resolve inside the container. From
+  # /workspace it is /<name>, and without the mount the container starts, fails
+  # to sync and exits, which reads as a container that will not start rather
+  # than as a dependency it cannot see.
+  if [[ "$workspace_root" != "$project_root" ]]; then
+    base_mounts+=("${project_root}"$'\t'"/$(basename "$project_root")"$'\t'rw)
+  fi
+
+  # Relative entries in the configuration resolve against the workspace, so
+  # it is read from there.
+  local listing
+  listing="$(cd "$workspace_root" \
+    && "$host_python" -m snp_pipeline.project_config --container-mounts)" \
+    || fail "\`up\` takes its mounts from the machine configuration of
+       ${workspace_root} (config/machine.local.yaml there, or
+       \$SNP_PIPELINE_CONFIG). Fix what is reported above and run \`up\` again."
+  configured_mounts=()
+  local line
+  while IFS= read -r line; do
+    if [[ -n "$line" ]]; then
+      configured_mounts+=("$line")
+    fi
+  done <<<"$listing"
+}
+
+# SNP_PIPELINE_JOIN_REPO names the host checkout for the host-side stages that
+# record its commit. If it is set, the container has to mount the same
+# checkout, or the provenance they record is of another tree than the one that
+# ran.
+check_join_repo_variable() {
+  [[ -n "${SNP_PIPELINE_JOIN_REPO:-}" ]] || return 0
+  local entry host destination mode configured=""
+  for entry in "${configured_mounts[@]}"; do
+    IFS=$'\t' read -r host destination mode <<<"$entry"
+    if [[ "$destination" == "$join_repo_dir" ]]; then
+      configured="$host"
+    fi
+  done
+  [[ -n "$configured" ]] \
+    || fail "SNP_PIPELINE_JOIN_REPO is set (${SNP_PIPELINE_JOIN_REPO}), but the
+       machine configuration declares no container.join_repo, so the container
+       would not mount it. Declare container.join_repo in
+       config/machine.local.yaml in ${workspace_root}, or unset the variable."
+  [[ "$(realpath -m "$configured")" == "$(realpath -m "$SNP_PIPELINE_JOIN_REPO")" ]] \
+    || fail "SNP_PIPELINE_JOIN_REPO (${SNP_PIPELINE_JOIN_REPO}) and the machine
+       configuration's container.join_repo (${configured}) name different
+       checkouts. Make them agree, or unset the variable."
+}
+
+start_container() {
+  plan_mounts
+  check_join_repo_variable
+
+  if podman container exists "$container_name"; then
+    # A container keeps the mounts it was created with. Starting one created
+    # for another workspace, or before the configuration changed, would run
+    # every command against a tree or a disk other than the one named.
+    printf '%s\n' "${base_mounts[@]}" "${configured_mounts[@]}" \
+      | (cd "$workspace_root" && "$host_python" -m snp_pipeline.dev_container \
+          check-mounts --engine podman --name "$container_name") \
+      || fail "Container ${container_name} exists, with other mounts than \`up\`
+       would create now (above). Recreate it: $0 down, then $0 up."
+    podman start "$container_name" >/dev/null
+    echo "Container started: $container_name"
+    return
+  fi
+
+  if podman image exists "$image"; then
+    # Build only when there is no image to start from. `up` is how a container
+    # gets recreated after its mounts change, and rebuilding on the way is a
+    # long detour that can fail for reasons that have nothing to do with the
+    # mounts. `build` rebuilds on purpose.
+    echo "Using existing image: $image (run '$0 build' to rebuild)"
+  else
+    build_image
+  fi
+
+  run_args=(
+    run -d
+    --name "$container_name"
+    --workdir /workspace
+    --env "SNP_PIPELINE_CONTAINER_NAME=$container_name"
+    --env "SNP_PIPELINE_IN_CONTAINER=1"
+    --env "SNP_PIPELINE_JOIN_REPO_DIR=$join_repo_dir"
+  )
+  local entry host destination mode
+  for entry in "${base_mounts[@]}"; do
+    IFS=$'\t' read -r host destination mode <<<"$entry"
+    run_args+=(--volume "$host:$destination")
+  done
+  for entry in "${configured_mounts[@]}"; do
+    IFS=$'\t' read -r host destination mode <<<"$entry"
+    # Writable outputs are created here, so podman has a directory to bind.
+    if [[ "$mode" == rw ]]; then
+      mkdir -p "$host"
+    fi
+    run_args+=(--volume "$host:$destination:$mode")
+  done
+  run_args+=("$image")
+
+  podman "${run_args[@]}" >/dev/null
+  echo "Container started: $container_name"
+}
+
+command="${1:-}"
+case "$command" in
+  build)
+    build_image
+    ;;
+  up)
+    refuse_retired_variables
+    start_container
+    ;;
+  down)
+    podman rm --force "$container_name"
+    ;;
+  exec)
+    shift
+    podman exec "$container_name" "$@"
+    ;;
+  shell)
+    podman exec -it "$container_name" bash
+    ;;
+  test)
+    podman exec "$container_name" uv run --frozen --extra dev pytest
+    ;;
+  status)
+    podman ps -a --filter "name=^${container_name}$" \
+      --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}'
+    ;;
+  *)
+    usage
+    exit 2
+    ;;
+esac
