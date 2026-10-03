@@ -687,3 +687,28 @@ def test_a_writable_output_escaping_through_a_symlink_creates_nothing(
     assert outcome.runs() == []
     assert "container.data_mounts.giab.writable[0]" in outcome.stderr
     assert not (elsewhere / "out").exists()
+
+
+COMPOSE_FILE_NAMES = (
+    "compose.yaml",
+    "compose.yml",
+    "docker-compose.yaml",
+    "docker-compose.yml",
+    "podman-compose.yaml",
+    "podman-compose.yml",
+)
+
+
+def test_the_container_is_defined_only_here() -> None:
+    """A compose file beside this script would start the same container
+    without the machine configuration. The one this repository carried mounted
+    the toolkit, not a study, at /workspace, and fell back to a guessed
+    join_per_sample_vcfs checkout when SNP_PIPELINE_JOIN_REPO was unset; no
+    script, test or document used it."""
+    present = [name for name in COMPOSE_FILE_NAMES if (PROJECT_ROOT / name).exists()]
+
+    assert present == [], (
+        f"{', '.join(present)} defines the development container a second time. "
+        "scripts/container.sh is its one definition, with its mounts from the "
+        "machine configuration."
+    )
