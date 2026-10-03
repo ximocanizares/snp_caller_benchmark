@@ -580,9 +580,12 @@ def _run_stages(
         try:
             for future in as_completed(futures):
                 stage = futures[future]
+                # Raises the failing walk's own error. None is a walk skipped
+                # because another failed, and may be seen before that one is:
+                # passed over, so the failure is what the run reports.
                 result = future.result()
-                assert result is not None, "a walk was skipped although none failed"
-                results_by_sample[stage.sample_id] = result
+                if result is not None:
+                    results_by_sample[stage.sample_id] = result
         except BaseException:
             stopped.set()
             for future in futures:

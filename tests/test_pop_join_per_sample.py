@@ -395,3 +395,53 @@ def test_an_unknown_runtime_is_written_as_a_blank_cell(tmp_path: Path) -> None:
     cells = dict(zip(header.split("\t"), row.split("\t")))
     assert cells["runtime_seconds"] == ""
     assert cells["skipped"] == "true"
+
+
+def test_the_failing_walk_is_what_the_run_reports_whatever_order_walks_finish_in(
+    monkeypatch,
+) -> None:
+    """Walks queued behind a failed one are skipped, and a skipped walk may be
+    seen finishing before the failure is. The run still fails with the walk's
+    own error, not with a complaint about the walk that was skipped."""
+    from concurrent.futures import wait
+
+    planned = [
+        pop_join_per_sample._PlannedStage(
+            stage="generate-psps", sample_id=sample, output_path=Path(f"{sample}.psp"), command=("x",)
+        )
+        for sample in ("S1", "S2")
+    ] + [
+        pop_join_per_sample._PlannedStage(
+            stage=stage, sample_id=None, output_path=Path(stage), command=("x",)
+        )
+        for stage in ("estimate-parameters", "call-from-psps")
+    ]
+
+    def walk(*, stage, **_):
+        raise RuntimeError(f"{stage.sample_id} was killed")
+
+    def last_submitted_first(futures):
+        wait(futures)
+        yield from reversed(list(futures))
+
+    monkeypatch.setattr(pop_join_per_sample, "_run_stage", walk)
+    monkeypatch.setattr(pop_join_per_sample, "as_completed", last_submitted_first)
+    budget = pop_join_per_sample.JoinPerSampleExecutionBudget(
+        configured_jobs=1,
+        jobs=1,
+        threads_per_job=1,
+        max_total_threads=1,
+        memory_per_job_gb=1.0,
+        max_memory_gb=1.0,
+    )
+
+    with pytest.raises(RuntimeError, match="S1 was killed"):
+        pop_join_per_sample._run_stages(
+            config=None,
+            output_dir=Path("out"),
+            stages=planned,
+            force=False,
+            telemetry_interval=1.0,
+            budget=budget,
+            provenance=CALLER,
+        )
