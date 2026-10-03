@@ -952,9 +952,16 @@ def _refuse_carrier_on_several_rows(
 
     The ploidy guard does not catch this and is not a backstop for it: it finds
     samples pushed *above* their ploidy, and a heterozygote counted twice lands
-    exactly at it. Measured over the study's six callsets, no sample draws a
-    copy from more than one row, so this refuses nothing that is published
-    today.
+    exactly at it.
+
+    Measured over the study's six callsets while the atomize pass was one
+    bcftools stream, no sample drew a copy from more than one row. With each
+    record atomized alone (pop_atomize) one cell does, in FreeBayes and in
+    join_per_sample alike: chr11:123865154:CGT:C for HG01782, a 1/2 whose two
+    ALTs both carry the deletion. Traced record by record, both rows come from
+    one source record, so the sum would be right -- but the carry-over had put
+    that coordinate in quarantine before it reached here, and now it is refused,
+    which stops both comparisons until the stream says where a row came from.
     """
     return InputValidationError(
         f"Merging the decomposed rows of {allele_id} would sum a copy of the "
