@@ -2188,6 +2188,61 @@ def test_caller_tables_sum_a_carrier_whose_two_alts_reach_one_allele(
     assert dosages == {"S1": ("2", "1/1"), "S2": ("0", "0/0")}
 
 
+# A record that leaves bcftools' atom state behind only once it is realigned.
+# ACA>AC,ACAG,AA shares its first base with every ALT; realigning trims it to
+# CA>C,CAG,A, whose ALT 3 is a substitution followed by a deletion. Classified
+# as written it sets nothing, so a stream cut only where the written records
+# set the field would put it in front of the four-allele SNP, which inherits
+# the state.
+_REALIGN_CONTEXT = "GTCACACACACACAGTCGATCGTACGATCAGTCAGTACGT"
+_REALIGN_ROWS = (
+    "chr1\t4\t.\tACA\tAC,ACAG,AA\t500\tPASS\t.\tGT\t0/1\t0/2\t0/3\n"
+    "chr1\t19\t.\tA\tG,T,C\t500\tPASS\t.\tGT\t0/1\t0/2\t0/3\n"
+)
+
+
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
+def test_the_stream_is_cut_after_records_that_set_the_state_once_realigned(
+    tmp_path: Path,
+) -> None:
+    """Realigning is a pass of its own because it decides which records set the state.
+
+    Behaviour, not argv: a normalization that classified records before
+    realigning them would atomize the four-allele SNP behind ACA>AC,ACAG,AA in
+    one bcftools process, and S1, S2 and S3 would come out carrying each
+    other's ALTs.
+    """
+    from snp_pipeline.pop_atomize import record_sets_prefix_length
+
+    assert _REALIGN_CONTEXT[3:6] == "ACA" and _REALIGN_CONTEXT[18] == "A"
+    # The premise: not a boundary as written, a boundary as realigned.
+    assert not record_sets_prefix_length((b"ACA", b"AC", b"ACAG", b"AA"))
+    assert record_sets_prefix_length((b"CA", b"C", b"CAG", b"A"))
+    config_path = _write_atomization_config(
+        tmp_path, sample_ids=_CARRYOVER_SAMPLES, contig="chr1", sequence=_REALIGN_CONTEXT
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+    raw_vcf = tmp_path / "callers" / "freebayes" / "raw.vcf.gz"
+    _write_indexed_raw_vcf(
+        raw_vcf,
+        _REALIGN_ROWS,
+        sample_ids=_CARRYOVER_SAMPLES,
+        contig="chr1",
+        sequence=_REALIGN_CONTEXT,
+    )
+    expected = _read_normalized_records(
+        _decomposed_one_record_at_a_time(config, raw_vcf, tmp_path)
+    )
+    # And that a single stream gets it wrong here, or there is nothing to test.
+    one_stream = _read_normalized_records(_decomposed_as_one_stream(config, raw_vcf, tmp_path))
+    if one_stream == expected:
+        pytest.skip("this bcftools atomizes a stream as it atomizes each record alone")
+
+    normalized = write_canonical_normalized_vcf(config, raw_vcf=raw_vcf)
+
+    assert _read_normalized_records(normalized.output_vcf) == expected
+
+
 # Three of the study's FreeBayes records, on their own GRCh38 context so that
 # realigning moves them as it moved them there: the record, then the genotypes
 # of the samples that mattered.
