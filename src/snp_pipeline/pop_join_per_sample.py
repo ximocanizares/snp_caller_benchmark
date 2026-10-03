@@ -168,6 +168,8 @@ def run_join_per_sample_population(
             budget=budget,
             provenance=provenance,
         )
+        # Again at the end: a run whose every stage was reused ran none of the
+        # checks above, and its manifest is about to name the checkout too.
         require_unchanged_checkout(provenance)
 
     final_vcf = run_output_dir / "raw.vcf.gz"
@@ -542,6 +544,11 @@ def _run_stage(
             code="IBS_JOIN_PER_SAMPLE_INDEX_FAILED",
             context={"output_vcf": str(stage.output_path)},
         )
+    # Before the sidecar, which claims the output for the caller measured at the
+    # start: a stage built after the checkout moved must not be reused under
+    # that claim, even once the checkout is put back. Checked after each stage
+    # rather than only at the end, when every sidecar would already say so.
+    require_unchanged_checkout(provenance)
     write_dependency_fingerprint(
         fingerprint_path,
         fingerprint,

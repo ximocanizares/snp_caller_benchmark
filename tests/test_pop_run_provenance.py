@@ -253,6 +253,86 @@ def test_a_checkout_that_moves_during_the_run_is_refused(
     assert not (output_dir / "run_manifest.json").exists()
 
 
+def _stage_names(executed: list[dict[str, Any]]) -> list[str]:
+    """Each join_per_sample stage executed, with the sample a walk was for."""
+    names = []
+    for stage in executed:
+        command = stage["command"]
+        name = next(word for word in command if word in JOIN_STAGES)
+        if name == "generate-psps":
+            name = f"{name}:{Path(command[command.index('--alignment') + 1]).stem}"
+        names.append(name)
+    return names
+
+
+JOIN_STAGES = ("generate-psps", "estimate-parameters", "call-from-psps")
+
+
+def test_a_stage_built_after_the_checkout_changed_is_never_reused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
+) -> None:
+    """The scenario a review reproduced: a tracked edit during the first walk.
+
+    The run is refused, the edit reverted and the run started again. Every
+    stage built after the edit was built from a dirty tree, so none of it may
+    be reused under the clean commit the next run names. When the checkout was
+    checked only at the end, all four stages had already stamped their
+    sidecars with the clean state the run started from, and the rerun reused
+    them and recorded caller_tree_dirty false.
+    """
+    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
+    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
+
+    edits: list[tuple[str, ...]] = []
+
+    def edit_during_the_first_walk(command: tuple[str, ...]) -> None:
+        if not edits and "generate-psps" in command and "/workspace/S1.bam" in command:
+            edits.append(command)
+            fake_podman.dirty = True
+
+    executed = _install_fake_callers(
+        monkeypatch, pop_join_per_sample, on_stage=edit_during_the_first_walk
+    )
+    with pytest.raises(PipelineError) as raised:
+        _run("join_per_sample", config, output_dir)
+    assert raised.value.code == "JOIN_CHECKOUT_CHANGED_DURING_RUN"
+
+    fake_podman.dirty = False  # the edit is reverted
+    executed.clear()
+    _run("join_per_sample", config, output_dir)
+
+    rerun = _stage_names(executed)
+    for stage in ("generate-psps:S1", "estimate-parameters", "call-from-psps"):
+        assert stage in rerun, f"{stage} was reused although it was built from a dirty tree"
+    manifest = json.loads((output_dir / "run_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["caller_tree_dirty"] is False
+
+
+def test_a_checkout_that_moves_and_moves_back_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
+) -> None:
+    """A to B during the fit, back to A during the call: the end of the run
+    sees the commit it started from, but the fit was built from B."""
+    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
+    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
+
+    def move_and_move_back(command: tuple[str, ...]) -> None:
+        if "estimate-parameters" in command:
+            fake_podman.commit = "b" * 40
+        if "call-from-psps" in command:
+            fake_podman.commit = FAKE_COMMIT
+
+    executed = _install_fake_callers(monkeypatch, pop_join_per_sample, on_stage=move_and_move_back)
+
+    with pytest.raises(PipelineError) as raised:
+        _run("join_per_sample", config, output_dir)
+
+    assert raised.value.code == "JOIN_CHECKOUT_CHANGED_DURING_RUN"
+    # Refused after the fit, so the call never ran on what B fitted.
+    assert "call-from-psps" not in _stage_names(executed)
+    assert not (output_dir / "run_manifest.json").exists()
+
+
 # --- A stage made by another caller is not reused -----------------------------------
 #
 # DeepVariant/GLnexus is left out: with a single-BED partition its runner

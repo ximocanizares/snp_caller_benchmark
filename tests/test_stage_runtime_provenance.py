@@ -211,6 +211,8 @@ def _join_per_sample_stage(tmp_path: Path, monkeypatch):
     )
     monkeypatch.setattr(pop_join_per_sample, "_stage_input_paths", lambda **_: ())
     monkeypatch.setattr(pop_join_per_sample, "_run_checked", lambda *a, **k: None)
+    # These are about cost and reuse; the checkout check is tested with a run.
+    monkeypatch.setattr(pop_join_per_sample, "require_unchanged_checkout", lambda *a, **k: None)
     monkeypatch.setattr(
         pop_join_per_sample,
         "run_command_with_resource_telemetry",
