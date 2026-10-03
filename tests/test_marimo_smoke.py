@@ -1939,3 +1939,68 @@ def test_the_trio_page_says_ge_only_of_values_above_the_cap(
         ]
         assert "If any" in section, heading
         assert "whose tick reads" not in section, heading
+
+
+# Appended to tests/test_marimo_smoke.py: a caller run whose normalization was
+# redone after the run, by snp_pipeline.pop_renormalize.
+
+
+def test_the_population_page_reads_a_caller_run_normalized_again(tmp_path: Path) -> None:
+    """``superseded_normalizations`` is a key the page has never seen; it must not mind.
+
+    The manifest is the shape pop_renormalize writes: the runner's sections as
+    they were, a normalization block carrying the toolkit commit and bcftools
+    version that wrote it, and the block it replaced kept beside it. The page
+    reads manifests key by key, so the caller still reaches the overview with
+    its normalization described.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from test_pop_dashboard_tables import write_pop_dashboard_fixture  # noqa: PLC0415
+
+    root = write_pop_dashboard_fixture(tmp_path / "renormalized_ibs")
+    caller_dir = root / "callers" / "freebayes"
+    caller_dir.mkdir(parents=True)
+    previous = {"tool": "bcftools", "split_multiallelics": True, "atomized": True}
+    (caller_dir / "run_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "ibs-freebayes-population-run-v1",
+                "caller": "freebayes",
+                "caller_engine": "freebayes",
+                "mode": "population_multisample_partitioned",
+                "dry_run": False,
+                "sample_count": 2,
+                "partitioning": {"strategy": "chromosome_from_bed", "partition_count": 1},
+                "outputs": {"normalized_vcf": "callers/freebayes/normalized.vcf.gz"},
+                "resources": {"requested_memory_gb": 4, "declared_threads": 2},
+                "normalization": {
+                    **previous,
+                    "atomize_isolation": "ibs-atomize-isolation-v1",
+                    "normalized_by": "snp_pipeline.pop_renormalize",
+                    "toolkit_commit": "0123456789abcdef0123456789abcdef01234567",
+                    "toolkit_tree_dirty": False,
+                    "bcftools_version": "1.24",
+                    "htslib_version": "1.24",
+                },
+                "superseded_normalizations": [
+                    {
+                        "superseded_time_utc": "2026-10-04T08:00:00Z",
+                        "normalized_time_utc": "2026-09-26T06:48:29Z",
+                        "toolkit_commit": None,
+                        "toolkit_commit_source": "not recorded by the run that wrote it",
+                        "normalization": previous,
+                    }
+                ],
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    page = _population_page(root, tmp_path, "renormalized")
+
+    assert failed_cells(page) == [], failed_cells(page)
+    overview = _rendered_table_with(_rendered_tables(page), {"canonical_label", "normalization"})
+    (row,) = [row for row in overview if row["canonical_label"] == "freebayes"]
+    assert row["normalization"] == "split+left-align"
