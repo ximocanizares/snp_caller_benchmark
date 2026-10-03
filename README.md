@@ -57,8 +57,11 @@ uv run --extra dev ruff check .
 ```
 
 That the tests pass on an empty tree is the contract: a toolkit that needs
-one machine's files is not a toolkit. Two tests fail if a data path is
-written back into the source.
+one machine's files is not a toolkit. `tests/test_no_machine_paths.py` fails,
+naming file and line, if a machine's path (`/media/...`, `/home/...`,
+`~/devel/...`) is written back into `src/`, `scripts/`, `marimo/` or the
+example configurations. Locations come from the machine configuration or
+from required arguments; none has a default.
 
 Real caller runs need the Podman image, which carries samtools, bcftools,
 freebayes, GATK, GLnexus and Rust. The container is started from the study

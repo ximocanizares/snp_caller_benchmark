@@ -25,9 +25,9 @@ container_image_id="$(podman container inspect --format '{{.Image}}' "${CONTAINE
 container_image_digest="$(podman image inspect --format '{{.Digest}}' "${container_image_id}")"
 
 # join_per_sample's version is the commit of the checkout it runs from: the one
-# the container mounts, as podman reports it. This used to be read from
-# ~/devel/join_per_sample_vcfs unless SNP_PIPELINE_JOIN_REPO said otherwise,
-# a guess that could record one tree's commit for a run of another's.
+# the container mounts, as podman reports it. This used to be read from a
+# checkout in the user's home directory unless SNP_PIPELINE_JOIN_REPO said
+# otherwise, a guess that could record one tree's commit for a run of another's.
 caller_version=""
 if [[ "$caller" == join_per_sample ]]; then
   join_repo="$(podman container inspect \

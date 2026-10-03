@@ -71,10 +71,20 @@ pins each one's SHA-256 and extent, and `--check` verifies them. A region
 file whose checksum stops matching is a different experiment, not a corrected
 one — bump the manifest entry in the same commit that regenerated it.
 
-Two tests guard the rule (`test_run_coverage_robustness_callers.py`,
-`test_repeatability_runner.py`): they fail if a data path reappears in the
-source. Tests declare their own layout through the `machine` fixture in
-`tests/conftest.py` rather than asserting against whichever machine runs them.
+A value that is not a location the configuration models -- where a one-off
+download or extraction writes, say -- is a required argument with no default,
+and leaving it out fails naming what to pass. The join_per_sample_vcfs
+checkout is `container.join_repo`; host-side stages that record its commit
+take it from what the container mounts at /opt/join_per_sample_vcfs and only
+check `SNP_PIPELINE_JOIN_REPO` against it.
+
+`test_no_machine_paths.py` guards the rule across the tracked source (`src/`,
+`scripts/`, `marimo/`, `config/*.example.yaml`): it fails, naming file and
+line, on `/media/`, `/home/`, `${HOME}/devel`, `$HOME/devel` or `~/devel`.
+`test_run_coverage_robustness_callers.py` and `test_repeatability_runner.py`
+also fail if a study-relative data path reappears in those launchers. Tests
+declare their own layout through the `machine` fixture in `tests/conftest.py`
+rather than asserting against whichever machine runs them.
 
 ## Core contracts
 
