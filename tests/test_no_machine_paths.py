@@ -8,56 +8,186 @@ one machine and, on the other, reads or writes somewhere nobody chose.
 The scan covers what runs, or is copied to configure a run: src/, scripts/,
 marimo/ and the example configurations. Documentation and tests are left out:
 they may name a path to explain it, and the tests build layouts of their own.
+In a git checkout it reads the tracked files; elsewhere -- an exported tree, a
+worktree mounted without its repository -- it walks the same directories.
 """
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-SCANNED = ("src", "scripts", "marimo", "config/*.example.yaml")
+SCANNED_DIRECTORIES = ("src", "scripts", "marimo")
+# A git pathspec, whose `*` also matches `/`: config/manifests/ is included.
+SCANNED_EXAMPLES = "config/*.example.yaml"
 MACHINE_PATH = re.compile(r"/media/|/home/|\$\{HOME\}/devel|\$HOME/devel|~/devel")
+# What the walk never reads: caches, and generated session state.
+SKIPPED_DIRECTORIES = frozenset({"__pycache__", "__marimo__", ".pytest_cache", ".ruff_cache"})
+SKIPPED_SUFFIXES = frozenset({".pyc", ".pyo"})
+# One file of each kind the scan exists for. If one goes missing from what is
+# scanned, the scan has lost a directory, and passing would prove nothing.
+KNOWN_FILES = (
+    "scripts/run_caller.sh",
+    "src/snp_pipeline/project_config.py",
+    "marimo/trio_dashboard.py",
+    "config/machine.example.yaml",
+)
+
+
+def walked_files(root: Path) -> list[Path]:
+    """The scanned files found by walking, for a tree git cannot list."""
+    found: list[Path] = []
+    for directory in SCANNED_DIRECTORIES:
+        for path in sorted((root / directory).rglob("*")):
+            relative = path.relative_to(root)
+            if SKIPPED_DIRECTORIES.intersection(relative.parts):
+                continue
+            if path.suffix in SKIPPED_SUFFIXES:
+                continue
+            if path.is_symlink() or path.is_file():
+                found.append(path)
+    found.extend(
+        path for path in sorted((root / "config").rglob("*.example.yaml")) if path.is_file()
+    )
+    return found
 
 
 def tracked_files(root: Path) -> list[Path]:
-    listing = subprocess.run(
-        ["git", "-C", str(root), "ls-files", "-z", "--", *SCANNED],
-        capture_output=True,
-        check=False,
-    )
+    """The tracked files under the scanned paths, or the walk without git."""
+    try:
+        listing = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z", "--", *SCANNED_DIRECTORIES,
+             SCANNED_EXAMPLES],
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        return walked_files(root)
     if listing.returncode != 0:
-        pytest.skip(f"{root} is not a git checkout; there are no tracked files to scan")
+        return walked_files(root)
     return [root / name for name in listing.stdout.decode().split("\0") if name]
+
+
+def _is_binary(content: bytes) -> bool:
+    return b"\0" in content[:8192]
 
 
 def machine_paths(files: list[Path], root: Path) -> list[str]:
     found: list[str] = []
     for path in files:
-        # A tracked symlink is scanned where it points, if that is tracked too.
-        if path.is_symlink() or not path.is_file():
+        name = path.relative_to(root).as_posix()
+        # A symlink writes a path into the tree too. Its target, when that is
+        # a file here, is scanned on its own.
+        if path.is_symlink():
+            target = os.readlink(path)
+            if MACHINE_PATH.search(target):
+                found.append(f"{name}: symlink to {target}")
             continue
-        text = path.read_bytes().decode("utf-8", errors="replace")
+        if not path.is_file():
+            continue
+        content = path.read_bytes()
+        if _is_binary(content):
+            continue
+        text = content.decode("utf-8", errors="replace")
         for number, line in enumerate(text.splitlines(), start=1):
             if MACHINE_PATH.search(line):
-                found.append(f"{path.relative_to(root)}:{number}: {line.strip()}")
+                found.append(f"{name}:{number}: {line.strip()}")
     return found
 
 
 def test_no_machine_path_is_written_into_the_source() -> None:
-    files = tracked_files(ROOT)
-    assert files, f"nothing to scan under {', '.join(SCANNED)}"
-
-    found = machine_paths(files, ROOT)
+    found = machine_paths(tracked_files(ROOT), ROOT)
 
     assert not found, (
         "These lines name one machine's paths. Read them from the machine "
         "configuration (snp_pipeline.project_config) or take them as a required "
         "argument:\n" + "\n".join(f"  {entry}" for entry in found)
     )
+
+
+@pytest.mark.parametrize("listing", [tracked_files, walked_files])
+def test_the_scan_covers_every_kind_of_source(listing) -> None:
+    """Dropping a directory from the scan must fail here, not pass above."""
+    scanned = {path.relative_to(ROOT).as_posix() for path in listing(ROOT)}
+
+    assert set(KNOWN_FILES) <= scanned, sorted(set(KNOWN_FILES) - scanned)
+    assert not any(name.startswith(("tests/", "design/")) for name in scanned)
+    assert not {"README.md", "CLAUDE.md"} & scanned
+
+
+def test_without_git_the_same_directories_are_walked(tmp_path: Path, monkeypatch) -> None:
+    files = {
+        "src/pkg/module.py": "x = 1\n",
+        "scripts/run.sh": "echo\n",
+        "marimo/notebook.py": "x = 2\n",
+        "config/machine.example.yaml": "a: 1\n",
+        "config/manifests/manifest.example.yaml": "b: 2\n",
+        # Left out: not scanned, or not source.
+        "config/machine.local.yaml": "root: /media/someone\n",
+        "tests/test_x.py": "'/home/someone'\n",
+        "README.md": "/home/someone\n",
+        "src/pkg/__pycache__/module.cpython-313.pyc": "/home/someone\n",
+        "src/pkg/stale.pyc": "/home/someone\n",
+        "marimo/__marimo__/session/notebook.json": "/home/someone\n",
+    }
+    for name, text in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+    expected = {
+        "src/pkg/module.py",
+        "scripts/run.sh",
+        "marimo/notebook.py",
+        "config/machine.example.yaml",
+        "config/manifests/manifest.example.yaml",
+    }
+
+    # Not a repository, and then no git at all: both fall back to the walk.
+    outside_a_repository = tracked_files(tmp_path)
+    monkeypatch.setenv("PATH", str(tmp_path / "no-binaries-here"))
+    without_git = tracked_files(tmp_path)
+
+    for listed in (outside_a_repository, without_git):
+        assert {path.relative_to(tmp_path).as_posix() for path in listed} == expected
+    assert machine_paths(without_git, tmp_path) == []
+
+
+def test_binary_files_are_not_read_as_text(tmp_path: Path) -> None:
+    blob = tmp_path / "scripts" / "tool.bin"
+    blob.parent.mkdir()
+    blob.write_bytes(b"\x7fELF\0\0/home/someone/build\0")
+
+    assert machine_paths([blob], tmp_path) == []
+
+
+def _symlinked_tree(root: Path) -> None:
+    (root / "scripts").mkdir(parents=True)
+    (root / "scripts" / "data").symlink_to("/media/someone/disk/data")
+    (root / "scripts" / "wrapper.sh").symlink_to("../src/wrapper.sh")
+
+
+def test_a_symlink_to_a_machine_path_is_reported(tmp_path: Path) -> None:
+    _symlinked_tree(tmp_path)
+
+    found = machine_paths(walked_files(tmp_path), tmp_path)
+
+    assert found == ["scripts/data: symlink to /media/someone/disk/data"]
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_a_tracked_symlink_to_a_machine_path_is_reported(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    _symlinked_tree(tmp_path)
+    subprocess.run(["git", "-C", str(tmp_path), "add", "scripts"], check=True)
+
+    found = machine_paths(tracked_files(tmp_path), tmp_path)
+
+    assert found == ["scripts/data: symlink to /media/someone/disk/data"]
 
 
 def test_the_scan_finds_each_form_of_machine_path(tmp_path: Path) -> None:
