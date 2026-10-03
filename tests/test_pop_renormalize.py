@@ -670,3 +670,106 @@ def test_an_input_that_changed_since_the_run_is_refused(tmp_path: Path, change: 
     assert str(changed) in str(raised.value)
     assert (run_dir / "run_manifest.json").read_bytes() == manifest
     assert (run_dir / "normalized.vcf.gz").read_bytes() == normalized
+
+
+_FAKE_BCFTOOLS = """#!{python}
+import os, subprocess, sys
+argv = sys.argv[1:]
+counter = os.environ["FAKE_BCFTOOLS_COUNTER"]
+if argv[:1] == ["--version"]:
+    step = "version"
+elif argv[:1] == ["query"]:
+    with open(counter, "a") as handle:
+        handle.write("q")
+    step = "query_" + str(len(open(counter).read()))
+elif argv[:1] == ["view"]:
+    step = "view"
+elif argv[:1] == ["index"]:
+    step = "index"
+elif "IBS_REALIGNED_FROM" in argv:
+    step = "realign"
+elif "-a" in argv:
+    step = "atomize"
+elif "-m" in argv:
+    step = "split"
+else:
+    step = "other"
+if step == os.environ["FAKE_BCFTOOLS_FAIL"]:
+    sys.stderr.write("fake bcftools fails at " + step + "\\n")
+    sys.exit(1)
+sys.exit(subprocess.run([{real!r}, *argv]).returncode)
+"""
+
+# Every bcftools call the command makes, in order: the raw VCF's validation,
+# the version, the four normalization passes and the index, the new VCF's
+# validation.
+_BCFTOOLS_STEPS = (
+    "query_1", "version", "view", "realign", "atomize", "split", "index", "query_2",
+)
+
+
+def _run_files(run_dir: Path) -> dict[str, bytes]:
+    return {
+        str(path.relative_to(run_dir)): path.read_bytes()
+        for path in sorted(run_dir.rglob("*"))
+        if path.is_file()
+    }
+
+
+@needs_bcftools
+@pytest.mark.parametrize("step", _BCFTOOLS_STEPS)
+def test_a_failure_at_any_bcftools_step_leaves_the_run_as_it_was(
+    tmp_path: Path, step: str
+) -> None:
+    """Nothing the manifest names is replaced until everything new exists.
+
+    The normalization used to delete normalized.vcf.gz and its index before it
+    started, under a manifest that still named them, and a failure after it
+    finished left the new VCF under the old block.
+    """
+    import os
+    import sys
+
+    from snp_pipeline.errors import CallerExecutionError, PipelineError
+
+    config_path = _write_study(tmp_path)
+    run_dir = _write_caller_run(config_path, "freebayes")
+    fake = tmp_path / "fake-bcftools"
+    fake.write_text(
+        _FAKE_BCFTOOLS.format(python=sys.executable, real=shutil.which("bcftools")),
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    before = _run_files(run_dir)
+
+    with (
+        patch.dict(
+            os.environ,
+            {"FAKE_BCFTOOLS_FAIL": step, "FAKE_BCFTOOLS_COUNTER": str(tmp_path / "count")},
+        ),
+        pytest.raises((PipelineError, CallerExecutionError)),
+    ):
+        _renormalize(config_path, "freebayes", bcftools=str(fake))
+
+    assert _run_files(run_dir) == before
+    assert [path.name for path in run_dir.iterdir() if path.name.startswith(".")] == []
+
+
+@needs_bcftools
+def test_a_failure_after_normalizing_leaves_the_run_as_it_was(tmp_path: Path) -> None:
+    """The last thing that can fail is writing the manifest; it too leaves nothing half done."""
+    config_path = _write_study(tmp_path)
+    run_dir = _write_caller_run(config_path, "freebayes")
+    before = _run_files(run_dir)
+
+    with (
+        patch(
+            "snp_pipeline.pop_renormalize.write_dependency_fingerprint",
+            side_effect=OSError("disk full"),
+        ),
+        pytest.raises(OSError),
+    ):
+        _renormalize(config_path, "freebayes")
+
+    assert _run_files(run_dir) == before
+    assert [path.name for path in run_dir.iterdir() if path.name.startswith(".")] == []

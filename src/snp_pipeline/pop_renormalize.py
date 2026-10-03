@@ -38,8 +38,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -52,12 +55,13 @@ from snp_pipeline.population import (
     caller_execution_lock,
     caller_run_directory,
     fingerprint_sidecar_path,
+    json_artifact_fingerprint,
     load_dependency_fingerprint,
     load_population_config,
     validate_canonical_pop_caller_label,
     validate_pop_multisample_vcf_output,
     write_canonical_normalized_vcf,
-    write_fingerprinted_json_artifact,
+    write_dependency_fingerprint,
 )
 
 DEFAULT_OUTPUT_ROOT = Path("results/ibs_population_benchmark")
@@ -156,7 +160,7 @@ def _renormalize(
     _require_unchanged_inputs(
         sidecar.payload["inputs"], manifest_path=manifest_path, project_root=config.project_root
     )
-    validate_pop_multisample_vcf_output(config, raw_vcf)
+    validate_pop_multisample_vcf_output(config, raw_vcf, bcftools=bcftools)
 
     toolkit = toolkit_checkout()
     if toolkit is None:
@@ -169,39 +173,78 @@ def _renormalize(
         )
     versions = bcftools_versions(bcftools)
 
-    normalization = write_canonical_normalized_vcf(
-        config,
-        raw_vcf=raw_vcf,
-        output_vcf=normalized_vcf,
-        bcftools=bcftools,
-        force=True,
-    )
-    validate_pop_multisample_vcf_output(config, normalization.output_vcf)
+    # Everything new is written into a directory beside the run and renamed
+    # into place only once all of it exists: until then the run is exactly as
+    # it was, whatever fails and wherever. Inside the run directory, so the
+    # renames are renames on one file system.
+    staging = Path(tempfile.mkdtemp(prefix=".renormalize-", dir=run_dir))
+    try:
+        normalization = write_canonical_normalized_vcf(
+            config,
+            raw_vcf=raw_vcf,
+            output_vcf=normalized_vcf,
+            bcftools=bcftools,
+            force=True,
+            staging_dir=staging,
+        )
+        assert normalization.staged_vcf is not None
+        assert normalization.staged_index is not None
+        assert normalization.staged_fingerprint is not None
+        validate_pop_multisample_vcf_output(config, normalization.staged_vcf, bcftools=bcftools)
 
-    now = _utc_now_iso()
-    previous = manifest.get("normalization")
-    superseded = list(manifest.get("superseded_normalizations") or [])
-    superseded.append(_superseded_entry(previous, manifest=manifest, superseded_at=now))
-    payload = dict(manifest)
-    payload["normalization"] = {
-        **normalization.to_metadata(project_root=config.project_root),
-        "normalized_time_utc": now,
-        "normalized_by": "snp_pipeline.pop_renormalize",
-        "toolkit_commit": toolkit["commit"],
-        "toolkit_tree_dirty": toolkit["tree_dirty"],
-        **versions,
-    }
-    payload["superseded_normalizations"] = superseded
-    write_fingerprinted_json_artifact(
-        manifest_path,
-        payload,
-        artifact_type=artifact_type,
-        input_paths=inputs,
-        output_paths=outputs,
-        command=extra_command,
-        parameters=parameters,
-        project_root=config.project_root,
-    )
+        now = _utc_now_iso()
+        previous = manifest.get("normalization")
+        superseded = list(manifest.get("superseded_normalizations") or [])
+        superseded.append(_superseded_entry(previous, manifest=manifest, superseded_at=now))
+        payload = dict(manifest)
+        payload["normalization"] = {
+            **normalization.to_metadata(project_root=config.project_root),
+            "normalized_time_utc": now,
+            "normalized_by": "snp_pipeline.pop_renormalize",
+            "toolkit_commit": toolkit["commit"],
+            "toolkit_tree_dirty": toolkit["tree_dirty"],
+            **versions,
+        }
+        payload["superseded_normalizations"] = superseded
+        # The manifest's own fingerprint describes the run after the renames: a
+        # rename keeps a file's size and mtime, so the staged VCF and index are
+        # stat'ed in place of the ones they will replace.
+        swaps = {
+            normalization.staged_vcf: normalization.output_vcf,
+            normalization.staged_index: normalization.output_index,
+        }
+        text, fingerprint = json_artifact_fingerprint(
+            manifest_path,
+            payload,
+            artifact_type=artifact_type,
+            input_paths=inputs,
+            output_paths=outputs,
+            command=extra_command,
+            parameters=parameters,
+            project_root=config.project_root,
+            stat_in_place_of={
+                path: staged
+                for path in inputs
+                for staged, final in swaps.items()
+                if path.resolve() == final.resolve()
+            },
+        )
+        staged_manifest = staging / manifest_path.name
+        staged_manifest.write_text(text, encoding="utf-8")
+        staged_sidecar = staging / fingerprint_sidecar_path(manifest_path).name
+        write_dependency_fingerprint(staged_sidecar, fingerprint, project_root=config.project_root)
+
+        # The manifest last: until it moves, it describes the run as it was.
+        for staged, final in (
+            (normalization.staged_vcf, normalization.output_vcf),
+            (normalization.staged_index, normalization.output_index),
+            (normalization.staged_fingerprint, fingerprint_sidecar_path(normalization.output_vcf)),
+            (staged_sidecar, fingerprint_sidecar_path(manifest_path)),
+            (staged_manifest, manifest_path),
+        ):
+            os.replace(staged, final)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
     return PopCallerRenormalizationResult(
         manifest_path=manifest_path,
         normalized_vcf=normalization.output_vcf,

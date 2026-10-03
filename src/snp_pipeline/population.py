@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
@@ -300,6 +300,11 @@ class CanonicalVcfNormalizationResult:
     commands: tuple[tuple[str, ...], ...]
     skipped: bool = False
     dry_run: bool = False
+    # Where a staged run left its files, to be renamed onto output_vcf, its
+    # index and its fingerprint sidecar by the caller; None otherwise.
+    staged_vcf: Path | None = None
+    staged_index: Path | None = None
+    staged_fingerprint: Path | None = None
 
     def to_metadata(self, *, project_root: Path) -> dict[str, Any]:
         return {
@@ -745,8 +750,15 @@ def write_canonical_normalized_vcf(
     bcftools: str = "bcftools",
     dry_run: bool = False,
     force: bool = False,
+    staging_dir: Path | None = None,
 ) -> CanonicalVcfNormalizationResult:
     """Write the project-canonical normalized VCF for IBS caller outputs.
+
+    With ``staging_dir`` the normalization runs, and is described, as it would
+    for ``output_vcf``, but the VCF, its index and its fingerprint sidecar are
+    left in ``staging_dir`` under their final names and the existing output is
+    not touched: the caller renames them into place once everything else it
+    writes is ready. It always runs, so it needs ``force``.
 
     The canonical representation is restricted to the configured BED, keeps
     PASS/unfiltered records, decomposes complex variants into single-base
@@ -793,6 +805,8 @@ def write_canonical_normalized_vcf(
             dry_run=True,
         )
 
+    if staging_dir is not None and not force:
+        raise ValueError("A staged normalization always runs; pass force=True.")
     raw_path = _runtime_path(config.project_root, raw_vcf)
     output_path = _runtime_path(config.project_root, normalized_vcf)
     output_index_path = Path(f"{output_path}.tbi")
@@ -845,10 +859,19 @@ def write_canonical_normalized_vcf(
         )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.unlink(missing_ok=True)
-    output_index_path.unlink(missing_ok=True)
+    if staging_dir is None:
+        output_path.unlink(missing_ok=True)
+        output_index_path.unlink(missing_ok=True)
+        destination_vcf, destination_index = output_path, output_index_path
+        destination_fingerprint = fingerprint_path
+    else:
+        destination_vcf = staging_dir / output_path.name
+        destination_index = staging_dir / output_index_path.name
+        destination_fingerprint = staging_dir / fingerprint_sidecar_path(output_path).name
     started = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix=".ibs-normalized-vcf-", dir=output_path.parent) as tmp:
+    with tempfile.TemporaryDirectory(
+        prefix=".ibs-normalized-vcf-", dir=staging_dir or output_path.parent
+    ) as tmp:
         tmp_dir = Path(tmp)
         temp_vcf = tmp_dir / normalized_vcf.name
         temp_index = Path(f"{temp_vcf}.tbi")
@@ -867,16 +890,17 @@ def write_canonical_normalized_vcf(
         jobs = _normalization_jobs(config)
         for command in executed_commands:
             _run_normalization_command(list(command), jobs=jobs)
-        shutil.move(str(temp_vcf), output_path)
-        shutil.move(str(temp_index), output_index_path)
+        shutil.move(str(temp_vcf), destination_vcf)
+        shutil.move(str(temp_index), destination_index)
     runtime_seconds = round(time.monotonic() - started, 3)
     write_dependency_fingerprint(
-        fingerprint_path,
+        destination_fingerprint,
         fingerprint,
         project_root=config.project_root,
         runtime_seconds=runtime_seconds,
     )
 
+    staged = staging_dir is not None
     return CanonicalVcfNormalizationResult(
         raw_vcf=raw_vcf,
         output_vcf=normalized_vcf,
@@ -886,6 +910,9 @@ def write_canonical_normalized_vcf(
         # is already deleted, and the run that reuses this output reports the
         # plan too. See CanonicalVcfNormalizationResult.
         commands=commands,
+        staged_vcf=destination_vcf if staged else None,
+        staged_index=destination_index if staged else None,
+        staged_fingerprint=destination_fingerprint if staged else None,
     )
 
 
@@ -1091,11 +1118,21 @@ def build_pop_dependency_fingerprint(
     output_paths: Iterable[Path] = (),
     parameters: dict[str, Any] | None = None,
     project_root: Path,
+    stat_in_place_of: Mapping[Path, Path] | None = None,
 ) -> PopDependencyFingerprint:
+    """The reuse fingerprint over these inputs, outputs, command and parameters.
+
+    ``stat_in_place_of`` maps an input to a file that is about to become it --
+    a staged output renamed into place, which keeps its size and mtime -- so a
+    fingerprint can describe the state after the rename before it happens.
+    """
+    substitutes = stat_in_place_of or {}
     payload = {
         "command": list(command),
         "inputs": [
-            _path_fingerprint_metadata(path, project_root=project_root)
+            _path_fingerprint_metadata(
+                path, project_root=project_root, stat_path=substitutes.get(path)
+            )
             for path in input_paths
         ],
         "parameters": _json_safe(parameters or {}),
@@ -1121,6 +1158,7 @@ def build_pop_derived_artifact_fingerprint(
     project_root: Path,
     command: Iterable[str] = (),
     parameters: dict[str, Any] | None = None,
+    stat_in_place_of: Mapping[Path, Path] | None = None,
 ) -> PopDependencyFingerprint:
     """Build a fingerprint for derived IBS artifacts such as tables and caches."""
     artifact_parameters = {
@@ -1133,6 +1171,7 @@ def build_pop_derived_artifact_fingerprint(
         output_paths=output_paths,
         parameters=artifact_parameters,
         project_root=project_root,
+        stat_in_place_of=stat_in_place_of,
     )
 
 
@@ -1330,6 +1369,41 @@ def write_derived_artifact_fingerprint(
     return fingerprint
 
 
+def json_artifact_fingerprint(
+    path: Path,
+    payload: dict[str, Any],
+    *,
+    artifact_type: str,
+    input_paths: Iterable[Path],
+    project_root: Path,
+    output_paths: Iterable[Path] = (),
+    command: Iterable[str] = (),
+    parameters: dict[str, Any] | None = None,
+    stat_in_place_of: Mapping[Path, Path] | None = None,
+) -> tuple[str, PopDependencyFingerprint]:
+    """The text a fingerprinted JSON artifact is written as, and its fingerprint.
+
+    Nothing is written: write_fingerprinted_json_artifact writes both in place,
+    and a caller that stages them writes them where it stages.
+    """
+    text = json.dumps(payload, indent=2) + "\n"
+    artifact_parameters = {
+        "content_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "json_schema_version": payload.get("schema_version"),
+        **(parameters or {}),
+    }
+    fingerprint = build_pop_derived_artifact_fingerprint(
+        artifact_type=artifact_type,
+        command=("write-json", *command),
+        input_paths=input_paths,
+        output_paths=(path, *tuple(output_paths)),
+        parameters=artifact_parameters,
+        project_root=project_root,
+        stat_in_place_of=stat_in_place_of,
+    )
+    return text, fingerprint
+
+
 def write_fingerprinted_json_artifact(
     path: Path,
     payload: dict[str, Any],
@@ -1343,23 +1417,21 @@ def write_fingerprinted_json_artifact(
 ) -> PopDependencyFingerprint:
     runtime_path = _runtime_path(project_root, path)
     runtime_path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(payload, indent=2) + "\n"
-    runtime_path.write_text(text, encoding="utf-8")
-    declared_outputs = (path, *tuple(output_paths))
-    artifact_parameters = {
-        "content_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
-        "json_schema_version": payload.get("schema_version"),
-        **(parameters or {}),
-    }
-    return write_derived_artifact_fingerprint(
-        primary_output_path=path,
+    text, fingerprint = json_artifact_fingerprint(
+        path,
+        payload,
         artifact_type=artifact_type,
-        command=("write-json", *command),
         input_paths=input_paths,
-        output_paths=declared_outputs,
-        parameters=artifact_parameters,
         project_root=project_root,
+        output_paths=output_paths,
+        command=command,
+        parameters=parameters,
     )
+    runtime_path.write_text(text, encoding="utf-8")
+    write_dependency_fingerprint(
+        fingerprint_sidecar_path(path), fingerprint, project_root=project_root
+    )
+    return fingerprint
 
 
 def write_fingerprinted_text_artifact(
@@ -2466,8 +2538,10 @@ def _summarize_resource_samples(
     )
 
 
-def _path_fingerprint_metadata(path: Path, *, project_root: Path) -> dict[str, Any]:
-    runtime_path = _runtime_path(project_root, path)
+def _path_fingerprint_metadata(
+    path: Path, *, project_root: Path, stat_path: Path | None = None
+) -> dict[str, Any]:
+    runtime_path = stat_path if stat_path is not None else _runtime_path(project_root, path)
     metadata: dict[str, Any] = {
         "path": _relative_or_absolute(project_root, path),
         "exists": runtime_path.exists(),
