@@ -501,3 +501,55 @@ def test_each_caller_run_names_the_caller_it_ran_as_a_giab_run_does(tmp_path: Pa
     assert rows["deepvariant_glnexus"]["container_image"] == "docker.io/google/deepvariant:1.10.0"
     assert rows["freebayes"]["caller_version"] == ""
     assert rows["freebayes"]["container_image"] == ""
+
+
+def test_the_glnexus_rows_of_the_runtime_table_are_credited_to_glnexus(tmp_path: Path) -> None:
+    """deepvariant_glnexus runs two tools in two images. Its DeepVariant rows
+    carry DeepVariant's version and image; its GLnexus rows GLnexus's, from
+    the manifest's glnexus object, not the top-level fields that describe
+    DeepVariant."""
+    config_path = _write_population_config(tmp_path)
+    output_root = tmp_path / "results" / "ibs_population_benchmark"
+    _write_caller_bundle(
+        output_root,
+        caller="deepvariant_glnexus",
+        caller_engine="deepvariant_glnexus",
+        mode="deepvariant_gvcf_glnexus_partitioned",
+        dry_run=False,
+        runtime_rows=[
+            {
+                "caller": "deepvariant_glnexus",
+                "stage": stage,
+                "sample_id": sample_id,
+                "runtime_seconds": "3.0",
+                "exit_code": "0",
+                "skipped": "false",
+            }
+            for stage, sample_id in (("DeepVariant", "S1"), ("GLnexus", ""))
+        ],
+        manifest_fields={
+            "schema_version": "ibs-deepvariant-glnexus-population-run-v2",
+            "caller_version": "1.10.0",
+            "container_image": "docker.io/google/deepvariant:1.10.0",
+            "container_image_id": "f" * 64,
+            "container_image_digest": "sha256:" + "e" * 64,
+            "glnexus": {"caller_version": "v1.4.1-0-g68e25e5", **DEVELOPMENT_IMAGE},
+        },
+    )
+
+    result = build_pop_experiment_bundle(
+        load_population_config(config_path, project_root=tmp_path),
+        output_root=output_root,
+        created_at="2026-10-03T00:00:00Z",
+    )
+
+    with result.runtime_table_path.open(encoding="utf-8", newline="") as handle:
+        rows = {row["stage"]: row for row in csv.DictReader(handle, delimiter="\t")}
+    assert (rows["DeepVariant"]["caller_version"], rows["DeepVariant"]["container_image"]) == (
+        "1.10.0",
+        "docker.io/google/deepvariant:1.10.0",
+    )
+    assert (rows["GLnexus"]["caller_version"], rows["GLnexus"]["container_image"]) == (
+        "v1.4.1-0-g68e25e5",
+        DEVELOPMENT_IMAGE["container_image"],
+    )

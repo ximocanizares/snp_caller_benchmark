@@ -13,6 +13,7 @@ import yaml
 
 from snp_pipeline.project_config import results_root
 from snp_pipeline.errors import InputValidationError
+from snp_pipeline.pop_deepvariant_glnexus import GLNEXUS_STAGE
 from snp_pipeline.population import (
     CANONICAL_POP_CALLERS,
     PopulationConfig,
@@ -342,6 +343,7 @@ def _runtime_row(
     """
     output_path = row.get("output_path") or row.get("output_vcf") or ""
     dry_run = bool(run.get("dry_run"))
+    tool = _tool_of_row(run, row)
     return {
         "schema_version": POP_RUNTIME_SCHEMA_VERSION,
         "caller": row.get("caller", ""),
@@ -363,9 +365,24 @@ def _runtime_row(
         "exit_code": row.get("exit_code", ""),
         "skipped": row.get("skipped", ""),
         "output_path": output_path,
-        "caller_version": _cell(run.get("caller_version")),
-        "container_image": _cell(run.get("container_image")),
+        "caller_version": _cell(tool.get("caller_version")),
+        "container_image": _cell(tool.get("container_image")),
     }
+
+
+def _tool_of_row(run: dict[str, Any], row: dict[str, str]) -> dict[str, Any]:
+    """Whose version and image a runtime row's stage ran under.
+
+    The caller's own, except deepvariant_glnexus's GLnexus stage: that runs
+    GLnexus in the development container, recorded under the manifest's
+    "glnexus" object, while the top-level fields describe DeepVariant. A
+    manifest without that object leaves the row blank rather than credit it to
+    DeepVariant.
+    """
+    if row.get("stage") != GLNEXUS_STAGE:
+        return run
+    glnexus = run.get("glnexus")
+    return glnexus if isinstance(glnexus, dict) else {}
 
 
 def _cell(value: Any) -> str:

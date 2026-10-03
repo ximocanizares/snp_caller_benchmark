@@ -55,6 +55,8 @@ DEFAULT_OUTPUT_DIR = Path("results/ibs_population_benchmark/callers/deepvariant_
 # in the development container. A v1 record names neither.
 PARTITION_SCHEMA_VERSION = "ibs-deepvariant-glnexus-partition-v2"
 RUN_SCHEMA_VERSION = "ibs-deepvariant-glnexus-population-run-v2"
+# The cohort stage, the one stage GLnexus runs; every other stage is DeepVariant's.
+GLNEXUS_STAGE = "GLnexus"
 
 
 @dataclass(frozen=True)
@@ -65,7 +67,7 @@ class DeepVariantGlnexusProvenance:
     glnexus: CallerProvenance
 
     def for_stage(self, stage: str) -> CallerProvenance:
-        return self.glnexus if stage == "GLnexus" else self.deepvariant
+        return self.glnexus if stage == GLNEXUS_STAGE else self.deepvariant
 
 
 def _provenance_metadata(provenance: DeepVariantGlnexusProvenance | None) -> dict[str, Any]:
@@ -462,7 +464,7 @@ def _build_partition_stages(
     cohort_bcf = output_dir / "intermediate" / "glnexus" / f"{partition.partition_id}.bcf"
     stages.append(
         _PlannedStage(
-            stage="GLnexus",
+            stage=GLNEXUS_STAGE,
             sample_id=None,
             output_path=output_vcf,
             command=tuple(
@@ -658,7 +660,7 @@ def _run_stage(
                 "stderr": str(stderr_path),
             },
         )
-    if stage.index_output and stage.stage != "GLnexus":
+    if stage.index_output and stage.stage != GLNEXUS_STAGE:
         _run_checked(
             ["tabix", "-f", "-p", "vcf", _project_path(config, stage.output_path)],
             cwd=config.project_root,
@@ -696,7 +698,7 @@ def _stage_input_paths(
     if stage.stage == "DeepVariant":
         sample = _sample_by_id(config, stage.sample_id)
         return (*common, Path("scripts/run_deepvariant.sh"), sample.bam, sample.bam_index)
-    if stage.stage == "GLnexus":
+    if stage.stage == GLNEXUS_STAGE:
         gvcf_list = _command_option_path(stage.command, "--list")
         gvcfs = _read_path_list(config.project_root / gvcf_list) if gvcf_list is not None else ()
         inputs = [*common]
