@@ -2243,6 +2243,80 @@ def test_the_stream_is_cut_after_records_that_set_the_state_once_realigned(
     assert _read_normalized_records(normalized.output_vcf) == expected
 
 
+def _pseudo_random_sequence(length: int, *, seed: int = 20261003) -> str:
+    """A fixed, repeat-poor sequence, so realigning moves nothing in it."""
+    bases = []
+    state = seed
+    for _ in range(length):
+        state = (state * 6364136223846793005 + 1442695040888963407) % 2**64
+        bases.append("ACGT"[(state >> 33) % 4])
+    return "".join(bases)
+
+
+_LONG_ATOM_CONTEXT = _pseudo_random_sequence(1400)
+
+
+def _swap_base(base: str) -> str:
+    return {"A": "C", "C": "G", "G": "T", "T": "A"}[base]
+
+
+def _long_atom_rows() -> str:
+    """A 1,150 bp record with atoms at +0, +50 and +1100, then a SNV at +5.
+
+    The first record's last atom is a substitution followed by a deletion, so
+    it ends a stretch, and the SNV after it is atomized in the next process.
+    Concatenated, the stream runs +0, +50, +1100, +5: further apart than the
+    1,000 bp window the split pass sorts within.
+    """
+    start = 11
+    ref = _LONG_ATOM_CONTEXT[start - 1 : start - 1 + 1150]
+    alt = list(ref)
+    alt[0] = _swap_base(ref[0])
+    alt[50] = _swap_base(ref[50])
+    # Neither the base it replaces nor the one deleted after it, or the two
+    # events collapse into one deletion and the record sets nothing.
+    alt[1100] = next(base for base in "ACGT" if base not in (ref[1100], ref[1101]))
+    del alt[1101]
+    snv = _LONG_ATOM_CONTEXT[start + 5 - 1]
+    return (
+        f"chr1\t{start}\t.\t{ref}\t{''.join(alt)}\t500\tPASS\t.\tGT\t0/1\t0/0\t1/1\n"
+        f"chr1\t{start + 5}\t.\t{snv}\t{_swap_base(snv)}\t500\tPASS\t.\tGT\t0/0\t0/1\t0/0\n"
+    )
+
+
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
+def test_atoms_further_apart_than_the_split_window_still_come_out_sorted(
+    tmp_path: Path,
+) -> None:
+    """Order cannot depend on bcftools' 1 kb buffer once a stretch edge falls inside it.
+
+    One bcftools stream sorted the next record's atoms in among the long
+    record's; a stretch edge between them leaves the split pass to do it, and
+    it has already written the first atoms by the time the SNV arrives. The
+    index pass then refuses the file.
+    """
+    rows = _long_atom_rows()
+    config_path = _write_atomization_config(
+        tmp_path, sample_ids=_CARRYOVER_SAMPLES, contig="chr1", sequence=_LONG_ATOM_CONTEXT
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+    raw_vcf = tmp_path / "callers" / "freebayes" / "raw.vcf.gz"
+    _write_indexed_raw_vcf(
+        raw_vcf, rows, sample_ids=_CARRYOVER_SAMPLES, contig="chr1", sequence=_LONG_ATOM_CONTEXT
+    )
+
+    normalized = write_canonical_normalized_vcf(config, raw_vcf=raw_vcf)
+
+    records = _read_normalized_records(normalized.output_vcf)
+    positions = [pos for pos, *_ in records]
+    assert positions == sorted(positions)
+    assert {10 + 1, 10 + 51, 10 + 1101, 16} <= set(positions)
+    expected = _read_normalized_records(
+        _decomposed_one_record_at_a_time(config, raw_vcf, tmp_path)
+    )
+    assert sorted(records) == sorted(expected)
+
+
 # Three of the study's FreeBayes records, on their own GRCh38 context so that
 # realigning moves them as it moved them there: the record, then the genotypes
 # of the samples that mattered.

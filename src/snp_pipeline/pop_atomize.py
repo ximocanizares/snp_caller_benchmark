@@ -58,6 +58,8 @@ and a pass that parsed them in Python would cost more than bcftools does.
 from __future__ import annotations
 
 import gzip
+import heapq
+import re
 import shutil
 import struct
 import subprocess
@@ -92,6 +94,8 @@ BCF_MAGIC = b"BCF\x02\x02"
 _BCF_HEADER_LENGTH = struct.Struct("<I")
 _BCF_RECORD_LENGTHS = struct.Struct("<II")
 _BCF_N_ALLELE_INFO = struct.Struct("<I")
+_BCF_RID_POS = struct.Struct("<ii")
+_CONTIG_ID = re.compile(rb"^##contig=<ID=([^,>]+)", re.MULTILINE)
 # Offsets inside a record's shared block: CHROM, POS, rlen, QUAL, then
 # n_allele << 16 | n_info, then n_fmt << 24 | n_sample, then the ID.
 _SHARED_N_ALLELE_INFO_OFFSET = 16
@@ -139,10 +143,16 @@ def record_sets_prefix_length(alleles: Sequence[bytes]) -> bool:
 
 @dataclass(frozen=True)
 class BcfRecord:
-    """One record's bytes as they sit in the stream, and its alleles."""
+    """One record's bytes as they sit in the stream, its contig, position and alleles.
+
+    ``rid`` is the index of the record's contig among the header's ##contig
+    lines and ``pos`` is 0-based, both as BCF stores them.
+    """
 
     raw: bytes
     alleles: tuple[bytes, ...]
+    rid: int = 0
+    pos: int = 0
 
 
 @dataclass(frozen=True)
@@ -183,9 +193,12 @@ def iter_bcf_records(stream: BinaryIO, *, path: Path) -> Iterator[BcfRecord]:
         individual = _read_exactly(
             stream, individual_length, path=path, what="record individual block"
         )
+        rid, pos = _BCF_RID_POS.unpack_from(shared, 0)
         yield BcfRecord(
             raw=lengths + shared + individual,
             alleles=_shared_block_alleles(shared, path=path),
+            rid=rid,
+            pos=pos,
         )
 
 
@@ -290,24 +303,35 @@ def _run_stretches(
     ):
         header = read_bcf_header(stream, path=source)
         writer = _StretchWriter(header=header, scratch_dir=scratch_dir)
-        merger = _OutputMerger(sink=sink, path=output)
-        pending: deque[Future[Path]] = deque()
+        order = _SourceOrder(path=source)
+        merger = _OutputMerger(sink=sink, path=output, source_header=header, order=order)
+        pending: deque[tuple[int, Future[Path]]] = deque()
+        # The first source record of each stretch: nothing a later stretch
+        # writes can sort before it, which is what lets the merger write out.
+        first_keys: dict[int, tuple[int, int]] = {}
         record_count = 0
         prefix_setting = 0
         submitted = 0
+
+        def drain(index: int, future: Future[Path]) -> None:
+            merger.append(future.result(), bound=first_keys.get(index + 1))
 
         def submit(stretch: Path) -> None:
             nonlocal submitted
             stretch_output = scratch_dir / f"{submitted:09d}.out.bcf"
             command = (*before_output, str(stretch_output), *after_output, str(stretch))
-            pending.append(pool.submit(_run_stretch, command, stretch, stretch_output))
+            pending.append((submitted, pool.submit(_run_stretch, command, stretch, stretch_output)))
             submitted += 1
             # Bounded, so a fast reader cannot stage the whole callset on disk.
+            # The stretch after the one drained is always submitted by then.
             while len(pending) > 2 * jobs:
-                merger.append(pending.popleft().result())
+                drain(*pending.popleft())
 
         for record in iter_bcf_records(stream, path=source):
             record_count += 1
+            key = order.key(record)
+            if not writer.record_count:
+                first_keys[submitted] = key
             sets_prefix = record_sets_prefix_length(record.alleles)
             prefix_setting += sets_prefix
             writer.add(record)
@@ -320,7 +344,8 @@ def _run_stretches(
         else:
             writer.discard()
         while pending:
-            merger.append(pending.popleft().result())
+            drain(*pending.popleft())
+        merger.finish()
     return IsolatedAtomizeSummary(
         record_count=record_count,
         prefix_setting_record_count=prefix_setting,
@@ -368,18 +393,73 @@ class _StretchWriter:
         self._path = None
 
 
-class _OutputMerger:
-    """Appends each stretch's records to the output, after one copy of the header."""
+class _SourceOrder:
+    """The order contigs come in, and a refusal for a source that is not sorted.
 
-    def __init__(self, *, sink: BinaryIO, path: Path) -> None:
+    Each contig's rank is the order it first appears in, not its index in the
+    header, because sorted means sorted the way the stream already is.
+    """
+
+    def __init__(self, *, path: Path) -> None:
+        self._path = path
+        self._ranks: dict[int, int] = {}
+        self._last: tuple[int, int] | None = None
+
+    def rank(self, rid: int) -> int | None:
+        return self._ranks.get(rid)
+
+    def key(self, record: BcfRecord) -> tuple[int, int]:
+        rank = self._ranks.setdefault(record.rid, len(self._ranks))
+        key = (rank, record.pos)
+        if self._last is not None and key < self._last:
+            raise CallerExecutionError(
+                f"{self._path} is not sorted: a record at contig #{record.rid} position "
+                f"{record.pos + 1} follows one later in the stream's order. The atomize pass "
+                "orders its output by the source's order, so it needs a sorted source.",
+                code="IBS_ATOMIZE_INPUT_NOT_SORTED",
+                context={"path": str(self._path), "rid": record.rid, "pos": record.pos + 1},
+            )
+        self._last = key
+        return key
+
+
+class _OutputMerger:
+    """Writes the stretches' records to the output in position order, after one header.
+
+    One bcftools stream sorted a record's atoms in among the next record's
+    within its 1 kb window; with a stretch edge between them nothing does, and
+    the split pass after this one sorts within the same window, so a record
+    whose atoms span more than that came out of order. So the records are
+    written sorted by (contig, position), stably: a record is held until no
+    later stretch can write one before it -- every atom of a record is at or
+    after the record's own position, so that is once the next stretch's first
+    source record is past it -- and records at one position keep the order
+    bcftools wrote them in.
+    """
+
+    def __init__(
+        self, *, sink: BinaryIO, path: Path, source_header: bytes, order: _SourceOrder
+    ) -> None:
         self._sink = sink
         self._path = path
+        self._source_contigs = _CONTIG_ID.findall(source_header)
+        self._order = order
         self._header: bytes | None = None
+        self._held: list[tuple[int, int, int, bytes]] = []
+        self._sequence = 0
 
-    def append(self, stretch_output: Path) -> None:
+    def append(self, stretch_output: Path, *, bound: tuple[int, int] | None) -> None:
+        """Take one stretch's records; write every held record before ``bound``."""
         with gzip.open(stretch_output, "rb") as stream:
             header = read_bcf_header(stream, path=stretch_output)
             if self._header is None:
+                if _CONTIG_ID.findall(header) != self._source_contigs:
+                    raise CallerExecutionError(
+                        "The atomize pass's output lists contigs differently from its "
+                        "input, so their positions cannot be ordered against each other.",
+                        code="IBS_ATOMIZE_HEADER_MISMATCH",
+                        context={"output": str(self._path), "stretch": str(stretch_output)},
+                    )
                 self._header = header
                 self._sink.write(header)
             elif header != self._header:
@@ -390,8 +470,24 @@ class _OutputMerger:
                     code="IBS_ATOMIZE_HEADER_MISMATCH",
                     context={"output": str(self._path), "stretch": str(stretch_output)},
                 )
-            shutil.copyfileobj(stream, self._sink)
+            for record in iter_bcf_records(stream, path=stretch_output):
+                rank = self._order.rank(record.rid)
+                if rank is None:
+                    raise CallerExecutionError(
+                        f"A stretch wrote a record on contig #{record.rid}, which no source "
+                        "record is on.",
+                        code="IBS_ATOMIZE_OUTPUT_UNEXPECTED_CONTIG",
+                        context={"output": str(self._path), "stretch": str(stretch_output)},
+                    )
+                heapq.heappush(self._held, (rank, record.pos, self._sequence, record.raw))
+                self._sequence += 1
         stretch_output.unlink()
+        while self._held and (bound is None or self._held[0][:2] < bound):
+            self._sink.write(heapq.heappop(self._held)[3])
+
+    def finish(self) -> None:
+        while self._held:
+            self._sink.write(heapq.heappop(self._held)[3])
 
 
 def _run_stretch(command: tuple[str, ...], stretch: Path, output: Path) -> Path:
