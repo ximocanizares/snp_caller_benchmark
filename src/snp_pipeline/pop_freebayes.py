@@ -21,7 +21,10 @@ from snp_pipeline.pop_caller_provenance import (
     provenance_metadata,
 )
 from snp_pipeline.population import (
-    prepare_caller_run_directory,
+    caller_execution_lock,
+    caller_run_directory,
+    discard_dry_run_manifest,
+    refuse_dry_run_over_real_run,
     CanonicalVcfNormalizationResult,
     NO_HEADER_PROVENANCE,
     PopulationConfig,
@@ -150,7 +153,29 @@ def run_freebayes_population(
     force: bool = False,
     validate_inputs: bool = True,
 ) -> FreeBayesPopulationRunResult:
-    """Run FreeBayes on all population samples using mandatory BED partitioning."""
+    """Run FreeBayes on all population samples using mandatory BED partitioning.
+
+    Under the lock every managed caller run takes, from before the caller is
+    measured until the manifest is written; a dry run takes it too.
+    """
+    with caller_execution_lock(config.project_root):
+        return _run_freebayes_population(
+            config,
+            output_dir=output_dir,
+            dry_run=dry_run,
+            force=force,
+            validate_inputs=validate_inputs,
+        )
+
+
+def _run_freebayes_population(
+    config: PopulationConfig,
+    *,
+    output_dir: Path | None,
+    dry_run: bool,
+    force: bool,
+    validate_inputs: bool,
+) -> FreeBayesPopulationRunResult:
     freebayes_config = _freebayes_config(config.raw)
     validate_configured_pop_caller_label(
         freebayes_config.get("label"),
@@ -166,13 +191,18 @@ def run_freebayes_population(
     provenance = (
         None if dry_run else measure_caller_provenance("freebayes", workspace=config.project_root)
     )
-    run_output_dir = output_dir or _configured_output_dir(config.raw)
-    prepare_caller_run_directory(run_output_dir, caller="freebayes", dry_run=dry_run)
-    run_output_dir.mkdir(parents=True, exist_ok=True)
+    run_output_dir = caller_run_directory(config, output_dir or _configured_output_dir(config.raw))
+    if dry_run:
+        refuse_dry_run_over_real_run(run_output_dir, caller="freebayes")
 
     if validate_inputs:
         validate_contig_compatibility(config)
         validate_truth_vcf_genotype_states(config)
+    if not dry_run:
+        # Validated, about to write: only now is a dry run's manifest no longer
+        # the directory's.
+        discard_dry_run_manifest(run_output_dir)
+    run_output_dir.mkdir(parents=True, exist_ok=True)
 
     partitions = build_chromosome_partitions(
         regions_bed=config.regions_bed,
@@ -239,7 +269,7 @@ def run_freebayes_population(
         telemetry_interval=telemetry_interval,
         provenance=provenance,
     )
-    _write_runtime_tsv(run_output_dir / "runtime.tsv", partition_results)
+    _write_runtime_tsv(run_output_dir / "runtime.tsv", partition_results, config=config)
     return FreeBayesPopulationRunResult(
         output_dir=run_output_dir,
         output_vcf=final_vcf,
@@ -737,7 +767,9 @@ def _write_partition_metadata(
     _write_json(part_dir / "run_metadata.json", payload)
 
 
-def _write_runtime_tsv(path: Path, results: Iterable[FreeBayesPartitionResult]) -> None:
+def _write_runtime_tsv(
+    path: Path, results: Iterable[FreeBayesPartitionResult], *, config: PopulationConfig
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fieldnames = [
         "schema_version",
@@ -779,10 +811,14 @@ def _write_runtime_tsv(path: Path, results: Iterable[FreeBayesPartitionResult]) 
                     "max_cpu_percent": result.telemetry.max_cpu_percent if result.telemetry else "",
                     "resource_samples_count": result.telemetry.resource_samples_count if result.telemetry else "",
                     "max_process_count": result.telemetry.max_process_count if result.telemetry else "",
-                    "resource_usage_path": result.telemetry.resource_usage_path.as_posix() if result.telemetry else "",
+                    "resource_usage_path": (
+                        _project_path(config, result.telemetry.resource_usage_path)
+                        if result.telemetry
+                        else ""
+                    ),
                     "exit_code": result.exit_code,
                     "skipped": str(result.skipped).lower(),
-                    "output_vcf": result.output_vcf.as_posix(),
+                    "output_vcf": _project_path(config, result.output_vcf),
                 }
             )
 

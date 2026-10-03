@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+from types import SimpleNamespace
 import json
 from pathlib import Path
 
@@ -384,7 +385,10 @@ def test_an_unknown_runtime_is_written_as_a_blank_cell(tmp_path: Path) -> None:
     runtime_tsv = tmp_path / "runtime.tsv"
 
     pop_join_per_sample._write_runtime_tsv(
-        runtime_tsv, [result], caller_key="join_per_sample_high_fidelity"
+        runtime_tsv,
+        [result],
+        caller_key="join_per_sample_high_fidelity",
+        config=SimpleNamespace(project_root=tmp_path),
     )
 
     header, row = runtime_tsv.read_text(encoding="utf-8").splitlines()

@@ -21,7 +21,10 @@ from snp_pipeline.pop_caller_provenance import (
 )
 from snp_pipeline.pop_freebayes import FreeBayesPartition, build_chromosome_partitions
 from snp_pipeline.population import (
-    prepare_caller_run_directory,
+    caller_execution_lock,
+    caller_run_directory,
+    discard_dry_run_manifest,
+    refuse_dry_run_over_real_run,
     CanonicalVcfNormalizationResult,
     PopulationConfig,
     PopResourceTelemetry,
@@ -149,7 +152,29 @@ def run_deepvariant_glnexus_population(
     force: bool = False,
     validate_inputs: bool = True,
 ) -> DeepVariantGlnexusRunResult:
-    """Run DeepVariant gVCFs per sample and GLnexus cohort calling."""
+    """Run DeepVariant gVCFs per sample and GLnexus cohort calling.
+
+    Under the lock every managed caller run takes, from before the caller is
+    measured until the manifest is written; a dry run takes it too.
+    """
+    with caller_execution_lock(config.project_root):
+        return _run_deepvariant_glnexus_population(
+            config,
+            output_dir=output_dir,
+            dry_run=dry_run,
+            force=force,
+            validate_inputs=validate_inputs,
+        )
+
+
+def _run_deepvariant_glnexus_population(
+    config: PopulationConfig,
+    *,
+    output_dir: Path | None,
+    dry_run: bool,
+    force: bool,
+    validate_inputs: bool,
+) -> DeepVariantGlnexusRunResult:
     caller_config = _deepvariant_config(config.raw)
     validate_configured_pop_caller_label(
         caller_config.get("label"),
@@ -173,13 +198,18 @@ def run_deepvariant_glnexus_population(
             glnexus=measure_caller_provenance("glnexus", workspace=config.project_root),
         )
     )
-    run_output_dir = output_dir or _configured_output_dir(config.raw)
-    prepare_caller_run_directory(run_output_dir, caller="deepvariant_glnexus", dry_run=dry_run)
-    run_output_dir.mkdir(parents=True, exist_ok=True)
+    run_output_dir = caller_run_directory(config, output_dir or _configured_output_dir(config.raw))
+    if dry_run:
+        refuse_dry_run_over_real_run(run_output_dir, caller="deepvariant_glnexus")
 
     if validate_inputs:
         validate_contig_compatibility(config)
         validate_truth_vcf_genotype_states(config)
+    if not dry_run:
+        # Validated, about to write: only now is a dry run's manifest no longer
+        # the directory's.
+        discard_dry_run_manifest(run_output_dir)
+    run_output_dir.mkdir(parents=True, exist_ok=True)
 
     partitions = _build_partitions(
         strategy=partitioning_strategy,
@@ -255,7 +285,7 @@ def run_deepvariant_glnexus_population(
         telemetry_interval=telemetry_interval,
         provenance=provenance,
     )
-    _write_runtime_tsv(run_output_dir / "runtime.tsv", partition_results)
+    _write_runtime_tsv(run_output_dir / "runtime.tsv", partition_results, config=config)
     return DeepVariantGlnexusRunResult(
         output_dir=run_output_dir,
         output_vcf=final_vcf,
@@ -950,7 +980,12 @@ def _write_partition_metadata(
     _write_json(part_dir / "run_metadata.json", payload)
 
 
-def _write_runtime_tsv(path: Path, partitions: Iterable[DeepVariantGlnexusPartitionResult]) -> None:
+def _write_runtime_tsv(
+    path: Path,
+    partitions: Iterable[DeepVariantGlnexusPartitionResult],
+    *,
+    config: PopulationConfig,
+) -> None:
     fieldnames = [
         "schema_version",
         "caller",
@@ -993,10 +1028,14 @@ def _write_runtime_tsv(path: Path, partitions: Iterable[DeepVariantGlnexusPartit
                         "max_cpu_percent": stage.telemetry.max_cpu_percent if stage.telemetry else "",
                         "resource_samples_count": stage.telemetry.resource_samples_count if stage.telemetry else "",
                         "max_process_count": stage.telemetry.max_process_count if stage.telemetry else "",
-                        "resource_usage_path": stage.telemetry.resource_usage_path.as_posix() if stage.telemetry else "",
+                        "resource_usage_path": (
+                            _project_path(config, stage.telemetry.resource_usage_path)
+                            if stage.telemetry
+                            else ""
+                        ),
                         "exit_code": stage.exit_code,
                         "skipped": str(stage.skipped).lower(),
-                        "output_path": stage.output_path.as_posix(),
+                        "output_path": _project_path(config, stage.output_path),
                     }
                 )
 

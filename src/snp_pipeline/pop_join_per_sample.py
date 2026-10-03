@@ -22,7 +22,10 @@ from snp_pipeline.pop_caller_provenance import (
     require_unchanged_checkout,
 )
 from snp_pipeline.population import (
-    prepare_caller_run_directory,
+    caller_execution_lock,
+    caller_run_directory,
+    discard_dry_run_manifest,
+    refuse_dry_run_over_real_run,
     CanonicalVcfNormalizationResult,
     PopulationConfig,
     PopResourceTelemetry,
@@ -62,10 +65,12 @@ RUN_SCHEMA_VERSION = "ibs-join-per-sample-population-run-v3"
 # rust-toolchain.toml pins; where it does not, the build installs it through
 # cargo's proxy -- either way once, here, rather than in every stage at once.
 # The build leaves the binary every stage's `cargo run --release --bin
-# pop_var_caller` then finds up to date. --quiet keeps cargo's progress lines
-# out of the error a failure carries, so the error is not cut off behind them.
+# pop_var_caller` then finds up to date. --locked forbids it to rewrite
+# Cargo.lock, a tracked file: it fails saying the lock file needs updating
+# rather than dirtying the checkout the run is about to name. --quiet keeps
+# cargo's progress lines out of the error a failure carries.
 JOIN_TOOLCHAIN_PREPARATION = (
-    "rustup show active-toolchain && cargo build --release --quiet --bin pop_var_caller"
+    "rustup show active-toolchain && cargo build --release --locked --quiet --bin pop_var_caller"
 )
 # A toolchain download and a release build from scratch take minutes; an hour
 # says something is stuck rather than slow.
@@ -128,7 +133,31 @@ def run_join_per_sample_population(
     force: bool = False,
     validate_inputs: bool = True,
 ) -> JoinPerSampleRunResult:
-    """Run population join_per_sample calling from per-sample PSP files."""
+    """Run population join_per_sample calling from per-sample PSP files.
+
+    Under the lock every managed caller run takes, from before the caller is
+    measured until the manifest is written; a dry run takes it too.
+    """
+    with caller_execution_lock(config.project_root):
+        return _run_join_per_sample_population(
+            config,
+            caller_key=caller_key,
+            output_dir=output_dir,
+            dry_run=dry_run,
+            force=force,
+            validate_inputs=validate_inputs,
+        )
+
+
+def _run_join_per_sample_population(
+    config: PopulationConfig,
+    *,
+    caller_key: str,
+    output_dir: Path | None,
+    dry_run: bool,
+    force: bool,
+    validate_inputs: bool,
+) -> JoinPerSampleRunResult:
     caller_config = _caller_config(config.raw, caller_key)
     validate_configured_pop_caller_label(
         caller_config.get("label"),
@@ -149,15 +178,23 @@ def run_join_per_sample_population(
         if dry_run
         else measure_caller_provenance("join_per_sample", workspace=config.project_root)
     )
-    if not dry_run:
-        _prepare_join_toolchain()
-    run_output_dir = output_dir or _configured_output_dir(config.raw, caller_key)
-    prepare_caller_run_directory(run_output_dir, caller=caller_key, dry_run=dry_run)
-    run_output_dir.mkdir(parents=True, exist_ok=True)
+    run_output_dir = caller_run_directory(
+        config, output_dir or _configured_output_dir(config.raw, caller_key)
+    )
+    if dry_run:
+        refuse_dry_run_over_real_run(run_output_dir, caller=caller_key)
 
     if validate_inputs:
         validate_contig_compatibility(config)
         validate_truth_vcf_genotype_states(config)
+
+    if provenance is not None:
+        _prepare_join_toolchain()
+        _require_the_preparation_left_the_checkout(provenance)
+        # Validated and prepared, about to write: only now is the dry run's
+        # manifest no longer the directory's.
+        discard_dry_run_manifest(run_output_dir)
+    run_output_dir.mkdir(parents=True, exist_ok=True)
 
     stages = _build_stages(
         config=config,
@@ -220,7 +257,9 @@ def run_join_per_sample_population(
         stages=results,
         provenance=provenance,
     )
-    _write_runtime_tsv(run_output_dir / "runtime.tsv", results, caller_key=caller_key)
+    _write_runtime_tsv(
+        run_output_dir / "runtime.tsv", results, caller_key=caller_key, config=config
+    )
     return JoinPerSampleRunResult(
         caller_key=caller_key,
         output_dir=run_output_dir,
@@ -231,6 +270,30 @@ def run_join_per_sample_population(
         stages=tuple(results),
         dry_run=dry_run,
     )
+
+
+def _require_the_preparation_left_the_checkout(provenance: CallerProvenance) -> None:
+    """Refuse a run whose toolchain preparation changed the checkout it names.
+
+    The caller was measured before the preparation, and the build runs in the
+    checkout: a build script writing into the tree, or a rustup or cargo that
+    rewrites a tracked file, leaves it in another state than the one the run
+    would record. Caught here, no stage has run; otherwise every walk would be
+    started and refused in turn.
+    """
+    try:
+        require_unchanged_checkout(provenance)
+    except CallerExecutionError as exc:
+        if exc.code != "JOIN_CHECKOUT_CHANGED_DURING_RUN":
+            raise
+        raise CallerExecutionError(
+            "The toolchain preparation itself changed the join_per_sample checkout, so no "
+            f"stage was run. {exc} Find what the preparation (`{JOIN_TOOLCHAIN_PREPARATION}`) "
+            "writes into tracked files -- git status in the checkout shows it -- and fix it "
+            "there.",
+            code="JOIN_TOOLCHAIN_PREPARATION_CHANGED_CHECKOUT",
+            context=exc.context,
+        ) from exc
 
 
 def _prepare_join_toolchain() -> None:
@@ -997,6 +1060,7 @@ def _write_runtime_tsv(
     stages: Iterable[JoinPerSampleStageResult],
     *,
     caller_key: str,
+    config: PopulationConfig,
 ) -> None:
     rows = [
         "schema_version\tcaller\tcaller_engine\tstage\tsample_id\truntime_seconds\twall_seconds\t"
@@ -1019,10 +1083,14 @@ def _write_runtime_tsv(
                     str(stage.telemetry.max_cpu_percent) if stage.telemetry else "",
                     str(stage.telemetry.resource_samples_count) if stage.telemetry else "",
                     str(stage.telemetry.max_process_count) if stage.telemetry else "",
-                    stage.telemetry.resource_usage_path.as_posix() if stage.telemetry else "",
+                    (
+                        _project_path(config, stage.telemetry.resource_usage_path)
+                        if stage.telemetry
+                        else ""
+                    ),
                     str(stage.exit_code),
                     str(stage.skipped).lower(),
-                    stage.output_path.as_posix(),
+                    _project_path(config, stage.output_path),
                 ]
             )
             + "\n"

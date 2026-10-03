@@ -18,6 +18,7 @@ either, or data.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import re
 from pathlib import Path
@@ -37,6 +38,7 @@ from conftest import (
     is_join_preparation,
 )
 from snp_pipeline import (
+    dev_container,
     pop_deepvariant_glnexus,
     pop_freebayes,
     pop_gatk,
@@ -114,6 +116,23 @@ def _one_worker_config(tmp_path: Path) -> Path:
     assert two in text
     path.write_text(text.replace(two, two.replace("jobs: 2", "jobs: 1")), encoding="utf-8")
     return path
+
+
+LOCK = Path("results") / ".caller_execution.lock"
+
+
+def lock_is_held(project_root: Path) -> bool:
+    """Whether someone holds the lock every managed caller run takes."""
+    path = project_root / LOCK
+    if not path.exists():
+        return False
+    with path.open("a+", encoding="utf-8") as handle:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        return False
 
 
 def _expected_provenance(caller: str, podman: FakePodman) -> dict[str, Any]:
@@ -454,10 +473,73 @@ def test_queued_walks_are_not_started_once_one_walk_fails(
     assert entered == ["S1"]
 
 
+def test_a_preparation_that_changes_the_checkout_runs_no_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
+) -> None:
+    """A review's probe: the build rewriting a tracked file, Cargo.lock say.
+    Without a check right after it, the walks ran and were refused one by one."""
+    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
+    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
+    executed = _install_fake_callers(monkeypatch, pop_join_per_sample)
+    real_podman = dev_container.run_podman
+
+    def the_build_rewrites_a_tracked_file(command, *, what, timeout=None):
+        output = real_podman(command, what=what)
+        if is_join_preparation(command):
+            fake_podman.dirty = True
+        return output
+
+    monkeypatch.setattr(dev_container, "run_podman", the_build_rewrites_a_tracked_file)
+
+    with pytest.raises(PipelineError) as raised:
+        _run("join_per_sample", config, output_dir)
+
+    assert raised.value.code == "JOIN_TOOLCHAIN_PREPARATION_CHANGED_CHECKOUT"
+    assert "preparation" in str(raised.value)
+    assert executed == []
+
+
+def test_the_build_may_not_rewrite_the_lockfile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
+) -> None:
+    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
+    _install_fake_callers(monkeypatch, pop_join_per_sample)
+
+    _run("join_per_sample", config, tmp_path / "results" / "callers" / "join_per_sample")
+
+    (preparation,) = [call for call in fake_podman.calls if is_join_preparation(call)]
+    assert "cargo build --release --locked" in preparation[-1]
 
 
 
 
+@pytest.mark.parametrize("caller", CALLERS)
+def test_a_run_holds_the_caller_lock_from_start_to_end(
+    caller: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
+) -> None:
+    """The lock every GIAB run takes in run_caller: a second run, a dry run or
+    a GIAB run's `cargo run` cannot interleave with this one."""
+    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
+    held_by_stage: list[bool] = []
+    held_by_preparation: list[bool] = []
+    real_podman = dev_container.run_podman
+
+    def probe(command, *, what, timeout=None):
+        if is_join_preparation(command):
+            held_by_preparation.append(lock_is_held(tmp_path))
+        return real_podman(command, what=what)
+
+    monkeypatch.setattr(dev_container, "run_podman", probe)
+    _install_fake_callers(
+        monkeypatch, MODULES[caller], on_stage=lambda _: held_by_stage.append(lock_is_held(tmp_path))
+    )
+
+    _run(caller, config, tmp_path / "results" / "callers" / caller)
+
+    assert held_by_stage and all(held_by_stage)
+    if caller == "join_per_sample":
+        assert held_by_preparation == [True]
+    assert not lock_is_held(tmp_path), "the lock outlived the run"
 
 
 # --- The toolchain is installed and the caller built once, before the stages ------
@@ -469,7 +551,7 @@ def test_queued_walks_are_not_started_once_one_walk_fails(
 # both in place.
 
 PREPARATION_SCRIPT = (
-    "rustup show active-toolchain && cargo build --release --quiet --bin pop_var_caller"
+    "rustup show active-toolchain && cargo build --release --locked --quiet --bin pop_var_caller"
 )
 
 

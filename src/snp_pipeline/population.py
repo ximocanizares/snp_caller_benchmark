@@ -12,6 +12,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
@@ -21,6 +23,7 @@ from typing import Any, Iterable
 from snp_pipeline.benchmark.stratifications import load_bed
 from snp_pipeline.config_loader import load_config
 from snp_pipeline.errors import CallerExecutionError, InputValidationError
+from snp_pipeline.run_caller import acquire_caller_execution_lock
 from snp_pipeline.process_telemetry import (
     read_process_tree_usage as _read_process_tree_usage,
 )
@@ -1082,26 +1085,49 @@ def build_pop_derived_artifact_fingerprint(
     )
 
 
-def prepare_caller_run_directory(output_dir: Path, *, caller: str, dry_run: bool) -> None:
-    """Keep a dry run's placeholders off a real run's outputs, before either writes.
+def caller_run_directory(config: PopulationConfig, output_dir: Path) -> Path:
+    """Where a caller's run lives: a relative directory is the study's.
+
+    The manifest has always been written under the study root whatever the
+    working directory, while the guard below, the placeholders and the stage
+    outputs went relative to the working directory. Started from anywhere else,
+    a dry run found no real run to refuse and overwrote the study's manifest.
+    Resolved once here, every path of the run lands in the same tree.
+    """
+    return _runtime_path(config.project_root, output_dir)
+
+
+@contextmanager
+def caller_execution_lock(project_root: Path) -> Iterator[None]:
+    """Hold the lock every managed caller run on this machine takes.
+
+    run_caller's own: GIAB runs hold it for their whole duration, and the
+    coverage sweep waits on it. A population run holds it from before it
+    measures its caller until its manifest is written, and a dry run while it
+    plans, so neither interleaves with another run's window before it writes,
+    and join_per_sample's toolchain preparation never races a GIAB run's
+    `cargo run` in the same container. A run started while another holds it
+    says so and waits.
+    """
+    handle, _, _ = acquire_caller_execution_lock(project_root)
+    try:
+        yield
+    finally:
+        handle.close()
+
+
+def refuse_dry_run_over_real_run(output_dir: Path, *, caller: str) -> None:
+    """Keep a dry run's placeholders off a real run's outputs, before it writes.
 
     A dry run writes a placeholder where every output would go -- each stage's,
     raw.vcf.gz, normalized.vcf.gz -- and a run manifest that says dry_run, which
     the dashboard skips. Over a real run that replaced its outputs and hid the
     caller. So a dry run takes only a directory that is absent, empty, or holds
     an earlier dry run, and refuses anything else, a run that has not written
-    its manifest yet included.
-
-    A real run discards the dry-run manifest of the directory it is about to
-    fill, so a real run that stops part way does not leave its outputs under a
-    manifest saying they are placeholders, for the next dry run to believe.
+    its manifest yet included. ``output_dir`` is the run's resolved directory,
+    from caller_run_directory.
     """
     manifest = output_dir / "run_manifest.json"
-    if not dry_run:
-        if _records_a_dry_run(manifest):
-            manifest.unlink()
-            fingerprint_sidecar_path(manifest).unlink(missing_ok=True)
-        return
     if not output_dir.is_dir() or not any(output_dir.iterdir()):
         return
     if _records_a_dry_run(manifest):
@@ -1118,6 +1144,20 @@ def prepare_caller_run_directory(output_dir: Path, *, caller: str, dry_run: bool
         code="IBS_DRY_RUN_OVER_REAL_RUN",
         context={"caller": caller, "output_dir": str(output_dir)},
     )
+
+
+def discard_dry_run_manifest(output_dir: Path) -> None:
+    """Remove a dry run's manifest from the directory a real run is about to fill.
+
+    Otherwise a real run that stops part way leaves its outputs under a manifest
+    saying they are placeholders, for the next dry run to believe. Called once
+    the run has validated its inputs and is about to write: a run refused before
+    it writes anything leaves the dry run's directory as it found it.
+    """
+    manifest = output_dir / "run_manifest.json"
+    if _records_a_dry_run(manifest):
+        manifest.unlink()
+        fingerprint_sidecar_path(manifest).unlink(missing_ok=True)
 
 
 def _records_a_dry_run(manifest: Path) -> bool:
