@@ -391,9 +391,10 @@ def test_a_retired_variable_is_refused_rather_than_ignored(
 def test_the_join_repo_variable_must_agree_with_the_configuration(
     tmp_path: Path, home: Path, study: Path
 ) -> None:
-    """run_caller.sh and the HipSTR loci build still read SNP_PIPELINE_JOIN_REPO
-    on the host, so it is not refused -- but the container must mount the
-    checkout it names, or the commit they record is of another tree."""
+    """run_caller.sh and the HipSTR loci build refuse a SNP_PIPELINE_JOIN_REPO
+    that names another checkout than the container mounts, so it is not
+    refused here -- but it must name the one the configuration mounts, or
+    those stages would stop later with the container already running."""
     join_repo = tmp_path / "join_per_sample_vcfs"
     join_repo.mkdir()
     other = tmp_path / "other_join"

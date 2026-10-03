@@ -56,6 +56,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from snp_pipeline.dev_container import (
+    RECREATE_HINT,
     in_container,
     inspect_development_container,
     mount_destination,  # noqa: F401 -- part of this module's interface
@@ -63,7 +64,7 @@ from snp_pipeline.dev_container import (
     require_workspace_mount,
 )
 from snp_pipeline.errors import CallerExecutionError, InputValidationError, PipelineError
-from snp_pipeline.project_config import load_machine_config
+from snp_pipeline.project_config import JOIN_REPO_CONTAINER_PATH, load_machine_config
 
 # v2: the straddles_bed_boundary exclusion, bed_coverage and reference_check.
 LOCI_SCHEMA_VERSION = "hipstr-loci-v2"
@@ -1347,6 +1348,82 @@ def discard_staged(staged: Iterable[Path]) -> None:
 JOIN_REPOSITORY_ENV_VAR = "SNP_PIPELINE_JOIN_REPO"
 
 
+def resolve_pop_var_caller_repository(
+    *,
+    given: Path | None,
+    mounts: Sequence[Mapping[str, str]],
+    configured: Path | None,
+    environment: str | None,
+    container_name: str,
+) -> Path:
+    """The Pop_var_caller checkout whose commit the loci record.
+
+    It is the checkout the development container mounts at
+    JOIN_REPO_CONTAINER_PATH, as podman reports it, or else the machine
+    configuration's ``container.join_repo`` (``configured``, already resolved
+    against the workspace); ``--pop-var-caller-repo`` (``given``) may name it
+    too. Every one of them that names a checkout must name the same one,
+    through symlinks, as run_caller.sh requires for join_per_sample.
+
+    SNP_PIPELINE_JOIN_REPO (``environment``) is checked against the result and
+    never used in its place. It used to be enough on its own: a variable on the
+    host that the container need not share, so the loci could record one
+    tree's commit for a binary built from another.
+    """
+    mounted = mount_source(mounts, JOIN_REPO_CONTAINER_PATH)
+    sources = [
+        (option, Path(value))
+        for option, value in (
+            ("--pop-var-caller-repo", given),
+            (
+                f"the checkout container {container_name} mounts at "
+                f"{JOIN_REPO_CONTAINER_PATH}",
+                mounted,
+            ),
+            ("container.join_repo in the machine configuration", configured),
+        )
+        if value is not None
+    ]
+    if not sources:
+        unused = (
+            f" {JOIN_REPOSITORY_ENV_VAR} is set, but it is only checked against "
+            "these, never used in their place."
+            if environment
+            else ""
+        )
+        raise InputValidationError(
+            "No Pop_var_caller checkout to record: container "
+            f"{container_name} mounts nothing at {JOIN_REPO_CONTAINER_PATH}, the machine "
+            "configuration declares no container.join_repo, and --pop-var-caller-repo "
+            "was not given. Declare container.join_repo in the workspace's "
+            "config/machine.local.yaml and recreate the container (the toolkit's "
+            "scripts/container.sh down, then up), or pass --pop-var-caller-repo. Its "
+            f"commit is part of the loci's provenance.{unused}",
+            code="POP_VAR_CALLER_REPOSITORY_UNKNOWN",
+            context={"container": container_name, "container_path": JOIN_REPO_CONTAINER_PATH},
+        )
+    resolved = {source: Path(os.path.realpath(path)) for source, path in sources}
+    if len(set(resolved.values())) > 1:
+        listing = "\n".join(f"  {source}: {path}" for source, path in sources)
+        raise InputValidationError(
+            f"These name different Pop_var_caller checkouts:\n{listing}\n"
+            "Make them agree. If the container mounts another checkout than "
+            f"container.join_repo declares, {RECREATE_HINT}",
+            code="POP_VAR_CALLER_REPOSITORY_MISMATCH",
+            context={"sources": {source: str(path) for source, path in sources}},
+        )
+    repository = next(iter(resolved.values()))
+    if environment and Path(os.path.realpath(environment)) != repository:
+        raise InputValidationError(
+            f"{JOIN_REPOSITORY_ENV_VAR} ({environment}) is not the Pop_var_caller "
+            f"checkout this build records ({repository}, {sources[0][0]}). Make them "
+            "agree, or unset the variable.",
+            code="POP_VAR_CALLER_REPOSITORY_MISMATCH",
+            context={JOIN_REPOSITORY_ENV_VAR: environment, "repository": str(repository)},
+        )
+    return repository
+
+
 def _run(command: Sequence[str], *, what: str, timeout: float | None = 120) -> str:
     try:
         result = subprocess.run(
@@ -1413,7 +1490,12 @@ def main(argv: list[str] | None = None) -> int:
         "--pop-var-caller-repo",
         type=Path,
         default=None,
-        help=f"Host checkout of Pop_var_caller (default: ${JOIN_REPOSITORY_ENV_VAR}).",
+        help=(
+            "Host checkout of Pop_var_caller. Default: the checkout the development "
+            f"container mounts at {JOIN_REPO_CONTAINER_PATH}, else the machine "
+            "configuration's container.join_repo; each one given must name the same "
+            f"checkout, and so must ${JOIN_REPOSITORY_ENV_VAR} if it is set."
+        ),
     )
     parser.add_argument("--engine", default="podman")
     parser.add_argument(
@@ -1434,20 +1516,6 @@ def main(argv: list[str] | None = None) -> int:
                 code="SAMPLE_NOT_CONFIGURED",
                 context={"unknown": unknown},
             )
-        repository_arg = args.pop_var_caller_repo or (
-            Path(os.environ[JOIN_REPOSITORY_ENV_VAR])
-            if os.environ.get(JOIN_REPOSITORY_ENV_VAR)
-            else None
-        )
-        if repository_arg is None:
-            raise InputValidationError(
-                "Name the host checkout of Pop_var_caller with --pop-var-caller-repo or "
-                f"{JOIN_REPOSITORY_ENV_VAR}; its commit is part of the loci's provenance.",
-                code="POP_VAR_CALLER_REPOSITORY_UNKNOWN",
-                context={},
-            )
-        repository = Path(os.path.realpath(repository_arg))
-
         settings = config.pop_var_caller
         # _run, not the shared reader, so a failure keeps this stage's error code.
         container = inspect_development_container(
@@ -1460,6 +1528,13 @@ def main(argv: list[str] | None = None) -> int:
             container_name=settings.container_name,
             container_workspace=settings.container_workspace,
             consequence="every path type-regions is handed would name a file that does not exist",
+        )
+        repository = resolve_pop_var_caller_repository(
+            given=args.pop_var_caller_repo,
+            mounts=mounts,  # type: ignore[arg-type]
+            configured=(workspace / machine.join_repo) if machine.join_repo is not None else None,
+            environment=os.environ.get(JOIN_REPOSITORY_ENV_VAR) or None,
+            container_name=settings.container_name,
         )
         mounted_workspace = mount_source(mounts, settings.container_workspace)  # type: ignore[arg-type]
         host_binary = host_path_of_container_file(

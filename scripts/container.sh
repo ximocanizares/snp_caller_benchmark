@@ -29,8 +29,8 @@ join_repo_dir=/opt/join_per_sample_vcfs
 # defaults, which on any other machine mounted nothing, or the wrong thing,
 # without a word. Set, they are refused rather than silently ignored.
 # SNP_PIPELINE_JOIN_REPO is not among them: run_caller.sh and the HipSTR loci
-# build still read it on the host, so it is checked against the configuration
-# instead (see check_join_repo_variable).
+# build check it, if set, against the checkout the container mounts, so it is
+# checked against the configuration here too (see check_join_repo_variable).
 retired_variables=(
   "SNP_PIPELINE_1000_GENOMES_ROOT:container.data_mounts.<name>.root"
   "SNP_PIPELINE_IMPUTATION_OUTPUT_ROOT:container.data_mounts.<name>.writable"
@@ -180,10 +180,9 @@ plan_mounts() {
   done <<<"$listing"
 }
 
-# SNP_PIPELINE_JOIN_REPO names the host checkout for the host-side stages that
-# record its commit. If it is set, the container has to mount the same
-# checkout, or the provenance they record is of another tree than the one that
-# ran.
+# The host-side stages that record the join_per_sample_vcfs commit take the
+# checkout from what the container mounts, and refuse a SNP_PIPELINE_JOIN_REPO
+# that names another. Checking it here says so before the container exists.
 check_join_repo_variable() {
   [[ -n "${SNP_PIPELINE_JOIN_REPO:-}" ]] || return 0
   local entry host destination mode configured=""

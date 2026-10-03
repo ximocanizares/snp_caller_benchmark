@@ -959,7 +959,12 @@ if args[:2] == ["image", "inspect"]:
 if args[:1] == ["exec"]:
     command = args[4:]
     if command[0] == "sha256sum":
-        binary = Path(behaviour["repository"]) / Path(command[1]).relative_to("/opt/pvc")
+        target = Path(command[1])
+        binary = next(
+            Path(mount["Source"]) / target.relative_to(mount["Destination"])
+            for mount in behaviour["container"]["Mounts"]
+            if target.is_relative_to(mount["Destination"]) and mount["Destination"] != "/"
+        )
         print(hashlib.sha256(binary.read_bytes()).hexdigest() + "  " + command[1])
         sys.exit(0)
     if command[1:] == ["--version"]:
@@ -1075,7 +1080,9 @@ def build_loci_project(tmp_path: Path) -> dict[str, Path]:
     }
 
 
-def set_type_regions_output(project: dict[str, Path], *, with_ac_locus: bool) -> None:
+def set_type_regions_output(
+    project: dict[str, Path], *, with_ac_locus: bool, repository_mount: str = "/opt/pvc"
+) -> None:
     import json
 
     project["tsv_file"].write_text(typed_regions_text(rows=loci_rows(with_ac_locus=with_ac_locus)))
@@ -1088,7 +1095,7 @@ def set_type_regions_output(project: dict[str, Path], *, with_ac_locus: bool) ->
                     "ImageName": "localhost/dev:1",
                     "Mounts": [
                         {"Source": str(project["study"]), "Destination": "/workspace"},
-                        {"Source": str(project["repository"]), "Destination": "/opt/pvc"},
+                        {"Source": str(project["repository"]), "Destination": repository_mount},
                     ],
                 },
                 "repository": str(project["repository"]),
@@ -1170,3 +1177,183 @@ def test_a_refused_rebuild_leaves_every_loci_file_as_it_was(
         "chr1\t101\t109\t1\t9.0\tchr1:101-109:T\n"
     )
     assert not list(directory.glob("*.staging"))
+
+
+
+# -- which Pop_var_caller checkout the loci record ------------------------------------
+#
+# Its commit is part of the loci's provenance. It used to come from
+# --pop-var-caller-repo or, failing that, from SNP_PIPELINE_JOIN_REPO alone: a
+# variable on the host that the container need not share. It is now the
+# checkout the container mounts at /opt/join_per_sample_vcfs, or the machine
+# configuration's container.join_repo, as run_caller.sh does for
+# join_per_sample; the variable is only checked against it.
+
+JOIN_REPO_DESTINATION = "/opt/join_per_sample_vcfs"
+
+
+def join_mounts(source: Path) -> list[dict[str, str]]:
+    return [
+        {"Source": "/srv/study", "Destination": "/workspace"},
+        {"Source": str(source), "Destination": JOIN_REPO_DESTINATION},
+    ]
+
+
+def resolve(**overrides: object) -> Path:
+    arguments: dict[str, object] = {
+        "given": None,
+        "mounts": [{"Source": "/srv/study", "Destination": "/workspace"}],
+        "configured": None,
+        "environment": None,
+        "container_name": "dev",
+    }
+    arguments.update(overrides)
+    return loci.resolve_pop_var_caller_repository(**arguments)
+
+
+def test_the_checkout_is_the_one_the_container_mounts(tmp_path: Path) -> None:
+    mounted = tmp_path / "join"
+    mounted.mkdir()
+
+    assert resolve(mounts=join_mounts(mounted)) == mounted
+
+
+def test_without_a_mount_the_checkout_is_the_configured_one(tmp_path: Path) -> None:
+    configured = tmp_path / "join"
+    configured.mkdir()
+
+    assert resolve(configured=configured) == configured
+
+
+def test_a_checkout_named_on_the_command_line_is_still_taken(tmp_path: Path) -> None:
+    given = tmp_path / "join"
+    given.mkdir()
+
+    assert resolve(given=given) == given
+
+
+def test_every_source_that_names_a_checkout_must_name_the_same_one(tmp_path: Path) -> None:
+    mounted, configured = tmp_path / "mounted", tmp_path / "configured"
+    mounted.mkdir()
+    configured.mkdir()
+    (tmp_path / "link").symlink_to(mounted)
+
+    # The same checkout through a symlink is the same checkout.
+    assert resolve(mounts=join_mounts(mounted), configured=tmp_path / "link") == mounted
+
+    with pytest.raises(InputValidationError) as raised:
+        resolve(mounts=join_mounts(mounted), configured=configured)
+    assert raised.value.code == "POP_VAR_CALLER_REPOSITORY_MISMATCH"
+    assert str(mounted) in str(raised.value) and str(configured) in str(raised.value)
+    assert "container.join_repo" in str(raised.value)
+
+    with pytest.raises(InputValidationError) as raised:
+        resolve(mounts=join_mounts(mounted), given=configured)
+    assert raised.value.code == "POP_VAR_CALLER_REPOSITORY_MISMATCH"
+    assert "--pop-var-caller-repo" in str(raised.value)
+
+
+def test_the_variable_alone_names_no_checkout(tmp_path: Path) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        resolve(environment=str(tmp_path))
+
+    assert raised.value.code == "POP_VAR_CALLER_REPOSITORY_UNKNOWN"
+    message = str(raised.value)
+    assert JOIN_REPO_DESTINATION in message
+    assert "container.join_repo" in message
+    assert "--pop-var-caller-repo" in message
+    assert "SNP_PIPELINE_JOIN_REPO" in message
+
+
+def test_with_no_source_at_all_it_says_what_to_declare() -> None:
+    with pytest.raises(InputValidationError) as raised:
+        resolve()
+
+    assert raised.value.code == "POP_VAR_CALLER_REPOSITORY_UNKNOWN"
+    assert "container.join_repo" in str(raised.value)
+    assert "SNP_PIPELINE_JOIN_REPO" not in str(raised.value)
+
+
+def test_the_variable_must_agree_with_the_checkout(tmp_path: Path) -> None:
+    mounted, other = tmp_path / "mounted", tmp_path / "other"
+    mounted.mkdir()
+    other.mkdir()
+
+    assert resolve(mounts=join_mounts(mounted), environment=str(mounted)) == mounted
+    with pytest.raises(InputValidationError) as raised:
+        resolve(mounts=join_mounts(mounted), environment=str(other))
+    assert raised.value.code == "POP_VAR_CALLER_REPOSITORY_MISMATCH"
+    assert "SNP_PIPELINE_JOIN_REPO" in str(raised.value)
+
+
+def mount_the_repository_at_the_join_path(project: dict[str, Path]) -> None:
+    import yaml
+
+    run_config_path = project["study"] / "run.yaml"
+    run_config = yaml.safe_load(run_config_path.read_text())
+    run_config["loci"]["pop_var_caller"]["container_binary"] = (
+        f"{JOIN_REPO_DESTINATION}/target/release/pop_var_caller"
+    )
+    run_config_path.write_text(yaml.safe_dump(run_config))
+    set_type_regions_output(project, with_ac_locus=True, repository_mount=JOIN_REPO_DESTINATION)
+
+
+def run_loci_main_naming_no_repository(project: dict[str, Path]) -> int:
+    return loci.main(
+        ["--run-config", "run.yaml", "--config", "machine.yaml", "--engine", str(project["engine"])]
+    )
+
+
+def recorded_repository(project: dict[str, Path]) -> str:
+    import json
+
+    manifest = project["study"] / "data" / "hipstr_loci" / "HG002" / "HG002.loci_manifest.json"
+    return json.loads(manifest.read_text())["provenance"]["pop_var_caller"]["repository"]
+
+
+@needs_git
+def test_the_build_records_the_checkout_the_container_mounts(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.delenv("SNP_PIPELINE_JOIN_REPO", raising=False)
+    project = build_loci_project(tmp_path)
+    mount_the_repository_at_the_join_path(project)
+    monkeypatch.chdir(project["study"])
+
+    assert run_loci_main_naming_no_repository(project) == 0
+
+    assert recorded_repository(project) == str(project["repository"].resolve())
+
+
+@needs_git
+def test_the_build_takes_the_configured_checkout_when_the_container_mounts_none(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.delenv("SNP_PIPELINE_JOIN_REPO", raising=False)
+    project = build_loci_project(tmp_path)
+    set_type_regions_output(project, with_ac_locus=True)
+    machine = project["study"] / "machine.yaml"
+    machine.write_text(
+        machine.read_text() + f"container:\n  join_repo: {project['repository']}\n"
+    )
+    monkeypatch.chdir(project["study"])
+
+    assert run_loci_main_naming_no_repository(project) == 0
+
+    assert recorded_repository(project) == str(project["repository"].resolve())
+
+
+@needs_git
+def test_the_build_does_not_take_the_checkout_from_the_variable_alone(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    project = build_loci_project(tmp_path)
+    set_type_regions_output(project, with_ac_locus=True)
+    monkeypatch.setenv("SNP_PIPELINE_JOIN_REPO", str(project["repository"]))
+    monkeypatch.chdir(project["study"])
+
+    code = run_loci_main_naming_no_repository(project)
+
+    assert code == InputValidationError.default_exit_code
+    assert "POP_VAR_CALLER_REPOSITORY_UNKNOWN" in capsys.readouterr().err
+    assert not (project["study"] / "data" / "hipstr_loci").exists()
