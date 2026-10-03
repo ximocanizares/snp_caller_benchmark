@@ -42,6 +42,27 @@ retired_variables=(
 
 fail() { printf 'ERROR %s\n' "$*" >&2; exit 1; }
 
+# The helpers this script calls are its own toolkit's, not whichever one the
+# workspace's venv happens to import: a study's editable install names the
+# main checkout, and a script run from another checkout or worktree would
+# otherwise pair its shell half with another tree's Python half.
+own_python() {
+  PYTHONPATH="${project_root}/src${PYTHONPATH:+:$PYTHONPATH}" "$host_python" "$@"
+}
+
+# `podman <noun> exists` answers 0 for yes and 1 for no. Anything else is
+# podman failing, which must not be read as "no": up would go on to build and
+# run a container next to the one it could not see.
+podman_exists() {
+  local status=0
+  podman "$@" || status=$?
+  case "$status" in
+    0 | 1) return "$status" ;;
+    *) fail "podman $* failed (exit ${status}); podman cannot tell whether it
+       exists, so nothing was started. Fix podman (\`podman info\`) first." ;;
+  esac
+}
+
 usage() {
   cat <<EOF
 Usage: $0 <build|up|down|exec|shell|test|status> [arguments...]
@@ -109,6 +130,12 @@ plan_mounts() {
   [[ -d "$workspace_root" ]] \
     || fail "SNP_PIPELINE_WORKSPACE_ROOT is not a directory: ${workspace_root}"
   workspace_root="$(cd "$workspace_root" && pwd)"
+  # podman --volume splits host:container:mode on colons.
+  local root
+  for root in "$workspace_root" "$project_root"; do
+    [[ "$root" != *:* ]] \
+      || fail "${root} contains a colon, which podman --volume cannot bind."
+  done
   # The workspace's own interpreter, as the study's other host-side launchers
   # use: a study declares this toolkit as an editable dependency, so its venv
   # imports this configuration code. Prefixed, not resolved: a venv's python is
@@ -139,7 +166,8 @@ plan_mounts() {
   # it is read from there.
   local listing
   listing="$(cd "$workspace_root" \
-    && "$host_python" -m snp_pipeline.project_config --container-mounts)" \
+    && own_python -m snp_pipeline.project_config --container-mounts \
+      --reserve /workspace --reserve "/$(basename "$project_root")")" \
     || fail "\`up\` takes its mounts from the machine configuration of
        ${workspace_root} (config/machine.local.yaml there, or
        \$SNP_PIPELINE_CONFIG). Fix what is reported above and run \`up\` again."
@@ -180,21 +208,29 @@ start_container() {
   plan_mounts
   check_join_repo_variable
 
-  if podman container exists "$container_name"; then
+  if podman_exists container exists "$container_name"; then
     # A container keeps the mounts it was created with. Starting one created
     # for another workspace, or before the configuration changed, would run
     # every command against a tree or a disk other than the one named.
+    local status=0
     printf '%s\n' "${base_mounts[@]}" "${configured_mounts[@]}" \
-      | (cd "$workspace_root" && "$host_python" -m snp_pipeline.dev_container \
+      | (cd "$workspace_root" && own_python -m snp_pipeline.dev_container \
           check-mounts --engine podman --name "$container_name") \
-      || fail "Container ${container_name} exists, with other mounts than \`up\`
-       would create now (above). Recreate it: $0 down, then $0 up."
+      || status=$?
+    case "$status" in
+      0) ;;
+      3) fail "Container ${container_name} exists, with other mounts than \`up\`
+       would create now (above). Recreate it: $0 down, then $0 up." ;;
+      *) fail "Could not read the mounts of container ${container_name}: podman
+       inspect failed or reported something unexpected (above). Nothing was
+       started." ;;
+    esac
     podman start "$container_name" >/dev/null
     echo "Container started: $container_name"
     return
   fi
 
-  if podman image exists "$image"; then
+  if podman_exists image exists "$image"; then
     # Build only when there is no image to start from. `up` is how a container
     # gets recreated after its mounts change, and rebuilding on the way is a
     # long detour that can fail for reasons that have nothing to do with the

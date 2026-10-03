@@ -42,13 +42,33 @@ STUB_PODMAN = """#!/usr/bin/env bash
   printf 'END-OF-INVOCATION\\n'
 } >> "$PODMAN_ARGS_LOG"
 case "$1 ${2:-}" in
-  "container exists") [[ -n "${STUB_PODMAN_CONTAINER:-}" ]]; exit $? ;;
+  "container exists")
+    if [[ -n "${STUB_PODMAN_EXISTS_STATUS:-}" ]]; then
+      exit "$STUB_PODMAN_EXISTS_STATUS"
+    fi
+    [[ -n "${STUB_PODMAN_CONTAINER:-}" ]]; exit $? ;;
   "image exists") exit 0 ;;
 esac
 if [[ "$1" == inspect ]]; then
+  if [[ -n "${STUB_PODMAN_INSPECT_ERROR:-}" ]]; then
+    printf '%s\n' "$STUB_PODMAN_INSPECT_ERROR" >&2
+    exit 125
+  fi
   cat "$STUB_PODMAN_CONTAINER"
 fi
 exit 0
+"""
+
+# An interpreter whose own `snp_pipeline` is another toolkit's -- as a study's
+# venv is, whose editable install names the main checkout rather than the one
+# the script sits in. It comes last on PYTHONPATH, where site-packages would.
+STUB_PYTHON_ELSEWHERE = """#!/usr/bin/env bash
+export PYTHONPATH="${{PYTHONPATH:+$PYTHONPATH:}}{decoy}"
+exec "{python}" "$@"
+"""
+
+DECOY_PROJECT_CONFIG = """
+print("/decoy\t/decoy\tro")
 """
 
 STUB_PYTHON = """#!/usr/bin/env bash
@@ -146,6 +166,8 @@ def _run(
             "SNP_PIPELINE_CONTAINER_NAME",
             "SNP_PIPELINE_IN_CONTAINER",
             "SNP_PIPELINE_JOIN_REPO",
+            "STUB_PODMAN_EXISTS_STATUS",
+            "STUB_PODMAN_INSPECT_ERROR",
             *RETIRED_VARIABLES,
         }
     }
@@ -520,3 +542,148 @@ def test_usage_names_the_configuration_and_no_retired_variable(
     assert "--container-mounts" in usage
     for variable in RETIRED_VARIABLES:
         assert variable not in usage
+
+
+# --- Review round ------------------------------------------------------------
+
+
+def test_up_runs_the_helpers_of_its_own_toolkit(tmp_path: Path, home: Path, study: Path) -> None:
+    """The shell half and the Python half must come from the same checkout."""
+    decoy = tmp_path / "decoy"
+    (decoy / "snp_pipeline").mkdir(parents=True)
+    (decoy / "snp_pipeline" / "__init__.py").write_text("", encoding="utf-8")
+    (decoy / "snp_pipeline" / "project_config.py").write_text(DECOY_PROJECT_CONFIG)
+    (decoy / "snp_pipeline" / "dev_container.py").write_text("")
+    python = study / ".venv" / "bin" / "python"
+    python.write_text(STUB_PYTHON_ELSEWHERE.format(decoy=decoy, python=sys.executable))
+    _configure(study)
+
+    outcome = _run(tmp_path, home, ["up"], {"SNP_PIPELINE_WORKSPACE_ROOT": str(study)})
+
+    assert outcome.returncode == 0, outcome.stderr
+    (args,) = outcome.runs()
+    assert _mounts(args) == [f"{study}:/workspace", f"{PROJECT_ROOT}:{TOOLKIT_MOUNT}"]
+
+    # And the comparison against an existing container is the toolkit's too:
+    # the decoy's empty dev_container would accept anything.
+    other = _record([(str(tmp_path), "/workspace", True)])
+    refused = _run(
+        tmp_path, home, ["up"], {"SNP_PIPELINE_WORKSPACE_ROOT": str(study)}, existing=other
+    )
+    assert refused.returncode != 0
+    assert refused.starts() == []
+
+
+def test_up_refuses_an_existing_container_that_mounts_ro_what_would_be_rw(
+    tmp_path: Path, home: Path, study: Path
+) -> None:
+    join_repo = tmp_path / "join_per_sample_vcfs"
+    join_repo.mkdir()
+    _configure(study, f"container:\n  join_repo: {join_repo}\n")
+    existing = _record(
+        [
+            (str(study), "/workspace", True),
+            (str(PROJECT_ROOT), TOOLKIT_MOUNT, True),
+            (str(join_repo), JOIN_REPO_DESTINATION, False),
+        ]
+    )
+
+    outcome = _run(
+        tmp_path, home, ["up"], {"SNP_PIPELINE_WORKSPACE_ROOT": str(study)}, existing=existing
+    )
+
+    assert outcome.returncode != 0
+    assert outcome.starts() == []
+    assert f"{JOIN_REPO_DESTINATION}: mounted ro; would be mounted rw" in outcome.stderr
+
+
+def test_a_failed_inspect_is_reported_as_such(tmp_path: Path, home: Path, study: Path) -> None:
+    _configure(study)
+
+    outcome = _run(
+        tmp_path,
+        home,
+        ["up"],
+        {
+            "SNP_PIPELINE_WORKSPACE_ROOT": str(study),
+            "STUB_PODMAN_EXISTS_STATUS": "0",
+            "STUB_PODMAN_INSPECT_ERROR": "Error: stub inspect exploded",
+        },
+    )
+
+    assert outcome.returncode != 0
+    assert outcome.starts() == [] and outcome.runs() == []
+    assert "stub inspect exploded" in outcome.stderr
+    assert "other mounts" not in outcome.stderr
+    assert "inspect" in outcome.stderr
+
+
+def test_a_podman_that_cannot_answer_is_not_read_as_no_container(
+    tmp_path: Path, home: Path, study: Path
+) -> None:
+    """`podman container exists` exits 1 for absent; 125 is podman failing."""
+    _configure(study)
+
+    outcome = _run(
+        tmp_path,
+        home,
+        ["up"],
+        {"SNP_PIPELINE_WORKSPACE_ROOT": str(study), "STUB_PODMAN_EXISTS_STATUS": "125"},
+    )
+
+    assert outcome.returncode != 0
+    assert [a for a in outcome.invocations if a[:1] in (["run"], ["build"], ["start"])] == []
+    assert "125" in outcome.stderr
+
+
+def test_a_workspace_path_with_a_colon_is_refused(tmp_path: Path, home: Path) -> None:
+    colon = (tmp_path / "study:colon").resolve()
+    python = colon / ".venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text(STUB_PYTHON.format(source=SOURCE_ROOT, python=sys.executable))
+    python.chmod(0o755)
+    (colon / "config").mkdir()
+    _configure(colon)
+
+    outcome = _run(tmp_path, home, ["up"], {"SNP_PIPELINE_WORKSPACE_ROOT": str(colon)})
+
+    assert outcome.returncode != 0
+    assert outcome.runs() == []
+    assert "colon" in outcome.stderr or "':'" in outcome.stderr
+
+
+def test_a_data_root_over_the_toolkit_mount_is_refused(
+    tmp_path: Path, home: Path, study: Path
+) -> None:
+    """The toolkit is mounted at /<its directory name>, whatever that is."""
+    _configure(study, f"container:\n  data_mounts:\n    disk:\n      root: {TOOLKIT_MOUNT}\n")
+
+    outcome = _run(tmp_path, home, ["up"], {"SNP_PIPELINE_WORKSPACE_ROOT": str(study)})
+
+    assert outcome.returncode != 0
+    assert outcome.runs() == []
+    # Refused as a wrong entry, not merely as a directory the host lacks.
+    assert "MACHINE_CONFIG_INVALID" in outcome.stderr
+    assert "container.data_mounts.disk.root" in outcome.stderr
+
+
+def test_a_writable_output_escaping_through_a_symlink_creates_nothing(
+    tmp_path: Path, home: Path, study: Path
+) -> None:
+    root = tmp_path / "giab"
+    root.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (root / "link").symlink_to(elsewhere)
+    _configure(
+        study,
+        f"container:\n  data_mounts:\n    giab:\n      root: {root}\n"
+        "      writable:\n        - link/out\n",
+    )
+
+    outcome = _run(tmp_path, home, ["up"], {"SNP_PIPELINE_WORKSPACE_ROOT": str(study)})
+
+    assert outcome.returncode != 0
+    assert outcome.runs() == []
+    assert "container.data_mounts.giab.writable[0]" in outcome.stderr
+    assert not (elsewhere / "out").exists()

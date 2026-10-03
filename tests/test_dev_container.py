@@ -20,9 +20,15 @@ def _record(*, running: bool = True, workspace: str = "/home/u/study") -> dict[s
         "ImageName": "localhost/snp-pipeline:test",
         "Image": "0123456789abcdef",
         "State": {"Running": running},
+        # As podman 4.9/5.x reports them: every mount carries Type and RW.
         "Mounts": [
-            {"Source": workspace, "Destination": "/workspace", "Type": "bind"},
-            {"Source": "/home/u/toolkit", "Destination": "/snp_caller_benchmark"},
+            {"Source": workspace, "Destination": "/workspace", "Type": "bind", "RW": True},
+            {
+                "Source": "/home/u/toolkit",
+                "Destination": "/snp_caller_benchmark",
+                "Type": "bind",
+                "RW": True,
+            },
         ],
     }
 
@@ -154,7 +160,7 @@ def test_every_kind_of_difference_is_named() -> None:
         _bind("/old/join", "/opt/join_per_sample_vcfs"),
         _bind("/data", "/data", rw=True),
         _bind("/gone", "/gone", rw=False),
-        {"Type": "volume", "Source": "/var/lib/x", "Destination": "/cache"},
+        {"Type": "volume", "Source": "/var/lib/x", "Destination": "/cache", "RW": True},
     ]
     expected = [
         ("/new/join", "/opt/join_per_sample_vcfs", "rw"),
@@ -199,3 +205,41 @@ def test_check_mounts_cli_accepts_a_match(tmp_path: Path, monkeypatch) -> None:
     )
 
     assert dev_container.main(["check-mounts", "--engine", "podman", "--name", "dev"]) == 0
+
+
+@pytest.mark.parametrize("field", ["RW", "Type"])
+def test_a_mount_without_rw_or_type_is_an_error_not_a_match(field: str) -> None:
+    """Accepting it leniently would compare less than it claims to."""
+    record = _record(running=False)
+    del record["Mounts"][1][field]
+
+    with pytest.raises(InputValidationError) as raised:
+        dev_container.container_mounts("podman", "dev", run=Reader(record))
+    assert raised.value.code == "DEVELOPMENT_CONTAINER_INSPECT_UNEXPECTED"
+
+    mount = {"Type": "bind", "Source": "/d", "Destination": "/d", "RW": False}
+    del mount[field]
+    with pytest.raises(InputValidationError) as raised:
+        dev_container.mount_differences([mount], [("/d", "/d", "ro")])
+    assert raised.value.code == "DEVELOPMENT_CONTAINER_INSPECT_UNEXPECTED"
+
+
+def test_check_mounts_cli_tells_a_mismatch_from_a_failed_inspect(monkeypatch, capsys) -> None:
+    import io
+
+    monkeypatch.setattr(dev_container, "run_podman", Reader(_record(workspace="/elsewhere")))
+    monkeypatch.setattr("sys.stdin", io.StringIO("/home/u/study\t/workspace\trw\n"))
+    mismatch = dev_container.main(["check-mounts", "--engine", "podman", "--name", "dev"])
+
+    def broken(command, *, what):
+        raise InputValidationError(
+            f"Unable to {what}: Error: boom", code="DEVELOPMENT_CONTAINER_UNAVAILABLE"
+        )
+
+    monkeypatch.setattr(dev_container, "run_podman", broken)
+    monkeypatch.setattr("sys.stdin", io.StringIO("/home/u/study\t/workspace\trw\n"))
+    failed = dev_container.main(["check-mounts", "--engine", "podman", "--name", "dev"])
+
+    assert mismatch == dev_container.MOUNTS_MISMATCH_EXIT
+    assert failed not in (0, dev_container.MOUNTS_MISMATCH_EXIT)
+    assert "Error: boom" in capsys.readouterr().err

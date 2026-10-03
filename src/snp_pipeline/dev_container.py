@@ -127,6 +127,34 @@ def require_workspace_mount(
         )
 
 
+# check-mounts exits with this when the container mounts something else, and
+# with an error's own code when it could not tell, so the helper can say which.
+MOUNTS_MISMATCH_EXIT = 3
+_MISMATCH_CODES = frozenset(
+    {"DEVELOPMENT_CONTAINER_WORKSPACE_MISMATCH", "DEVELOPMENT_CONTAINER_MOUNTS_MISMATCH"}
+)
+
+
+def _require_mount_fields(mount: Mapping[str, object]) -> None:
+    """A mount podman reported without Type or RW cannot be compared.
+
+    Read leniently, a missing RW would pass any mode and a missing Type any
+    kind of mount, and the comparison would claim more than it checked.
+    """
+    if not isinstance(mount.get("Type"), str) or not mount.get("Type"):
+        problem = "no Type"
+    elif not isinstance(mount.get("RW"), bool):
+        problem = "no boolean RW"
+    else:
+        return
+    raise InputValidationError(
+        f"podman reported a mount with {problem}: {dict(mount)}. Its mounts cannot be "
+        "compared with what would be created.",
+        code="DEVELOPMENT_CONTAINER_INSPECT_UNEXPECTED",
+        context={"mount": {key: str(value) for key, value in mount.items()}},
+    )
+
+
 def container_mounts(
     engine: str, name: str, *, run: Reader | None = None
 ) -> list[dict[str, object]]:
@@ -137,17 +165,29 @@ def container_mounts(
     so it asks only what they mount.
     """
     read = _reader(run)
-    payload = json.loads(read([engine, "inspect", name], what=f"inspect container {name}"))
-    record = payload[0] if isinstance(payload, list) else payload
-    return [
-        {
-            "Type": str(m.get("Type", "")),
-            "Source": str(m.get("Source", "")),
-            "Destination": str(m.get("Destination", "")),
-            "RW": m.get("RW"),
-        }
-        for m in record.get("Mounts", [])
-    ]
+    output = read([engine, "inspect", name], what=f"inspect container {name}")
+    try:
+        payload = json.loads(output)
+        record = payload[0] if isinstance(payload, list) else payload
+        raw_mounts = record.get("Mounts") or []
+    except (ValueError, IndexError, AttributeError) as exc:
+        raise InputValidationError(
+            f"Unable to read the inspect output of container {name}: {exc}",
+            code="DEVELOPMENT_CONTAINER_INSPECT_UNEXPECTED",
+            context={"container": name},
+        ) from exc
+    mounts: list[dict[str, object]] = []
+    for mount in raw_mounts:
+        _require_mount_fields(mount)
+        mounts.append(
+            {
+                "Type": mount["Type"],
+                "Source": str(mount.get("Source", "")),
+                "Destination": str(mount.get("Destination", "")),
+                "RW": mount["RW"],
+            }
+        )
+    return mounts
 
 
 def _same_path(left: str, right: str) -> bool:
@@ -164,7 +204,9 @@ def mount_differences(
     podman resolved them when it bound them. Only bind mounts count: volumes
     the image declares are not the helper's to compare.
     """
-    binds = [m for m in actual if m.get("Type") in (None, "", "bind")]
+    for mount in actual:
+        _require_mount_fields(mount)
+    binds = [m for m in actual if m["Type"] == "bind"]
     differences: list[str] = []
     for host, destination, mode in expected:
         found = next((m for m in binds if m.get("Destination") == destination), None)
@@ -175,8 +217,8 @@ def mount_differences(
         if not _same_path(source, host):
             differences.append(f"{destination}: mounts {source}; would mount {host}")
             continue
-        rw = found.get("RW")
-        if isinstance(rw, bool) and ("rw" if rw else "ro") != mode:
+        rw = found["RW"]
+        if ("rw" if rw else "ro") != mode:
             differences.append(
                 f"{destination}: mounted {'rw' if rw else 'ro'}; would be mounted {mode}"
             )
@@ -195,8 +237,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     The expected mounts arrive on stdin, one per line: host path, container
     path and ro|rw, separated by tabs -- what ``scripts/container.sh`` would
-    hand ``podman run``. Exit 0 on a match; otherwise name each difference and
-    exit non-zero.
+    hand ``podman run``. Exit 0 on a match, MOUNTS_MISMATCH_EXIT naming each
+    difference, or another non-zero status when the container could not be
+    inspected.
     """
     import argparse
     import sys
@@ -239,7 +282,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
     except InputValidationError as exc:
         print(f"ERROR [{exc.code}] {exc}", file=sys.stderr)
-        return exc.exit_code
+        return MOUNTS_MISMATCH_EXIT if exc.code in _MISMATCH_CODES else exc.exit_code
     return 0
 
 
