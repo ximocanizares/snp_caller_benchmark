@@ -79,8 +79,11 @@ take it from what the container mounts at /opt/join_per_sample_vcfs and only
 check `SNP_PIPELINE_JOIN_REPO` against it.
 
 `test_no_machine_paths.py` guards the rule across the tracked source (`src/`,
-`scripts/`, `marimo/`, `config/*.example.yaml`): it fails, naming file and
-line, on `/media/`, `/home/`, `${HOME}/devel`, `$HOME/devel` or `~/devel`.
+`scripts/`, `marimo/`, `config/*.example.yaml`; a walk of the same paths
+outside git): it fails, naming file and line, on a path starting `/home/`,
+`/media/`, `/mnt/` or `/Users/` (not inside a URL), on `C:\Users`, on
+`${HOME}/devel`, `$HOME/devel` or `~/devel`, and on a symlink to any of them.
+Examples use `/path/to/...` placeholders.
 `test_run_coverage_robustness_callers.py` and `test_repeatability_runner.py`
 also fail if a study-relative data path reappears in those launchers. Tests
 declare their own layout through the `machine` fixture in `tests/conftest.py`

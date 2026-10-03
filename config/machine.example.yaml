@@ -45,13 +45,13 @@ container:
   # twice. It must stay inside `root` after symlinks are followed.
   data_mounts:
     thousand_genomes_ibs:
-      root: "/mnt/1000genomes_IBS"
+      root: "/path/to/1000genomes_IBS"
       writable:
         - "1000genomes/bams/bams_to_test_imputation"
         - "1000genomes/bams/bams_coverage_azar/selected_bed"
         - "1000genomes/bams/bams_coverage_contamination/selected_bed"
     giab:
-      root: "/mnt/genome_bottle"
+      root: "/path/to/genome_bottle"
       writable:
         - "coverage_regions"
 
@@ -124,4 +124,4 @@ datasets:
     # this machine's to declare. A template without {fields} is a fixed path.
     reference: grch38_1000g
     templates:
-      chromosome_vcf_dir: "/mnt/1000genomes_IBS/1000genomes/vcfs_IBS_original"
+      chromosome_vcf_dir: "/path/to/1000genomes_IBS/1000genomes/vcfs_IBS_original"

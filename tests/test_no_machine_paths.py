@@ -2,8 +2,9 @@
 
 Each machine declares where its data lives in config/machine.local.yaml, and
 the code asks for paths there or takes them as arguments. A default such as
-/media/<user>/..., /home/<user>/... or ~/devel/... is a guess that is right on
-one machine and, on the other, reads or writes somewhere nobody chose.
+/media/<user>/..., /home/<user>/..., /mnt/..., /Users/<user>/..., C:\\Users\\...
+or ~/devel/... is a guess that is right on one machine and, on the other,
+reads or writes somewhere nobody chose. Examples use /path/to/... instead.
 
 The scan covers what runs, or is copied to configure a run: src/, scripts/,
 marimo/ and the example configurations. Documentation and tests are left out:
@@ -26,7 +27,15 @@ ROOT = Path(__file__).resolve().parents[1]
 SCANNED_DIRECTORIES = ("src", "scripts", "marimo")
 # A git pathspec, whose `*` also matches `/`: config/manifests/ is included.
 SCANNED_EXAMPLES = "config/*.example.yaml"
-MACHINE_PATH = re.compile(r"/media/|/home/|\$\{HOME\}/devel|\$HOME/devel|~/devel")
+# A user's or a disk's absolute path: /home, /media, /mnt (WSL's /mnt/c too) and
+# macOS's /Users, each only where a path starts -- not inside a URL or a
+# relative path -- and Windows' C:\\Users with any drive letter, either slash.
+_PATH_START = r"(?<![\w.~%/-])"
+MACHINE_PATH = re.compile(
+    rf"{_PATH_START}/(?:home|media|mnt|Users)/"
+    r"|(?<![A-Za-z])[A-Za-z]:(?:\\|/)+Users\b"
+    r"|\$\{HOME\}/devel|\$HOME/devel|~/devel"
+)
 # What the walk never reads: caches, and generated session state.
 SKIPPED_DIRECTORIES = frozenset({"__pycache__", "__marimo__", ".pytest_cache", ".ruff_cache"})
 SKIPPED_SUFFIXES = frozenset({".pyc", ".pyo"})
@@ -190,19 +199,44 @@ def test_a_tracked_symlink_to_a_machine_path_is_reported(tmp_path: Path) -> None
     assert found == ["scripts/data: symlink to /media/someone/disk/data"]
 
 
-def test_the_scan_finds_each_form_of_machine_path(tmp_path: Path) -> None:
+MACHINE_PATH_FORMS = [
+    'DEFAULT = Path("/media/someone/disk/bams")',
+    'metadata = "/home/someone/study/source"',
+    'repo="${HOME}/devel/join_per_sample_vcfs"',
+    "repo=$HOME/devel/join_per_sample_vcfs",
+    "# falls back to ~/devel/join_per_sample_vcfs",
+    'root = "/Users/someone/data"',
+    r'root = "C:\\Users\\someone\\data"',
+    r"root: c:\Users\someone\data",
+    'root = "D:/Users/someone/data"',
+    "root: /mnt/c/Users/someone/data",
+    "root: /mnt/1000genomes_IBS",
+    "--input-dir=/media/someone/crams",
+    "PATH=/usr/bin:/home/someone/bin",
+]
+NOT_MACHINE_PATHS = [
+    'clean = "source/genomes/reference.fa"',
+    "see https://example.org/home/docs and http://example.org/media/file.png",
+    "url = 'https://ftp.example.org/vol1/mnt/data/x.cram'",
+    'relative = "data/home/x"',
+    'placeholder = "/path/to/1000genomes_IBS"',
+]
+
+
+@pytest.mark.parametrize("line", MACHINE_PATH_FORMS)
+def test_the_scan_finds_each_form_of_machine_path(tmp_path: Path, line: str) -> None:
     """Otherwise the test above passes against a pattern that matches nothing."""
-    lines = [
-        'DEFAULT = Path("/media/someone/disk/bams")',
-        'metadata = "/home/someone/study/source"',
-        'repo="${HOME}/devel/join_per_sample_vcfs"',
-        "repo=$HOME/devel/join_per_sample_vcfs",
-        "# falls back to ~/devel/join_per_sample_vcfs",
-        'clean = "source/genomes/reference.fa"',
-    ]
     script = tmp_path / "script.sh"
-    script.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    script.write_text(line + "\n", encoding="utf-8")
 
-    found = machine_paths([script], tmp_path)
+    assert machine_paths([script], tmp_path) == [f"script.sh:1: {line.strip()}"]
 
-    assert [entry.split(":")[1] for entry in found] == ["1", "2", "3", "4", "5"]
+
+@pytest.mark.parametrize("line", NOT_MACHINE_PATHS)
+def test_urls_relative_paths_and_placeholders_are_not_machine_paths(
+    tmp_path: Path, line: str
+) -> None:
+    script = tmp_path / "script.sh"
+    script.write_text(line + "\n", encoding="utf-8")
+
+    assert machine_paths([script], tmp_path) == []
