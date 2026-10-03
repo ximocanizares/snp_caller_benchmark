@@ -21,6 +21,7 @@ from snp_pipeline.prepare_pop_regional_imputation_inputs import (
     load_coverages,
     main,
     output_lock,
+    prepare_output,
     sample_argument,
     unit_paths,
     validate_beds,
@@ -388,3 +389,26 @@ def test_the_example_machine_configuration_declares_the_vcf_directory(tmp_path: 
 
     assert config.vcf_dir.is_absolute()
     assert config.vcf_dir_key == "datasets.thousand_genomes_ibs.templates.chromosome_vcf_dir"
+
+
+def test_the_effective_configuration_records_where_the_vcf_directory_came_from(
+    tmp_path: Path,
+) -> None:
+    """The run configuration no longer holds the directory, so the bundle has
+    to say which machine configuration, and which key in it, supplied it."""
+    config = write_config(tmp_path, base_config(tmp_path))
+    config.core_bed.write_text("chr1\t0\t10\tR1\n", encoding="utf-8")
+    config.processing_bed.write_text("chr1\t0\t20\tR1\n", encoding="utf-8")
+    snapshot = Snapshot(config, (), (), (), (), {"samtools": "samtools test"})
+
+    prepare_output(snapshot, force=False)
+
+    effective = yaml.safe_load(
+        (config.output / "manifests" / "effective_config.yaml").read_text(encoding="utf-8")
+    )
+    assert effective["schema_version"] == CONFIG_SCHEMA
+    assert effective["machine_config"] == str(tmp_path / "machine.yaml")
+    assert effective["vcf_dir"] == {
+        "from": "datasets.thousand_genomes_ibs.templates.chromosome_vcf_dir",
+        "path": str(tmp_path / "src" / "1000g" / "vcfs_original"),
+    }
