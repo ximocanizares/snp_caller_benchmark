@@ -6,6 +6,8 @@ import json
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -409,13 +411,13 @@ def test_write_canonical_normalized_vcf_uses_common_bcftools_policy(tmp_path: Pa
         assert check is True
         assert capture_output is True
         assert text is True
-        if command[:2] == ["bcftools", "norm"]:
+        if "-o" in command:
             Path(command[command.index("-o") + 1]).write_text("normalized\n", encoding="ascii")
         if command[:2] == ["bcftools", "index"]:
             Path(f"{command[-1]}.tbi").write_text("index\n", encoding="ascii")
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    with patch("snp_pipeline.population.subprocess.run", side_effect=run_command):
+    with _faked_normalization(run_command):
         result = write_canonical_normalized_vcf(
             config,
             raw_vcf=raw_vcf,
@@ -439,17 +441,30 @@ def test_write_canonical_normalized_vcf_uses_common_bcftools_policy(tmp_path: Pa
         "PASS,.",
         "-Ou",
     ]
-    # Atomize, then split: see write_canonical_normalized_vcf on why the order
-    # is the policy and not an implementation detail.
+    # Realign on its own, so the records the atomize pass splits the stream
+    # after are the ones bcftools atomizes; see _normalization_pass_commands.
     assert calls[1][:6] == [
         "bcftools",
         "norm",
         "--no-version",
         "-f",
         str(config.reference_fasta),
-        "-a",
+        "-Ou",
     ]
-    assert calls[2][:7] == [
+    # Atomize, then split: see write_canonical_normalized_vcf on why the order
+    # is the policy and not an implementation detail. The atomize pass runs
+    # bcftools a stretch of records at a time; see snp_pipeline.pop_atomize.
+    assert calls[2][:8] == [
+        "snp_pipeline.pop_atomize",
+        "bcftools",
+        "norm",
+        "--no-version",
+        "-a",
+        "--atom-overlaps",
+        "*",
+        "-Ou",
+    ]
+    assert calls[3][:7] == [
         "bcftools",
         "norm",
         "--no-version",
@@ -458,16 +473,20 @@ def test_write_canonical_normalized_vcf_uses_common_bcftools_policy(tmp_path: Pa
         "-m",
         "-any",
     ]
-    assert calls[3][:4] == ["bcftools", "index", "--force", "--tbi"]
+    assert calls[4][:4] == ["bcftools", "index", "--force", "--tbi"]
 
 
 
 def _recording_bcftools(calls: list[list[str]]):
-    """A bcftools stand-in that records its argv and produces the files asked of it."""
+    """A bcftools stand-in that records its argv and produces the files asked of it.
+
+    The isolated atomize pass reaches it too, under _faked_normalization, so it
+    writes the ``-o`` target of any pass and not only of ``bcftools norm``.
+    """
 
     def run_command(command: list[str], check: bool, capture_output: bool, text: bool):
         calls.append(list(command))
-        if command[:2] == ["bcftools", "norm"]:
+        if "-o" in command:
             Path(command[command.index("-o") + 1]).write_text("normalized\n", encoding="ascii")
         if command[:2] == ["bcftools", "index"]:
             suffix = ".tbi" if "--tbi" in command else ".csi"
@@ -475,6 +494,27 @@ def _recording_bcftools(calls: list[list[str]]):
         return subprocess.CompletedProcess(command, 0, "", "")
 
     return run_command
+
+
+@contextmanager
+def _faked_normalization(run_command: Callable[..., object]) -> Iterator[None]:
+    """Stand bcftools in for the normalization's passes, the atomize pass included.
+
+    The atomize pass is not one bcftools process but a driver that starts
+    several, and it reads the BCF it is given, which a stand-in cannot write.
+    So it is handed to the same stand-in as one call with the argv the plan
+    records, which is what the tests below compare against the plan.
+    """
+
+    def atomize(command: list[str], *, jobs: int) -> None:
+        assert jobs >= 1
+        run_command(list(command), check=True, capture_output=True, text=True)
+
+    with (
+        patch("snp_pipeline.population.subprocess.run", side_effect=run_command),
+        patch("snp_pipeline.population.run_isolated_atomize", side_effect=atomize),
+    ):
+        yield
 
 
 def _written_path(command: list[str] | tuple[str, ...]) -> str:
@@ -509,7 +549,7 @@ def test_canonical_normalization_runs_the_commands_it_fingerprints(tmp_path: Pat
         recording_scratch_directories(
             "snp_pipeline.population.tempfile.TemporaryDirectory"
         ) as scratch,
-        patch("snp_pipeline.population.subprocess.run", side_effect=_recording_bcftools(calls)),
+        _faked_normalization(_recording_bcftools(calls)),
     ):
         executed = write_canonical_normalized_vcf(
             config, raw_vcf=raw_vcf, output_vcf=output_vcf
@@ -551,7 +591,7 @@ def test_analysis_bcf_cache_runs_the_commands_it_fingerprints(tmp_path: Path) ->
         recording_scratch_directories(
             "snp_pipeline.population.tempfile.TemporaryDirectory"
         ) as scratch,
-        patch("snp_pipeline.population.subprocess.run", side_effect=_recording_bcftools(calls)),
+        _faked_normalization(_recording_bcftools(calls)),
     ):
         executed = write_pop_analysis_bcf_cache(
             config, input_vcf=input_vcf, output_bcf=output_bcf
@@ -632,7 +672,7 @@ def test_normalization_reports_one_command_list_on_every_return_path(
         recording_scratch_directories(
             "snp_pipeline.population.tempfile.TemporaryDirectory"
         ) as scratch,
-        patch("snp_pipeline.population.subprocess.run", side_effect=_recording_bcftools(calls)),
+        _faked_normalization(_recording_bcftools(calls)),
     ):
         executed = call(force=True)
     reused = call()
@@ -683,11 +723,13 @@ def test_canonical_normalization_plan_pins_the_paths_it_fingerprints(tmp_path: P
     )
 
     filtered = output_vcf.parent / ".normalization.filtered.bcf"
+    realigned = output_vcf.parent / ".normalization.realigned.bcf"
     atomized = output_vcf.parent / ".normalization.atomized.bcf"
     # What each pass writes, then what each pass reads; the index pass names the
     # file it indexes in both.
     assert [_written_path(command) for command in planned.commands] == [
         str(filtered),
+        str(realigned),
         str(atomized),
         str(output_vcf),
         str(output_vcf),
@@ -695,6 +737,7 @@ def test_canonical_normalization_plan_pins_the_paths_it_fingerprints(tmp_path: P
     assert [command[-1] for command in planned.commands] == [
         str(raw_vcf),
         str(filtered),
+        str(realigned),
         str(atomized),
         str(output_vcf),
     ]
@@ -720,9 +763,11 @@ def test_analysis_bcf_cache_plan_pins_the_paths_it_fingerprints(tmp_path: Path) 
     )
 
     filtered = output_bcf.parent / ".analysis-cache.filtered.bcf"
+    realigned = output_bcf.parent / ".analysis-cache.realigned.bcf"
     atomized = output_bcf.parent / ".analysis-cache.atomized.bcf"
     assert [_written_path(command) for command in planned.commands] == [
         str(filtered),
+        str(realigned),
         str(atomized),
         str(output_bcf),
         str(output_bcf),
@@ -730,6 +775,7 @@ def test_analysis_bcf_cache_plan_pins_the_paths_it_fingerprints(tmp_path: Path) 
     assert [command[-1] for command in planned.commands] == [
         str(input_vcf),
         str(filtered),
+        str(realigned),
         str(atomized),
         str(output_bcf),
     ]
@@ -757,9 +803,7 @@ def test_canonical_normalization_fingerprint_survives_a_new_temp_directory(
 
     for _ in range(2):
         calls: list[list[str]] = []
-        with patch(
-            "snp_pipeline.population.subprocess.run", side_effect=_recording_bcftools(calls)
-        ):
+        with _faked_normalization(_recording_bcftools(calls)):
             write_canonical_normalized_vcf(config, raw_vcf=raw_vcf, output_vcf=output_vcf)
         recorded = load_dependency_fingerprint(sidecar, project_root=tmp_path)
         assert recorded is not None
@@ -791,9 +835,7 @@ def test_analysis_bcf_cache_fingerprint_survives_a_new_temp_directory(tmp_path: 
 
     for _ in range(2):
         calls: list[list[str]] = []
-        with patch(
-            "snp_pipeline.population.subprocess.run", side_effect=_recording_bcftools(calls)
-        ):
+        with _faked_normalization(_recording_bcftools(calls)):
             write_pop_analysis_bcf_cache(config, input_vcf=input_vcf, output_bcf=output_bcf)
         recorded = load_dependency_fingerprint(sidecar, project_root=tmp_path)
         assert recorded is not None
@@ -1154,13 +1196,13 @@ def test_write_pop_analysis_bcf_cache_is_fingerprinted_and_reusable(tmp_path: Pa
         assert check is True
         assert capture_output is True
         assert text is True
-        if command[:2] == ["bcftools", "norm"]:
+        if "-o" in command:
             Path(command[command.index("-o") + 1]).write_text("normalized bcf\n", encoding="ascii")
         if command[:2] == ["bcftools", "index"]:
             Path(f"{command[-1]}.csi").write_text("index\n", encoding="ascii")
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    with patch("snp_pipeline.population.subprocess.run", side_effect=run_command):
+    with _faked_normalization(run_command):
         first = write_pop_analysis_bcf_cache(
             config,
             input_vcf=input_vcf,
@@ -1180,6 +1222,7 @@ def test_write_pop_analysis_bcf_cache_is_fingerprinted_and_reusable(tmp_path: Pa
     assert [command[:2] for command in calls] == [
         ["bcftools", "view"],
         ["bcftools", "norm"],
+        ["snp_pipeline.pop_atomize", "bcftools"],
         ["bcftools", "norm"],
         ["bcftools", "index"],
     ]
@@ -2060,3 +2103,397 @@ def test_the_normalized_vcf_header_names_no_directory_the_run_removed(
         "the shipped VCF's header names a directory the run deleted:\n  "
         + "\n  ".join(named)
     )
+
+
+# ---------------------------------------------------------------------------
+# `bcftools norm -a` carries state from one record to the next: the genotypes it
+# writes for a record depend on what came before it in the stream. The fixtures
+# below are synthetic and small, laid out on one contig so the records can be
+# kept in coordinate order; reports/bcftools-atomize-carryover keeps the same
+# pair as an upstream report.
+#
+# The record that leaves the state behind: an ALT whose last aligned base is a
+# substitution followed by an indel. Every sample carries one ALT, once.
+_CARRYOVER_SOURCE_CONTEXT = "TGTGATTTTTTTCTTTTTCATGGCTG"
+_CARRYOVER_SOURCE = (
+    5,
+    "ATTTTTTTCTTTTTCATG",
+    "ATTTTTTTCTTTTTCACG,ATTTTTTCTTTTTCACG,ATTTTTTTCTTTTTCACA,ATTTTTTCTTTTTCATG",
+    ("0/1", "0/2", "0/3"),
+)
+# The record that inherits it: a (GT)n repeat with five ALTs. S3 is 0/5, a
+# reference haplotype and a two-base insertion, so it carries no deletion; behind
+# the record above it comes out carrying the two-base one. S2 is homozygous for
+# the two-base deletion, and behind it comes out carrying the insertion on both
+# haplotypes as well: four ALT alleles at one diploid coordinate.
+_CARRYOVER_TARGET_CONTEXT = "TAACCGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTAACAAGCT"
+_CARRYOVER_TARGET = (
+    5,
+    "C" + "GT" * 19 + "A",
+    "CGTGTGTGTGTGTGTATGTGTGTGTGTGTGTGTGTGTA,"
+    "CGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTA,"
+    "CGTGTGTGTGTGTGTGTGTGTGTGTGTGTA,"
+    "CGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTA,"
+    "CGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTA",
+    ("0/1", "2/2", "0/5"),
+)
+_CARRYOVER_SAMPLES = ("S1", "S2", "S3")
+_CARRYOVER_SPACER = "ACGTTGCA" * 5
+# An autosome, because the caller tables refuse anything else.
+_CARRYOVER_CONTIG = "chr1"
+
+
+def _laid_out_fixture(
+    segments: tuple[tuple[str, tuple[tuple[int, str, str, tuple[str, ...]], ...]], ...],
+) -> tuple[str, str]:
+    """One contig from (context, records) pairs, and the VCF rows at their positions.
+
+    Each record's position is 1-based within its own context; the contexts are
+    joined with a spacer, and each REF is checked against the contig it lands
+    on so a typo fails here rather than as a bcftools reference mismatch.
+    """
+    sequence = ""
+    rows = []
+    for context, records in segments:
+        if sequence:
+            sequence += _CARRYOVER_SPACER
+        offset = len(sequence)
+        sequence += context
+        for pos, ref, alts, genotypes in records:
+            absolute = offset + pos
+            assert sequence[absolute - 1 : absolute - 1 + len(ref)] == ref, (pos, ref)
+            rows.append(
+                f"{_CARRYOVER_CONTIG}\t{absolute}\t.\t{ref}\t{alts}\t500\tPASS\t.\tGT\t"
+                + "\t".join(genotypes)
+                + "\n"
+            )
+    return sequence, "".join(rows)
+
+
+# A mixed callset in the shapes the study's callsets hold, with a record that
+# leaves the state behind in front of every record that can inherit it, and
+# records that cannot inherit it between them:
+#   - the pair above;
+#   - the same leaving record carrying a star allele, which bcftools passes
+#     through unatomized, then the inheriting record again;
+#   - a FreeBayes block substitution, a deletion that covers another atom and a
+#     multiallelic block (the existing atomization fixture);
+#   - a substitution beside an insertion on one ALT (C>GGG), then the inheriting
+#     record a third time;
+#   - a triallelic SNP and a multiallelic indel, which have nothing to atomize.
+# Whoever carries a substitution beside an indel (C>GGG, ATGCA>AGA, the
+# leaving record) carries it once. bcftools writes such an ALT as the
+# substitution and the indel anchored on the same base, two ALT alleles at one
+# POS on one haplotype, so a homozygous carrier puts four on a diploid
+# coordinate whatever the history of the stream, and the ploidy guard
+# quarantines a genotype that is right. That is the guard's own limit, not the
+# carry-over, and this fixture is about the carry-over.
+_MIXED_FIXTURE_SEGMENTS = (
+    (_CARRYOVER_SOURCE_CONTEXT, (_CARRYOVER_SOURCE,)),
+    (_CARRYOVER_TARGET_CONTEXT, (_CARRYOVER_TARGET,)),
+    ("GGACCAGT", ((5, "CA", "G,*", ("0/1", "0/2", "0/0")),)),
+    (_CARRYOVER_TARGET_CONTEXT, (_CARRYOVER_TARGET,)),
+    (
+        "GCTAAAGACAATTACATAACATACACGTCGTAATCCCCATGCATGCATGAGTGTGAATCG",
+        (
+            (30, "GTAAT", "TTAAA", ("0/1", "1/1", "0/0")),
+            (39, "ATGCA", "AGA", ("0|1", "0/1", "0/1")),
+            (45, "GCATG", "TCATC,G", ("1|2", "0/1", "0/0")),
+        ),
+    ),
+    ("TTGACCATGT", ((5, "C", "GGG", ("0/0", "0/1", "0/1")),)),
+    (_CARRYOVER_TARGET_CONTEXT, (_CARRYOVER_TARGET,)),
+    (
+        "TTTTAGCCCCCATACCCCC",
+        (
+            (5, "A", "G,T", ("0/1", "1/2", "2/2")),
+            (11, "CAT", "C,CATAT", ("0/1", "1/2", "2/2")),
+        ),
+    ),
+)
+
+
+def _fixture_config(tmp_path: Path, sequence: str):
+    config_path = _write_atomization_config(
+        tmp_path, sample_ids=_CARRYOVER_SAMPLES, contig=_CARRYOVER_CONTIG, sequence=sequence
+    )
+    return load_population_config(config_path, project_root=tmp_path)
+
+
+def _write_fixture_raw_vcf(path: Path, rows: str, sequence: str) -> None:
+    _write_indexed_raw_vcf(
+        path, rows, sample_ids=_CARRYOVER_SAMPLES, contig=_CARRYOVER_CONTIG, sequence=sequence
+    )
+
+
+def _decomposed_one_record_at_a_time(config, raw_vcf: Path, tmp_path: Path) -> Path:
+    """The answer by construction: every record atomized in a bcftools of its own.
+
+    A process that has seen one record has nothing in it from any other, so
+    this is what the canonical normalization owes, whatever the stream does.
+    """
+    work = tmp_path / "one_record_at_a_time"
+    work.mkdir()
+    text = subprocess.run(
+        ["bcftools", "view", "--no-version", str(raw_vcf)],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    header = "".join(line for line in text.splitlines(keepends=True) if line.startswith("#"))
+    records = [line for line in text.splitlines(keepends=True) if not line.startswith("#")]
+    atomized_lines: list[str] = []
+    atomized_header = ""
+    for index, record in enumerate(records):
+        alone = work / f"{index}.vcf"
+        alone.write_text(header + record, encoding="ascii")
+        out = subprocess.run(
+            [
+                "bcftools",
+                "norm",
+                "--no-version",
+                "-f",
+                str(config.reference_fasta),
+                "-a",
+                "--atom-overlaps",
+                "*",
+                str(alone),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        atomized_header = "".join(
+            line for line in out.splitlines(keepends=True) if line.startswith("#")
+        )
+        atomized_lines.extend(
+            line for line in out.splitlines(keepends=True) if not line.startswith("#")
+        )
+    atomized = work / "atomized.vcf"
+    atomized.write_text(atomized_header + "".join(atomized_lines), encoding="ascii")
+    split = work / "split.vcf.gz"
+    subprocess.run(
+        [
+            "bcftools",
+            "norm",
+            "--no-version",
+            "-f",
+            str(config.reference_fasta),
+            "-m",
+            "-any",
+            "-Oz",
+            "-o",
+            str(split),
+            str(atomized),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return split
+
+
+def _decomposed_as_one_stream(config, raw_vcf: Path, tmp_path: Path) -> Path:
+    """What the canonical normalization used to run: the whole callset in one process."""
+    atomized = tmp_path / "one_stream.atomized.bcf"
+    split = tmp_path / "one_stream.vcf.gz"
+    for command in (
+        [
+            "bcftools",
+            "norm",
+            "--no-version",
+            "-f",
+            str(config.reference_fasta),
+            "-a",
+            "--atom-overlaps",
+            "*",
+            "-Ou",
+            "-o",
+            str(atomized),
+            str(raw_vcf),
+        ],
+        [
+            "bcftools",
+            "norm",
+            "--no-version",
+            "-f",
+            str(config.reference_fasta),
+            "-m",
+            "-any",
+            "-Oz",
+            "-o",
+            str(split),
+            str(atomized),
+        ],
+    ):
+        subprocess.run(command, check=True, capture_output=True)
+    return split
+
+
+def _records_after(path: Path, *, position: int) -> list[tuple[int, str, str, tuple[str, ...]]]:
+    return [entry for entry in _read_normalized_records(path) if entry[0] > position]
+
+
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
+def test_canonical_normalization_atomizes_a_record_as_it_would_alone(tmp_path: Path) -> None:
+    """A record's genotypes cannot depend on an unrelated record before it.
+
+    Two records with no coordinate, allele or sample genotype in common. Alone,
+    the second gives S3 -- a reference haplotype and a two-base insertion --
+    no deletion. Behind the first, a single bcftools stream gives S3 the
+    two-base deletion as well and S2 the insertion, so S2 carries three ALT
+    alleles at one coordinate and the ploidy guard quarantines it.
+    """
+    sequence, alone_rows = _laid_out_fixture(
+        ((_CARRYOVER_SOURCE_CONTEXT, ()), (_CARRYOVER_TARGET_CONTEXT, (_CARRYOVER_TARGET,)))
+    )
+    _, paired_rows = _laid_out_fixture(
+        (
+            (_CARRYOVER_SOURCE_CONTEXT, (_CARRYOVER_SOURCE,)),
+            (_CARRYOVER_TARGET_CONTEXT, (_CARRYOVER_TARGET,)),
+        )
+    )
+    target_start = len(_CARRYOVER_SOURCE_CONTEXT)
+    config = _fixture_config(tmp_path, sequence)
+    alone_raw = tmp_path / "alone" / "raw.vcf.gz"
+    paired_raw = tmp_path / "paired" / "raw.vcf.gz"
+    _write_fixture_raw_vcf(alone_raw, alone_rows, sequence)
+    _write_fixture_raw_vcf(paired_raw, paired_rows, sequence)
+
+    alone = write_canonical_normalized_vcf(config, raw_vcf=alone_raw)
+    paired = write_canonical_normalized_vcf(config, raw_vcf=paired_raw)
+
+    target_alone = _records_after(alone.output_vcf, position=target_start)
+    assert target_alone, "the target record must produce rows for this to mean anything"
+    assert _records_after(paired.output_vcf, position=target_start) == target_alone
+
+
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
+def test_canonical_normalization_equals_decomposing_each_record_alone(tmp_path: Path) -> None:
+    """The whole mixed callset, record by record, against a process per record.
+
+    Not a property of the pair alone: the boundaries the normalization draws
+    have to fall wherever a record leaves the state behind -- after a star
+    allele record that bcftools does not atomize, after a substitution beside
+    an insertion, ahead of records with nothing to atomize -- and the cache
+    the structure tables read has to say the same.
+    """
+    sequence, rows = _laid_out_fixture(_MIXED_FIXTURE_SEGMENTS)
+    config = _fixture_config(tmp_path, sequence)
+    raw_vcf = tmp_path / "callers" / "freebayes" / "raw.vcf.gz"
+    _write_fixture_raw_vcf(raw_vcf, rows, sequence)
+
+    expected = _read_normalized_records(
+        _decomposed_one_record_at_a_time(config, raw_vcf, tmp_path)
+    )
+    normalized = write_canonical_normalized_vcf(config, raw_vcf=raw_vcf)
+    cache = write_pop_analysis_bcf_cache(
+        config, input_vcf=raw_vcf, output_bcf=tmp_path / "cache" / "analysis.bcf"
+    )
+
+    assert _read_normalized_records(normalized.output_vcf) == expected
+    cached = subprocess.run(
+        ["bcftools", "view", "--no-version", "-Oz", "-o", str(tmp_path / "cache.vcf.gz"),
+         str(cache.output_bcf)],
+        check=True,
+        capture_output=True,
+    )
+    assert cached.returncode == 0
+    assert _read_normalized_records(tmp_path / "cache.vcf.gz") == expected
+
+
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
+def test_the_mixed_fixture_is_one_a_single_stream_gets_wrong(tmp_path: Path) -> None:
+    """Without this, the equality above could hold because nothing was at stake.
+
+    Run only where the installed bcftools still carries records over, which is
+    every release from 1.21 to 1.24: on one that does not, there is nothing for
+    a fixture to show, and the equality above is still the property owed.
+    """
+    sequence, rows = _laid_out_fixture(_MIXED_FIXTURE_SEGMENTS)
+    config = _fixture_config(tmp_path, sequence)
+    raw_vcf = tmp_path / "callers" / "freebayes" / "raw.vcf.gz"
+    _write_fixture_raw_vcf(raw_vcf, rows, sequence)
+
+    expected = _read_normalized_records(
+        _decomposed_one_record_at_a_time(config, raw_vcf, tmp_path)
+    )
+    one_stream = _read_normalized_records(_decomposed_as_one_stream(config, raw_vcf, tmp_path))
+    if one_stream == expected:
+        pytest.skip("this bcftools atomizes a stream as it atomizes each record alone")
+
+    # Nothing moves before the first record that leaves the state behind has
+    # been atomized, and something after it does. Which records move after it
+    # is not a property worth pinning: any record with two atoms at one offset
+    # can, a plain triallelic SNP included, and whether one does depends on
+    # which slot of bcftools' atom array the state sits in by then -- which is
+    # why the boundary is drawn where the state is set and not where damage
+    # shows.
+    differing = {entry[0] for entry in set(one_stream) ^ set(expected)}
+    assert differing
+    assert min(differing) > len(_CARRYOVER_SOURCE_CONTEXT), differing
+
+
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
+def test_the_ploidy_guard_finds_nothing_once_records_are_atomized_alone(
+    tmp_path: Path,
+) -> None:
+    """The guard stays, and over a correctly decomposed callset it is silent.
+
+    The same fixture decomposed as one stream trips it -- a sample with three
+    ALT alleles at one diploid coordinate -- which is the corruption the guard
+    was put there for. What the guard still catches from anywhere else is
+    tested in test_pop_ploidy_guard with hand-written impossible genotypes.
+    """
+    from snp_pipeline.pop_comparison import _write_caller_tables
+
+    sequence, rows = _laid_out_fixture(_MIXED_FIXTURE_SEGMENTS)
+    config = _fixture_config(tmp_path, sequence)
+    raw_vcf = tmp_path / "callers" / "freebayes" / "raw.vcf.gz"
+    _write_fixture_raw_vcf(raw_vcf, rows, sequence)
+    normalized = write_canonical_normalized_vcf(config, raw_vcf=raw_vcf)
+
+    def quarantine_of(vcf: Path, name: str):
+        _, _, quarantine = _write_caller_tables(
+            config,
+            caller="freebayes",
+            caller_vcf=vcf,
+            allele_table=tmp_path / name / "caller_alleles.tsv",
+            genotype_table=tmp_path / name / "caller_genotypes.tsv",
+            bcftools="bcftools",
+            dry_run=False,
+        )
+        return quarantine
+
+    assert quarantine_of(normalized.output_vcf, "isolated").coordinate_count == 0
+    one_stream = quarantine_of(_decomposed_as_one_stream(config, raw_vcf, tmp_path), "stream")
+    if one_stream.coordinate_count == 0:
+        pytest.skip("this bcftools atomizes a stream as it atomizes each record alone")
+    assert one_stream.max_alt_dosage > 2
+
+
+@pytest.mark.parametrize("value", (0, "four", True))
+def test_a_thread_ceiling_that_is_not_a_positive_integer_stops_the_normalization(
+    tmp_path: Path, value: object
+) -> None:
+    """The atomize pass sizes its process pool from it, so a bad one is refused up front."""
+    config_path = _write_synthetic_config(tmp_path)
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8")
+        + f"runtime:\n  max_total_threads: {json.dumps(value)}\n",
+        encoding="utf-8",
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+    raw_vcf = tmp_path / "callers" / "freebayes" / "raw.vcf.gz"
+    raw_vcf.parent.mkdir(parents=True)
+    raw_vcf.write_text("raw\n", encoding="ascii")
+    calls: list[list[str]] = []
+
+    with (
+        _faked_normalization(_recording_bcftools(calls)),
+        pytest.raises(InputValidationError) as raised,
+    ):
+        write_canonical_normalized_vcf(config, raw_vcf=raw_vcf)
+
+    assert raised.value.code == "IBS_MAX_TOTAL_THREADS_INVALID"
+    assert calls == []
+

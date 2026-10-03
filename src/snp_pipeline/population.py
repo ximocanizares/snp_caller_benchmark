@@ -23,10 +23,17 @@ from typing import Any, Iterable
 from snp_pipeline.benchmark.stratifications import load_bed
 from snp_pipeline.config_loader import load_config
 from snp_pipeline.errors import CallerExecutionError, InputValidationError
+from snp_pipeline.pop_atomize import (
+    ATOMIZE_PASS_DRIVER,
+    POP_ATOMIZE_ISOLATION_POLICY,
+    isolated_atomize_command,
+    run_isolated_atomize,
+)
 from snp_pipeline.run_caller import acquire_caller_execution_lock
 from snp_pipeline.process_telemetry import (
     read_process_tree_usage as _read_process_tree_usage,
 )
+from snp_pipeline.resources import resolve_thread_ceiling
 
 
 REQUIRED_SAMPLE_COLUMNS = (
@@ -288,6 +295,7 @@ class CanonicalVcfNormalizationResult:
             "left_aligned": True,
             "atomized": True,
             "atom_overlaps": POP_ATOM_OVERLAPS,
+            "atomize_isolation": POP_ATOMIZE_ISOLATION_POLICY,
         }
 
 
@@ -326,6 +334,7 @@ class PopAnalysisBcfCacheResult:
             "left_aligned": True,
             "atomized": True,
             "atom_overlaps": POP_ATOM_OVERLAPS,
+            "atomize_isolation": POP_ATOMIZE_ISOLATION_POLICY,
         }
 
 
@@ -727,6 +736,11 @@ def write_canonical_normalized_vcf(
     carrying a fraction of its count each. Atomizing first merges the shared
     atoms into one allele on the record, and the split that follows gives it
     the one row and the whole count.
+
+    Each record is atomized as it would be alone. ``bcftools norm -a`` run over
+    a stream does not do that -- it carries a field of its atom array from one
+    record to the next -- so the pass ends a bcftools process after every
+    record that sets it; see snp_pipeline.pop_atomize.
     """
     normalized_vcf = output_vcf or raw_vcf.with_name("normalized.vcf.gz")
     normalized_index = Path(f"{normalized_vcf}.tbi")
@@ -769,6 +783,7 @@ def write_canonical_normalized_vcf(
             "left_aligned": True,
             "atomized": True,
             "atom_overlaps": POP_ATOM_OVERLAPS,
+            "atomize_isolation": POP_ATOMIZE_ISOLATION_POLICY,
             "output_type": "vcf.gz",
         },
         project_root=config.project_root,
@@ -812,14 +827,16 @@ def write_canonical_normalized_vcf(
             raw_vcf=raw_vcf,
             workspace=_NormalizationWorkspace(
                 filtered_bcf=tmp_dir / "filtered.bcf",
+                realigned_bcf=tmp_dir / "realigned.bcf",
                 atomized_bcf=tmp_dir / "atomized.bcf",
                 output=temp_vcf,
                 index_target=temp_vcf,
             ),
             bcftools=bcftools,
         )
+        jobs = _normalization_jobs(config)
         for command in executed_commands:
-            _run_normalization_command(list(command))
+            _run_normalization_command(list(command), jobs=jobs)
         shutil.move(str(temp_vcf), output_path)
         shutil.move(str(temp_index), output_index_path)
     runtime_seconds = round(time.monotonic() - started, 3)
@@ -898,6 +915,7 @@ def write_pop_analysis_bcf_cache(
             "left_aligned": True,
             "atomized": True,
             "atom_overlaps": POP_ATOM_OVERLAPS,
+            "atomize_isolation": POP_ATOMIZE_ISOLATION_POLICY,
             "output_type": "bcf",
             "index_type": "csi",
         },
@@ -941,6 +959,7 @@ def write_pop_analysis_bcf_cache(
             input_vcf=input_vcf,
             workspace=_NormalizationWorkspace(
                 filtered_bcf=tmp_dir / "filtered.bcf",
+                realigned_bcf=tmp_dir / "realigned.bcf",
                 atomized_bcf=tmp_dir / "atomized.bcf",
                 output=temp_bcf,
                 # The index is the one pass that runs on the final path, after
@@ -949,10 +968,11 @@ def write_pop_analysis_bcf_cache(
             ),
             bcftools=bcftools,
         )
+        jobs = _normalization_jobs(config)
         for command in executed_commands[:-1]:
-            _run_normalization_command(list(command))
+            _run_normalization_command(list(command), jobs=jobs)
         shutil.move(str(temp_bcf), output_path)
-    _run_normalization_command(list(executed_commands[-1]))
+    _run_normalization_command(list(executed_commands[-1]), jobs=jobs)
     runtime_seconds = round(time.monotonic() - started, 3)
     write_dependency_fingerprint(
         fingerprint_path,
@@ -2200,6 +2220,7 @@ class _NormalizationWorkspace:
     """
 
     filtered_bcf: Path
+    realigned_bcf: Path
     atomized_bcf: Path
     output: Path
     index_target: Path
@@ -2215,6 +2236,7 @@ def _placeholder_workspace(output_path: Path, *, prefix: str) -> _NormalizationW
     """
     return _NormalizationWorkspace(
         filtered_bcf=output_path.parent / f".{prefix}.filtered.bcf",
+        realigned_bcf=output_path.parent / f".{prefix}.realigned.bcf",
         atomized_bcf=output_path.parent / f".{prefix}.atomized.bcf",
         output=output_path,
         index_target=output_path,
@@ -2230,11 +2252,19 @@ def _normalization_pass_commands(
     output_type: str,
     index_flags: tuple[str, ...],
 ) -> tuple[tuple[str, ...], ...]:
-    """The IBS canonical normalization, written once: restrict, atomize, split, index.
+    """The IBS canonical normalization, written once: restrict, realign, atomize, split, index.
 
     Atomizing before splitting is the policy and not an implementation detail;
     see write_canonical_normalized_vcf for what the other order does to a
     shared atom.
+
+    The atomize pass is bcftools run as a sequence of processes rather than as
+    one, because ``bcftools norm -a`` carries state from record to record; see
+    snp_pipeline.pop_atomize. Realigning is a pass of its own so that the
+    records that pass splits the stream after are the records bcftools then
+    atomizes: ``norm -f`` left-aligns and trims a record before atomizing it,
+    and that changes which records leave the state behind. Done in one pass
+    with ``-a`` it is the same realignment, so the output is the same.
 
     Every pass that writes a header carries ``--no-version``; see
     NO_HEADER_PROVENANCE for why. ``index`` does not, because it takes no such
@@ -2260,13 +2290,17 @@ def _normalization_pass_commands(
             NO_HEADER_PROVENANCE,
             "-f",
             str(config.reference_fasta),
-            "-a",
-            "--atom-overlaps",
-            POP_ATOM_OVERLAPS,
             "-Ou",
             "-o",
-            str(workspace.atomized_bcf),
+            str(workspace.realigned_bcf),
             str(workspace.filtered_bcf),
+        ),
+        isolated_atomize_command(
+            bcftools=bcftools,
+            atom_overlaps=POP_ATOM_OVERLAPS,
+            no_header_provenance=NO_HEADER_PROVENANCE,
+            source=workspace.realigned_bcf,
+            output=workspace.atomized_bcf,
         ),
         (
             bcftools,
@@ -2319,7 +2353,30 @@ def _analysis_bcf_cache_commands(
     )
 
 
-def _run_normalization_command(command: list[str]) -> None:
+def _normalization_jobs(config: PopulationConfig) -> int:
+    """How many atomize processes a normalization may run at once.
+
+    The run's thread ceiling, as every other stage reads it. It never changes
+    the output -- the stretches are merged in stream order -- so it is neither
+    in the commands nor in the fingerprint.
+    """
+    runtime = config.raw.get("runtime")
+    configured = runtime.get("max_total_threads") if isinstance(runtime, dict) else None
+    if configured is not None and (
+        isinstance(configured, bool) or not isinstance(configured, int) or configured < 1
+    ):
+        raise InputValidationError(
+            "runtime.max_total_threads must be a positive integer.",
+            code="IBS_MAX_TOTAL_THREADS_INVALID",
+            context={"field": "runtime.max_total_threads", "value": configured},
+        )
+    return resolve_thread_ceiling(configured=configured)
+
+
+def _run_normalization_command(command: list[str], *, jobs: int) -> None:
+    if command[0] == ATOMIZE_PASS_DRIVER:
+        run_isolated_atomize(command, jobs=jobs)
+        return
     try:
         subprocess.run(command, check=True, capture_output=True, text=True)
     except OSError as exc:

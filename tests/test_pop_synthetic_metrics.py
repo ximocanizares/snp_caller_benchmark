@@ -37,13 +37,21 @@ def test_synthetic_normalization_uses_canonical_bcftools_policy(tmp_path: Path) 
         assert check is True
         assert capture_output is True
         assert text is True
-        if command[:2] == ["bcftools", "norm"]:
+        if "-o" in command:
             Path(command[command.index("-o") + 1]).write_text("normalized\n", encoding="ascii")
         if command[:2] == ["bcftools", "index"]:
             Path(f"{command[-1]}.tbi").write_text("index\n", encoding="ascii")
         return subprocess.CompletedProcess(command, 0, "", "")
 
-    with patch("snp_pipeline.population.subprocess.run", side_effect=_run_command):
+    def _atomize(command: list[str], *, jobs: int) -> None:
+        # The atomize pass drives several bcftools processes over a BCF it
+        # reads; handed to the stand-in as the one argv the plan records.
+        _run_command(list(command), check=True, capture_output=True, text=True)
+
+    with (
+        patch("snp_pipeline.population.subprocess.run", side_effect=_run_command),
+        patch("snp_pipeline.population.run_isolated_atomize", side_effect=_atomize),
+    ):
         result = write_canonical_normalized_vcf(
             config,
             raw_vcf=raw_vcf,
@@ -62,17 +70,24 @@ def test_synthetic_normalization_uses_canonical_bcftools_policy(tmp_path: Path) 
         "PASS,.",
         "-Ou",
     ]
-    # Atomize, then split: see write_canonical_normalized_vcf on why the order
-    # is the policy and not an implementation detail.
+    # Realign, atomize a stretch of records at a time, then split: see
+    # write_canonical_normalized_vcf and snp_pipeline.pop_atomize.
     assert calls[1][:6] == [
         "bcftools",
         "norm",
         "--no-version",
         "-f",
         str(config.reference_fasta),
+        "-Ou",
+    ]
+    assert calls[2][:5] == [
+        "snp_pipeline.pop_atomize",
+        "bcftools",
+        "norm",
+        "--no-version",
         "-a",
     ]
-    assert calls[2][:7] == [
+    assert calls[3][:7] == [
         "bcftools",
         "norm",
         "--no-version",
@@ -81,7 +96,7 @@ def test_synthetic_normalization_uses_canonical_bcftools_policy(tmp_path: Path) 
         "-m",
         "-any",
     ]
-    assert calls[3][:4] == ["bcftools", "index", "--force", "--tbi"]
+    assert calls[4][:4] == ["bcftools", "index", "--force", "--tbi"]
 
 
 def test_synthetic_exact_allele_matching_and_af_metrics(tmp_path: Path) -> None:

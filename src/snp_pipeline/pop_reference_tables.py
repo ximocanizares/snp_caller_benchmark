@@ -82,22 +82,31 @@ GENOTYPE_FIELDNAMES = (
 # -- the study's FreeBayes record at chr11:123865154 gives HG01506 0/0
 # normalized alone and 0/1 with a single chr8 record in front of it -- on
 # bcftools 1.21 and 1.24 alike, and under both `--atom-overlaps '*'` and `.`.
-# It is a bug upstream of this repository, it is being reported there, and
-# nothing here tries to correct it.
+# The canonical normalization no longer runs the atomize pass as one stream:
+# snp_pipeline.pop_atomize names the field that leaks and ends a bcftools
+# process after every record that sets it, so each record is atomized as it
+# would be alone.
 #
-# What is left, and what this is, is detection. The corruption is arithmetic: a
-# diploid sample cannot carry more than two alternate alleles at one
-# coordinate. Summing each sample's ALT dosage across the non-star alleles
-# published at a (chrom, pos) and comparing it with that sample's *observed*
-# ploidy finds it. Observed rather than a literal 2, so a haploid row is judged
-# against 1 and not quietly given a second haplotype it does not have.
+# This stays, as detection for whatever else can produce the same arithmetic.
+# The corruption is arithmetic: a diploid sample cannot carry more than two
+# alternate alleles at one coordinate. Summing each sample's ALT dosage across
+# the non-star alleles published at a (chrom, pos) and comparing it with that
+# sample's *observed* ploidy finds it. Observed rather than a literal 2, so a
+# haploid row is judged against 1 and not quietly given a second haplotype it
+# does not have.
 #
-# Measured over the study's six callsets, normalized by the canonical two
-# passes: freebayes 20 coordinates / 55 allele rows / 134 sample cells,
-# join_per_sample 13 / 40 / 78, deepvariant_glnexus 2 / 6 / 17, both GATK arms
-# and the 1000 Genomes truth reference 0 / 0 / 0. Every one of the six is at
-# zero before atomization, so this is decomposition's arithmetic and not the
-# callers'.
+# Measured over the study's six callsets when the atomize pass was one stream:
+# freebayes 20 coordinates / 55 allele rows / 134 sample cells, join_per_sample
+# 13 / 40 / 78, deepvariant_glnexus 2 / 6 / 17, both GATK arms and the 1000
+# Genomes truth reference 0 / 0 / 0. Every one of the six is at zero before
+# atomization, so this was decomposition's arithmetic and not the callers'.
+#
+# What it still finds once each record is atomized alone -- 6, 1 and 1
+# coordinates of the same three callsets -- is mostly not a wrong genotype. An
+# ALT whose substitution sits beside an indel (FreeBayes' AC>C, written A>C plus
+# AC>A) comes out of bcftools as the substitution and the indel anchored on the
+# same base: two ALT alleles at one POS on one haplotype, so a homozygous carrier
+# sums to four. The rule cannot tell that from corruption, and quarantines it.
 # ---------------------------------------------------------------------------
 
 POP_PLOIDY_QUARANTINE_SCHEMA_VERSION = "ibs-ploidy-quarantine-v1"

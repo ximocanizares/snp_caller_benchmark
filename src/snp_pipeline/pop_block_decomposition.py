@@ -18,14 +18,15 @@ atoms truth does not have was wrong.
 The one technique that makes it sound
 ------------------------------------
 ``bcftools norm -a`` carries state *between records in one stream*: the project
-measured it, quarantined what it corrupts and recorded it in
-``pop_reference_tables``. Decomposing one record with nothing else in the file
-removes the stream, so what comes out cannot depend on anything but that
-record. Per chromosome is not enough and neither is per file; it is per record,
-every time, and the tests assert it rather than trusting it.
+measured it and recorded it in ``pop_reference_tables``, and ``pop_atomize``
+now keeps it out of the canonical normalization. Decomposing one record with
+nothing else in the file removes the stream, so what comes out cannot depend on
+anything but that record. Per chromosome is not enough and neither is per file;
+it is per record, every time, and the tests assert it rather than trusting it.
 
-Nothing here tries to correct the defect. Avoiding it one record at a time is
-this module's technique; fixing it is upstream.
+This module does not rely on the canonical normalization's isolation: it was
+written before it, and one record per process is still the simplest thing to
+be sure of for the few blocks it reads.
 
 Why the verdict is about alleles and not genotypes
 --------------------------------------------------

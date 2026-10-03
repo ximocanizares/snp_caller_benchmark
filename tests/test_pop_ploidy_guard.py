@@ -5,13 +5,16 @@ one record depend on what preceded it in the stream. Two records are enough to
 show it -- the study's FreeBayes record at chr11:123865154 gives HG01506 0/0
 normalized alone and 0/1 with a single chr8 record in front of it -- and it
 reproduces on bcftools 1.21 and 1.24 under both ``--atom-overlaps '*'`` and
-``.``. It is a bug upstream of this repository and it is being reported there.
+``.``. The canonical normalization now atomizes each record as it would be
+alone (snp_pipeline.pop_atomize, and its tests), so that cause no longer
+reaches these tables.
 
-What is buildable here is the detection, because the corruption is arithmetic:
-a diploid sample cannot carry more than two alternate alleles at one
-coordinate. Summing each sample's ALT dosage across the non-star alleles
-published at a coordinate and comparing it with that sample's *observed*
-ploidy -- not a literal 2 -- finds it.
+The guard stays, because the corruption is arithmetic and arithmetic does not
+care what produced it: a diploid sample cannot carry more than two alternate
+alleles at one coordinate. Summing each sample's ALT dosage across the
+non-star alleles published at a coordinate and comparing it with that sample's
+*observed* ploidy -- not a literal 2 -- finds it. The VCFs below are written by
+hand, so what they test is the guard and not any normalization.
 
 These tests assert both halves of the property, because either alone can pass
 while the other is broken. A count that rises with nothing removed is a report
