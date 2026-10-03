@@ -1082,6 +1082,52 @@ def build_pop_derived_artifact_fingerprint(
     )
 
 
+def prepare_caller_run_directory(output_dir: Path, *, caller: str, dry_run: bool) -> None:
+    """Keep a dry run's placeholders off a real run's outputs, before either writes.
+
+    A dry run writes a placeholder where every output would go -- each stage's,
+    raw.vcf.gz, normalized.vcf.gz -- and a run manifest that says dry_run, which
+    the dashboard skips. Over a real run that replaced its outputs and hid the
+    caller. So a dry run takes only a directory that is absent, empty, or holds
+    an earlier dry run, and refuses anything else, a run that has not written
+    its manifest yet included.
+
+    A real run discards the dry-run manifest of the directory it is about to
+    fill, so a real run that stops part way does not leave its outputs under a
+    manifest saying they are placeholders, for the next dry run to believe.
+    """
+    manifest = output_dir / "run_manifest.json"
+    if not dry_run:
+        if _records_a_dry_run(manifest):
+            manifest.unlink()
+            fingerprint_sidecar_path(manifest).unlink(missing_ok=True)
+        return
+    if not output_dir.is_dir() or not any(output_dir.iterdir()):
+        return
+    if _records_a_dry_run(manifest):
+        return
+    held = (
+        "a run manifest that is not a dry run's"
+        if manifest.exists()
+        else "outputs and no run manifest, so a run that is going or stopped part way"
+    )
+    raise InputValidationError(
+        f"{output_dir} holds {held}. A {caller} dry run writes a placeholder over every "
+        "output it plans, and would replace that run's. Plan into another directory with "
+        "--output-dir, or move the run aside first.",
+        code="IBS_DRY_RUN_OVER_REAL_RUN",
+        context={"caller": caller, "output_dir": str(output_dir)},
+    )
+
+
+def _records_a_dry_run(manifest: Path) -> bool:
+    try:
+        payload = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(payload, dict) and payload.get("dry_run") is True
+
+
 def fingerprint_sidecar_path(output_path: Path) -> Path:
     return Path(f"{output_path}.fingerprint.json")
 

@@ -21,6 +21,7 @@ from snp_pipeline.pop_caller_provenance import (
 )
 from snp_pipeline.pop_freebayes import FreeBayesPartition, build_chromosome_partitions
 from snp_pipeline.population import (
+    prepare_caller_run_directory,
     CanonicalVcfNormalizationResult,
     PopulationConfig,
     PopResourceTelemetry,
@@ -173,6 +174,7 @@ def run_deepvariant_glnexus_population(
         )
     )
     run_output_dir = output_dir or _configured_output_dir(config.raw)
+    prepare_caller_run_directory(run_output_dir, caller="deepvariant_glnexus", dry_run=dry_run)
     run_output_dir.mkdir(parents=True, exist_ok=True)
 
     if validate_inputs:

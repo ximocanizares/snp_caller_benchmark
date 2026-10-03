@@ -21,6 +21,7 @@ from snp_pipeline.pop_caller_provenance import (
 )
 from snp_pipeline.pop_freebayes import FreeBayesPartition, build_chromosome_partitions
 from snp_pipeline.population import (
+    prepare_caller_run_directory,
     CanonicalVcfNormalizationResult,
     PopulationConfig,
     PopResourceTelemetry,
@@ -131,6 +132,7 @@ def run_gatk_population(
         None if dry_run else measure_caller_provenance("gatk", workspace=config.project_root)
     )
     run_output_dir = output_dir or _configured_output_dir(config.raw, caller_label=caller_label)
+    prepare_caller_run_directory(run_output_dir, caller=caller_label, dry_run=dry_run)
     run_output_dir.mkdir(parents=True, exist_ok=True)
     _validate_reference_dictionary(config.reference_fasta)
 
