@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -180,6 +181,25 @@ def measure_caller_provenance(
     return CallerProvenance(
         caller_version=run_caller.read_caller_version(tool, cwd=workspace), **image
     )
+
+
+def join_checkout_command(
+    script: str, *, environ: Mapping[str, str] | None = None
+) -> list[str]:
+    """``script`` run where run_join_per_sample.sh runs cargo.
+
+    That is a login shell, which puts rustup and cargo on the PATH, in the
+    checkout the wrapper cds into ($SNP_PIPELINE_JOIN_REPO_DIR, or the mount
+    point of container.join_repo), inside the development container the
+    wrappers exec into -- or where it is, when this already runs inside it.
+    """
+    environment = os.environ if environ is None else environ
+    checkout = environment.get(JOIN_REPO_DIR_ENV) or JOIN_REPO_CONTAINER_PATH
+    command = ["bash", "-lc", f"cd {shlex.quote(checkout)} && {script}"]
+    if environment.get(IN_CONTAINER_ENV) == "1":
+        return command
+    name = environment.get(CONTAINER_NAME_ENV) or DEFAULT_CONTAINER_NAME
+    return dev_container.in_container(command, container=name, workdir=checkout)
 
 
 def require_unchanged_checkout(

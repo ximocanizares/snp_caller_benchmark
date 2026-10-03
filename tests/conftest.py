@@ -297,6 +297,15 @@ PROVENANCE_ENVIRONMENT = (
 )
 
 
+def is_join_preparation(command: Sequence[str]) -> bool:
+    """The one-off toolchain install and build a join_per_sample run starts with."""
+    return (
+        len(command) >= 3
+        and list(command[-3:-1]) == ["bash", "-lc"]
+        and "cargo build --release" in command[-1]
+    )
+
+
 class FakePodman:
     """podman and git as a host-side population run sees them, with neither.
 
@@ -326,6 +335,8 @@ class FakePodman:
             "container_image_digest": "sha256:" + "e" * 64,
         }
         self.calls: list[list[str]] = []
+        # What the join toolchain preparation fails with, as podman reports it.
+        self.join_preparation_error: str | None = None
 
     def __call__(self, command: Sequence[str], *, what: str, timeout: float | None = None) -> str:
         command = list(command)
@@ -359,6 +370,15 @@ class FakePodman:
                 return "2026-10-01T10:00:00+02:00\n"
         if command[-3:] == ["bash", "-c", "glnexus_cli --help 2>&1"]:
             return self.glnexus_help
+        if is_join_preparation(command):
+            if self.join_preparation_error is not None:
+                from snp_pipeline.errors import InputValidationError
+
+                raise InputValidationError(
+                    f"Unable to {what}: {self.join_preparation_error}",
+                    code="DEVELOPMENT_CONTAINER_UNAVAILABLE",
+                )
+            return ""
         raise AssertionError(f"unexpected command {command}")
 
     def read_caller_version(self, caller: str, *, cwd: Path | None = None) -> str:

@@ -11,9 +11,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterable
 
+from snp_pipeline import dev_container
 from snp_pipeline.errors import CallerExecutionError, InputValidationError
 from snp_pipeline.pop_caller_provenance import (
     CallerProvenance,
+    join_checkout_command,
     measure_caller_provenance,
     provenance_metadata,
     require_unchanged_checkout,
@@ -54,6 +56,19 @@ DEFAULT_OUTPUT_ROOT = Path("results/ibs_population_benchmark/callers")
 # checkout the container mounts; caller_tree_dirty; caller_checkout -- and the
 # container_image, _id and _digest it ran in. A v2 manifest names neither.
 RUN_SCHEMA_VERSION = "ibs-join-per-sample-population-run-v3"
+# Run once, in the checkout, before any stage. `rustup show active-toolchain`
+# names, and on the rustups that do so installs, the toolchain
+# rust-toolchain.toml pins; where it does not, the build installs it through
+# cargo's proxy -- either way once, here, rather than in every stage at once.
+# The build leaves the binary every stage's `cargo run --release --bin
+# pop_var_caller` then finds up to date. --quiet keeps cargo's progress lines
+# out of the error a failure carries, so the error is not cut off behind them.
+JOIN_TOOLCHAIN_PREPARATION = (
+    "rustup show active-toolchain && cargo build --release --quiet --bin pop_var_caller"
+)
+# A toolchain download and a release build from scratch take minutes; an hour
+# says something is stuck rather than slow.
+JOIN_TOOLCHAIN_PREPARATION_TIMEOUT_SECONDS = 3600
 # One arm. The fidelity pair named configurations of the previous caller —
 # `low` being its no-BAQ/no-complexity-filter ablation — and the rewritten
 # caller expresses neither.
@@ -133,6 +148,8 @@ def run_join_per_sample_population(
         if dry_run
         else measure_caller_provenance("join_per_sample", workspace=config.project_root)
     )
+    if not dry_run:
+        _prepare_join_toolchain()
     run_output_dir = output_dir or _configured_output_dir(config.raw, caller_key)
     prepare_caller_run_directory(run_output_dir, caller=caller_key, dry_run=dry_run)
     run_output_dir.mkdir(parents=True, exist_ok=True)
@@ -213,6 +230,42 @@ def run_join_per_sample_population(
         stages=tuple(results),
         dry_run=dry_run,
     )
+
+
+def _prepare_join_toolchain() -> None:
+    """Install the pinned toolchain and build pop_var_caller once, before any stage.
+
+    Every stage runs `cargo run`, and the walks run in parallel. In a container
+    that lacks the toolchain the checkout pins -- a recreated one, say -- each
+    of them set rustup installing it at the same moment, and the installs
+    corrupted one another ("could not rename component file ... Directory not
+    empty", "detected conflict: bin/cargo", "missing manifest in toolchain").
+    Done once here, sequentially, the stages find the toolchain installed and
+    the binary built. It runs before anything is written or fingerprinted, so a
+    failure leaves the output directory as it was.
+    """
+    command = join_checkout_command(JOIN_TOOLCHAIN_PREPARATION)
+    print(
+        "Preparing join_per_sample: installing the pinned toolchain and building "
+        "pop_var_caller once, before the stages.",
+        file=sys.stderr,
+        flush=True,
+    )
+    try:
+        dev_container.run_podman(
+            command,
+            what="install join_per_sample's toolchain and build pop_var_caller",
+            timeout=JOIN_TOOLCHAIN_PREPARATION_TIMEOUT_SECONDS,
+        )
+    except InputValidationError as exc:
+        raise CallerExecutionError(
+            f"Preparing join_per_sample failed, so no stage was run. Installing the "
+            f"toolchain the checkout's rust-toolchain.toml pins (`rustup show "
+            f"active-toolchain`) or building pop_var_caller (`cargo build --release "
+            f"--bin pop_var_caller`) did not succeed: {exc}",
+            code="JOIN_TOOLCHAIN_PREPARATION_FAILED",
+            context={"command": command},
+        ) from exc
 
 
 def _build_stages(

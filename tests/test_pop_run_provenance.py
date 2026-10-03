@@ -26,12 +26,15 @@ from typing import Any, Callable
 import pytest
 
 from conftest import (
+    FAKE_CONTAINER,
     FAKE_COMMIT,
     FAKE_GLNEXUS_RELEASE,
     FAKE_IMAGE,
     FAKE_IMAGE_DIGEST,
     FAKE_IMAGE_ID,
+    JOIN_CHECKOUT_MOUNT,
     FakePodman,
+    is_join_preparation,
 )
 from snp_pipeline import (
     pop_deepvariant_glnexus,
@@ -331,6 +334,89 @@ def test_a_checkout_that_moves_and_moves_back_is_refused(
     # Refused after the fit, so the call never ran on what B fitted.
     assert "call-from-psps" not in _stage_names(executed)
     assert not (output_dir / "run_manifest.json").exists()
+
+
+# --- The toolchain is installed and the caller built once, before the stages ------
+#
+# Every stage runs `cargo run`, and the walks run in parallel. In a container
+# that lacks the toolchain the checkout's rust-toolchain.toml pins, each of them
+# set rustup installing it at the same moment, and the installs corrupted one
+# another. One step installs it and builds the binary first, so the stages find
+# both in place.
+
+PREPARATION_SCRIPT = (
+    "rustup show active-toolchain && cargo build --release --quiet --bin pop_var_caller"
+)
+
+
+def test_the_join_toolchain_is_prepared_once_before_any_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
+) -> None:
+    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
+    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
+    preparations_seen_by_stage: list[int] = []
+
+    def count_preparations(command: tuple[str, ...]) -> None:
+        preparations_seen_by_stage.append(
+            sum(1 for call in fake_podman.calls if is_join_preparation(call))
+        )
+
+    executed = _install_fake_callers(monkeypatch, pop_join_per_sample, on_stage=count_preparations)
+
+    _run("join_per_sample", config, output_dir)
+
+    preparations = [call for call in fake_podman.calls if is_join_preparation(call)]
+    assert preparations == [
+        [
+            "podman", "exec", "--workdir", JOIN_CHECKOUT_MOUNT, FAKE_CONTAINER,
+            "bash", "-lc", f"cd {JOIN_CHECKOUT_MOUNT} && {PREPARATION_SCRIPT}",
+        ]
+    ]
+    assert len(executed) == len(preparations_seen_by_stage) > 0
+    assert set(preparations_seen_by_stage) == {1}, "a stage ran before the toolchain was prepared"
+
+
+def test_a_failed_toolchain_preparation_stops_the_run_before_any_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
+) -> None:
+    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
+    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
+    executed = _install_fake_callers(monkeypatch, pop_join_per_sample)
+    fake_podman.join_preparation_error = (
+        "error: could not rename component file from '/root/.rustup/tmp/x' to "
+        "'/root/.rustup/toolchains/1.98.0-x86_64-unknown-linux-gnu/bin/cargo': "
+        "Directory not empty"
+    )
+
+    with pytest.raises(PipelineError) as raised:
+        _run("join_per_sample", config, output_dir)
+
+    assert raised.value.code == "JOIN_TOOLCHAIN_PREPARATION_FAILED"
+    assert "Directory not empty" in str(raised.value)
+    assert "rust-toolchain.toml" in str(raised.value)
+    assert executed == []
+    # Before any output is written, or any sidecar.
+    assert not output_dir.exists()
+
+
+def test_inside_the_container_the_toolchain_is_prepared_in_the_mounted_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
+) -> None:
+    """Where there is no podman to exec through, the step runs where it is."""
+    monkeypatch.setenv("SNP_PIPELINE_IN_CONTAINER", "1")
+    monkeypatch.setenv("SNP_PIPELINE_CONTAINER_IMAGE", "localhost/snp-pipeline:handed-in")
+    monkeypatch.setenv("SNP_PIPELINE_CONTAINER_IMAGE_ID", "1" * 64)
+    monkeypatch.setenv("SNP_PIPELINE_CONTAINER_IMAGE_DIGEST", "sha256:" + "2" * 64)
+    fake_podman.checkout = Path(JOIN_CHECKOUT_MOUNT)
+    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
+    _install_fake_callers(monkeypatch, pop_join_per_sample)
+
+    _run("join_per_sample", config, tmp_path / "results" / "callers" / "join_per_sample")
+
+    preparations = [call for call in fake_podman.calls if is_join_preparation(call)]
+    assert preparations == [
+        ["bash", "-lc", f"cd {JOIN_CHECKOUT_MOUNT} && {PREPARATION_SCRIPT}"]
+    ]
 
 
 # --- A stage made by another caller is not reused -----------------------------------
