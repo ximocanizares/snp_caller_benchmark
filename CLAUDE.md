@@ -162,6 +162,16 @@ absent is an error naming its key, and `--check` validates the section too.
 `up` reads it with the study's `.venv`, and reuses an existing container
 only if it mounts the same; otherwise run `down`, then `up`.
 
+The image is built from this repository, whatever the workspace: its
+`Containerfile`, with its root as the build context (`build`, or `up` when the
+image is missing). A study cannot be the context, because its lock names this
+toolkit as `../snp_caller_benchmark`, outside it; the study's lock is applied
+when the container starts, by the entrypoint's `uv sync --frozen` in
+/workspace. The image is labelled `org.opencontainers.image.revision` with
+this checkout's HEAD and `snp-caller-benchmark.tree-dirty` with whether
+tracked files differed from it (`not-a-git-checkout` for both outside a
+checkout), so the image id a run record measures leads back to a commit.
+
 `design/design_principles.md` states that pipeline scripts run inside the
 container and that execution outside it needs explicit user confirmation.
 Running the *unit test suite* on the host venv is established practice and

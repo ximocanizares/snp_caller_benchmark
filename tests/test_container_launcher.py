@@ -1,4 +1,5 @@
-"""What `scripts/container.sh` mounts, where it learns it, and when it refuses.
+"""What `scripts/container.sh` mounts, where it learns it, and when it refuses;
+and what it builds the image from.
 
 The development container mounts the workspace at /workspace, this toolkit
 beside it, and whatever data this machine has. That last part used to be
@@ -47,7 +48,7 @@ case "$1 ${2:-}" in
       exit "$STUB_PODMAN_EXISTS_STATUS"
     fi
     [[ -n "${STUB_PODMAN_CONTAINER:-}" ]]; exit $? ;;
-  "image exists") exit 0 ;;
+  "image exists") exit "${STUB_PODMAN_IMAGE_EXISTS_STATUS:-0}" ;;
 esac
 if [[ "$1" == inspect ]]; then
   if [[ -n "${STUB_PODMAN_INSPECT_ERROR:-}" ]]; then
@@ -71,10 +72,19 @@ DECOY_PROJECT_CONFIG = """
 print("/decoy\t/decoy\tro")
 """
 
+# Variables that would point git at another repository than the one asked.
+GIT_LOCATION_VARIABLES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
+
 STUB_PYTHON = """#!/usr/bin/env bash
 export PYTHONPATH="{source}${{PYTHONPATH:+:$PYTHONPATH}}"
 exec "{python}" "$@"
 """
+
+# The labels that lead from an image back to the toolkit commit it was built
+# from. Run records measure the image's id and digest; these say which commit.
+REVISION_LABEL = "org.opencontainers.image.revision"
+DIRTY_LABEL = "snp-caller-benchmark.tree-dirty"
+NOT_A_CHECKOUT = "not-a-git-checkout"
 
 # Read only by container.sh, which now takes them from the configuration.
 RETIRED_VARIABLES = (
@@ -102,6 +112,15 @@ class Outcome:
 
     def everything(self) -> str:
         return "\n".join("\n".join(args) for args in self.invocations)
+
+
+def _labels(args: list[str]) -> dict[str, str]:
+    values = [args[index + 1] for index, value in enumerate(args) if value == "--label"]
+    return dict(value.split("=", 1) for value in values)
+
+
+def _flag(args: list[str], flag: str) -> str:
+    return args[args.index(flag) + 1]
 
 
 def _mounts(args: list[str]) -> list[str]:
@@ -145,6 +164,7 @@ def _run(
     environment: dict[str, str] | None = None,
     *,
     existing: list[dict[str, object]] | None = None,
+    script: Path = SCRIPT,
 ) -> Outcome:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
@@ -168,6 +188,8 @@ def _run(
             "SNP_PIPELINE_JOIN_REPO",
             "STUB_PODMAN_EXISTS_STATUS",
             "STUB_PODMAN_INSPECT_ERROR",
+            "STUB_PODMAN_IMAGE_EXISTS_STATUS",
+            *GIT_LOCATION_VARIABLES,
             *RETIRED_VARIABLES,
         }
     }
@@ -181,7 +203,7 @@ def _run(
     env.update(environment or {})
 
     completed = subprocess.run(
-        [shutil.which("bash") or "bash", str(SCRIPT), *args],
+        [shutil.which("bash") or "bash", str(script), *args],
         cwd=tmp_path,
         env=env,
         capture_output=True,
@@ -522,14 +544,190 @@ def test_commands_that_do_not_mount_need_no_configuration(
 def test_build_needs_no_configuration(tmp_path: Path, home: Path) -> None:
     bare = tmp_path / "bare"
     bare.mkdir()
-    (bare / "Containerfile").write_text("FROM scratch\n", encoding="utf-8")
 
     outcome = _run(tmp_path, home, ["build"], {"SNP_PIPELINE_WORKSPACE_ROOT": str(bare)})
 
     assert outcome.returncode == 0, outcome.stderr
     (args,) = outcome.invocations
     assert args[0] == "build"
-    assert args[-1] == str(bare)
+    assert args[-1] == str(PROJECT_ROOT)
+
+
+# --- What the image is built from ----------------------------------------------
+#
+# Always this toolkit: its Containerfile, as the build context. A study cannot
+# be the context. Its lock names this toolkit as an editable path dependency,
+# `../snp_caller_benchmark`, which lies outside a context rooted at the study,
+# and the Containerfile COPYs scripts/container-entrypoint.sh, which only the
+# toolkit has. The study's own lock is applied when the container starts, by
+# the entrypoint's `uv sync` in /workspace.
+
+
+def _stale_containerfile(study: Path) -> None:
+    """The copy a study may still carry from before the split, as this one did."""
+    (study / "Containerfile").write_text("FROM scratch\n", encoding="utf-8")
+
+
+def test_build_uses_the_toolkits_containerfile_and_context_whatever_the_workspace(
+    tmp_path: Path, home: Path, study: Path
+) -> None:
+    _stale_containerfile(study)
+
+    outcome = _run(
+        tmp_path,
+        home,
+        ["build"],
+        {"SNP_PIPELINE_WORKSPACE_ROOT": str(study), "SNP_PIPELINE_IMAGE": "localhost/x:tag"},
+    )
+
+    assert outcome.returncode == 0, outcome.stderr
+    (args,) = outcome.invocations
+    assert args[0] == "build"
+    assert _flag(args, "-t") == "localhost/x:tag"
+    assert _flag(args, "-f") == str(PROJECT_ROOT / "Containerfile")
+    assert args[-1] == str(PROJECT_ROOT)
+    assert str(study) not in outcome.everything()
+    assert {REVISION_LABEL, DIRTY_LABEL} <= _labels(args).keys()
+
+
+def test_up_without_an_image_builds_it_from_the_toolkit(
+    tmp_path: Path, home: Path, study: Path
+) -> None:
+    _stale_containerfile(study)
+    _configure(study)
+
+    outcome = _run(
+        tmp_path,
+        home,
+        ["up"],
+        {
+            "SNP_PIPELINE_WORKSPACE_ROOT": str(study),
+            "SNP_PIPELINE_IMAGE": "localhost/x:tag",
+            "STUB_PODMAN_IMAGE_EXISTS_STATUS": "1",
+        },
+    )
+
+    assert outcome.returncode == 0, outcome.stderr
+    (build,) = [args for args in outcome.invocations if args[:1] == ["build"]]
+    assert _flag(build, "-t") == "localhost/x:tag"
+    assert _flag(build, "-f") == str(PROJECT_ROOT / "Containerfile")
+    assert build[-1] == str(PROJECT_ROOT)
+    assert {REVISION_LABEL, DIRTY_LABEL} <= _labels(build).keys()
+    (run,) = outcome.runs()
+    assert outcome.invocations.index(build) < outcome.invocations.index(run)
+    assert run[-1] == "localhost/x:tag"
+    # The study is still what the container mounts at /workspace.
+    assert f"{study}:/workspace" in _mounts(run)
+
+
+def test_usage_names_the_toolkits_containerfile(tmp_path: Path, home: Path, study: Path) -> None:
+    _stale_containerfile(study)
+
+    outcome = _run(tmp_path, home, [], {"SNP_PIPELINE_WORKSPACE_ROOT": str(study)})
+
+    assert outcome.returncode == 2
+    usage = outcome.stdout + outcome.stderr
+    assert str(PROJECT_ROOT / "Containerfile") in usage
+    assert str(study / "Containerfile") not in usage
+
+
+def _git(cwd: Path, *args: str) -> str:
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    env = {k: v for k, v in os.environ.items() if k not in GIT_LOCATION_VARIABLES}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    completed = subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "init.defaultBranch=main",
+            *args,
+        ],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return completed.stdout.strip()
+
+
+def _toolkit_copy(root: Path) -> Path:
+    """A toolkit holding only what `build` reads: the script and a Containerfile."""
+    (root / "scripts").mkdir(parents=True)
+    shutil.copy2(SCRIPT, root / "scripts" / "container.sh")
+    (root / "Containerfile").write_text("FROM scratch\n", encoding="utf-8")
+    return root
+
+
+def _committed_toolkit(root: Path) -> tuple[Path, str]:
+    toolkit = _toolkit_copy(root)
+    _git(toolkit, "init", "-q")
+    _git(toolkit, "add", ".")
+    _git(toolkit, "commit", "-q", "-m", "toolkit")
+    return toolkit, _git(toolkit, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("through_symlink", [False, True], ids=["direct", "symlink"])
+def test_build_labels_the_image_with_the_toolkit_commit(
+    tmp_path: Path, home: Path, through_symlink: bool
+) -> None:
+    """Reached through a symlink too, as a checkout beside a study may be."""
+    toolkit, commit = _committed_toolkit(tmp_path / "toolkit")
+    root = toolkit
+    if through_symlink:
+        root = tmp_path / "snp_caller_benchmark"
+        root.symlink_to(toolkit)
+
+    outcome = _run(tmp_path, home, ["build"], script=root / "scripts" / "container.sh")
+
+    assert outcome.returncode == 0, outcome.stderr
+    (args,) = outcome.invocations
+    assert _labels(args) == {REVISION_LABEL: commit, DIRTY_LABEL: "false"}
+    assert _flag(args, "-f") == str(root / "Containerfile")
+    assert args[-1] == str(root)
+
+
+def test_build_labels_a_toolkit_with_uncommitted_changes_dirty(tmp_path: Path, home: Path) -> None:
+    """Tracked files only, as `git describe --dirty`: an untracked scratch file
+    is not part of the commit, and the image copies none."""
+    toolkit, commit = _committed_toolkit(tmp_path / "toolkit")
+    script = toolkit / "scripts" / "container.sh"
+
+    (toolkit / "scratch.txt").write_text("notes\n", encoding="utf-8")
+    untracked = _run(tmp_path, home, ["build"], script=script)
+    assert untracked.returncode == 0, untracked.stderr
+    assert _labels(untracked.invocations[0]) == {REVISION_LABEL: commit, DIRTY_LABEL: "false"}
+
+    (toolkit / "Containerfile").write_text("FROM scratch\nLABEL changed=1\n", encoding="utf-8")
+    dirty = _run(tmp_path, home, ["build"], script=script)
+    assert dirty.returncode == 0, dirty.stderr
+    assert _labels(dirty.invocations[0]) == {REVISION_LABEL: commit, DIRTY_LABEL: "true"}
+
+
+def test_build_from_a_toolkit_that_is_not_a_git_checkout_says_so(
+    tmp_path: Path, home: Path
+) -> None:
+    """Even inside another repository, whose commit is not the toolkit's: an
+    unpacked copy committed into a study would otherwise be labelled with the
+    study's HEAD."""
+    outer = tmp_path / "outer"
+    toolkit = _toolkit_copy(outer / "toolkit")
+    _git(outer, "init", "-q")
+    _git(outer, "add", ".")
+    _git(outer, "commit", "-q", "-m", "outer")
+
+    outcome = _run(tmp_path, home, ["build"], script=toolkit / "scripts" / "container.sh")
+
+    assert outcome.returncode == 0, outcome.stderr
+    (args,) = outcome.invocations
+    assert _labels(args) == {REVISION_LABEL: NOT_A_CHECKOUT, DIRTY_LABEL: NOT_A_CHECKOUT}
 
 
 def test_usage_names_the_configuration_and_no_retired_variable(
@@ -713,3 +911,30 @@ def test_the_container_is_defined_only_here() -> None:
         "scripts/container.sh is its one definition, with its mounts from the "
         "machine configuration."
     )
+
+
+def test_build_from_a_checkout_without_git_refuses_rather_than_guess(
+    tmp_path: Path, home: Path
+) -> None:
+    """A checkout whose commit cannot be read is not "not a checkout": an image
+    labelled so could not be traced, and nothing would say why."""
+    toolkit, _ = _committed_toolkit(tmp_path / "toolkit")
+    no_git = tmp_path / "no_git"
+    no_git.mkdir()
+    for tool in ("bash", "dirname", "cat"):
+        found = shutil.which(tool)
+        assert found is not None
+        (no_git / tool).symlink_to(found)
+
+    outcome = _run(
+        tmp_path,
+        home,
+        ["build"],
+        {"PATH": f"{tmp_path / 'bin'}{os.pathsep}{no_git}"},
+        script=toolkit / "scripts" / "container.sh",
+    )
+
+    assert outcome.returncode != 0
+    assert outcome.invocations == []
+    assert "git" in outcome.stderr
+    assert str(toolkit) in outcome.stderr

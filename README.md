@@ -77,3 +77,11 @@ the study's `config/machine.local.yaml` declares under `container`: the
 join_per_sample_vcfs checkout (`join_repo`) and data disks with their
 writable outputs (`data_mounts`). See `config/machine.example.yaml`; nothing
 is mounted by default.
+
+The image is built from this repository's `Containerfile`, with this
+repository as the build context, whatever the study: `up` builds it when it is
+missing, and `./scripts/container.sh build` rebuilds it. It is labelled with
+the commit it was built from (`org.opencontainers.image.revision`) and with
+whether tracked files had uncommitted changes
+(`snp-caller-benchmark.tree-dirty`). The study's own lock is applied when the
+container starts.

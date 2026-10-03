@@ -9,14 +9,20 @@ project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # split; moving it changed what it mounted, because the mount was derived from
 # where the file happened to sit.
 workspace_root="${SNP_PIPELINE_WORKSPACE_ROOT:-$project_root}"
-# The image is built from the workspace too, and for the same reason. Each
-# repository has its own Containerfile and its own uv.lock, and the two have to
-# come from the same place: a study's lock names this toolkit as an editable
-# path dependency, which resolves only against that study's pyproject. Building
-# this repository's Containerfile against a study's cached COPY layer fails with
-# a missing workspace member, which reads as a broken lockfile and is really a
-# build run from the wrong root.
-build_root="$workspace_root"
+# The image is built from this toolkit, whatever the workspace: its
+# Containerfile, with its root as the context. The Containerfile COPYs
+# scripts/container-entrypoint.sh, which only the toolkit has, and installs
+# what the toolkit's uv.lock pins. A study cannot be the context: its lock names
+# this toolkit as an editable path dependency, ../snp_caller_benchmark, which
+# lies outside a context rooted at the study, so `uv sync --frozen` finds no
+# distribution there. The study's lock is applied when the container starts,
+# by the entrypoint's `uv sync --frozen` in /workspace, against the toolkit
+# mounted beside it.
+#
+# This used to build from the workspace, on the reading that the toolkit's
+# Containerfile failed against its own root with a missing workspace member.
+# That was the toolkit's uv.lock, still the study's from before the split and
+# naming the project snp-pipeline; relocked, the toolkit builds.
 image="${SNP_PIPELINE_IMAGE:-localhost/snp-pipeline:py3.13.12}"
 container_name="${SNP_PIPELINE_CONTAINER_NAME:-snp-pipeline-dev}"
 # Where the container sees join_per_sample_vcfs, when the machine has it. The
@@ -68,7 +74,9 @@ usage() {
 Usage: $0 <build|up|down|exec|shell|test|status> [arguments...]
 
 Mounted at /workspace: $workspace_root
-Image built from:      $build_root/Containerfile
+Image built from:      $project_root/Containerfile
+                       (this toolkit's, with its root as the context, whatever
+                       the workspace; labelled with the toolkit's commit)
 
 \`up\` also mounts what the workspace's machine configuration declares in its
 optional \`container\` section (config/machine.local.yaml in the workspace, or
@@ -83,7 +91,7 @@ An existing container is started only if it mounts what \`up\` would create
 now. Otherwise \`up\` refuses: run \`down\`, then \`up\`.
 
 Environment overrides:
-  SNP_PIPELINE_WORKSPACE_ROOT   the root to mount and to build from
+  SNP_PIPELINE_WORKSPACE_ROOT   the root to mount at /workspace
                                 (default: this repository)
   SNP_PIPELINE_HOST_PYTHON      the interpreter that reads the configuration
                                 (default: <workspace>/.venv/bin/python)
@@ -98,16 +106,50 @@ Checked, not used for mounting:
 EOF
 }
 
+# Sets `revision` and `tree_dirty`, the toolkit commit an image is built from
+# and whether its tracked files differ from it, for the image's labels. Run
+# records measure the image's id and digest; these lead from that id back to
+# the commit. Untracked files do not count, as with `git describe --dirty`:
+# they are not part of the commit, and the Containerfile copies none.
+#
+# A toolkit that is not its own checkout -- an unpacked archive, say -- has no
+# commit, and both labels say so; one inside another repository is not
+# labelled with that repository's HEAD. A checkout whose commit cannot be read
+# stops the build instead, since its label would claim the same.
+toolkit_revision() {
+  if [[ ! -e "$project_root/.git" ]]; then
+    revision=not-a-git-checkout
+    tree_dirty=not-a-git-checkout
+    return 0
+  fi
+  command -v git >/dev/null \
+    || fail "git is not installed, and ${project_root} is a git checkout: the
+       image is labelled with the commit it is built from. Install git."
+  revision="$(git -C "$project_root" rev-parse --verify HEAD)" \
+    || fail "Could not read the commit of ${project_root} (above), which the
+       image is labelled with. Nothing was built."
+  local changes
+  changes="$(git -C "$project_root" status --porcelain --untracked-files=no)" \
+    || fail "Could not tell whether ${project_root} has uncommitted changes
+       (above), which the image is labelled with. Nothing was built."
+  if [[ -n "$changes" ]]; then
+    tree_dirty=true
+  else
+    tree_dirty=false
+  fi
+}
+
 build_image() {
-  local containerfile="$build_root/Containerfile"
-  [[ -f "$containerfile" ]] || {
-    echo "No Containerfile at ${containerfile}." >&2
-    echo "The image is built from the workspace root, so that its Containerfile" >&2
-    echo "and its uv.lock agree. Set SNP_PIPELINE_WORKSPACE_ROOT to a root that" >&2
-    echo "has one." >&2
-    exit 1
-  }
-  podman build -t "$image" -f "$containerfile" "$build_root"
+  local containerfile="$project_root/Containerfile"
+  [[ -f "$containerfile" ]] \
+    || fail "No Containerfile at ${containerfile}. The image is built from this
+       toolkit's own Containerfile, and this checkout lacks it."
+  toolkit_revision
+  echo "Building ${image} from ${project_root} at ${revision} (dirty: ${tree_dirty})"
+  podman build -t "$image" \
+    --label "org.opencontainers.image.revision=${revision}" \
+    --label "snp-caller-benchmark.tree-dirty=${tree_dirty}" \
+    -f "$containerfile" "$project_root"
 }
 
 refuse_retired_variables() {
