@@ -317,6 +317,20 @@ def collect_caller_provenance(caller: str) -> dict[str, str]:
                 **_development_container_provenance(),
             }
 
+    return {
+        "caller_version": read_caller_version(caller),
+        **_development_container_provenance(),
+    }
+
+
+def read_caller_version(caller: str, *, cwd: Path | None = None) -> str:
+    """The first line a caller's version command prints, run from ``cwd``.
+
+    FreeBayes and GATK answer through their wrappers, which exec into the
+    development container the way a run does, so the version is that of the
+    binary the run uses. The wrappers are workspace-relative; ``cwd`` is the
+    workspace, or the current directory when it is None.
+    """
     version_commands = {
         "freebayes": ["./scripts/run_freebayes.sh", "--version"],
         "gatk": ["./scripts/run_gatk.sh", "--version"],
@@ -335,6 +349,7 @@ def collect_caller_provenance(caller: str) -> dict[str, str]:
             capture_output=True,
             text=True,
             timeout=30,
+            cwd=cwd,
         )
         version = (result.stdout or result.stderr).strip().splitlines()[0]
     except (
@@ -354,10 +369,7 @@ def collect_caller_provenance(caller: str) -> dict[str, str]:
             code="CALLER_VERSION_EMPTY",
             context={"caller": caller, "command": version_commands[caller]},
         )
-    return {
-        "caller_version": version,
-        **_development_container_provenance(),
-    }
+    return version
 
 
 def build_configuration_provenance(

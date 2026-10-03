@@ -122,6 +122,31 @@ def test_the_hipstr_loci_build_uses_the_shared_helpers() -> None:
     assert hipstr_loci.mount_destination is dev_container.mount_destination
 
 
+def test_the_hipstr_loci_read_their_checkout_through_the_same_reader() -> None:
+    """One way to ask git what a checkout is, not one per stage."""
+    answers = {
+        "rev-parse": "c" * 40 + "\n",
+        "status": "",
+        "log": "2026-10-01T10:00:00+02:00\n",
+    }
+    calls: list[list[str]] = []
+
+    def reader(command, *, what, timeout=None):
+        calls.append(list(command))
+        return answers[command[3]]
+
+    state = dev_container.checkout_state(Path("/repo"), run=reader)
+
+    assert state == {
+        "repository": "/repo",
+        "commit": "c" * 40,
+        "commit_time": "2026-10-01T10:00:00+02:00",
+        "tracked_files_clean": True,
+    }
+    assert ["git", "-C", "/repo", "status", "--porcelain", "--untracked-files=no"] in calls
+    assert hipstr_loci.checkout_state is dev_container.checkout_state
+
+
 # --- Whether an existing container mounts what would be created now ---------
 
 

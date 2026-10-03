@@ -57,6 +57,7 @@ from pathlib import Path
 
 from snp_pipeline.dev_container import (
     RECREATE_HINT,
+    checkout_state,
     in_container,
     inspect_development_container,
     mount_destination,  # noqa: F401 -- part of this module's interface
@@ -1454,20 +1455,7 @@ def _run(command: Sequence[str], *, what: str, timeout: float | None = 120) -> s
 
 
 def _repository_state(repository: Path) -> dict[str, object]:
-    commit = _run(["git", "-C", str(repository), "rev-parse", "HEAD"], what="read the commit")
-    status = _run(
-        ["git", "-C", str(repository), "status", "--porcelain", "--untracked-files=no"],
-        what="read the worktree status",
-    )
-    committed = _run(
-        ["git", "-C", str(repository), "log", "-1", "--format=%cI"], what="read the commit time"
-    )
-    return {
-        "repository": str(repository),
-        "commit": commit.strip(),
-        "commit_time": committed.strip(),
-        "tracked_files_clean": status.strip() == "",
-    }
+    return checkout_state(repository, run=_run)
 
 
 def toolkit_revision() -> dict[str, object] | None:

@@ -32,6 +32,7 @@ from snp_pipeline.run_caller import (
     main,
     normalize_raw_vcf,
     prepare_output_directory,
+    read_caller_version,
     validate_alignment_header,
     validate_input_files,
     validate_output_bundle,
@@ -1385,6 +1386,24 @@ class CallerInterfaceTests(unittest.TestCase):
                 collect_caller_provenance("freebayes")
 
         self.assertEqual(raised.exception.code, "CALLER_VERSION_UNAVAILABLE")
+
+    def test_a_wrapper_is_asked_its_version_from_the_workspace_it_names(self) -> None:
+        """The wrappers are workspace-relative, so a stage that does not run from
+        the workspace says which one it means."""
+        completed = subprocess.CompletedProcess(
+            args=["./scripts/run_gatk.sh", "--version"],
+            returncode=0,
+            stdout="The Genome Analysis Toolkit (GATK) v4.6.2.0\nHTSJDK Version: 4.2.0\n",
+            stderr="",
+        )
+        with patch(
+            "snp_pipeline.run_caller.subprocess.run", return_value=completed
+        ) as run:
+            version = read_caller_version("gatk", cwd=Path("/path/to/study"))
+
+        self.assertEqual(version, "The Genome Analysis Toolkit (GATK) v4.6.2.0")
+        self.assertEqual(run.call_args.args[0], ["./scripts/run_gatk.sh", "--version"])
+        self.assertEqual(run.call_args.kwargs["cwd"], Path("/path/to/study"))
 
     def test_collect_deepvariant_provenance_inspects_image(self) -> None:
         completed = subprocess.CompletedProcess(

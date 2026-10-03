@@ -104,6 +104,31 @@ def inspect_development_container(
     }
 
 
+def checkout_state(repository: Path, *, run: Reader | None = None) -> dict[str, object]:
+    """The commit a git checkout is at, and whether its tracked files differ.
+
+    Untracked files do not count, as with ``git describe --dirty`` and the
+    image label scripts/container.sh writes. The development container builds
+    join_per_sample from the checkout it mounts, so this is how a stage names
+    the caller it ran; the reader keeps each stage's own error code.
+    """
+    read = _reader(run)
+    commit = read(["git", "-C", str(repository), "rev-parse", "HEAD"], what="read the commit")
+    status = read(
+        ["git", "-C", str(repository), "status", "--porcelain", "--untracked-files=no"],
+        what="read the worktree status",
+    )
+    committed = read(
+        ["git", "-C", str(repository), "log", "-1", "--format=%cI"], what="read the commit time"
+    )
+    return {
+        "repository": str(repository),
+        "commit": commit.strip(),
+        "commit_time": committed.strip(),
+        "tracked_files_clean": status.strip() == "",
+    }
+
+
 def require_workspace_mount(
     mounts: Sequence[Mapping[str, str]],
     *,
