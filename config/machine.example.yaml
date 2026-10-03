@@ -116,3 +116,12 @@ datasets:
     templates:
       alignment: "${data}/1000_genomes_ibs_trial2_bench_azar_merfed_100/bams/{sample}.regions.bam"
       truth_vcf: "${data}/1000_genomes_ibs_trial2_bench_azar_merfed_100/vcfs/{sample}.regions.vcf.gz"
+
+  thousand_genomes_ibs:
+    # The 1000 Genomes high-coverage callsets, one VCF per chromosome. A run
+    # configuration names this directory by key (inputs.vcf_dir of the regional
+    # imputation inputs) and says which files in it to read; the directory is
+    # this machine's to declare. A template without {fields} is a fixed path.
+    reference: grch38_1000g
+    templates:
+      chromosome_vcf_dir: "/mnt/1000genomes_IBS/1000genomes/vcfs_IBS_original"

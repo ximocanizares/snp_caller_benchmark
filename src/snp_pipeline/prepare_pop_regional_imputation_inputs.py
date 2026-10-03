@@ -21,8 +21,12 @@ from typing import Any, Sequence
 import yaml
 
 from snp_pipeline.errors import InputValidationError, PipelineError
+from snp_pipeline.project_config import MachineConfig, load_machine_config, resolve_config_path
 
-CONFIG_SCHEMA = "ibs-regional-imputation-inputs-config-v1"
+# v2: inputs.vcf_dir names a template of the machine configuration rather than
+# holding a path, which in v1 was one machine's directory written into git.
+CONFIG_SCHEMA = "ibs-regional-imputation-inputs-config-v2"
+_PREVIOUS_CONFIG_SCHEMA = "ibs-regional-imputation-inputs-config-v1"
 CRAM_SCHEMA = "ibs-regional-cram-v1"
 SNP_SCHEMA = "ibs-regional-snps-v1"
 COMMANDS = ("preflight", "crams", "snps", "all", "verify")
@@ -79,6 +83,9 @@ class Config:
     bcftools: str
     bgzip: str
     tabix: str
+    # Where vcf_dir came from: the machine configuration, and the key in it.
+    machine_config: Path
+    vcf_dir_key: str
 
 
 @dataclass(frozen=True)
@@ -125,7 +132,33 @@ def positive_int(value: object, field: str) -> int:
     return value
 
 
-def load_config(path: Path, root: Path) -> Config:
+def machine_vcf_dir(root: Path, value: object, machine: MachineConfig) -> tuple[Path, str]:
+    """The VCF directory, from the template of the machine configuration that
+    ``inputs.vcf_dir`` names, and the key it was read from.
+
+    The directory is where this machine keeps the 1000 Genomes callsets, so it
+    is the machine's to say; which callset (vcf_pattern) stays in the run
+    configuration. A path written here instead is refused, not taken.
+    """
+    if not isinstance(value, dict) or not value.get("dataset") or not value.get("template"):
+        raise InputValidationError(
+            f"inputs.vcf_dir is {value!r}. It names where this machine keeps the "
+            "1000 Genomes VCFs, so it comes from the machine configuration: write "
+            "{dataset: <name>, template: <name>}, naming "
+            "datasets.<dataset>.templates.<template> in config/machine.local.yaml, "
+            "whose value is the directory. There is no default.",
+            code="REGIONAL_CONFIG_INVALID",
+            context={"field": "inputs.vcf_dir", "machine_config": str(machine.path)},
+        )
+    dataset, template = str(value["dataset"]), str(value["template"])
+    directory = machine.dataset(dataset).template(template)
+    return (
+        directory if directory.is_absolute() else root / directory,
+        f"datasets.{dataset}.templates.{template}",
+    )
+
+
+def load_config(path: Path, root: Path, machine: MachineConfig) -> Config:
     if not path.is_file():
         raise InputValidationError(f"Missing config: {path}", code="REGIONAL_CONFIG_MISSING")
     try:
@@ -134,6 +167,13 @@ def load_config(path: Path, root: Path) -> Config:
         raise InputValidationError(
             f"Invalid config: {exc}", code="REGIONAL_CONFIG_INVALID"
         ) from exc
+    if isinstance(raw, dict) and raw.get("schema_version") == _PREVIOUS_CONFIG_SCHEMA:
+        raise InputValidationError(
+            f"{path} is {_PREVIOUS_CONFIG_SCHEMA}, whose inputs.vcf_dir was a path. "
+            f"Make it {CONFIG_SCHEMA}: inputs.vcf_dir names a template of the machine "
+            "configuration, {dataset: <name>, template: <name>}, whose value is that path.",
+            code="REGIONAL_CONFIG_INVALID",
+        )
     if not isinstance(raw, dict) or raw.get("schema_version") != CONFIG_SCHEMA:
         raise InputValidationError(
             f"schema_version must be {CONFIG_SCHEMA}", code="REGIONAL_CONFIG_INVALID"
@@ -175,6 +215,7 @@ def load_config(path: Path, root: Path) -> Config:
     if not 0 < tolerance <= 1:
         raise InputValidationError("Invalid coverage tolerance", code="REGIONAL_CONFIG_INVALID")
     reference = resolve(root, inputs.get("reference_fasta"), "inputs.reference_fasta")
+    vcf_dir, vcf_dir_key = machine_vcf_dir(root, inputs.get("vcf_dir"), machine)
     return Config(
         config_path=path.resolve(),
         root=root,
@@ -184,7 +225,7 @@ def load_config(path: Path, root: Path) -> Config:
         ),
         reference=reference,
         fai=Path(f"{reference}.fai"),
-        vcf_dir=resolve(root, inputs.get("vcf_dir"), "inputs.vcf_dir"),
+        vcf_dir=vcf_dir,
         vcf_pattern=str(inputs.get("vcf_pattern", "")),
         expected_samples=positive_int(
             inputs.get("expected_sample_count"), "inputs.expected_sample_count"
@@ -203,6 +244,8 @@ def load_config(path: Path, root: Path) -> Config:
         bcftools=str(tools.get("bcftools", "bcftools")),
         bgzip=str(tools.get("bgzip", "bgzip")),
         tabix=str(tools.get("tabix", "tabix")),
+        machine_config=machine.path,
+        vcf_dir_key=vcf_dir_key,
     )
 
 
@@ -565,6 +608,8 @@ def prepare_output(snapshot: Snapshot, force: bool) -> None:
     effective = {
         "schema_version": CONFIG_SCHEMA,
         "config": str(config.config_path),
+        "machine_config": str(config.machine_config),
+        "vcf_dir": {"from": config.vcf_dir_key, "path": str(config.vcf_dir)},
         "output_root": str(config.output),
         "coverages_x": list(config.coverages),
         "seeds": list(config.seeds),
@@ -1164,6 +1209,13 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("command", choices=COMMANDS)
     result.add_argument("--config", type=Path, required=True)
     result.add_argument("--project-root", type=Path, default=Path.cwd())
+    result.add_argument(
+        "--machine-config",
+        type=Path,
+        default=None,
+        help="This machine's configuration, which says where the VCFs are "
+        "(default: $SNP_PIPELINE_CONFIG, else <project-root>/config/machine.local.yaml).",
+    )
     result.add_argument("--jobs", type=int)
     result.add_argument("--samtools-threads", type=int)
     result.add_argument("--bcftools-threads", type=int)
@@ -1175,7 +1227,9 @@ def parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
-        config = load_config(args.config.resolve(), args.project_root.resolve())
+        root = args.project_root.resolve()
+        machine = load_machine_config(args.machine_config or resolve_config_path(root))
+        config = load_config(args.config.resolve(), root, machine)
         config = replace(
             config,
             jobs=args.jobs or config.jobs,

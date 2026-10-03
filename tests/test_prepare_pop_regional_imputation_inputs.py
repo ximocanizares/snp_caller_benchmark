@@ -7,6 +7,7 @@ import yaml
 
 from snp_pipeline.errors import InputValidationError, PipelineError
 from snp_pipeline.prepare_pop_regional_imputation_inputs import (
+    CONFIG_SCHEMA,
     Config,
     Region,
     Sample,
@@ -18,21 +19,48 @@ from snp_pipeline.prepare_pop_regional_imputation_inputs import (
     expected_cram_count,
     load_config,
     load_coverages,
+    main,
     output_lock,
     sample_argument,
     unit_paths,
     validate_beds,
+    vcf_path,
 )
+from snp_pipeline.project_config import MachineConfig, load_machine_config
+
+MACHINE_YAML = """\
+machine:
+  id: fixture
+roots:
+  source: {root}/src
+  data: {root}/data
+  results: {root}/out
+datasets:
+  thousand_genomes_ibs:
+    reference: grch38_1000g
+    templates:
+      chromosome_vcf_dir: "${{source}}/1000g/vcfs_original"
+"""
+
+
+def write_machine(tmp_path: Path, text: str | None = None) -> Path:
+    path = tmp_path / "machine.yaml"
+    path.write_text(text if text is not None else MACHINE_YAML.format(root=tmp_path))
+    return path
+
+
+def machine_config(tmp_path: Path) -> MachineConfig:
+    return load_machine_config(write_machine(tmp_path))
 
 
 def base_config(tmp_path: Path) -> dict[str, object]:
     return {
-        "schema_version": "ibs-regional-imputation-inputs-config-v1",
+        "schema_version": CONFIG_SCHEMA,
         "inputs": {
             "source_cram_dir": "inputs",
             "coverage_manifest": "coverage.tsv",
             "reference_fasta": "reference.fa",
-            "vcf_dir": "vcfs",
+            "vcf_dir": {"dataset": "thousand_genomes_ibs", "template": "chromosome_vcf_dir"},
             "vcf_pattern": "cohort_{chrom}.vcf.gz",
             "expected_sample_count": 2,
         },
@@ -55,10 +83,12 @@ def base_config(tmp_path: Path) -> dict[str, object]:
     }
 
 
-def write_config(tmp_path: Path, raw: dict[str, object]) -> Config:
+def write_config(
+    tmp_path: Path, raw: dict[str, object], machine: MachineConfig | None = None
+) -> Config:
     path = tmp_path / "run.yaml"
     path.write_text(yaml.safe_dump(raw), encoding="utf-8")
-    return load_config(path, tmp_path)
+    return load_config(path, tmp_path, machine or machine_config(tmp_path))
 
 
 def test_load_config_resolves_paths_and_resources(tmp_path: Path) -> None:
@@ -68,6 +98,126 @@ def test_load_config_resolves_paths_and_resources(tmp_path: Path) -> None:
     assert config.output == tmp_path / "output"
     assert config.coverages == (0.5, 1.0, 2.0)
     assert config.seeds == (42, 43)
+
+
+def test_the_vcf_directory_comes_from_the_machine_configuration(tmp_path: Path) -> None:
+    """It used to be written into the run configuration as one machine's path."""
+    config = write_config(tmp_path, base_config(tmp_path))
+
+    assert config.vcf_dir == tmp_path / "src" / "1000g" / "vcfs_original"
+    assert vcf_path(config, "chr7") == config.vcf_dir / "cohort_chr7.vcf.gz"
+    assert config.machine_config == tmp_path / "machine.yaml"
+    assert config.vcf_dir_key == "datasets.thousand_genomes_ibs.templates.chromosome_vcf_dir"
+
+
+def test_a_relative_vcf_directory_resolves_against_the_project_root(tmp_path: Path) -> None:
+    machine = load_machine_config(
+        write_machine(
+            tmp_path,
+            "datasets:\n  thousand_genomes_ibs:\n    templates:\n"
+            "      chromosome_vcf_dir: vcfs/original\n",
+        )
+    )
+
+    config = write_config(tmp_path, base_config(tmp_path), machine)
+
+    assert config.vcf_dir == tmp_path / "vcfs" / "original"
+
+
+@pytest.mark.parametrize("written", ["/disk/1000genomes/vcfs_original", "vcfs"])
+def test_a_vcf_directory_written_into_the_run_configuration_is_refused(
+    tmp_path: Path, written: str
+) -> None:
+    raw = base_config(tmp_path)
+    raw["inputs"]["vcf_dir"] = written  # type: ignore[index]
+
+    with pytest.raises(InputValidationError) as raised:
+        write_config(tmp_path, raw)
+
+    assert raised.value.code == "REGIONAL_CONFIG_INVALID"
+    message = str(raised.value)
+    assert "machine configuration" in message
+    assert "dataset" in message and "template" in message
+
+
+@pytest.mark.parametrize(
+    ("reference", "code"),
+    [
+        ({"dataset": "elsewhere", "template": "chromosome_vcf_dir"}, "MACHINE_CONFIG_DATASET_UNKNOWN"),
+        ({"dataset": "thousand_genomes_ibs", "template": "other"}, "MACHINE_CONFIG_TEMPLATE_UNKNOWN"),
+        ({"dataset": "thousand_genomes_ibs"}, "REGIONAL_CONFIG_INVALID"),
+        ({"template": "chromosome_vcf_dir"}, "REGIONAL_CONFIG_INVALID"),
+    ],
+)
+def test_a_vcf_directory_the_machine_does_not_declare_is_refused_by_name(
+    tmp_path: Path, reference: dict[str, str], code: str
+) -> None:
+    raw = base_config(tmp_path)
+    raw["inputs"]["vcf_dir"] = reference  # type: ignore[index]
+
+    with pytest.raises(InputValidationError) as raised:
+        write_config(tmp_path, raw)
+
+    assert raised.value.code == code
+
+
+def test_a_vcf_directory_template_with_fields_is_refused(tmp_path: Path) -> None:
+    machine = load_machine_config(
+        write_machine(
+            tmp_path,
+            "datasets:\n  thousand_genomes_ibs:\n    templates:\n"
+            "      chromosome_vcf_dir: vcfs/{chrom}\n",
+        )
+    )
+
+    with pytest.raises(InputValidationError) as raised:
+        write_config(tmp_path, base_config(tmp_path), machine)
+
+    assert raised.value.code == "MACHINE_CONFIG_TEMPLATE_FIELD_MISSING"
+
+
+def test_a_v1_run_configuration_is_refused_saying_what_changed(tmp_path: Path) -> None:
+    raw = base_config(tmp_path)
+    raw["schema_version"] = "ibs-regional-imputation-inputs-config-v1"
+
+    with pytest.raises(InputValidationError) as raised:
+        write_config(tmp_path, raw)
+
+    assert raised.value.code == "REGIONAL_CONFIG_INVALID"
+    assert CONFIG_SCHEMA in str(raised.value)
+    assert "inputs.vcf_dir" in str(raised.value)
+
+
+def test_main_without_a_machine_configuration_says_what_to_do(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    monkeypatch.delenv("SNP_PIPELINE_CONFIG", raising=False)
+    run = tmp_path / "run.yaml"
+    run.write_text(yaml.safe_dump(base_config(tmp_path)), encoding="utf-8")
+
+    code = main(["preflight", "--config", str(run), "--project-root", str(tmp_path)])
+
+    assert code == InputValidationError.default_exit_code
+    assert "MACHINE_CONFIG_MISSING" in capsys.readouterr().err
+
+
+def test_main_reads_the_machine_configuration_it_is_given(tmp_path: Path, capsys) -> None:
+    run = tmp_path / "run.yaml"
+    run.write_text(yaml.safe_dump(base_config(tmp_path)), encoding="utf-8")
+    machine = write_machine(tmp_path)
+
+    code = main(
+        [
+            "preflight",
+            "--config", str(run),
+            "--project-root", str(tmp_path),
+            "--machine-config", str(machine),
+        ]
+    )
+
+    # Past the configuration, preflight stops at the first absent input.
+    assert code == InputValidationError.default_exit_code
+    assert "REGIONAL_INPUT_MISSING" in capsys.readouterr().err
 
 
 def test_load_config_rejects_oversubscribed_jobs(tmp_path: Path) -> None:
@@ -229,3 +379,12 @@ def test_create_cram_rebuilds_partial_published_output(
     assert output.read_bytes() == b"complete-cram"
     assert crai.read_bytes() == b"complete-index"
     assert metadata.is_file()
+
+
+def test_the_example_machine_configuration_declares_the_vcf_directory(tmp_path: Path) -> None:
+    example = Path(__file__).resolve().parents[1] / "config" / "machine.example.yaml"
+
+    config = write_config(tmp_path, base_config(tmp_path), load_machine_config(example))
+
+    assert config.vcf_dir.is_absolute()
+    assert config.vcf_dir_key == "datasets.thousand_genomes_ibs.templates.chromosome_vcf_dir"
