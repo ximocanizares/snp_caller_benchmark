@@ -357,3 +357,48 @@ def test_a_truncated_input_is_an_error_and_not_a_shorter_callset(
         _atomize(tmp_path, truncated, "truncated", jobs=1)
 
     assert raised.value.code == "IBS_ATOMIZE_INPUT_TRUNCATED"
+
+
+@needs_bcftools
+def test_stretches_that_wrote_different_headers_are_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One header is written for all of them, so a different one cannot be dropped.
+
+    Every process reads the same header and runs the same command; a stretch
+    whose header differs was not run as the pass records it -- here the second
+    one loses --no-version and stamps its own command line.
+    """
+    import sys
+
+    real = shutil.which("bcftools")
+    counter = tmp_path / "count"
+    fake = tmp_path / "fake-bcftools"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import subprocess, sys\n"
+        f"counter = {str(counter)!r}\n"
+        "with open(counter, 'a') as handle:\n"
+        "    handle.write('x')\n"
+        "argv = sys.argv[1:]\n"
+        "if len(open(counter).read()) == 2:\n"
+        "    argv = [arg for arg in argv if arg != '--no-version']\n"
+        f"sys.exit(subprocess.run([{real!r}, *argv]).returncode)\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    source = _bcf(tmp_path, "plain", _PLAIN)
+    monkeypatch.setattr(pop_atomize, "MAX_RECORDS_PER_PROCESS", 1)
+    command = isolated_atomize_command(
+        bcftools=str(fake),
+        atom_overlaps="*",
+        no_header_provenance="--no-version",
+        source_record_tag="IBS_ATOMIZED_FROM",
+        source=source,
+        output=tmp_path / "out" / "atomized.bcf",
+    )
+
+    with pytest.raises(CallerExecutionError) as raised:
+        run_isolated_atomize(command, jobs=1)
+
+    assert raised.value.code == "IBS_ATOMIZE_HEADER_MISMATCH"

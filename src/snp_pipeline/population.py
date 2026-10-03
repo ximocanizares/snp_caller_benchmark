@@ -243,7 +243,10 @@ POP_ATOM_OVERLAPS = "*"
 # two caller records that realign to the same record would read as one.
 #
 # Records bcftools does not atomize -- a star or symbolic allele, no ALT --
-# carry neither field from that pass, and their rows have no provenance.
+# carry no IBS_ATOMIZED_FROM, and their rows have no provenance the
+# duplicate-row merge can use. One can still carry IBS_REALIGNED_FROM: the
+# realign pass realigns a symbolic <DEL> or <DUP> and records it when it
+# changes; a record with a star allele it leaves alone.
 POP_REALIGNED_FROM_TAG = "IBS_REALIGNED_FROM"
 POP_ATOMIZED_FROM_TAG = "IBS_ATOMIZED_FROM"
 POP_SOURCE_RECORD_TAGS = (POP_REALIGNED_FROM_TAG, POP_ATOMIZED_FROM_TAG)

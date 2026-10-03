@@ -394,10 +394,15 @@ def altered_span(pos: int, ref: str, alt: str) -> AlteredSpan:
 
     The common prefix first -- VCF's anchor base, which an indel does not
     alter -- then the common suffix of what is left. An ALT that is not a
-    sequence (a symbolic allele) is taken to alter all of REF, which is the
-    widest thing it can mean.
+    sequence (a symbolic allele) is taken to alter all of REF.
     """
     if not alt or not set(alt) <= _SEQUENCE_BASES:
+        # A known limit, left as it is: for a symbolic ALT this is REF's span,
+        # which can be narrower than what the allele alters -- a <DEL> or <DUP>
+        # reaches to its INFO/END, and a <DEL> written with a one-base REF
+        # alters bases this calls untouched. The guard can miss an impossible
+        # sum over those bases; it cannot invent one. The study's pilot
+        # callsets and truth carry no symbolic ALT.
         return AlteredSpan(start=pos, end=pos + len(ref) - 1)
     upper_ref, upper_alt = ref.upper(), alt.upper()
     prefix = 0
