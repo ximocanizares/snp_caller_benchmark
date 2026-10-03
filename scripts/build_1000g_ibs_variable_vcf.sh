@@ -1,15 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-repo_root="$(cd "${script_dir}/.." && pwd)"
+# The default inputs (source/...) and outputs (data/...) are the workspace's:
+# the study that runs this, named by SNP_PIPELINE_WORKSPACE_ROOT or, without
+# it, the working directory. They used to resolve against the directory this
+# script sits in, which since the repositories split is the toolkit's tree:
+# no data to read, and a data/ directory written where no study looks.
+workspace_root="${SNP_PIPELINE_WORKSPACE_ROOT:-$PWD}"
+if [[ ! -d "${workspace_root}" ]]; then
+  echo "SNP_PIPELINE_WORKSPACE_ROOT is not a directory: ${workspace_root}" >&2
+  exit 1
+fi
+workspace_root="$(cd "${workspace_root}" && pwd)"
 
 population="${POPULATION:-IBS}"
 threads="${THREADS:-4}"
 
-source_vcf="${SOURCE_VCF:-${repo_root}/source/1000_genemes/snv_vcfs/ALL.wgs.mergedSV.v8.20130502.svs.genotypes.GRCh38.vcf.gz}"
-population_table="${POPULATION_TABLE:-${repo_root}/source/1000_genemes/population_data/20130606_g1k_3202_samples_ped_population.txt}"
-out_dir="${OUT_DIR:-${repo_root}/data/1000_genomes_snv}"
+source_vcf="${SOURCE_VCF:-${workspace_root}/source/1000_genemes/snv_vcfs/ALL.wgs.mergedSV.v8.20130502.svs.genotypes.GRCh38.vcf.gz}"
+population_table="${POPULATION_TABLE:-${workspace_root}/source/1000_genemes/population_data/20130606_g1k_3202_samples_ped_population.txt}"
+out_dir="${OUT_DIR:-${workspace_root}/data/1000_genomes_snv}"
 output_vcf="${OUTPUT_VCF:-${out_dir}/${population}.wgs.mergedSV.v8.20130502.svs.genotypes.GRCh38.variable.vcf.gz}"
 
 population_samples="${out_dir}/${population}.samples.population.txt"
