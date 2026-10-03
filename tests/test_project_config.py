@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -406,3 +407,188 @@ def test_the_example_declares_a_parseable_container_section() -> None:
     assert config.join_repo == Path("../join_per_sample_vcfs")
     assert sorted(config.data_mounts) == ["giab", "thousand_genomes_ibs"]
     assert config.data_mounts["giab"].writable == (Path("coverage_regions"),)
+
+
+# --- Review round: what a mount may not do ----------------------------------
+
+
+def _giab(tmp_path: Path, writable: str) -> Path:
+    root = tmp_path / "giab"
+    root.mkdir(exist_ok=True)
+    return _container_config(
+        tmp_path,
+        f"container:\n  data_mounts:\n    giab:\n      root: {root}\n"
+        f"      writable:\n        - {writable}\n",
+    )
+
+
+def test_a_writable_output_may_not_leave_its_root_through_a_symlink(tmp_path: Path) -> None:
+    """The textual check passes `link/out`; the bind would land outside."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    config_path = _giab(tmp_path, "link/out")
+    (tmp_path / "giab" / "link").symlink_to(elsewhere)
+
+    with pytest.raises(InputValidationError) as raised:
+        load_machine_config(config_path).container_mounts(base=tmp_path)
+
+    assert raised.value.code == "MACHINE_CONFIG_INVALID"
+    assert "container.data_mounts.giab.writable[0]" in str(raised.value)
+    assert str(elsewhere) in str(raised.value)
+    assert not (elsewhere / "out").exists()
+
+
+def test_a_placeholder_in_a_writable_entry_is_refused(tmp_path: Path) -> None:
+    """Writable entries are relative to their root; a ${data} in one would
+    resolve the root twice (<ws>/data/cohort/data/cohort/out)."""
+    (tmp_path / "data" / "cohort").mkdir(parents=True)
+    config_path = _container_config(
+        tmp_path,
+        "roots:\n  data: data\ncontainer:\n  data_mounts:\n    cohort:\n"
+        "      root: ${data}/cohort\n      writable:\n        - ${data}/cohort/out\n",
+    )
+
+    with pytest.raises(InputValidationError) as raised:
+        load_machine_config(config_path)
+
+    assert raised.value.code == "MACHINE_CONFIG_INVALID"
+    assert "container.data_mounts.cohort.writable[0]" in str(raised.value)
+
+
+@pytest.mark.parametrize("entry", ["null", "{a: b}", "7", "''", "[x]"])
+def test_a_writable_entry_must_be_a_non_empty_string(tmp_path: Path, entry: str) -> None:
+    config_path = _giab(tmp_path, entry)
+
+    with pytest.raises(InputValidationError) as raised:
+        load_machine_config(config_path)
+
+    assert raised.value.code == "MACHINE_CONFIG_INVALID"
+    assert "container.data_mounts.giab.writable[0]" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "container:\n  join_repo: 7\n",
+        "container:\n  join_repo: {a: b}\n",
+        "container:\n  data_mounts:\n    giab:\n      root: [x]\n",
+    ],
+)
+def test_a_container_path_must_be_a_string(tmp_path: Path, body: str) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        load_machine_config(_container_config(tmp_path, body))
+
+    assert raised.value.code == "MACHINE_CONFIG_INVALID"
+
+
+def test_check_validates_the_container_section_too(tmp_path: Path, monkeypatch) -> None:
+    """--check must not pass on a configuration that `up` refuses."""
+    from snp_pipeline.project_config import main
+
+    config = _container_config(tmp_path, f"container:\n  join_repo: {tmp_path / 'absent'}\n")
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(InputValidationError) as raised:
+        main(["--config", str(config), "--check"])
+
+    assert raised.value.code == "MACHINE_CONFIG_MOUNT_MISSING"
+
+
+@pytest.mark.parametrize("character", ["\t", "\n", ":"])
+def test_a_mount_path_the_helper_cannot_pass_on_is_refused(
+    tmp_path: Path, character: str
+) -> None:
+    """Tabs and newlines would split the helper's lines; a colon would split
+    podman's --volume host:container:mode."""
+    join_repo = tmp_path / f"join{character}repo"
+    join_repo.mkdir()
+    config = tmp_path / "machine.local.yaml"
+    config.write_text(
+        "machine:\n  id: test-box\ncontainer:\n  join_repo: " + json.dumps(str(join_repo)) + "\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(InputValidationError) as raised:
+        load_machine_config(config).container_mounts(base=tmp_path)
+
+    assert raised.value.code == "MACHINE_CONFIG_INVALID"
+    assert "container.join_repo" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "roots",
+    [
+        # Two roots at the same container path.
+        ("{tmp}/disk", "{tmp}/disk"),
+        # One root inside another: the inner mount shadows part of the outer.
+        ("{tmp}/disk", "{tmp}/disk/inner"),
+    ],
+)
+def test_overlapping_container_destinations_are_refused(tmp_path: Path, roots) -> None:
+    first, second = (Path(root.format(tmp=tmp_path)) for root in roots)
+    second.mkdir(parents=True, exist_ok=True)
+    first.mkdir(parents=True, exist_ok=True)
+    config = _container_config(
+        tmp_path,
+        f"container:\n  data_mounts:\n    a:\n      root: {first}\n"
+        f"    b:\n      root: {second}\n",
+    )
+
+    with pytest.raises(InputValidationError) as raised:
+        load_machine_config(config).container_mounts(base=tmp_path)
+
+    assert raised.value.code == "MACHINE_CONFIG_INVALID"
+    assert "container.data_mounts.a.root" in str(raised.value)
+    assert "container.data_mounts.b.root" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "destination",
+    ["/opt", "/", "/workspace", "/workspace/data", "/snp_caller_benchmark", "/opt/join_per_sample_vcfs"],
+)
+def test_a_data_root_may_not_shadow_what_the_container_needs(
+    tmp_path: Path, destination: str
+) -> None:
+    """A data root is mounted at its own path; at /opt it would hide the
+    image's /opt/snp-pipeline-venv, at /workspace the study."""
+    join_repo = tmp_path / "join"
+    join_repo.mkdir()
+    config = load_machine_config(
+        _container_config(
+            tmp_path,
+            f"container:\n  join_repo: {join_repo}\n"
+            f"  data_mounts:\n    disk:\n      root: {destination}\n",
+        )
+    )
+
+    with pytest.raises(InputValidationError) as raised:
+        config.container_mounts(base=tmp_path)
+
+    assert raised.value.code == "MACHINE_CONFIG_INVALID"
+    assert "container.data_mounts.disk.root" in str(raised.value)
+
+
+def test_the_toolkit_mount_the_helper_names_is_reserved(tmp_path: Path) -> None:
+    root = tmp_path / "toolkit_checkout"
+    root.mkdir()
+    config = load_machine_config(
+        _container_config(tmp_path, f"container:\n  data_mounts:\n    disk:\n      root: {root}\n")
+    )
+
+    assert config.container_mounts(base=tmp_path)
+    with pytest.raises(InputValidationError):
+        config.container_mounts(base=tmp_path, reserved=[str(root)])
+
+
+def test_container_mounts_cli_takes_reserved_destinations(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from snp_pipeline.project_config import main
+
+    root = tmp_path / "toolkit_checkout"
+    root.mkdir()
+    config = _container_config(tmp_path, f"container:\n  data_mounts:\n    disk:\n      root: {root}\n")
+    monkeypatch.chdir(tmp_path)
+
+    assert main(["--config", str(config), "--container-mounts", "--reserve", str(root)]) == 2
+    assert "container.data_mounts.disk.root" in capsys.readouterr().err

@@ -22,7 +22,8 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass, field
-from pathlib import Path
+from collections.abc import Sequence
+from pathlib import Path, PurePosixPath
 
 import yaml
 
@@ -37,6 +38,11 @@ _PLACEHOLDER = re.compile(r"\$\{(source|data|results)\}")
 # Where the development container sees the join_per_sample_vcfs checkout. The
 # container's SNP_PIPELINE_JOIN_REPO_DIR names this path.
 JOIN_REPO_CONTAINER_PATH = "/opt/join_per_sample_vcfs"
+# Container paths a data root may neither cover nor lie inside: the workspace,
+# the toolkit beside it under its usual name, and the image's environment.
+# The join_per_sample_vcfs mount is checked as a mount of its own.
+RESERVED_CONTAINER_PATHS = ("/workspace", "/snp_caller_benchmark", "/opt/snp-pipeline-venv")
+_UNPASSABLE = {"\t": "a tab", "\n": "a newline", "\0": "a NUL", ":": "a colon"}
 _CONTAINER_KEYS = frozenset({"join_repo", "data_mounts"})
 _DATA_MOUNT_KEYS = frozenset({"root", "writable"})
 
@@ -117,6 +123,13 @@ class ContainerMount:
     host: Path
     destination: str
     mode: str
+    # The key of the data root a writable output is carved out of.
+    within: str | None = None
+
+
+def _overlap(left: str, right: str) -> bool:
+    a, b = PurePosixPath(left), PurePosixPath(right)
+    return a == b or a in b.parents or b in a.parents
 
 
 @dataclass(frozen=True)
@@ -179,7 +192,12 @@ class MachineConfig:
         found.extend((f"intervals.{name}", path) for name, path in sorted(self.intervals.items()))
         return found
 
-    def container_mounts(self, base: Path | None = None) -> list[ContainerMount]:
+    def container_mounts(
+        self,
+        base: Path | None = None,
+        *,
+        reserved: Sequence[str] = (),
+    ) -> list[ContainerMount]:
         """What the development container mounts besides the workspace.
 
         Every entry is optional: a machine without a disk declares none, and
@@ -187,6 +205,10 @@ class MachineConfig:
         started without it fails later, inside a run, naming a file rather than
         the configuration that promised it. Relative paths resolve against
         ``base`` -- the workspace -- like the rest of the configuration.
+
+        ``reserved`` adds container paths no data root may cover, beyond
+        RESERVED_CONTAINER_PATHS; the helper passes the toolkit's mount, which
+        is named after wherever the toolkit is checked out.
         """
         where = base if base is not None else Path.cwd()
 
@@ -198,34 +220,45 @@ class MachineConfig:
         for name, data_mount in sorted(self.data_mounts.items()):
             key = f"container.data_mounts.{name}"
             root = absolute(data_mount.root)
-            outputs: list[ContainerMount] = []
+            mounts.append(ContainerMount(f"{key}.root", root, str(root), "ro"))
             for index, writable in enumerate(data_mount.writable):
+                output_key = f"{key}.writable[{index}]"
                 output = absolute(root / writable)
                 if root not in output.parents:
-                    raise InputValidationError(
-                        f"{key}.writable[{index}] is {output}, which is not inside "
-                        f"{key}.root ({root}). Writable outputs are carved out of a "
-                        f"read-only data root; declare them inside it.",
-                        code="MACHINE_CONFIG_INVALID",
-                        context={"config": str(self.path), "key": f"{key}.writable[{index}]"},
+                    raise self._invalid_mount(
+                        output_key,
+                        f"{output_key} is {output}, which is not inside {key}.root "
+                        f"({root}). Writable outputs are carved out of a read-only data "
+                        "root; declare them inside it.",
                     )
-                outputs.append(
-                    ContainerMount(f"{key}.writable[{index}]", output, str(output), "rw")
+                # Through symlinks too: a link inside the root can point
+                # anywhere, and podman binds what it points at.
+                real_root = Path(os.path.realpath(root))
+                real_output = Path(os.path.realpath(output))
+                if real_root not in real_output.parents:
+                    raise self._invalid_mount(
+                        output_key,
+                        f"{output_key} is {output}, which a symlink resolves to "
+                        f"{real_output}, outside {key}.root ({real_root}). Writable "
+                        "outputs are carved out of a read-only data root; declare "
+                        "them inside it.",
+                    )
+                mounts.append(
+                    ContainerMount(output_key, output, str(output), "rw", within=f"{key}.root")
                 )
             if not root.is_dir():
                 missing.append((f"{key}.root", root))
-                continue
-            mounts.append(ContainerMount(f"{key}.root", root, str(root), "ro"))
-            mounts.extend(outputs)
         if self.join_repo is not None:
             join_repo = absolute(self.join_repo)
-            if join_repo.is_dir():
-                mounts.append(
-                    ContainerMount("container.join_repo", join_repo, JOIN_REPO_CONTAINER_PATH, "rw")
-                )
-            else:
+            mounts.append(
+                ContainerMount("container.join_repo", join_repo, JOIN_REPO_CONTAINER_PATH, "rw")
+            )
+            if not join_repo.is_dir():
                 missing.append(("container.join_repo", join_repo))
 
+        # What the configuration says is checked before what the disk has, so
+        # a wrong entry is reported as wrong rather than as absent.
+        self._check_destinations(mounts, (*RESERVED_CONTAINER_PATHS, *reserved))
         if missing:
             listing = "\n".join(f"  {key}: {path}" for key, path in missing)
             raise InputValidationError(
@@ -236,15 +269,47 @@ class MachineConfig:
                 code="MACHINE_CONFIG_MOUNT_MISSING",
                 context={"config": str(self.path), "missing": [key for key, _ in missing]},
             )
-        for mount in mounts:
-            if any(character in str(mount.host) for character in "\t\n\0"):
-                raise InputValidationError(
-                    f"{mount.key} is {mount.host!r}, which contains a tab, newline or "
-                    "NUL; the container helper cannot pass it on.",
-                    code="MACHINE_CONFIG_INVALID",
-                    context={"config": str(self.path), "key": mount.key},
-                )
         return mounts
+
+    def _invalid_mount(self, key: str, message: str) -> InputValidationError:
+        return InputValidationError(
+            message,
+            code="MACHINE_CONFIG_INVALID",
+            context={"config": str(self.path), "key": key},
+        )
+
+    def _check_destinations(
+        self, mounts: Sequence[ContainerMount], reserved: Sequence[str]
+    ) -> None:
+        for mount in mounts:
+            for text in (str(mount.host), mount.destination):
+                for character, what in _UNPASSABLE.items():
+                    if character in text:
+                        raise self._invalid_mount(
+                            mount.key,
+                            f"{mount.key} is {text!r}, which contains {what}; the "
+                            "container helper cannot pass it to podman --volume.",
+                        )
+        for index, mount in enumerate(mounts):
+            for other in mounts[index + 1 :]:
+                # A writable output overlaps its own root by design.
+                if other.within == mount.key or mount.within == other.key:
+                    continue
+                if _overlap(mount.destination, other.destination):
+                    raise self._invalid_mount(
+                        mount.key,
+                        f"{mount.key} ({mount.destination}) and {other.key} "
+                        f"({other.destination}) overlap inside the container: one "
+                        "would hide the other, or part of it.",
+                    )
+            for path in reserved:
+                if _overlap(mount.destination, path):
+                    raise self._invalid_mount(
+                        mount.key,
+                        f"{mount.key} would be mounted at {mount.destination}, which "
+                        f"covers or lies inside {path}, a path the container needs "
+                        "for itself. Data roots are mounted at their host path.",
+                    )
 
     def require_existing(self) -> None:
         """Fail now, naming every absent input, rather than mid-run."""
@@ -366,7 +431,16 @@ def _container(
             f"container has unknown key(s) {', '.join(map(str, unknown))}; "
             f"it takes {', '.join(sorted(_CONTAINER_KEYS))}."
         )
-    join_repo = expand(str(body["join_repo"])) if body.get("join_repo") else None
+    def path(value: object, key: str) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise invalid(f"{key} must be a non-empty path, not {value!r}.")
+        return value
+
+    join_repo = (
+        expand(path(body["join_repo"], "container.join_repo"))
+        if body.get("join_repo") is not None
+        else None
+    )
 
     data_mounts: dict[str, DataMount] = {}
     raw_mounts = body.get("data_mounts") or {}
@@ -374,7 +448,7 @@ def _container(
         raise invalid("container.data_mounts must be a mapping of name to mount.")
     for name, mount in sorted(raw_mounts.items()):
         key = f"container.data_mounts.{name}"
-        if not isinstance(mount, dict) or not mount.get("root"):
+        if not isinstance(mount, dict) or mount.get("root") is None:
             raise invalid(f"{key} must be a mapping that declares `root`.")
         unknown = sorted(set(mount) - _DATA_MOUNT_KEYS)
         if unknown:
@@ -385,10 +459,22 @@ def _container(
         writable = mount.get("writable") or []
         if not isinstance(writable, list):
             raise invalid(f"{key}.writable must be a list of directories.")
+        outputs: list[Path] = []
+        for index, entry in enumerate(writable):
+            entry_key = f"{key}.writable[{index}]"
+            text = path(entry, entry_key)
+            # Relative to the root by definition, so a root placeholder would
+            # name the root twice: ${data}/cohort/data/cohort/out.
+            if _PLACEHOLDER.search(text):
+                raise invalid(
+                    f"{entry_key} is {text!r}: writable entries are relative to "
+                    f"{key}.root and take no ${{source}}, ${{data}} or ${{results}}."
+                )
+            outputs.append(Path(text))
         data_mounts[str(name)] = DataMount(
             name=str(name),
-            root=expand(str(mount["root"])),
-            writable=tuple(expand(str(entry)) for entry in writable),
+            root=expand(path(mount["root"], f"{key}.root")),
+            writable=tuple(outputs),
         )
     return join_repo, data_mounts
 
@@ -506,6 +592,13 @@ def main(argv: list[str] | None = None) -> int:
         help="print the development container's configured mounts, one per line: "
         "host path, container path and ro|rw, separated by tabs",
     )
+    parser.add_argument(
+        "--reserve",
+        action="append",
+        default=[],
+        metavar="CONTAINER_PATH",
+        help="with --container-mounts: a further container path no data root may cover",
+    )
     args = parser.parse_args(argv)
 
     if args.container_mounts:
@@ -514,7 +607,7 @@ def main(argv: list[str] | None = None) -> int:
         # Read by scripts/container.sh: plain lines on stdout, and an error that
         # names the key on stderr rather than a traceback.
         try:
-            mounts = load_machine_config(args.config).container_mounts()
+            mounts = load_machine_config(args.config).container_mounts(reserved=args.reserve)
         except InputValidationError as exc:
             print(f"ERROR [{exc.code}] {exc}", file=sys.stderr)
             return exc.exit_code
@@ -531,8 +624,13 @@ def main(argv: list[str] | None = None) -> int:
     print(f"intervals:  {', '.join(sorted(config.intervals)) or '(none)'}")
     if args.check:
         config.require_existing()
+        # What `container.sh up` would mount, so --check cannot pass while up fails.
+        mounts = config.container_mounts()
         verify_intervals(config.intervals)
-        print(f"OK: {len(config.declared_inputs())} declared inputs present, regions match")
+        print(
+            f"OK: {len(config.declared_inputs())} declared inputs present, regions match, "
+            f"{len(mounts)} container mount(s) present"
+        )
     return 0
 
 

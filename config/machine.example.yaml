@@ -36,9 +36,13 @@ container:
   # The join_per_sample_vcfs checkout, mounted at /opt/join_per_sample_vcfs.
   join_repo: "../join_per_sample_vcfs"
   # Data disks, each mounted read-only at its own host path so that symlinks
-  # and absolute paths into it work unchanged inside the container. `writable`
-  # lists the output directories carved out of it, read-write; they must lie
-  # inside `root`, are relative to it unless absolute, and are created on `up`.
+  # and absolute paths into it work unchanged inside the container. A root may
+  # not cover or lie inside /workspace, the toolkit's mount,
+  # /opt/snp-pipeline-venv, /opt/join_per_sample_vcfs or another root.
+  # `writable` lists the output directories carved out of it, read-write, and
+  # created on `up`. Each is a path relative to `root` (or an absolute one
+  # inside it), with no ${source}/${data}/${results}: those would name the root
+  # twice. It must stay inside `root` after symlinks are followed.
   data_mounts:
     thousand_genomes_ibs:
       root: "/mnt/1000genomes_IBS"
