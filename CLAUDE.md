@@ -124,13 +124,24 @@ UV_CACHE_DIR=/tmp/giab-uv-cache uv run --extra dev ruff check .
 ```
 
 Real caller runs go inside the Podman dev container (`snp-pipeline-dev`),
-which bundles samtools, bcftools, freebayes, GATK, GLnexus and Rust:
+which bundles samtools, bcftools, freebayes, GATK, GLnexus and Rust. It
+mounts a study, not this repository, at /workspace, and is started from that
+study's root:
 
 ```bash
-export SNP_PIPELINE_JOIN_REPO=/home/ximo/devel/join_per_sample_vcfs
-./scripts/container.sh up
+SNP_PIPELINE_WORKSPACE_ROOT=<study> ./scripts/container.sh up
 ./scripts/container.sh test
 ```
+
+Besides the study and this toolkit (at `/<its directory name>`), `up` mounts
+only what the study's `config/machine.local.yaml` declares in its optional
+`container` section (see `config/machine.example.yaml`): `join_repo`, the
+join_per_sample_vcfs checkout, at /opt/join_per_sample_vcfs; and
+`data_mounts`, data disks read-only at their own paths with the `writable`
+outputs inside them. Nothing is mounted by default; a declared path that is
+absent is an error naming its key, and `--check` validates the section too.
+`up` reads it with the study's `.venv`, and reuses an existing container
+only if it mounts the same; otherwise run `down`, then `up`.
 
 `design/design_principles.md` states that pipeline scripts run inside the
 container and that execution outside it needs explicit user confirmation.
@@ -140,7 +151,8 @@ host does.
 
 Known environment drift, worth checking before a real run:
 
-- A fresh machine needs the dev container built (`./scripts/container.sh up`,
+- A fresh machine needs the dev container built
+  (`SNP_PIPELINE_WORKSPACE_ROOT=<study> ./scripts/container.sh up`,
   Python 3.13.12 + OpenJDK 21 + Rust) and a repeat catalog per reference
   (`pop_var_caller repeat-catalog`, ~6 min each). The catalog binds to its
   exact reference and is **not** portable between machines with different

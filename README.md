@@ -60,5 +60,16 @@ That the tests pass on an empty tree is the contract: a toolkit that needs
 one machine's files is not a toolkit. Two tests fail if a data path is
 written back into the source.
 
-Real caller runs need the Podman image (`./scripts/container.sh up`), which
-carries samtools, bcftools, freebayes, GATK, GLnexus and Rust.
+Real caller runs need the Podman image, which carries samtools, bcftools,
+freebayes, GATK, GLnexus and Rust. The container is started from the study
+that owns the run:
+
+```bash
+SNP_PIPELINE_WORKSPACE_ROOT=<study> ./scripts/container.sh up
+```
+
+It mounts the study at /workspace and this toolkit beside it, plus whatever
+the study's `config/machine.local.yaml` declares under `container`: the
+join_per_sample_vcfs checkout (`join_repo`) and data disks with their
+writable outputs (`data_mounts`). See `config/machine.example.yaml`; nothing
+is mounted by default.
