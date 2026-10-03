@@ -25,12 +25,27 @@ from snp_pipeline.population import (
 )
 
 
-POP_BUNDLE_SCHEMA_VERSION = "ibs-population-benchmark-bundle-v1"
+# v2: each caller run carries its manifest's schema_version and the caller it
+# ran (CALLER_PROVENANCE_FIELDS), as GIAB's consolidated manifest does. A run
+# whose manifest predates them carries nulls, and its schema_version says why.
+POP_BUNDLE_SCHEMA_VERSION = "ibs-population-benchmark-bundle-v2"
 POP_EFFECTIVE_CONFIG_SCHEMA_VERSION = "ibs-population-effective-config-v1"
 # v2: rows carry a dry_run column, and runtime_seconds may now be blank for a
 # reused stage whose sidecar predates runtime recording. A v1 row's 0.0 for a
 # skipped stage and a v2 row's recorded cost are not the same measurement.
-POP_RUNTIME_SCHEMA_VERSION = "ibs-population-runtime-v2"
+# v3: rows carry caller_version and container_image, as GIAB's runtime.tsv
+# does, from the caller's manifest; blank for a manifest that names neither.
+POP_RUNTIME_SCHEMA_VERSION = "ibs-population-runtime-v3"
+# What a caller's run manifest records about the caller it ran. "glnexus"
+# holds the same for the GLnexus half of deepvariant_glnexus.
+CALLER_PROVENANCE_FIELDS = (
+    "caller_version",
+    "caller_tree_dirty",
+    "container_image",
+    "container_image_id",
+    "container_image_digest",
+    "glnexus",
+)
 # Fallback when a run configuration does not name its own output root.
 # Resolved lazily: the results root is this machine's choice, and may be
 # a scratch disk that has nothing to do with the checkout.
@@ -72,6 +87,8 @@ RUNTIME_FIELDNAMES = (
     "skipped",
     "dry_run",
     "output_path",
+    "caller_version",
+    "container_image",
 )
 
 
@@ -108,7 +125,7 @@ def build_pop_experiment_bundle(
 
     runtime_table_path = bundle_root / "tables" / "runtime.tsv"
     runtime_sources = [
-        (bundle_root / str(run["runtime_table"]), bool(run.get("dry_run")))
+        (bundle_root / str(run["runtime_table"]), run)
         for run in caller_runs
         if run.get("runtime_table")
     ]
@@ -279,19 +296,19 @@ def _write_global_runtime_table(
     config: PopulationConfig,
     path: Path,
     *,
-    runtime_sources: Iterable[tuple[Path, bool]],
+    runtime_sources: Iterable[tuple[Path, dict[str, Any]]],
     created_at: str,
 ) -> None:
     runs = tuple(runtime_sources)
     sources = tuple(source for source, _ in runs)
     rows = []
-    for source, dry_run in runs:
+    for source, run in runs:
         if not source.exists():
             continue
         with source.open(encoding="utf-8", newline="") as handle:
             reader = csv.DictReader(handle, delimiter="\t")
             for row in reader:
-                rows.append(_runtime_row(config.project_root, source, row, dry_run=dry_run))
+                rows.append(_runtime_row(config.project_root, source, row, run=run))
 
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="") as handle:
@@ -314,15 +331,17 @@ def _write_global_runtime_table(
 
 
 def _runtime_row(
-    project_root: Path, source: Path, row: dict[str, str], *, dry_run: bool
+    project_root: Path, source: Path, row: dict[str, str], *, run: dict[str, Any]
 ) -> dict[str, str]:
     """Consolidate one caller's runtime row into the global table.
 
     ``dry_run`` comes from the caller's manifest rather than the row: a dry run
     records 0.0 for every stage because nothing executed, and without the column
-    those zeros are indistinguishable from a caller that was simply fast.
+    those zeros are indistinguishable from a caller that was simply fast. So do
+    the caller version and image, which the manifest records once for the run.
     """
     output_path = row.get("output_path") or row.get("output_vcf") or ""
+    dry_run = bool(run.get("dry_run"))
     return {
         "schema_version": POP_RUNTIME_SCHEMA_VERSION,
         "caller": row.get("caller", ""),
@@ -344,7 +363,14 @@ def _runtime_row(
         "exit_code": row.get("exit_code", ""),
         "skipped": row.get("skipped", ""),
         "output_path": output_path,
+        "caller_version": _cell(run.get("caller_version")),
+        "container_image": _cell(run.get("container_image")),
     }
+
+
+def _cell(value: Any) -> str:
+    """Blank for what a manifest does not record, never a stand-in like 'unknown'."""
+    return "" if value is None else str(value)
 
 
 def _collect_caller_runs(config: PopulationConfig, bundle_root: Path) -> list[dict[str, Any]]:
@@ -367,8 +393,12 @@ def _collect_caller_runs(config: PopulationConfig, bundle_root: Path) -> list[di
             {
                 "caller": manifest.get("caller"),
                 "caller_engine": manifest.get("caller_engine"),
+                "schema_version": manifest.get("schema_version"),
                 "mode": manifest.get("mode"),
                 "dry_run": manifest.get("dry_run"),
+                # Null where the manifest predates recording them: the archived
+                # runs are read as they are, not filled in.
+                **{field: manifest.get(field) for field in CALLER_PROVENANCE_FIELDS},
                 "manifest_path": _relative_path(bundle_root, manifest_path),
                 "runtime_table": (
                     _relative_path(bundle_root, runtime_table)

@@ -220,6 +220,7 @@ def _write_caller_bundle(
     mode: str,
     runtime_rows: list[dict[str, str]],
     dry_run: bool = True,
+    manifest_fields: dict[str, object] | None = None,
 ) -> None:
     caller_dir = output_root / "callers" / caller
     caller_dir.mkdir(parents=True, exist_ok=True)
@@ -235,6 +236,7 @@ def _write_caller_bundle(
             "normalized_vcf": f"results/ibs_population_benchmark/callers/{caller}/normalized.vcf.gz",
         },
         "resources": {"wall_seconds": 1.0},
+        **(manifest_fields or {}),
     }
     (caller_dir / "run_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     fieldnames = sorted({field for row in runtime_rows for field in row})
@@ -378,3 +380,124 @@ def test_a_join_per_sample_block_carrying_another_callers_label_is_refused(
 
     assert exc_info.value.code == "IBS_CANONICAL_CALLER_LABEL_MISMATCH"
     assert exc_info.value.context["field"] == "callers.join_per_sample.label"
+
+
+DEVELOPMENT_IMAGE = {
+    "container_image": "localhost/snp-pipeline:py3.13.12",
+    "container_image_id": "0123456789abcdef" * 4,
+    "container_image_digest": "sha256:" + "d" * 64,
+}
+
+
+def test_each_caller_run_names_the_caller_it_ran_as_a_giab_run_does(tmp_path: Path) -> None:
+    """GIAB's consolidated manifest and runtime table carry each run's caller
+    version and image; the IBS ones carry them the same way.
+
+    A caller manifest written before runs recorded either -- the archived
+    baseline's -- still reads, with the fields empty rather than guessed, and
+    its schema_version says why they are empty.
+    """
+    config_path = _write_population_config(
+        tmp_path,
+        join_per_sample_blocks="  join_per_sample:\n    label: join_per_sample\n",
+    )
+    output_root = tmp_path / "results" / "ibs_population_benchmark"
+    _write_caller_bundle(
+        output_root,
+        caller="join_per_sample",
+        caller_engine="join_per_sample",
+        mode="population_psp_cohort",
+        dry_run=False,
+        runtime_rows=[
+            {
+                "caller": "join_per_sample",
+                "caller_engine": "join_per_sample",
+                "stage": "call-from-psps",
+                "runtime_seconds": "2.0",
+                "exit_code": "0",
+                "skipped": "false",
+            }
+        ],
+        manifest_fields={
+            "schema_version": "ibs-join-per-sample-population-run-v3",
+            "caller_version": "a" * 40,
+            "caller_tree_dirty": True,
+            "caller_checkout": "/path/to/join_per_sample_vcfs",
+            **DEVELOPMENT_IMAGE,
+        },
+    )
+    _write_caller_bundle(
+        output_root,
+        caller="deepvariant_glnexus",
+        caller_engine="deepvariant_glnexus",
+        mode="deepvariant_gvcf_glnexus_partitioned",
+        dry_run=False,
+        runtime_rows=[
+            {
+                "caller": "deepvariant_glnexus",
+                "stage": "DeepVariant",
+                "runtime_seconds": "3.0",
+                "exit_code": "0",
+                "skipped": "false",
+            }
+        ],
+        manifest_fields={
+            "schema_version": "ibs-deepvariant-glnexus-population-run-v2",
+            "caller_version": "1.10.0",
+            "container_image": "docker.io/google/deepvariant:1.10.0",
+            "container_image_id": "f" * 64,
+            "container_image_digest": "sha256:" + "e" * 64,
+            "glnexus": {"caller_version": "v1.4.1-0-g68e25e5", **DEVELOPMENT_IMAGE},
+        },
+    )
+    # As the archived baseline wrote it: no caller version, no image.
+    _write_caller_bundle(
+        output_root,
+        caller="freebayes",
+        caller_engine="freebayes",
+        mode="population_multisample_partitioned",
+        dry_run=False,
+        runtime_rows=[
+            {
+                "caller": "freebayes",
+                "stage": "freebayes",
+                "runtime_seconds": "1.0",
+                "exit_code": "0",
+                "skipped": "false",
+            }
+        ],
+        manifest_fields={"schema_version": "ibs-freebayes-population-run-v1"},
+    )
+
+    result = build_pop_experiment_bundle(
+        load_population_config(config_path, project_root=tmp_path),
+        output_root=output_root,
+        created_at="2026-10-03T00:00:00Z",
+    )
+
+    manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+    assert manifest["schema_version"] == POP_BUNDLE_SCHEMA_VERSION
+    assert POP_BUNDLE_SCHEMA_VERSION != "ibs-population-benchmark-bundle-v1"
+    runs = {run["caller"]: run for run in manifest["caller_runs"]}
+    assert runs["join_per_sample"]["schema_version"] == "ibs-join-per-sample-population-run-v3"
+    assert runs["join_per_sample"]["caller_version"] == "a" * 40
+    assert runs["join_per_sample"]["caller_tree_dirty"] is True
+    assert runs["join_per_sample"]["container_image"] == DEVELOPMENT_IMAGE["container_image"]
+    assert runs["join_per_sample"]["container_image_id"] == DEVELOPMENT_IMAGE["container_image_id"]
+    assert runs["join_per_sample"]["container_image_digest"] == (
+        DEVELOPMENT_IMAGE["container_image_digest"]
+    )
+    assert runs["deepvariant_glnexus"]["caller_version"] == "1.10.0"
+    assert runs["deepvariant_glnexus"]["glnexus"]["caller_version"] == "v1.4.1-0-g68e25e5"
+    assert runs["freebayes"]["schema_version"] == "ibs-freebayes-population-run-v1"
+    assert runs["freebayes"]["caller_version"] is None
+    assert runs["freebayes"]["container_image_digest"] is None
+
+    assert POP_RUNTIME_SCHEMA_VERSION != "ibs-population-runtime-v2"
+    with result.runtime_table_path.open(encoding="utf-8", newline="") as handle:
+        rows = {row["caller"]: row for row in csv.DictReader(handle, delimiter="\t")}
+    assert rows["join_per_sample"]["caller_version"] == "a" * 40
+    assert rows["join_per_sample"]["container_image"] == DEVELOPMENT_IMAGE["container_image"]
+    assert rows["deepvariant_glnexus"]["container_image"] == "docker.io/google/deepvariant:1.10.0"
+    assert rows["freebayes"]["caller_version"] == ""
+    assert rows["freebayes"]["container_image"] == ""
