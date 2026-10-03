@@ -49,6 +49,33 @@ There is deliberately no default layout. Reads, references, region files and
 results live in different places on different machines, so the project asks
 rather than guesses; a missing configuration is an error that says what to do.
 
+## Dashboards
+
+The Marimo dashboards in `marimo/` read a study's canonical tables under
+`results/...`, relative to their working directory. Each launcher serves its
+pages read-only (`marimo run`, no token) from the Podman image, with the study
+mounted at /workspace and this toolkit beside it. Run it from the study root:
+
+```bash
+SNP_PIPELINE_WORKSPACE_ROOT="$PWD" ../snp_caller_benchmark/scripts/run_population_dashboard.sh
+```
+
+| Launcher | Notebook | Container | Port |
+| --- | --- | --- | --- |
+| `run_trio_dashboards.sh` | `trio_dashboard.py`, `trio_summary_dashboard.py` | `giab-marimo-trio`, `giab-marimo-summary` | 2718, 2719 |
+| `run_mendelian_dashboard.sh` | `mendelian_dashboard.py` | `giab-marimo-mendelian` | 2720 |
+| `run_repeatability_dashboard.sh` | `repeatability_dashboard.py` | `giab-marimo-repeatability` | 2721 |
+| `run_population_dashboard.sh` | `population_dashboard.py` | `giab-marimo-ibs` | 2722 |
+| `run_caller_version_dashboard.sh` | `caller_version_dashboard.py` | `giab-marimo-caller-version` | 2723 |
+
+Without `SNP_PIPELINE_WORKSPACE_ROOT` a launcher mounts this toolkit, which
+holds no results. `SNP_PIPELINE_IMAGE` selects the image and
+`GIAB_DASHBOARD_HOST` the advertised host; each port has its own variable,
+named at the top of the script. A launcher replaces its own containers and no
+others. `run_population_dashboard.sh` also passes on every `IBS_DASHBOARD_*`
+variable that is set, such as `IBS_DASHBOARD_ROOT` (relative to the study) to
+show a results tree other than `results/ibs_population_benchmark`.
+
 ## Development
 
 ```bash

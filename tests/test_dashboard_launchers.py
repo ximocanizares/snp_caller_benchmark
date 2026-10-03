@@ -1,12 +1,13 @@
 """What the single-dashboard launchers mount, and where they look for the
 notebooks.
 
-`run_repeatability_dashboard.sh`, `run_mendelian_dashboard.sh` and
-`run_caller_version_dashboard.sh` follow the convention of
-`run_trio_dashboards.sh` (tested in `test_trio_dashboard_launcher.py`): the
-dashboards read `results/...` relative to their working directory, so what is
-mounted at /workspace has to be the study that holds those results, selected by
-`SNP_PIPELINE_WORKSPACE_ROOT`, and not the toolkit the script happens to sit in.
+`run_repeatability_dashboard.sh`, `run_mendelian_dashboard.sh`,
+`run_caller_version_dashboard.sh` and `run_population_dashboard.sh` follow the
+convention of `run_trio_dashboards.sh` (tested in
+`test_trio_dashboard_launcher.py`): the dashboards read `results/...` relative
+to their working directory, so what is mounted at /workspace has to be the study
+that holds those results, selected by `SNP_PIPELINE_WORKSPACE_ROOT`, and not the
+toolkit the script happens to sit in.
 
 Each launcher is executed with a stub `podman` first on PATH, which records the
 arguments it was handed. The test needs no data -- only the scripts and empty
@@ -68,7 +69,18 @@ LAUNCHERS = (
         port_variable="SNP_PIPELINE_CALLER_VERSION_DASHBOARD_PORT",
         notebook="marimo/caller_version_dashboard.py",
     ),
+    # The IBS page. Its container name and port are the ones the study's
+    # launcher used before the repositories were split, so a machine that still
+    # has that container gets it replaced rather than a second one beside it.
+    Launcher(
+        script="run_population_dashboard.sh",
+        container="giab-marimo-ibs",
+        port="2722",
+        port_variable="SNP_PIPELINE_POPULATION_DASHBOARD_PORT",
+        notebook="marimo/population_dashboard.py",
+    ),
 )
+POPULATION = LAUNCHERS[-1]
 
 
 class DashboardLaunchersTest(unittest.TestCase):
@@ -84,7 +96,11 @@ class DashboardLaunchersTest(unittest.TestCase):
             log = Path(tmp) / "podman.args"
             log.touch()
 
-            env = dict(os.environ)
+            env = {
+                name: value
+                for name, value in os.environ.items()
+                if not name.startswith("IBS_DASHBOARD_")
+            }
             env.pop("SNP_PIPELINE_WORKSPACE_ROOT", None)
             env.pop(launcher.port_variable, None)
             env.update(environment)
@@ -129,6 +145,14 @@ class DashboardLaunchersTest(unittest.TestCase):
     @staticmethod
     def _notebook(args: list[str]) -> str:
         return args[args.index("run", args.index("marimo")) + 1]
+
+    @staticmethod
+    def _environment(args: list[str]) -> list[str]:
+        return [
+            args[index + 1]
+            for index, value in enumerate(args[: args.index("marimo")])
+            if value in ("-e", "--env")
+        ]
 
     def test_defaults_to_this_repository_as_the_workspace(self) -> None:
         for launcher in LAUNCHERS:
@@ -194,6 +218,33 @@ class DashboardLaunchersTest(unittest.TestCase):
                 )
                 self.assertEqual(args[args.index("--port") + 1], "39999")
                 self.assertIn("http://example.test:39999", stdout)
+
+    def test_population_dashboard_hands_its_settings_to_the_page(self) -> None:
+        # The IBS page reads its results root and its scale bounds from
+        # IBS_DASHBOARD_* variables, and reports a retired one that is still
+        # exported. In a container it sees none of the host's environment, so
+        # the launcher passes on every one that is set -- and nothing else.
+        (args,), _ = self._run(POPULATION, {})
+        self.assertEqual(self._environment(args), ["GIAB_DASHBOARD_HOST=127.0.0.1"])
+
+        (args,), _ = self._run(
+            POPULATION,
+            {
+                "IBS_DASHBOARD_ROOT": "baselines/old caller/ibs_population_benchmark",
+                "IBS_DASHBOARD_DISTANCE_MAX_PAIRS": "500",
+                "IBS_DASHBOARD_DISTANCE_MAX_ROWS": "250000",
+                "NOT_A_DASHBOARD_SETTING": "1",
+            },
+        )
+        self.assertEqual(
+            sorted(self._environment(args)),
+            [
+                "GIAB_DASHBOARD_HOST=127.0.0.1",
+                "IBS_DASHBOARD_DISTANCE_MAX_PAIRS=500",
+                "IBS_DASHBOARD_DISTANCE_MAX_ROWS=250000",
+                "IBS_DASHBOARD_ROOT=baselines/old caller/ibs_population_benchmark",
+            ],
+        )
 
 
 if __name__ == "__main__":
