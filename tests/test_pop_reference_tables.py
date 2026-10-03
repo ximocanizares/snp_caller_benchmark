@@ -350,3 +350,173 @@ def test_reference_tables_keep_every_carrier_of_an_allele_written_on_two_rows(
     # haplotypes through one source ALT and is reference on the other row.
     assert {row["sample_id"]: row["gt"] for row in genotype_rows}["S3"] == "1/1"
     assert {row["sample_id"]: row["is_hom_alt"] for row in genotype_rows}["S3"] == "true"
+
+
+# ---------------------------------------------------------------------------
+# Where a decomposed row came from: INFO/IBS_REALIGNED_FROM and
+# INFO/IBS_ATOMIZED_FROM, written by the canonical normalization, and the one
+# thing the duplicate-row merge decides with them.
+# ---------------------------------------------------------------------------
+
+_ATOMIZED_FROM = "chr1|15|GTGTGTGTGTG|GTGTGTGTA,GTGTGTGTG,G,GTG,GTGTGTGTGTGTG"
+
+
+@pytest.mark.parametrize(
+    ("realigned_from", "atomized_from", "expected"),
+    (
+        # The record as atomized is the caller's own when realigning left it.
+        (None, "chr1|8|CGT|C|1", ("chr1|8|CGT|C", {1})),
+        # Realigning changed it: the caller's record is the realign pass's.
+        ("chr1|12|TGT|T", "chr1|8|CGT|C|1", ("chr1|12|TGT|T", {1})),
+        (None, f"{_ATOMIZED_FROM}|1,2", (_ATOMIZED_FROM, {1, 2})),
+        # Nothing atomized it, or no ALT reaches the row: no provenance.
+        ("chr1|12|TGT|T", None, None),
+        (None, ".", None),
+        (None, f"{_ATOMIZED_FROM}", None),
+        (None, f"{_ATOMIZED_FROM}|x", None),
+    ),
+)
+def test_a_rows_source_is_read_from_its_provenance_tags(
+    realigned_from: str | None, atomized_from: str | None, expected
+) -> None:
+    from snp_pipeline.pop_reference_tables import decomposed_row_source
+
+    source = decomposed_row_source(realigned_from=realigned_from, atomized_from=atomized_from)
+
+    if expected is None:
+        assert source is None
+    else:
+        assert (source.record, set(source.alt_indices)) == expected
+
+
+def _duplicate_entries(*genotypes: tuple[str, ...]):
+    """Rows of one allele_id as the writers hand them to the merge."""
+    entries = []
+    for row_genotypes in genotypes:
+        rows = []
+        for sample_id, gt in zip(("S1", "S2"), row_genotypes, strict=True):
+            dosage = "" if "." in gt else str(gt.count("1"))
+            rows.append({"sample_id": sample_id, "gt": gt, "dosage": dosage})
+        entries.append(({"allele_id": "chr1:8:CGT:C", "ac": "", "an": "", "af": ""}, rows))
+    return entries
+
+
+def _source(record: str, *alts: int):
+    from snp_pipeline.pop_reference_tables import DecomposedRowSource
+
+    return DecomposedRowSource(record=record, alt_indices=frozenset(alts))
+
+
+def test_copies_from_two_alts_of_one_record_are_summed() -> None:
+    """HG01782 at chr11:123865154: no haplotype is on both rows, so the sum is the genotype."""
+    from snp_pipeline.pop_reference_tables import merge_decomposed_allele_rows
+
+    summary, rows = merge_decomposed_allele_rows(
+        _duplicate_entries(("0/1", "0/0"), ("1/0", "0/1")),
+        allele_id="chr1:8:CGT:C",
+        sources=(_source(_ATOMIZED_FROM, 2), _source(_ATOMIZED_FROM, 1)),
+        context={"stage": "test"},
+    )
+
+    assert [(row["sample_id"], row["dosage"], row["gt"]) for row in rows] == [
+        ("S1", "2", "1/1"),
+        ("S2", "1", "0/1"),
+    ]
+    assert (summary["ac"], summary["an"]) == ("3", "4")
+
+
+@pytest.mark.parametrize(
+    "sources",
+    (
+        # Two source records: the one-unit deletion written at two offsets.
+        (_source("chr1|8|CGT|C", 1), _source("chr1|12|TGT|T", 1)),
+        # One record, but one ALT reaches both rows: a haplotype on both.
+        (_source(_ATOMIZED_FROM, 1, 2), _source(_ATOMIZED_FROM, 1)),
+        # One row without provenance: nothing says where it came from.
+        (_source(_ATOMIZED_FROM, 2), None),
+        # No provenance at all, which is every VCF the normalization did not write.
+        None,
+    ),
+    ids=("two_records", "shared_alt", "one_unknown", "none"),
+)
+def test_copies_the_rows_cannot_place_on_distinct_haplotypes_are_refused(sources) -> None:
+    from snp_pipeline.pop_reference_tables import merge_decomposed_allele_rows
+
+    with pytest.raises(InputValidationError) as raised:
+        merge_decomposed_allele_rows(
+            _duplicate_entries(("0/1", "0/0"), ("1/0", "0/0")),
+            allele_id="chr1:8:CGT:C",
+            sources=sources,
+            context={"stage": "test"},
+        )
+
+    assert raised.value.code == "IBS_DECOMPOSED_ALLELE_CARRIER_ON_SEVERAL_ROWS"
+    assert raised.value.context["sample_id"] == "S1"
+
+
+_PROVENANCE_VCF = (
+    "##fileformat=VCFv4.2\n"
+    "##contig=<ID=chr1,length=100>\n"
+    '##INFO=<ID=IBS_REALIGNED_FROM,Number=1,Type=String,Description="Original variant">\n'
+    '##INFO=<ID=IBS_ATOMIZED_FROM,Number=1,Type=String,Description="Original variant">\n'
+    '##INFO=<ID=DP,Number=1,Type=Integer,Description="Depth">\n'
+    '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+    "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n"
+    "chr1\t8\t.\tCGT\tC\t50\tPASS\tDP=3;IBS_ATOMIZED_FROM=chr1|8|CGT|C|1\tGT\t0/1\t0/0\n"
+    "chr1\t8\t.\tCGT\tC\t50\tPASS\tIBS_REALIGNED_FROM=chr1|12|TGT|T;"
+    "IBS_ATOMIZED_FROM=chr1|8|CGT|C|1\tGT\t0/1\t0/1\n"
+    "chr1\t9\t.\tG\tA\t50\tPASS\t.\tGT\t0/1\t0/0\n"
+)
+
+
+@pytest.mark.parametrize("suffix", (".vcf", ".bcf"))
+def test_both_readers_carry_each_records_source(tmp_path: Path, suffix: str) -> None:
+    """The VCF and the BCF reader agree, and a record with no tags has no source."""
+    import shutil
+    import subprocess
+
+    from snp_pipeline.pop_reference_tables import _iter_reference_records
+
+    plain = tmp_path / "provenance.vcf"
+    plain.write_text(_PROVENANCE_VCF, encoding="utf-8")
+    path = plain
+    if suffix == ".bcf":
+        if shutil.which("bcftools") is None:
+            pytest.skip("bcftools is not installed")
+        path = tmp_path / "provenance.bcf"
+        subprocess.run(
+            ["bcftools", "view", "--no-version", "-Ob", "-o", str(path), str(plain)],
+            check=True,
+            capture_output=True,
+        )
+
+    records = list(_iter_reference_records(path, expected_samples=("S1", "S2"), bcftools="bcftools"))
+
+    assert [
+        None if record.source is None else (record.source.record, set(record.source.alt_indices))
+        for record in records
+    ] == [("chr1|8|CGT|C", {1}), ("chr1|12|TGT|T", {1}), None]
+
+
+def test_a_bcf_that_declares_no_provenance_tags_still_reads(tmp_path: Path) -> None:
+    """Asking bcftools query for a tag the header lacks is an error, so it is not asked."""
+    import shutil
+    import subprocess
+
+    from snp_pipeline.pop_reference_tables import _iter_reference_records
+
+    if shutil.which("bcftools") is None:
+        pytest.skip("bcftools is not installed")
+    plain = tmp_path / "plain.vcf"
+    _write_reference_vcf(plain)
+    path = tmp_path / "plain.bcf"
+    subprocess.run(
+        ["bcftools", "view", "--no-version", "-Ob", "-o", str(path), str(plain)],
+        check=True,
+        capture_output=True,
+    )
+
+    records = list(_iter_reference_records(path, expected_samples=("S1", "S2"), bcftools="bcftools"))
+
+    assert len(records) == 3
+    assert {record.source for record in records} == {None}

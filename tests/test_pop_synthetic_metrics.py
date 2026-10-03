@@ -72,13 +72,14 @@ def test_synthetic_normalization_uses_canonical_bcftools_policy(tmp_path: Path) 
     ]
     # Realign, atomize a stretch of records at a time, then split: see
     # write_canonical_normalized_vcf and snp_pipeline.pop_atomize.
-    assert calls[1][:6] == [
+    assert calls[1][:7] == [
         "bcftools",
         "norm",
         "--no-version",
         "-f",
         str(config.reference_fasta),
-        "-Ou",
+        "--old-rec-tag",
+        "IBS_REALIGNED_FROM",
     ]
     assert calls[2][:5] == [
         "snp_pipeline.pop_atomize",

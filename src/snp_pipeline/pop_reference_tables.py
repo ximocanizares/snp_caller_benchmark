@@ -14,6 +14,8 @@ from typing import Any, Callable, Iterable, Iterator, Sequence
 
 from snp_pipeline.errors import CallerExecutionError, InputValidationError
 from snp_pipeline.population import (
+    POP_ATOMIZED_FROM_TAG,
+    POP_REALIGNED_FROM_TAG,
     PopDependencyFingerprint,
     PopulationConfig,
     build_pop_derived_artifact_fingerprint,
@@ -142,7 +144,76 @@ TRUTH_REFERENCE_CALLSET = "truth_reference"
 # of every table the rule can rewrite, for the reason
 # POP_PLOIDY_QUARANTINE_SCHEMA_VERSION is -- the fingerprint records output
 # paths and never output bytes.
-POP_DECOMPOSED_ALLELE_MERGE_SCHEMA_VERSION = "ibs-decomposed-allele-merge-v1"
+#
+# v2: a carrier with a copy on several rows of one allele is summed when the
+# rows' provenance places those copies on distinct haplotypes -- one source
+# record, no ALT of it on two rows -- instead of always being refused.
+POP_DECOMPOSED_ALLELE_MERGE_SCHEMA_VERSION = "ibs-decomposed-allele-merge-v2"
+
+
+@dataclass(frozen=True)
+class DecomposedRowSource:
+    """The caller record a decomposed row came from, and which of its ALTs reach it.
+
+    ``record`` is CHR|POS|REF|ALT as the caller wrote it. ``alt_indices`` are
+    1-based ALT indices of the record as the atomize pass received it, which
+    realigning never reorders. Read from the provenance the canonical
+    normalization writes; see POP_SOURCE_RECORD_TAGS in snp_pipeline.population.
+    """
+
+    record: str
+    alt_indices: frozenset[int]
+
+
+def decomposed_row_source(
+    *, realigned_from: str | None, atomized_from: str | None
+) -> DecomposedRowSource | None:
+    """A row's source from its INFO/IBS_REALIGNED_FROM and INFO/IBS_ATOMIZED_FROM.
+
+    None wherever the row cannot say: not atomized, or atomized with no ALT
+    reaching it, or a value that does not parse. None is never a guess -- the
+    merge treats it as "unknown" and refuses what it would have had to assume.
+    """
+    if not atomized_from or atomized_from == ".":
+        return None
+    fields = atomized_from.split("|")
+    if len(fields) != 5 or not fields[4]:
+        return None
+    try:
+        alt_indices = frozenset(int(index) for index in fields[4].split(","))
+    except ValueError:
+        return None
+    if not alt_indices or min(alt_indices) < 1:
+        return None
+    record = realigned_from if realigned_from and realigned_from != "." else "|".join(fields[:4])
+    return DecomposedRowSource(record=record, alt_indices=alt_indices)
+
+
+def _rows_hold_distinct_haplotypes(
+    sources: Sequence[DecomposedRowSource | None] | None, *, row_count: int
+) -> bool:
+    """Whether no haplotype can reach the allele through more than one of these rows.
+
+    True only when every row names one and the same source record and no ALT
+    of it reaches two rows. A haplotype carries one ALT of a record, so it then
+    reaches the allele through exactly one row, and a carrier's copies on
+    several rows are several haplotypes. Two records left-aligned onto one
+    allele name two records -- or, if the caller wrote the same record twice,
+    the same ALT on two rows -- and stay unresolved.
+    """
+    if sources is None or len(sources) != row_count:
+        return False
+    if any(source is None for source in sources):
+        return False
+    known = [source for source in sources if source is not None]
+    if len({source.record for source in known}) != 1:
+        return False
+    seen: set[int] = set()
+    for source in known:
+        if seen & source.alt_indices:
+            return False
+        seen |= source.alt_indices
+    return True
 
 
 @dataclass(frozen=True)
@@ -456,6 +527,7 @@ class _ReferenceRecord:
     filter_value: str
     genotypes: tuple[str, ...]
     sample_formats: tuple[dict[str, str], ...]
+    source: DecomposedRowSource | None = None
 
 
 def build_pop_reference_tables(
@@ -707,6 +779,7 @@ def _write_reference_tables(
                 # records. Insertion order is record order, so a coordinate
                 # with no duplicate writes exactly the rows it always did.
                 pending: dict[str, list[tuple[dict[str, str], list[dict[str, str]]]]] = {}
+                sources: dict[str, list[DecomposedRowSource | None]] = {}
                 for record in coordinate:
                     for alt_index, alt in enumerate(record.alts, start=1):
                         variant_type = classify_variant_type(record.ref, alt)
@@ -734,10 +807,12 @@ def _write_reference_tables(
                         pending.setdefault(allele_id, []).append(
                             (allele_summary, genotype_rows)
                         )
+                        sources.setdefault(allele_id, []).append(record.source)
                 for allele_id, entries in pending.items():
                     allele_summary, genotype_rows = merge_decomposed_allele_rows(
                         entries,
                         allele_id=allele_id,
+                        sources=sources[allele_id],
                         context={
                             "stage": "pop_reference_tables",
                             "reference_vcf": str(reference_path),
@@ -840,6 +915,7 @@ def merge_decomposed_allele_rows(
     entries: Sequence[tuple[dict[str, str], list[dict[str, str]]]],
     *,
     allele_id: str,
+    sources: Sequence[DecomposedRowSource | None] | None = None,
     quality_merger: Callable[[Sequence[dict[str, str]]], dict[str, str]] | None = None,
     context: dict[str, str],
 ) -> tuple[dict[str, str], list[dict[str, str]]]:
@@ -862,8 +938,11 @@ def merge_decomposed_allele_rows(
     unphased genotype its dosage means, because no source genotype describes
     the merged allele.
 
-    Summing is only sound while each sample draws its copies from at most one
-    row; see _refuse_carrier_on_several_rows for what happens when it does not.
+    Summing a sample's copies from several rows is sound only when they are
+    several haplotypes. ``sources``, one per entry, are the rows' provenance:
+    when it shows one source record with no ALT on two rows, every copy is a
+    different haplotype and is summed. Otherwise a sample may draw copies from
+    at most one row; see _refuse_carrier_on_several_rows for the rest.
 
     ``quality_merger`` decides the per-sample columns that describe the
     evidence rather than the cohort. It is handed the rows the merged genotype
@@ -875,6 +954,7 @@ def merge_decomposed_allele_rows(
     """
     if len(entries) == 1:
         return entries[0]
+    distinct_haplotypes = _rows_hold_distinct_haplotypes(sources, row_count=len(entries))
     allele_summary = dict(entries[0][0])
     merged_rows: list[dict[str, str]] = []
     ac = 0
@@ -885,7 +965,7 @@ def merge_decomposed_allele_rows(
         merged = dict(sample_rows[0])
         called = [row for row in sample_rows if row["dosage"] != ""]
         contributing = [row for row in called if row["dosage"] != "0"]
-        if len(contributing) > 1:
+        if len(contributing) > 1 and not distinct_haplotypes:
             raise _refuse_carrier_on_several_rows(
                 sample_rows,
                 contributing=contributing,
@@ -931,37 +1011,26 @@ def _refuse_carrier_on_several_rows(
 ) -> InputValidationError:
     """Refuse the one cell where summing the rows would be a guess.
 
-    Summing a sample's dosages assumes every row of an allele_id came from one
-    source record decomposing, so that a haplotype reaches the allele through
-    exactly one of them. That premise is not checked anywhere upstream and it
-    is not always true. Two *separate* source records can left-align onto the
-    same anchor -- a deletion of one repeat unit written at two offsets inside
-    the repeat is the plain case, and bcftools normalizes both to the same
-    chrom:pos:ref:alt. A sample heterozygous on each is then one haplotype
-    described twice, not two haplotypes, and summing would publish it as a
-    homozygote.
+    Summing a sample's dosages assumes the rows hold different haplotypes, so
+    that a haplotype reaches the allele through exactly one of them. That holds
+    when one source record decomposes and its ALTs reach the allele on separate
+    rows -- HG01782 at chr11:123865154, a 1/2 whose two ALTs both carry the
+    deletion -- and it fails when two *separate* source records left-align
+    onto the same anchor: a deletion of one repeat unit written at two offsets
+    inside the repeat is the plain case, and bcftools normalizes both to the
+    same chrom:pos:ref:alt. A sample heterozygous on each is then one haplotype
+    described twice, and summing would publish it as a homozygote.
 
-    The two situations are indistinguishable in this stream: the canonical
-    passes carry no record of which source record a split row came from, and
-    adding one would be a change to the normalization itself. So the sum is
-    taken only where the answer does not depend on which situation it is --
-    where at most one row gives the sample a copy -- and the cell where it does
-    is refused rather than guessed at. That refusal covers the case this merge
-    was written for as well, a sample carrying the allele through two ALTs of
-    one record, because nothing here can tell it from the other.
+    The rows' provenance (DecomposedRowSource) tells the two apart, and the
+    merge sums the first. This is what is left: rows from more than one source
+    record, an ALT reaching two rows, or a row with no provenance -- any VCF the
+    canonical normalization did not write. There the sum is taken only where
+    at most one row gives the sample a copy, and the cell where it does is
+    refused rather than guessed at.
 
     The ploidy guard does not catch this and is not a backstop for it: it finds
     samples pushed *above* their ploidy, and a heterozygote counted twice lands
     exactly at it.
-
-    Measured over the study's six callsets while the atomize pass was one
-    bcftools stream, no sample drew a copy from more than one row. With each
-    record atomized alone (pop_atomize) one cell does, in FreeBayes and in
-    join_per_sample alike: chr11:123865154:CGT:C for HG01782, a 1/2 whose two
-    ALTs both carry the deletion. Traced record by record, both rows come from
-    one source record, so the sum would be right -- but the carry-over had put
-    that coordinate in quarantine before it reached here, and now it is refused,
-    which stops both comparisons until the stream says where a row came from.
     """
     return InputValidationError(
         f"Merging the decomposed rows of {allele_id} would sum a copy of the "
@@ -1057,9 +1126,21 @@ def _iter_reference_records_from_bcf(
         path=path,
         path_context_key="reference_bcf",
     )
-    format_keys = _bcftools_query_format_keys(path, bcftools=bcftools)
+    header = _bcftools_header_text(path, bcftools=bcftools)
+    format_keys = _query_format_keys(header)
     query_sample_format = ":".join(f"%{key}" for key in format_keys)
-    query = f"%CHROM\t%POS\t%REF\t%ALT\t%QUAL\t%FILTER[\t{query_sample_format}]\n"
+    # Only the provenance tags the header declares: bcftools query refuses a tag
+    # it cannot find, and a BCF the canonical normalization did not write has
+    # none. Absent, they read as no source.
+    declared = _declared_info_ids(header)
+    provenance_tags = tuple(
+        tag for tag in (POP_REALIGNED_FROM_TAG, POP_ATOMIZED_FROM_TAG) if tag in declared
+    )
+    query_provenance = "".join(f"\t%INFO/{tag}" for tag in provenance_tags)
+    query = (
+        f"%CHROM\t%POS\t%REF\t%ALT\t%QUAL\t%FILTER{query_provenance}"
+        f"[\t{query_sample_format}]\n"
+    )
     command = [bcftools, "query", "-f", query, str(path)]
     try:
         process = subprocess.Popen(
@@ -1077,13 +1158,15 @@ def _iter_reference_records_from_bcf(
     assert process.stdout is not None
     for line_number, line in enumerate(process.stdout, start=1):
         fields = line.rstrip("\r\n").split("\t")
-        if len(fields) != 6 + len(observed_samples):
+        if len(fields) != 6 + len(provenance_tags) + len(observed_samples):
             raise InputValidationError(
                 "bcftools query returned an unexpected IBS reference table row.",
                 code="IBS_REFERENCE_TABLE_BCF_QUERY_ROW_INVALID",
                 context={"reference_bcf": str(path), "line_number": line_number},
             )
-        chrom, pos, ref, alt, qual, filter_value, *sample_values = fields
+        chrom, pos, ref, alt, qual, filter_value, *rest = fields
+        tags = dict(zip(provenance_tags, rest[: len(provenance_tags)], strict=True))
+        sample_values = rest[len(provenance_tags) :]
         if sample_indices is not None:
             sample_values = [sample_values[index] for index in sample_indices]
         sample_formats = []
@@ -1101,6 +1184,10 @@ def _iter_reference_records_from_bcf(
             filter_value=filter_value,
             genotypes=tuple(genotypes),
             sample_formats=tuple(sample_formats),
+            source=decomposed_row_source(
+                realigned_from=tags.get(POP_REALIGNED_FROM_TAG),
+                atomized_from=tags.get(POP_ATOMIZED_FROM_TAG),
+            ),
         )
     stderr = process.stderr.read() if process.stderr is not None else ""
     return_code = process.wait()
@@ -1132,7 +1219,7 @@ def _bcftools_sample_names(path: Path, *, bcftools: str) -> list[str]:
     return [line for line in completed.stdout.splitlines() if line]
 
 
-def _bcftools_query_format_keys(path: Path, *, bcftools: str) -> tuple[str, ...]:
+def _bcftools_header_text(path: Path, *, bcftools: str) -> str:
     command = [bcftools, "view", "-h", str(path)]
     try:
         completed = subprocess.run(command, check=True, capture_output=True, text=True)
@@ -1149,13 +1236,24 @@ def _bcftools_query_format_keys(path: Path, *, bcftools: str) -> tuple[str, ...]
             code="IBS_REFERENCE_TABLE_BCF_HEADER_FAILED",
             context={"command": command, "return_code": exc.returncode, "detail": detail},
         ) from exc
-    available = set()
-    for line in completed.stdout.splitlines():
-        if not line.startswith("##FORMAT=<ID="):
-            continue
-        format_id = line.removeprefix("##FORMAT=<ID=").split(",", 1)[0]
-        if format_id:
-            available.add(format_id)
+    return completed.stdout
+
+
+def _declared_ids(header: str, kind: str) -> set[str]:
+    prefix = f"##{kind}=<ID="
+    return {
+        line.removeprefix(prefix).split(",", 1)[0]
+        for line in header.splitlines()
+        if line.startswith(prefix)
+    } - {""}
+
+
+def _declared_info_ids(header: str) -> set[str]:
+    return _declared_ids(header, "INFO")
+
+
+def _query_format_keys(header: str) -> tuple[str, ...]:
+    available = _declared_ids(header, "FORMAT")
     return ("GT", *(key for key in ("GQ", "DP", "GL", "PL") if key in available))
 
 
@@ -1193,7 +1291,7 @@ def _record_from_fields(
     line_number: int,
     sample_indices: tuple[int, ...] | None = None,
 ) -> _ReferenceRecord:
-    chrom, pos, _id, ref, alt, qual, filter_value, _info, format_value, *sample_values = fields
+    chrom, pos, _id, ref, alt, qual, filter_value, info, format_value, *sample_values = fields
     if sample_indices is not None:
         sample_values = [sample_values[index] for index in sample_indices]
     format_keys = format_value.split(":")
@@ -1218,6 +1316,19 @@ def _record_from_fields(
         filter_value=filter_value,
         genotypes=tuple(genotypes),
         sample_formats=tuple(sample_formats),
+        source=_source_from_info(info),
+    )
+
+
+def _source_from_info(info: str) -> DecomposedRowSource | None:
+    values: dict[str, str] = {}
+    for entry in info.split(";"):
+        key, separator, value = entry.partition("=")
+        if separator and key in (POP_REALIGNED_FROM_TAG, POP_ATOMIZED_FROM_TAG):
+            values[key] = value
+    return decomposed_row_source(
+        realigned_from=values.get(POP_REALIGNED_FROM_TAG),
+        atomized_from=values.get(POP_ATOMIZED_FROM_TAG),
     )
 
 

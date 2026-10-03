@@ -194,6 +194,7 @@ def isolated_atomize_command(
     bcftools: str,
     atom_overlaps: str,
     no_header_provenance: str,
+    source_record_tag: str,
     source: Path,
     output: Path,
 ) -> tuple[str, ...]:
@@ -201,6 +202,9 @@ def isolated_atomize_command(
 
     After the driver word comes a bcftools command, the one every process runs
     with its own stretch for input and its own file for output.
+    ``source_record_tag`` names the INFO field ``--old-rec-tag`` writes on
+    every atomized row: the record it came from and which of its ALTs reach it.
+    The field is per record, so it adds nothing a stretch boundary could change.
     """
     return (
         ATOMIZE_PASS_DRIVER,
@@ -210,6 +214,8 @@ def isolated_atomize_command(
         "-a",
         "--atom-overlaps",
         atom_overlaps,
+        "--old-rec-tag",
+        source_record_tag,
         "-Ou",
         "-o",
         str(output),

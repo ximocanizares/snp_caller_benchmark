@@ -104,6 +104,7 @@ def test_the_recorded_command_is_the_driver_then_the_bcftools_each_process_runs(
         bcftools="bcftools",
         atom_overlaps="*",
         no_header_provenance="--no-version",
+        source_record_tag="IBS_ATOMIZED_FROM",
         source=tmp_path / "realigned.bcf",
         output=tmp_path / "atomized.bcf",
     )
@@ -115,6 +116,8 @@ def test_the_recorded_command_is_the_driver_then_the_bcftools_each_process_runs(
         "-a",
         "--atom-overlaps",
         "*",
+        "--old-rec-tag",
+        "IBS_ATOMIZED_FROM",
         "-Ou",
         "-o",
         str(tmp_path / "atomized.bcf"),
@@ -186,6 +189,7 @@ def _atomize(tmp_path: Path, source: Path, name: str, *, jobs: int) -> tuple[Pat
         bcftools="bcftools",
         atom_overlaps="*",
         no_header_provenance="--no-version",
+        source_record_tag="IBS_ATOMIZED_FROM",
         source=source,
         output=output,
     )
@@ -197,7 +201,10 @@ def _one_record_at_a_time(tmp_path: Path, rows: str) -> list[str]:
     for index, row in enumerate(rows.splitlines(keepends=True)):
         alone = _bcf(tmp_path, f"alone{index}", row)
         out = subprocess.run(
-            ["bcftools", "norm", "--no-version", "-a", "--atom-overlaps", "*", str(alone)],
+            [
+                "bcftools", "norm", "--no-version", "-a", "--atom-overlaps", "*",
+                "--old-rec-tag", "IBS_ATOMIZED_FROM", str(alone),
+            ],
             check=True,
             capture_output=True,
             text=True,
@@ -262,8 +269,8 @@ def test_one_stream_would_have_got_the_pair_wrong(tmp_path: Path) -> None:
     source = _bcf(tmp_path, "pair", rows)
     stream_output = tmp_path / "one_stream.bcf"
     subprocess.run(
-        ["bcftools", "norm", "--no-version", "-a", "--atom-overlaps", "*", "-Ou",
-         "-o", str(stream_output), str(source)],
+        ["bcftools", "norm", "--no-version", "-a", "--atom-overlaps", "*",
+         "--old-rec-tag", "IBS_ATOMIZED_FROM", "-Ou", "-o", str(stream_output), str(source)],
         check=True,
         capture_output=True,
     )
@@ -316,6 +323,7 @@ def test_a_failed_stretch_fails_the_pass_and_leaves_no_scratch(tmp_path: Path) -
             bcftools="bcftools",
             atom_overlaps="not-a-policy",
             no_header_provenance="--no-version",
+            source_record_tag="IBS_ATOMIZED_FROM",
             source=source,
             output=output,
         )

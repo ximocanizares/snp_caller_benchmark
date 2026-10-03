@@ -812,17 +812,13 @@ def test_caller_tables_refuse_to_sum_a_copy_that_came_from_several_rows(
 ) -> None:
     """Where summing would be a guess, it is refused rather than guessed at.
 
-    Summing assumes every row of an allele_id came from one source record
-    decomposing, so a haplotype reaches the allele through exactly one of them.
-    Two separate source records can left-align onto the same allele, and then a
-    sample heterozygous on each is one haplotype described twice. The
-    normalized stream carries no record of which source record a row came from,
-    so the two situations are indistinguishable and the cell is refused.
-
-    This also refuses the case the merge was written for -- a sample carrying
-    the allele through two ALTs of one record -- because nothing here can tell
-    it from the other. Measured over the study's six callsets, no sample draws
-    a copy from more than one row, so this refuses nothing published today.
+    Summing assumes the rows of an allele_id hold different haplotypes. Two
+    separate source records can left-align onto the same allele, and then a
+    sample heterozygous on each is one haplotype described twice. The canonical
+    normalization writes each row's source record, which tells that apart from
+    one record's ALTs reaching the allele on separate rows; this VCF is written
+    by hand and carries no provenance, so the two situations are
+    indistinguishable here and the cell is refused.
     """
     config_path = _write_population_config(tmp_path, sample_ids=_DUPLICATE_SAMPLES)
     reference_vcf, caller_vcf = _write_duplicate_allele_vcfs(

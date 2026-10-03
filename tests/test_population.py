@@ -443,18 +443,19 @@ def test_write_canonical_normalized_vcf_uses_common_bcftools_policy(tmp_path: Pa
     ]
     # Realign on its own, so the records the atomize pass splits the stream
     # after are the ones bcftools atomizes; see _normalization_pass_commands.
-    assert calls[1][:6] == [
+    assert calls[1][:7] == [
         "bcftools",
         "norm",
         "--no-version",
         "-f",
         str(config.reference_fasta),
-        "-Ou",
+        "--old-rec-tag",
+        "IBS_REALIGNED_FROM",
     ]
     # Atomize, then split: see write_canonical_normalized_vcf on why the order
     # is the policy and not an implementation detail. The atomize pass runs
     # bcftools a stretch of records at a time; see snp_pipeline.pop_atomize.
-    assert calls[2][:8] == [
+    assert calls[2][:10] == [
         "snp_pipeline.pop_atomize",
         "bcftools",
         "norm",
@@ -462,6 +463,8 @@ def test_write_canonical_normalized_vcf_uses_common_bcftools_policy(tmp_path: Pa
         "-a",
         "--atom-overlaps",
         "*",
+        "--old-rec-tag",
+        "IBS_ATOMIZED_FROM",
         "-Ou",
     ]
     assert calls[3][:7] == [
@@ -1983,6 +1986,21 @@ def test_caller_tables_refuse_a_copy_summed_from_two_source_records(
     ]
     assert len(duplicated) == 2
     assert [entry[3] for entry in duplicated] == [("0/1", "0/0"), ("0/1", "0/1")]
+    # And the rows say so: realigning moved the second record from chr1:12,
+    # so they name two source records, while the record each was atomized from
+    # is the same one and reaches the allele through the same ALT.
+    realigned_from = [
+        value
+        for pos, ref, alt, value in _info_values(normalized.output_vcf, "IBS_REALIGNED_FROM")
+        if (pos, ref, alt) == (8, "CGT", "C")
+    ]
+    assert sorted(realigned_from, key=str) == sorted([None, "chr1|12|TGT|T"], key=str)
+    atomized_from = {
+        value
+        for pos, ref, alt, value in _info_values(normalized.output_vcf, "IBS_ATOMIZED_FROM")
+        if (pos, ref, alt) == (8, "CGT", "C")
+    }
+    assert atomized_from == {"chr1|8|CGT|C|1"}
 
     # And the ploidy guard passes it, which is why this needs its own check.
     coordinates = list(
@@ -2012,6 +2030,162 @@ def test_caller_tables_refuse_a_copy_summed_from_two_source_records(
 
     assert excinfo.value.code == "IBS_DECOMPOSED_ALLELE_CARRIER_ON_SEVERAL_ROWS"
     assert excinfo.value.context["sample_id"] == "S1"
+
+
+# The study's FreeBayes record at chr11:123865154, reduced: the (GT)n record
+# above, whose first two ALTs both carry the same one-unit deletion at
+# different offsets of the repeat. S1 is 1/2, as HG01782 is, so it carries the
+# deletion on both haplotypes -- once through each ALT, and so once on each of
+# the two rows the split pass leaves at chr1:8:CGT:C. The other three ALTs are
+# what keep realignment from trimming the record down to one shared atom.
+_TWO_ALTS_ONE_RECORD_SAMPLES = ("S1", "S2")
+_TWO_ALTS_ONE_RECORD_ALTS = (
+    "CGTGTGTGTGTGTGTATGTGTGTGTGTGTGTGTGTGTA,"
+    "CGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTA,"
+    "CGTGTGTGTGTGTGTGTGTGTGTGTGTGTA,"
+    "CGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTA,"
+    "CGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTA"
+)
+_TWO_ALTS_ONE_RECORD_ROW = (
+    "chr1\t8\t.\tC" + "GT" * 19 + "A\t" + _TWO_ALTS_ONE_RECORD_ALTS
+    + "\t500\tPASS\t.\tGT\t1/2\t0/0\n"
+)
+
+
+def _info_values(path: Path, tag: str) -> list[tuple[int, str, str, str | None]]:
+    """(pos, ref, alt, value of INFO/tag or None) for every record of a VCF."""
+    rows = []
+    with gzip.open(path, "rt", encoding="utf-8") as handle:
+        for line in handle:
+            if line.startswith("#"):
+                continue
+            fields = line.rstrip("\n").split("\t")
+            info = dict(
+                entry.split("=", 1) if "=" in entry else (entry, "")
+                for entry in fields[7].split(";")
+            )
+            rows.append((int(fields[1]), fields[3], fields[4], info.get(tag)))
+    return rows
+
+
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
+def test_canonical_normalization_records_the_source_record_of_every_row(
+    tmp_path: Path,
+) -> None:
+    """Each decomposed row names the record it came from, and which of its ALTs.
+
+    The atomize pass writes INFO/IBS_ATOMIZED_FROM, CHR|POS|REF|ALT|ALT
+    indices, from the record it atomized; the realign pass before it writes
+    INFO/IBS_REALIGNED_FROM, the caller's own record, wherever realigning
+    changed it. Neither touches CHROM, POS, REF or ALT, so no allele_id moves:
+    the same fixture's alleles and genotypes are held equal to one process per
+    record elsewhere in this file, and that comparison reads no INFO.
+    """
+    config_path = _write_atomization_config(
+        tmp_path,
+        sample_ids=_TWO_ALTS_ONE_RECORD_SAMPLES,
+        contig=_REPEAT_FIXTURE_CONTIG,
+        sequence=_REPEAT_CONTIG,
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+    raw_vcf = tmp_path / "callers" / "freebayes" / "raw.vcf.gz"
+    _write_indexed_raw_vcf(
+        raw_vcf,
+        _TWO_ALTS_ONE_RECORD_ROW,
+        sample_ids=_TWO_ALTS_ONE_RECORD_SAMPLES,
+        contig=_REPEAT_FIXTURE_CONTIG,
+        sequence=_REPEAT_CONTIG,
+    )
+
+    normalized = write_canonical_normalized_vcf(config, raw_vcf=raw_vcf)
+
+    header = [
+        line
+        for line in gzip.open(normalized.output_vcf, "rt", encoding="utf-8")
+        if line.startswith("##INFO=<ID=IBS_")
+    ]
+    assert [line.split(",")[0] for line in header] == [
+        "##INFO=<ID=IBS_REALIGNED_FROM",
+        "##INFO=<ID=IBS_ATOMIZED_FROM",
+    ]
+    atomized = _info_values(normalized.output_vcf, "IBS_ATOMIZED_FROM")
+    assert all(value for *_, value in atomized), atomized
+    deletion = [value for pos, ref, alt, value in atomized if (pos, ref, alt) == (8, "CGT", "C")]
+    # One record, realigned before it was atomized, reached through ALT 1 on one
+    # row and ALT 2 on the other.
+    assert len(deletion) == 2
+    assert {value.rsplit("|", 1)[0] for value in deletion} == {
+        "chr1|15|GTGTGTGTGTG|GTGTGTGTA,GTGTGTGTG,G,GTG,GTGTGTGTGTGTG"
+    }
+    assert sorted(value.rsplit("|", 1)[1] for value in deletion) == ["1", "2"]
+    # Realigning trimmed the caller's record, so every row also names it as
+    # the caller wrote it.
+    realigned = {
+        value for *_, value in _info_values(normalized.output_vcf, "IBS_REALIGNED_FROM")
+    }
+    assert realigned == {"chr1|8|C" + "GT" * 19 + "A|" + _TWO_ALTS_ONE_RECORD_ALTS}
+
+
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
+def test_caller_tables_sum_a_carrier_whose_two_alts_reach_one_allele(
+    tmp_path: Path,
+) -> None:
+    """HG01782 at chr11:123865154: two copies of the deletion, one through each ALT.
+
+    The merge refused this cell while the stream could not say whether its two
+    rows came from one record. Each row now names its source record and the
+    ALTs that reach it: one record, ALT 1 on one row and ALT 2 on the other, so
+    no haplotype is on both rows and the sum is the genotype -- S1 carries the
+    deletion twice.
+    """
+    from snp_pipeline.pop_comparison import _write_caller_tables
+
+    config_path = _write_atomization_config(
+        tmp_path,
+        sample_ids=_TWO_ALTS_ONE_RECORD_SAMPLES,
+        contig=_REPEAT_FIXTURE_CONTIG,
+        sequence=_REPEAT_CONTIG,
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+    raw_vcf = tmp_path / "callers" / "freebayes" / "raw.vcf.gz"
+    _write_indexed_raw_vcf(
+        raw_vcf,
+        _TWO_ALTS_ONE_RECORD_ROW,
+        sample_ids=_TWO_ALTS_ONE_RECORD_SAMPLES,
+        contig=_REPEAT_FIXTURE_CONTIG,
+        sequence=_REPEAT_CONTIG,
+    )
+    normalized = write_canonical_normalized_vcf(config, raw_vcf=raw_vcf)
+    duplicated = [
+        entry
+        for entry in _read_normalized_records(normalized.output_vcf)
+        if (entry[0], entry[1], entry[2]) == (8, "CGT", "C")
+    ]
+    assert sorted(entry[3][0] for entry in duplicated) == ["0/1", "1/0"]
+
+    _, _, quarantine = _write_caller_tables(
+        config,
+        caller="freebayes",
+        caller_vcf=normalized.output_vcf,
+        allele_table=tmp_path / "tables" / "caller_alleles.tsv",
+        genotype_table=tmp_path / "tables" / "caller_genotypes.tsv",
+        bcftools="bcftools",
+        dry_run=False,
+    )
+
+    assert quarantine.coordinate_count == 0
+    deletion = [
+        row
+        for row in _read_table_rows(tmp_path / "tables" / "caller_alleles.tsv")
+        if row["allele_id"] == "chr1:8:CGT:C"
+    ]
+    assert [(row["ac"], row["an"]) for row in deletion] == [("2", "4")]
+    dosages = {
+        row["sample_id"]: (row["dosage"], row["gt"])
+        for row in _read_table_rows(tmp_path / "tables" / "caller_genotypes.tsv")
+        if row["allele_id"] == "chr1:8:CGT:C"
+    }
+    assert dosages == {"S1": ("2", "1/1"), "S2": ("0", "0/0")}
 
 
 # ---------------------------------------------------------------------------

@@ -227,6 +227,28 @@ class TruthGenotypeStateReport:
 POP_ATOM_OVERLAPS = "*"
 
 
+# Where each row of the canonical normalized VCF came from, written by bcftools'
+# --old-rec-tag as CHR|POS|REF|ALT[|ALT indices] and kept in the shipped VCF as
+# provenance. Neither touches CHROM, POS, REF or ALT, so no allele_id moves.
+#
+# IBS_ATOMIZED_FROM is written by the atomize pass on every row it atomizes: the
+# record it atomized and which of that record's ALTs reach the row. It is what
+# lets the duplicate-row merge tell a carrier reaching one allele through two
+# ALTs of one record (two haplotypes) from one haplotype described by two
+# records -- see merge_decomposed_allele_rows.
+#
+# IBS_REALIGNED_FROM is written by the realign pass before it, only where
+# realigning changed the record, and holds the record as the caller wrote it.
+# Without it the record IBS_ATOMIZED_FROM names would be the realigned one, and
+# two caller records that realign to the same record would read as one.
+#
+# Records bcftools does not atomize -- a star or symbolic allele, no ALT --
+# carry neither field from that pass, and their rows have no provenance.
+POP_REALIGNED_FROM_TAG = "IBS_REALIGNED_FROM"
+POP_ATOMIZED_FROM_TAG = "IBS_ATOMIZED_FROM"
+POP_SOURCE_RECORD_TAGS = (POP_REALIGNED_FROM_TAG, POP_ATOMIZED_FROM_TAG)
+
+
 # bcftools writes its own argv, and its version, into the header of whatever it
 # writes. The canonical normalization runs its passes inside a temporary
 # directory and moves the result into place, so the argv it would stamp names a
@@ -296,6 +318,7 @@ class CanonicalVcfNormalizationResult:
             "atomized": True,
             "atom_overlaps": POP_ATOM_OVERLAPS,
             "atomize_isolation": POP_ATOMIZE_ISOLATION_POLICY,
+            "source_record_tags": list(POP_SOURCE_RECORD_TAGS),
         }
 
 
@@ -335,6 +358,7 @@ class PopAnalysisBcfCacheResult:
             "atomized": True,
             "atom_overlaps": POP_ATOM_OVERLAPS,
             "atomize_isolation": POP_ATOMIZE_ISOLATION_POLICY,
+            "source_record_tags": list(POP_SOURCE_RECORD_TAGS),
         }
 
 
@@ -741,6 +765,11 @@ def write_canonical_normalized_vcf(
     a stream does not do that -- it carries a field of its atom array from one
     record to the next -- so the pass ends a bcftools process after every
     record that sets it; see snp_pipeline.pop_atomize.
+
+    Every atomized row carries INFO/IBS_ATOMIZED_FROM, and every row whose
+    record realigning changed carries INFO/IBS_REALIGNED_FROM: the record it
+    came from, as provenance in the shipped VCF and as what the duplicate-row
+    merge decides with. See POP_SOURCE_RECORD_TAGS.
     """
     normalized_vcf = output_vcf or raw_vcf.with_name("normalized.vcf.gz")
     normalized_index = Path(f"{normalized_vcf}.tbi")
@@ -784,6 +813,7 @@ def write_canonical_normalized_vcf(
             "atomized": True,
             "atom_overlaps": POP_ATOM_OVERLAPS,
             "atomize_isolation": POP_ATOMIZE_ISOLATION_POLICY,
+            "source_record_tags": list(POP_SOURCE_RECORD_TAGS),
             "output_type": "vcf.gz",
         },
         project_root=config.project_root,
@@ -916,6 +946,7 @@ def write_pop_analysis_bcf_cache(
             "atomized": True,
             "atom_overlaps": POP_ATOM_OVERLAPS,
             "atomize_isolation": POP_ATOMIZE_ISOLATION_POLICY,
+            "source_record_tags": list(POP_SOURCE_RECORD_TAGS),
             "output_type": "bcf",
             "index_type": "csi",
         },
@@ -2290,6 +2321,8 @@ def _normalization_pass_commands(
             NO_HEADER_PROVENANCE,
             "-f",
             str(config.reference_fasta),
+            "--old-rec-tag",
+            POP_REALIGNED_FROM_TAG,
             "-Ou",
             "-o",
             str(workspace.realigned_bcf),
@@ -2299,6 +2332,7 @@ def _normalization_pass_commands(
             bcftools=bcftools,
             atom_overlaps=POP_ATOM_OVERLAPS,
             no_header_provenance=NO_HEADER_PROVENANCE,
+            source_record_tag=POP_ATOMIZED_FROM_TAG,
             source=workspace.realigned_bcf,
             output=workspace.atomized_bcf,
         ),

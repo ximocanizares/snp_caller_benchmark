@@ -42,6 +42,7 @@ from snp_pipeline.pop_reference_tables import (
     STAR_ALLELE_VARIANT_TYPE,
     classify_variant_type,
     iter_coordinate_groups,
+    DecomposedRowSource,
     merge_decomposed_allele_rows,
     ploidy_quarantine_metadata,
     read_ploidy_quarantine_table,
@@ -589,6 +590,7 @@ def _write_caller_tables(
                 # decomposition can put one allele on two of this coordinate's
                 # records and last-wins would drop one row's carriers.
                 pending: dict[str, list[tuple[dict[str, str], list[dict[str, str]]]]] = {}
+                sources: dict[str, list[DecomposedRowSource | None]] = {}
                 for record in coordinate:
                     for alt_index, alt in enumerate(record.alts, start=1):
                         variant_type = classify_variant_type(record.ref, alt)
@@ -613,10 +615,12 @@ def _write_caller_tables(
                         pending.setdefault(allele_id, []).append(
                             (allele_summary, genotype_rows)
                         )
+                        sources.setdefault(allele_id, []).append(record.source)
                 for allele_id, entries in pending.items():
                     allele_summary, genotype_rows = merge_decomposed_allele_rows(
                         entries,
                         allele_id=allele_id,
+                        sources=sources[allele_id],
                         quality_merger=_merge_caller_quality,
                         context={
                             "stage": "ibs_caller_tables",
