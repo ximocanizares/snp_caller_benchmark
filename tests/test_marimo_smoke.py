@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -2490,57 +2491,113 @@ def _write_ibs_results_with_every_table(tmp_path: Path) -> Path:
     return root
 
 
-def _folded_table_labels(html: str) -> list[str]:
-    """The name in every "Show table: <name> (<n> rows)" control of ``html``.
+def _readable_html(html: str) -> str:
+    """``html`` with the escaping marimo nests a cell's markup in undone, as far as tags go.
 
-    An accordion's labels are HTML inside JSON inside an attribute.
+    An accordion's labels, a callout's body and a tab's names are HTML inside
+    JSON inside an attribute.
     """
-    readable = html_module.unescape(html_module.unescape(html)).replace("\\u003c", "<")
-    return re.findall(r"Show table: ([^<]+?) \(\d+ rows\)", readable)
+    return html_module.unescape(html_module.unescape(html)).replace("\\u003c", "<")
+
+
+def _folded_tables(html: str) -> list[tuple[str, int]]:
+    """The name and row count of every "Show table: <name> (<n> rows)" control of ``html``."""
+    return [
+        (name, int(rows))
+        for name, rows in re.findall(r"Show table: ([^<]+?) \((\d+) rows\)", _readable_html(html))
+    ]
+
+
+def _folded_table_labels(html: str) -> list[str]:
+    """The name in every "Show table: <name> (<n> rows)" control of ``html``."""
+    return [name for name, _rows in _folded_tables(html)]
 
 
 def _draws_a_figure(html: str) -> bool:
     return "data:image/png;base64," in html
 
 
-def test_every_ibs_table_is_folded_behind_a_control_that_names_it(tmp_path: Path) -> None:
-    """The IBS page opens no table for its reader; she opens the ones she wants.
+def assert_every_table_is_folded(
+    page: str,
+    *,
+    after_figure: Sequence[str] = (),
+    in_place: Sequence[str] = (),
+) -> None:
+    """The page opens no table for its reader; she opens the ones she wants.
 
     As on the GIAB trio page: every table sits inside an accordion labelled
-    "Show table: <name> (<n> rows)", and a table a figure draws is folded in
-    that figure's panel, after it. Banners, notes, headings, figures and
-    download buttons stay outside, seen without a click.
+    "Show table: <name> (<n> rows)", one control per table, and a table a
+    figure draws is folded in that figure's panel, after it. Banners, notes,
+    headings, figures and download buttons stay outside, seen without a click.
 
     "Every table" is any of the forms a page can draw one in -- a
     ``mo.ui.table``, ``mo.plain`` of a dataframe, which marimo draws as the
-    same element, and an HTML or markdown ``<table>``.
+    same element, and an HTML or markdown ``<table>``. ``after_figure`` and
+    ``in_place`` name, between them, every table the page draws on its
+    fixture; the first are the ones a figure draws.
     """
-    root = _write_ibs_results_with_every_table(tmp_path)
-    page = _population_page(root, tmp_path, "folded_tables")
     assert failed_cells(page) == [], failed_cells(page)
 
     tables = 0
-    labels: list[str] = []
+    folds: list[tuple[str, int]] = []
     for cell in session_cells(page):
         html = _cell_html(cell)
         tables += html.count("<marimo-table")
         outside = _outside_accordions(html)
-        readable = html_module.unescape(html_module.unescape(outside)).replace("\\u003c", "<")
         for element in ("<marimo-table", "<table"):
-            assert element not in readable, (element, _visible_text(outside)[:300])
-        cell_labels = _folded_table_labels(html)
-        labels.extend(cell_labels)
+            assert element not in _readable_html(outside), (
+                element,
+                _visible_text(outside)[:300],
+            )
+        cell_folds = _folded_tables(html)
+        folds.extend(cell_folds)
         # A table folded with its figure comes after it, as on the trio page.
-        for name in set(cell_labels) & set(IBS_TABLES_AFTER_THEIR_FIGURE):
+        readable = _readable_html(html)
+        for name in {name for name, _rows in cell_folds} & set(after_figure):
             assert _draws_a_figure(html), name
-            readable_html = html_module.unescape(html_module.unescape(html))
-            assert readable_html.index("data:image/png;base64,") < readable_html.index(
+            assert readable.index("data:image/png;base64,") < readable.index(
                 f"Show table: {name} ("
             ), name
 
     # One control per table, and every table the page draws is here.
-    assert len(labels) == tables, labels
-    assert sorted(labels) == sorted(IBS_TABLES_AFTER_THEIR_FIGURE + IBS_TABLES_IN_PLACE), labels
+    names = [name for name, _rows in folds]
+    assert len(names) == tables, names
+    assert sorted(names) == sorted([*after_figure, *in_place]), names
+    # A table with no rows is never folded: its note takes its place.
+    assert [name for name, rows in folds if rows == 0] == [], folds
+
+
+def text_in_view(page: str) -> str:
+    """Every word a reader sees without opening a fold, whitespace collapsed."""
+    return " ".join(
+        " ".join(
+            _visible_text(_outside_accordions(_cell_html(cell))) for cell in session_cells(page)
+        ).split()
+    )
+
+
+def assert_empty_states_in_view(page: str, notes: Sequence[str]) -> None:
+    """A note that says a table has no rows takes its place, in view; no fold is empty."""
+    assert failed_cells(page) == [], failed_cells(page)
+    visible = text_in_view(page)
+    for note in notes:
+        assert note in visible, note
+    empty_folds = [
+        name
+        for cell in session_cells(page)
+        for name, rows in _folded_tables(_cell_html(cell))
+        if rows == 0
+    ]
+    assert empty_folds == [], empty_folds
+
+
+def test_every_ibs_table_is_folded_behind_a_control_that_names_it(tmp_path: Path) -> None:
+    root = _write_ibs_results_with_every_table(tmp_path)
+    page = _population_page(root, tmp_path, "folded_tables")
+
+    assert_every_table_is_folded(
+        page, after_figure=IBS_TABLES_AFTER_THEIR_FIGURE, in_place=IBS_TABLES_IN_PLACE
+    )
 
 
 def test_the_ibs_page_keeps_its_empty_state_notes_in_view(tmp_path: Path) -> None:
@@ -2548,28 +2605,30 @@ def test_the_ibs_page_keeps_its_empty_state_notes_in_view(tmp_path: Path) -> Non
     root = tmp_path / "empty_ibs"
     root.mkdir()
     page = _population_page(root, tmp_path, "empty_notes")
-    assert failed_cells(page) == [], failed_cells(page)
 
-    visible = " ".join(
-        " ".join(_visible_text(_outside_accordions(_cell_html(cell))) for cell in session_cells(page))
-        .split()
+    assert_empty_states_in_view(
+        page,
+        (
+            "No global input manifest found.",
+            "No expected caller list in bundle manifest.",
+            "No caller run manifest found (",
+            "No caller run manifest found, so there are no caller outputs to list.",
+            "No executed runtime rows with positive timing.",
+            "No stage-level resource rows available.",
+            "No failed stages recorded in the loaded runtime tables.",
+            "No existing output paths found in manifests or runtime tables.",
+            "No allele_concordance_summary.tsv found under",
+            "No AF-bin concordance rows available.",
+            "No genotype_concordance_summary.tsv rows available.",
+            "No sample_concordance_summary.tsv rows available.",
+            "No allele_frequency_summary.tsv found under",
+            "No all-caller AF summary rows available.",
+            "No FILTER summary rows available.",
+            "No GQ source summary rows available.",
+            "No distance_matrix_correlation.tsv found under",
+            "Coordinates removed as impossible genotypes",
+            "No partitioned Parquet exports under",
+        ),
     )
-    for note in (
-        "No global input manifest found.",
-        "No expected caller list in bundle manifest.",
-        "No executed runtime rows with positive timing.",
-        "No stage-level resource rows available.",
-        "No failed stages recorded in the loaded runtime tables.",
-        "No existing output paths found in manifests or runtime tables.",
-        "No allele_concordance_summary.tsv found under",
-        "No AF-bin concordance rows available.",
-        "No genotype_concordance_summary.tsv rows available.",
-        "No sample_concordance_summary.tsv rows available.",
-        "No allele_frequency_summary.tsv found under",
-        "No all-caller AF summary rows available.",
-        "No FILTER summary rows available.",
-        "No GQ source summary rows available.",
-        "No distance_matrix_correlation.tsv found under",
-        "Coordinates removed as impossible genotypes",
-    ):
-        assert note in visible, note
+
+

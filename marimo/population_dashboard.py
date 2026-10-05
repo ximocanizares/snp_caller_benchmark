@@ -679,7 +679,9 @@ def _(
             folded_table("Expected callers", _expected_rows, page_size=10)
             if _expected_rows
             else mo.md("_No expected caller list in bundle manifest._"),
-            folded_table("Active callers", _caller_overview_rows, page_size=12),
+            folded_table("Active callers", _caller_overview_rows, page_size=12)
+            if _caller_overview_rows
+            else mo.md("_No caller run manifest found (`callers/<caller>/run_manifest.json`)._"),
         ]
     )
     return
@@ -705,7 +707,11 @@ def _(caller_manifests, folded_table, mo, short_label):
                 "memory_limit_enforced": resources.get("memory_limit_enforced", ""),
             }
         )
-    folded_table("Caller outputs", output_rows, page_size=10)
+    (
+        folded_table("Caller outputs", output_rows, page_size=10)
+        if output_rows
+        else mo.md("_No caller run manifest found, so there are no caller outputs to list._")
+    )
     return (output_rows,)
 
 
@@ -4158,7 +4164,9 @@ def _(
             mo.md("### Source Artifacts"),
             folded_table("Source artifacts", _source_artifact_rows, page_size=20),
             mo.md("### Partitioned Parquet Exports"),
-            folded_table("Partitioned Parquet exports", _parquet_artifact_rows, page_size=20),
+            folded_table("Partitioned Parquet exports", _parquet_artifact_rows, page_size=20)
+            if _parquet_artifact_rows
+            else mo.md("_No partitioned Parquet exports under `comparisons/<caller>/parquet/`._"),
         ]
     )
     return
