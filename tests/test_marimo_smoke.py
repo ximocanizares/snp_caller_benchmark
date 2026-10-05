@@ -2785,3 +2785,93 @@ def test_the_caller_version_page_keeps_its_empty_state_note_in_view(tmp_path: Pa
     )
 
     assert_empty_states_in_view(page, ("No paired series.",))
+
+
+def _write_contig_study(root: Path) -> dict[str, str]:
+    """One manifest whose reference, alignment and BED agree on one contig.
+
+    The alignment's header is read with ``samtools view -H``, so a stand-in
+    ``samtools`` that prints that header goes first on the page's PATH: the
+    page's tables are what is under test, not the tool. Returns that PATH.
+    """
+    for relative, text in {
+        "source/reference/ref.fa": ">chr1\nA\n",
+        "source/reference/ref.fa.fai": "chr1\t1\t6\t1\t2\n",
+        "source/bam/sample.bam": "alignment fixture\n",
+        "source/bam/sample.bam.bai": "alignment index fixture\n",
+        "source/regions/sample.bed": "chr1\t0\t1\n",
+    }.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    manifests = root / "config" / "manifests"
+    manifests.mkdir(parents=True)
+    (manifests / "manifest.fixture.freebayes.yaml").write_text(
+        json.dumps(
+            {
+                "run": {"run_id": "contig_fixture", "sample_id": "NA12878", "caller": "freebayes"},
+                "inputs": {
+                    "reference_build": "GRCh38",
+                    "reference_fasta": "source/reference/ref.fa",
+                    "reference_fasta_fai": "source/reference/ref.fa.fai",
+                    "reads_bam": "source/bam/sample.bam",
+                    "reads_bam_bai": "source/bam/sample.bam.bai",
+                    "intervals_bed": "source/regions/sample.bed",
+                },
+                "resources": {"threads": 1, "memory_gb": 1},
+                "runtime": {
+                    "telemetry_sampling_interval_seconds": 60,
+                    "calculate_output_checksums": False,
+                    "existing_output_policy": "reuse",
+                },
+                "params": {
+                    "model_type": None,
+                    "emit_gvcf": False,
+                    "min_base_quality": None,
+                    "min_mapping_quality": None,
+                },
+                "caller_args": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    tools = root / "bin"
+    tools.mkdir()
+    samtools = tools / "samtools"
+    samtools.write_text(
+        "#!/bin/sh\nprintf '@SQ\\tSN:chr1\\tLN:1\\n@RG\\tID:rg1\\tSM:NA12878\\n'\n",
+        encoding="utf-8",
+    )
+    samtools.chmod(0o755)
+    return {"PATH": f"{tools}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+
+def test_every_contig_table_is_folded_behind_a_control_that_names_it(tmp_path: Path) -> None:
+    path = _write_contig_study(tmp_path)
+    page = _export_notebook(
+        Path(__file__).resolve().parents[1] / "marimo" / "contig_compatibility_dashboard.py",
+        tmp_path / "unused_results",
+        tmp_path,
+        extra_env=path,
+        label="folded_tables",
+    )
+
+    assert "Compatible" in text_in_view(page)
+    assert_every_table_is_folded(page, in_place=("Inspected sources", "Evaluable contigs"))
+
+
+def test_the_contig_page_keeps_its_empty_state_notes_in_view(tmp_path: Path) -> None:
+    page = _export_notebook(
+        Path(__file__).resolve().parents[1] / "marimo" / "contig_compatibility_dashboard.py",
+        tmp_path / "unused_results",
+        tmp_path,
+        label="empty_notes",
+    )
+
+    assert_empty_states_in_view(
+        page,
+        (
+            "No manifest was inspected, so there are no sources to list.",
+            "No manifest was inspected, so there are no contigs to list.",
+        ),
+    )

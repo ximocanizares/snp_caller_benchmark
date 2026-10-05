@@ -14,7 +14,7 @@ def _():
     from snp_pipeline.config_loader import load_config
     from snp_pipeline.errors import PipelineError
     from snp_pipeline.reporting.caller_labels import caller_label
-    from snp_pipeline.reporting.dashboard_views import caller_table
+    from snp_pipeline.reporting.dashboard_views import folded_table
     from snp_pipeline.run_caller import build_contig_compatibility_report
 
     return (
@@ -22,7 +22,7 @@ def _():
         PipelineError,
         build_contig_compatibility_report,
         caller_label,
-        caller_table,
+        folded_table,
         json,
         load_config,
         mo,
@@ -161,10 +161,16 @@ def _(mo):
 
 
 @app.cell
-def _(caller_table, mo, report, validation_error):
-    caller_table(report["sources"], pagination=True) if validation_error is None else mo.md(
-        "_El resumen no está disponible hasta corregir la incompatibilidad._"
-    )
+def _(folded_table, mo, report, validation_error):
+    if validation_error is not None:
+        _sources_view = mo.md(
+            "_El resumen no está disponible hasta corregir la incompatibilidad._"
+        )
+    elif report["sources"]:
+        _sources_view = folded_table("Inspected sources", report["sources"], pagination=True)
+    else:
+        _sources_view = mo.md("_No manifest was inspected, so there are no sources to list._")
+    _sources_view
     return
 
 
@@ -180,10 +186,14 @@ def _(mo):
 
 
 @app.cell
-def _(caller_table, mo, report, validation_error):
-    caller_table(report["contigs"], pagination=True) if validation_error is None else mo.md(
-        "_No hay tabla de contigs porque la validación ha fallado._"
-    )
+def _(folded_table, mo, report, validation_error):
+    if validation_error is not None:
+        _contigs_view = mo.md("_No hay tabla de contigs porque la validación ha fallado._")
+    elif report["contigs"]:
+        _contigs_view = folded_table("Evaluable contigs", report["contigs"], pagination=True)
+    else:
+        _contigs_view = mo.md("_No manifest was inspected, so there are no contigs to list._")
+    _contigs_view
     return
 
 
