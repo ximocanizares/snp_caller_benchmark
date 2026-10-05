@@ -22,24 +22,22 @@ from snp_pipeline.benchmark.mendelian import MendelianRecord
 from snp_pipeline.errors import ReportingError
 from snp_pipeline.reporting.accuracy import CALLER_LABELS
 
-# The full-coverage run is labelled 300x whatever its measured coverage, as it
-# is everywhere on the trio pages: the subsampled points are 5x-100x.
-FULL_COVERAGE_LABEL = "300x"
-SUBSAMPLED_COVERAGE_MAX = 100.0
-FULL_COVERAGE_X = 300.0
-
-
 def trio_coverage_label(coverage: float) -> str:
-    """The label a coverage point carries on the trio pages."""
-    if coverage > SUBSAMPLED_COVERAGE_MAX:
-        return FULL_COVERAGE_LABEL
+    """The label a coverage point carries on the trio pages: its own value.
+
+    No coverage is the toolkit's full one. The coverage benchmark writes the
+    study's full coverage, from its results layout, into every row of the
+    full-coverage arm, so that arm's point is labelled and placed at the
+    layout's number; a downsampled arm above 100x is a point of its own, not
+    merged into it. A table written with another number for the same runs --
+    a measured coverage, say -- is another point, and the Pareto's missing
+    points say so rather than pairing it silently.
+    """
     return f"{int(coverage)}x" if float(coverage).is_integer() else f"{coverage:g}x"
 
 
 def trio_coverage_x(label: str) -> float:
     """Where a coverage label sits on a coverage axis."""
-    if label == FULL_COVERAGE_LABEL:
-        return FULL_COVERAGE_X
     return float(label.removesuffix("x"))
 
 

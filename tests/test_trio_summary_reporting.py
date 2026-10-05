@@ -90,10 +90,48 @@ def match(
 
 @pytest.mark.parametrize(
     ("coverage", "label"),
-    [(5.0, "5x"), (30.0, "30x"), (7.5, "7.5x"), (300.0, "300x"), (287.4, "300x")],
+    [(5.0, "5x"), (30.0, "30x"), (7.5, "7.5x"), (300.0, "300x"), (150.0, "150x"), (400.0, "400x")],
 )
-def test_the_trio_coverage_label_names_the_full_coverage_run_300x(coverage, label) -> None:
+def test_the_trio_coverage_label_names_each_coverage_by_its_own_value(coverage, label) -> None:
+    """No coverage is the toolkit's full one: 300x is a label only where the
+    rows say 300. The runner writes the study's full coverage, from its
+    results layout, into every full-coverage row."""
     assert trio_coverage_label(coverage) == label
+
+
+def test_a_downsampled_arm_above_100x_and_the_full_arm_are_two_points() -> None:
+    """A study with a 150x downsampled arm and a 400x full arm: two points at
+    their own x, not one merged under a label of another study's."""
+    records = [
+        AccuracyRecord(
+            run_id=f"coverage_{sample.lower()}_{coverage:g}x_seed{seed}",
+            caller="gatk",
+            sample_id=sample,
+            family_role=role,
+            variant_type="SNP",
+            region_stratum=TRIO_COMMON,
+            filter_mode="PASS",
+            coverage=coverage,
+            replicate=1,
+            truth_tp=90 if coverage == 400.0 else 80,
+            query_tp=90 if coverage == 400.0 else 80,
+            fp=1,
+            fn=10 if coverage == 400.0 else 20,
+        )
+        for coverage, seed in ((150.0, 42), (400.0, 7))
+        for sample, role in (("HG002", "child"), ("HG003", "father"))
+    ]
+
+    rows = accuracy_trend_rows(records, callers=("gatk",))
+
+    assert [(row["coverage"], row["coverage_x"], row["fn"]) for row in rows] == [
+        ("150x", 150.0, 40),
+        ("400x", 400.0, 20),
+    ]
+    assert [row["coverage"] for row in caller_output_trend_rows(records, callers=("gatk",))] == [
+        "150x",
+        "400x",
+    ]
 
 
 def test_a_coverage_point_with_a_mendelian_row_becomes_a_pareto_point() -> None:
@@ -505,17 +543,25 @@ def test_precision_recall_and_f1_are_the_mean_of_the_sample_rows_not_the_pooled_
     assert row["f1"] == pytest.approx((records[0].f1 + records[1].f1) / 2)
 
 
-def test_the_measured_coverage_of_a_point_is_the_mean_over_its_rows() -> None:
+def test_rows_at_other_coverages_are_other_points_not_one_full_point() -> None:
+    """A point is one coverage. Rows at 287x, 301x and 312x -- measured
+    coverages, say -- are three points, not one 300x point: nothing in them
+    says they are one arm, and 300x is no coverage of the toolkit's. The
+    coverage benchmark writes the study's own full coverage, from its results
+    layout, into every row of that arm, so its rows are one point."""
     records = [
         accuracy("gatk", "HG002", coverage=287.0),
         accuracy("gatk", "HG003", coverage=301.0),
         accuracy("gatk", "HG004", coverage=312.0),
     ]
 
-    [row] = accuracy_trend_rows(records, callers=("gatk",))
+    rows = accuracy_trend_rows(records, callers=("gatk",))
 
-    assert row["coverage"] == "300x"
-    assert row["measured_coverage"] == pytest.approx((287.0 + 301.0 + 312.0) / 3)
+    assert [(row["coverage"], row["coverage_x"], row["measured_coverage"]) for row in rows] == [
+        ("287x", 287.0, 287.0),
+        ("301x", 301.0, 301.0),
+        ("312x", 312.0, 312.0),
+    ]
 
 
 def test_a_replicate_without_truth_or_calls_has_zero_rates_not_an_error() -> None:
