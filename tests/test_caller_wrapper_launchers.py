@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
-MANAGED_CALLERS = ("freebayes", "gatk")
+MANAGED_CALLERS = ("freebayes", "gatk", "join_per_sample")
 
 STUB_PODMAN = """#!/usr/bin/env bash
 if [[ "$1 $2" == "container inspect" ]]; then
