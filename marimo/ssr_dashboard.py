@@ -13,7 +13,7 @@ def _():
 
     from snp_pipeline.benchmark.run_paths import FULL_COVERAGE
     from snp_pipeline.reporting.accuracy import CALLER_COLORS
-    from snp_pipeline.reporting.dashboard_views import caller_table
+    from snp_pipeline.reporting.dashboard_views import folded_table
     from snp_pipeline.reporting.export import figure_to_svg_bytes, rows_to_tsv_bytes
     from snp_pipeline.reporting.ssr_dashboard_tables import (
         BUILD_COMMAND,
@@ -58,13 +58,13 @@ def _():
         SSR_TOOL_MARKERS,
         STRATUM_LABELS,
         TABLE_DEFINITIONS,
-        caller_table,
         coverage_series,
         coverage_series_rows,
         coverage_text,
         error_type_breakdown,
         figure_to_svg_bytes,
         flag_count_rows,
+        folded_table,
         load_ssr_build_manifest,
         load_ssr_dashboard_tables,
         locus_explorer_rows,
@@ -330,9 +330,9 @@ def _(PERIOD_CLASS_LABELS, coverage_text, loci_rows, mo, truth_concordance_rows)
 
 @app.cell
 def _(
-    caller_table,
     dashboard_tables,
     empty_panel_note,
+    folded_table,
     loci_rows,
     locus_overview_rows,
     mo,
@@ -365,7 +365,7 @@ def _(
                     "change counts as reference length."
                 ),
                 _truth_note,
-                caller_table(_overview, selection=None, page_size=25),
+                folded_table("Loci overview", _overview, selection=None, page_size=25),
                 mo.download(
                     data=lambda: rows_to_tsv_bytes(_overview),
                     filename="ssr_loci_overview.tsv",
@@ -385,7 +385,7 @@ def _(
                     "rows inside one BED interval were genotyped; every other kind is "
                     "excluded, with its reason, as the loci manifest records it."
                 ),
-                caller_table(typed_region_rows, selection=None, page_size=25),
+                folded_table("Typed regions", typed_region_rows, selection=None, page_size=25),
             ]
         )
         if typed_region_rows
@@ -477,13 +477,13 @@ def _(
 @app.cell
 def _(
     TABLE_DEFINITIONS,
-    caller_table,
     coverage_series,
     coverage_series_rows,
     empty_panel_note,
     fig_truth_accuracy,
     figure_to_svg_bytes,
     flag_count_rows,
+    folded_table,
     mo,
     period_selector,
     rows_to_tsv_bytes,
@@ -576,39 +576,43 @@ def _(
                 ],
                 justify="start",
             ),
-            mo.accordion(
-                {
-                    "Per-seed rows": caller_table(_table, selection=None, page_size=15)
-                    if _table
-                    else empty_panel_note("No truth concordance rows.", "truth_concordance"),
-                    "Seed means and ranges plotted": caller_table(
-                        _series_rows, selection=None, page_size=15
-                    )
-                    if _series_rows
-                    else empty_panel_note("No truth concordance rows.", "truth_concordance"),
-                    "Loci flagged at a locus edge, per tool and coverage (seed means)": mo.vstack(
-                        [
-                            mo.md(
-                                "`placement_crosses_boundary`: "
-                                f"{_genotype_definitions['placement_crosses_boundary']}. "
-                                "`extends_beyond_locus`: "
-                                f"{_genotype_definitions['extends_beyond_locus']}. "
-                                "`flagged_loci` counts the loci where the truth or the tool "
-                                "has either flag: the ones the switch leaves out."
-                            ),
-                            caller_table(_flags, selection=None, page_size=15),
-                            mo.download(
-                                data=lambda: rows_to_tsv_bytes(_flags),
-                                filename="ssr_edge_flags.tsv",
-                                mimetype="text/tab-separated-values",
-                                label="Download flag counts TSV",
-                            ),
-                        ]
-                    )
-                    if _flags
-                    else empty_panel_note("No truth concordance rows.", "truth_concordance"),
-                }
-            ),
+            folded_table("Truth concordance per seed", _table, selection=None, page_size=15)
+            if _table
+            else empty_panel_note("No truth concordance rows.", "truth_concordance"),
+            folded_table(
+                "Truth accuracy seed means and ranges plotted",
+                _series_rows,
+                selection=None,
+                page_size=15,
+            )
+            if _series_rows
+            else empty_panel_note("No truth concordance rows.", "truth_concordance"),
+            mo.vstack(
+                [
+                    mo.md(
+                        "`placement_crosses_boundary`: "
+                        f"{_genotype_definitions['placement_crosses_boundary']}. "
+                        "`extends_beyond_locus`: "
+                        f"{_genotype_definitions['extends_beyond_locus']}. "
+                        "`flagged_loci` counts the loci where the truth or the tool "
+                        "has either flag: the ones the switch leaves out."
+                    ),
+                    folded_table(
+                        "Loci flagged at a locus edge, per tool and coverage (seed means)",
+                        _flags,
+                        selection=None,
+                        page_size=15,
+                    ),
+                    mo.download(
+                        data=lambda: rows_to_tsv_bytes(_flags),
+                        filename="ssr_edge_flags.tsv",
+                        mimetype="text/tab-separated-values",
+                        label="Download flag counts TSV",
+                    ),
+                ]
+            )
+            if _flags
+            else empty_panel_note("No truth concordance rows.", "truth_concordance"),
         ]
     )
     return
@@ -742,11 +746,11 @@ def _(
     ERROR_TYPES,
     ERROR_TYPE_LABELS,
     TABLE_DEFINITIONS,
-    caller_table,
     empty_panel_note,
     error_rows,
     fig_error_types,
     figure_to_svg_bytes,
+    folded_table,
     mo,
     rows_to_tsv_bytes,
 ):
@@ -789,7 +793,7 @@ def _(
                 ],
                 justify="start",
             ),
-            caller_table(_table, selection=None)
+            folded_table("Error types of discordant called genotypes", _table, selection=None)
             if _table
             else empty_panel_note("No truth concordance rows.", "truth_concordance"),
         ]
@@ -879,7 +883,6 @@ def _(
 @app.cell
 def _(
     TABLE_DEFINITIONS,
-    caller_table,
     consistency_metrics,
     coverage_consistency_rows,
     coverage_series,
@@ -887,6 +890,7 @@ def _(
     empty_panel_note,
     fig_consistency,
     figure_to_svg_bytes,
+    folded_table,
     mo,
     period_selector,
     rows_to_tsv_bytes,
@@ -945,17 +949,14 @@ def _(
                 ],
                 justify="start",
             ),
-            mo.accordion(
-                {
-                    "Seed means and ranges plotted": caller_table(
-                        _series_rows, selection=None, page_size=15
-                    )
-                    if _series_rows
-                    else empty_panel_note(
-                        "No coverage consistency rows.", "coverage_consistency"
-                    ),
-                }
-            ),
+            folded_table(
+                "Coverage robustness seed means and ranges plotted",
+                _series_rows,
+                selection=None,
+                page_size=15,
+            )
+            if _series_rows
+            else empty_panel_note("No coverage consistency rows.", "coverage_consistency"),
         ]
     )
     return
@@ -1115,11 +1116,11 @@ def _(
 @app.cell
 def _(
     TABLE_DEFINITIONS,
-    caller_table,
     concordance_matrix,
     empty_panel_note,
     fig_concordance,
     figure_to_svg_bytes,
+    folded_table,
     mo,
     rows_to_tsv_bytes,
     selected_locus_set,
@@ -1167,7 +1168,7 @@ def _(
                 ],
                 justify="start",
             ),
-            caller_table(_table, selection=None, page_size=10)
+            folded_table("Tool concordance heatmap", _table, selection=None, page_size=10)
             if _table
             else empty_panel_note("No tool concordance rows.", "tool_concordance"),
         ]
@@ -1298,10 +1299,10 @@ def _(
 @app.cell
 def _(
     TABLE_DEFINITIONS,
-    caller_table,
     empty_panel_note,
     fig_strata,
     figure_to_svg_bytes,
+    folded_table,
     mo,
     rows_to_tsv_bytes,
     stratum_metric_selector,
@@ -1394,7 +1395,9 @@ def _(
                 ],
                 justify="start",
             ),
-            caller_table(_table, selection=None, page_size=15)
+            folded_table(
+                "Small-variant accuracy by stratum", _table, selection=None, page_size=15
+            )
             if _table
             else empty_panel_note("No small-variant stratum rows.", "small_variant_strata"),
         ]
@@ -1434,12 +1437,12 @@ def _(PERIOD_CLASS_LABELS, coverage_text, genotype_rows, loci_rows, mo):
 
 @app.cell
 def _(
-    caller_table,
     empty_panel_note,
     explorer_cell,
     explorer_discordant,
     explorer_period,
     explorer_sample,
+    folded_table,
     genotype_rows,
     loci_rows,
     locus_explorer_rows,
@@ -1479,7 +1482,7 @@ def _(
             ),
             mo.vstack(
                 [
-                    caller_table(explorer_rows, selection=None, page_size=20),
+                    folded_table("Loci of this cell", explorer_rows, selection=None, page_size=20),
                     mo.download(
                         data=lambda: rows_to_tsv_bytes(explorer_rows),
                         filename=(
@@ -1505,9 +1508,9 @@ def _(
 def _(
     BUILD_COMMAND,
     build_manifest,
-    caller_table,
     dashboard_tables,
     empty_panel_note,
+    folded_table,
     input_run_rows,
     mo,
     rows_to_tsv_bytes,
@@ -1619,17 +1622,17 @@ def _(
             mo.md("## Provenance"),
             _summary,
             mo.md("### Tools, versions and images"),
-            caller_table(_identity_rows, selection=None)
+            folded_table("Tools, versions and images", _identity_rows, selection=None)
             if _identity_rows
             else mo.md("_No run identities: the build manifest is absent._"),
             mo.md("### Loci provenance"),
-            caller_table(_loci_rows, selection=None)
+            folded_table("Loci provenance", _loci_rows, selection=None)
             if _loci_rows
             else mo.md("_No loci provenance: the build manifest is absent._"),
             mo.md("### Input runs"),
             mo.vstack(
                 [
-                    caller_table(input_run_rows, selection=None, page_size=10),
+                    folded_table("Input runs", input_run_rows, selection=None, page_size=10),
                     mo.download(
                         data=lambda: rows_to_tsv_bytes(input_run_rows),
                         filename="ssr_input_runs.tsv",
@@ -1641,7 +1644,7 @@ def _(
             if input_run_rows
             else empty_panel_note("No input-run table.", "input_runs"),
             mo.md("### Tables this page read"),
-            caller_table(_table_audit, selection=None),
+            folded_table("Tables this page read", _table_audit, selection=None),
             _rules_view,
         ]
     )

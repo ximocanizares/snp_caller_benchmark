@@ -13,12 +13,16 @@ import csv
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from test_marimo_smoke import (  # noqa: E402
     _export_notebook,
     _population_page_text,
     _rendered_tables,
+    assert_empty_states_in_view,
+    assert_every_table_is_folded,
     cell_images,
     failed_cells,
 )
@@ -48,6 +52,20 @@ def render(root: Path, tmp_path: Path, label: str) -> str:
     )
 
 
+@pytest.fixture(scope="module")
+def empty_page(tmp_path_factory) -> str:
+    tmp_path = tmp_path_factory.mktemp("ssr_empty")
+    return render(tmp_path / "no_tables", tmp_path, "empty")
+
+
+@pytest.fixture(scope="module")
+def built_page(tmp_path_factory) -> str:
+    tmp_path = tmp_path_factory.mktemp("ssr_built")
+    study = write_study(tmp_path)
+    build(study)
+    return render(study.tables.parent, tmp_path, "built")
+
+
 def test_the_page_opens_no_vcf_and_derives_no_genotype() -> None:
     source = NOTEBOOK.read_text(encoding="utf-8")
     tree = ast.parse(source)
@@ -68,8 +86,8 @@ def test_the_page_opens_no_vcf_and_derives_no_genotype() -> None:
         assert name not in source, name
 
 
-def test_an_empty_tree_renders_every_section_and_says_nothing_is_built(tmp_path: Path) -> None:
-    page = render(tmp_path / "no_tables", tmp_path, "empty")
+def test_an_empty_tree_renders_every_section_and_says_nothing_is_built(empty_page: str) -> None:
+    page = empty_page
     assert failed_cells(page) == [], failed_cells(page)
     text = _population_page_text(page)
     assert "No SSR benchmark tables" in text
@@ -84,10 +102,8 @@ def test_an_empty_tree_renders_every_section_and_says_nothing_is_built(tmp_path:
     assert "No genotypes" in text
 
 
-def test_a_built_study_renders_every_section_with_data(tmp_path: Path) -> None:
-    study = write_study(tmp_path)
-    build(study)
-    page = render(study.tables.parent, tmp_path, "built")
+def test_a_built_study_renders_every_section_with_data(built_page: str) -> None:
+    page = built_page
     assert failed_cells(page) == [], failed_cells(page)
     text = _population_page_text(page)
     for section in SECTIONS:
@@ -136,3 +152,51 @@ def test_a_refused_table_costs_its_own_panels_and_says_why(tmp_path: Path) -> No
     ]
     # The heatmap and the pair-agreement chart, nothing else.
     assert len(differing) == 1, differing
+
+
+# Every table the page draws on a built study. The first are folded in the
+# panel of the figure that draws them, after it; the rest where they stand.
+SSR_TABLES_AFTER_THEIR_FIGURE = (
+    "Truth concordance per seed",
+    "Truth accuracy seed means and ranges plotted",
+    "Loci flagged at a locus edge, per tool and coverage (seed means)",
+    "Error types of discordant called genotypes",
+    "Coverage robustness seed means and ranges plotted",
+    "Tool concordance heatmap",
+    "Small-variant accuracy by stratum",
+)
+SSR_TABLES_IN_PLACE = (
+    "Loci overview",
+    "Typed regions",
+    "Loci of this cell",
+    "Tools, versions and images",
+    "Loci provenance",
+    "Input runs",
+    "Tables this page read",
+)
+
+
+def test_every_table_is_folded_behind_a_control_that_names_it(built_page: str) -> None:
+    """As on the GIAB trio page: no table open, one "Show table" control each."""
+    assert_every_table_is_folded(
+        built_page, after_figure=SSR_TABLES_AFTER_THEIR_FIGURE, in_place=SSR_TABLES_IN_PLACE
+    )
+
+
+def test_every_empty_state_note_stays_in_view(empty_page: str) -> None:
+    """A table with no rows is not folded: the note saying why stands in its place."""
+    assert_empty_states_in_view(
+        empty_page,
+        (
+            "No loci table: nothing to count.",
+            "No typed-region summary.",
+            "No truth concordance rows.",
+            "No coverage consistency rows.",
+            "No tool concordance rows.",
+            "No small-variant stratum rows.",
+            "No genotypes for this sample and cell",
+            "No run identities: the build manifest is absent.",
+            "No loci provenance: the build manifest is absent.",
+            "No input-run table.",
+        ),
+    )
