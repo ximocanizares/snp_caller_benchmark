@@ -503,7 +503,10 @@ def load_population_config(
         )
 
     return PopulationConfig(
-        config_path=path,
+        # Named as the caller named it, from where it was named: every stage
+        # fingerprints it against the study root, and a path relative to a
+        # subdirectory would name another file there.
+        config_path=path.absolute(),
         project_root=root,
         benchmark_id=benchmark_id,
         reference_fasta=reference_fasta,
@@ -2634,8 +2637,16 @@ def _runtime_path(project_root: Path, path: Path) -> Path:
 
 
 def _relative_or_absolute(project_root: Path, path: Path) -> str:
+    """``path`` relative to the study when it is inside it, else as given.
+
+    A relative path is the study's, as _runtime_path reads it, never the
+    working directory's: a run started from a subdirectory would otherwise
+    record sub/results/... and fingerprint a different path.
+    """
     try:
-        return path.resolve().relative_to(project_root.resolve()).as_posix()
+        return _runtime_path(project_root, path).resolve().relative_to(
+            project_root.resolve()
+        ).as_posix()
     except ValueError:
         return path.as_posix()
 

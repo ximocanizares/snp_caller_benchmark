@@ -5,7 +5,8 @@ its inputs by size and mtime. So an input the runner writes itself -- a
 partition BED, a gVCF list, a sample map -- must be left alone when its bytes
 are the same, or the stage that reads it is made again on every invocation:
 GLnexus after every DeepVariant run, and with a single_bed partition every
-DeepVariant and GATK stage.
+DeepVariant and GATK stage. And a run started from somewhere inside the study
+must fingerprint the same paths a run from its root does.
 
 The callers are stubbed as in test_pop_run_provenance.
 """
@@ -20,6 +21,7 @@ import pytest
 from conftest import FakePodman
 from snp_pipeline.population import load_population_config
 from test_pop_run_provenance import (
+    CALLERS,
     MODULES,
     _install_fake_callers,
     _run,
@@ -108,3 +110,33 @@ def test_an_unchanged_rerun_reuses_every_stage(
 
     assert executed == [], "an unchanged rerun made stages again"
     assert _fingerprints(output_dir) == first
+
+
+@pytest.mark.parametrize("caller", CALLERS)
+def test_a_run_from_inside_the_study_fingerprints_what_a_run_from_its_root_does(
+    caller: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
+) -> None:
+    """Started from a subdirectory, with the configuration named relative to it
+    as a shell there would name it: the same fingerprints, so nothing is made
+    again, and no recorded path names the subdirectory."""
+    _config(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    config = load_population_config(Path("ibs.yaml"), project_root=tmp_path)
+    output_dir = tmp_path / "results" / "callers" / caller
+    executed = _install_fake_callers(monkeypatch, MODULES[caller])
+    _run(caller, config, output_dir)
+    from_root = _fingerprints(output_dir)
+
+    subdirectory = tmp_path / "sub"
+    subdirectory.mkdir()
+    monkeypatch.chdir(subdirectory)
+    config = load_population_config(Path("../ibs.yaml"), project_root=tmp_path)
+    executed.clear()
+    _run(caller, config, output_dir)
+
+    assert executed == []
+    assert _fingerprints(output_dir) == from_root
+    for sidecar in output_dir.rglob("*.fingerprint.json"):
+        payload = json.loads(sidecar.read_text())["payload"]
+        paths = [entry["path"] for entry in payload.get("inputs", [])]
+        assert not any(path.startswith(("sub/", "../")) for path in paths), (sidecar, paths)
