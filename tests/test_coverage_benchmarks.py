@@ -493,9 +493,9 @@ def test_analysis_bcf_cache_is_created_and_reused(
         )
     )
     assert metadata["artifact_type"] == "analysis_normalized_bcf"
-    assert str(input_vcf) in metadata["inputs"]
-    assert str(output_bcf) in metadata["outputs"]
-    assert str(coverage_benchmarks.normalized_bcf_index_path(output_bcf)) in metadata[
+    assert coverage_benchmarks.cache_key(input_vcf) in metadata["inputs"]
+    assert coverage_benchmarks.cache_key(output_bcf) in metadata["outputs"]
+    assert coverage_benchmarks.cache_key(coverage_benchmarks.normalized_bcf_index_path(output_bcf)) in metadata[
         "outputs"
     ]
 
@@ -601,15 +601,15 @@ def test_quality_table_uses_analysis_bcf_caches(
         )
     )
     assert metadata["artifact_type"] == "quality_fragment"
-    assert str(query_bcf) in metadata["inputs"]
-    assert str(truth_bcf) in metadata["inputs"]
+    assert coverage_benchmarks.cache_key(query_bcf) in metadata["inputs"]
+    assert coverage_benchmarks.cache_key(truth_bcf) in metadata["inputs"]
     table_metadata = json.loads(
         coverage_benchmarks.dependency_manifest_path(output_path).read_text(
             encoding="utf-8",
         )
     )
     assert table_metadata["artifact_type"] == "quality_table"
-    assert str(quality_cache_path) in table_metadata["inputs"]
+    assert coverage_benchmarks.cache_key(quality_cache_path) in table_metadata["inputs"]
 
     histogram_path = output_path.parent / "qual_histograms.tsv"
     sweep_path = output_path.parent / "qual_threshold_sweeps.tsv"
@@ -685,8 +685,8 @@ def test_quality_table_uses_analysis_bcf_caches(
                 encoding="utf-8",
             )
         )
-        assert str(output_path) in metadata["inputs"]
-        assert str(materialized_path) in metadata["outputs"]
+        assert coverage_benchmarks.cache_key(output_path) in metadata["inputs"]
+        assert coverage_benchmarks.cache_key(materialized_path) in metadata["outputs"]
 
 
 _FIXTURE_CALLERS = ("deepvariant", "gatk", "freebayes", "join_per_sample")
@@ -1569,3 +1569,120 @@ def test_a_rebuild_command_a_page_shows_runs_the_runner_as_it_is(command: str) -
 
     assert "--config" in flags
     assert set(flags) <= known, set(flags) - known
+
+
+# -- cache keys do not depend on how the machine spells its paths --------------------
+#
+# The same files reached through relative roots and through absolute ones are
+# the same inputs. A manifest keyed on the spelling would rebuild every cache
+# when a machine configuration switched one for the other.
+
+
+def absolute_plan(root: Path, plan: CoverageBenchmarkPlan = FIXTURE_PLAN) -> CoverageBenchmarkPlan:
+    """``plan`` with every path spelled absolute under ``root``: the same files."""
+    from dataclasses import replace
+
+    return replace(
+        plan,
+        results_root=root / plan.results_root,
+        reference_fasta=root / plan.reference_fasta,
+        vcfeval_sdf=root / plan.vcfeval_sdf,
+        region_beds={s: root / p for s, p in plan.region_beds.items()},
+        truth_vcfs={s: root / p for s, p in plan.truth_vcfs.items()},
+    )
+
+
+@pytest.mark.parametrize("first", ["relative", "absolute"])
+def test_an_accuracy_fragment_is_reused_whatever_the_spelling_of_its_paths(
+    tmp_path: Path, monkeypatch, capsys, first: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    plans = {"relative": FIXTURE_PLAN, "absolute": absolute_plan(tmp_path)}
+    second = "absolute" if first == "relative" else "relative"
+    job = coverage_benchmarks.BenchmarkJob(sample_id="HG002", caller="gatk", coverage=10.0, seed=43)
+    write_happy_summary(plans[first].happy_summary("HG002", "gatk", 10.0, 43))
+    coverage_benchmarks.load_or_build_accuracy_fragment(
+        job, plan=plans[first], force_accuracy=False
+    )
+    fragment = tmp_path / FIXTURE_PLAN.accuracy_fragment_path("HG002", "gatk", 10.0, 43)
+    built = fragment.stat().st_mtime_ns
+    capsys.readouterr()
+
+    coverage_benchmarks.load_or_build_accuracy_fragment(
+        job, plan=plans[second], force_accuracy=False
+    )
+
+    assert "REUSE accuracy fragment" in capsys.readouterr().out
+    assert fragment.stat().st_mtime_ns == built
+
+
+@pytest.mark.parametrize("first", ["relative", "absolute"])
+def test_quality_caches_are_reused_whatever_the_spelling_of_their_paths(
+    tmp_path: Path, monkeypatch, capsys, first: str
+) -> None:
+    """The analysis BCFs and the quality fragment, built under one spelling of
+    the machine's paths, are fresh under the other."""
+    monkeypatch.chdir(tmp_path)
+    plans = {"relative": FIXTURE_PLAN, "absolute": absolute_plan(tmp_path)}
+    second = "absolute" if first == "relative" else "relative"
+    sample_id, caller, coverage, seed = "HG002", "gatk", 5.0, 42
+    write_text_file(
+        tmp_path / FIXTURE_PLAN.query_vcf(sample_id, caller, coverage, seed),
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG002\n"
+        "chr1\t10\t.\tA\tC\t30\tPASS\t.\tGT:GQ:DP\t0/1:61:22\n",
+    )
+    write_text_file(
+        tmp_path / FIXTURE_PLAN.truth_vcf(sample_id),
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG002\n"
+        "chr1\t10\t.\tA\tC\t50\tPASS\t.\tGT:GQ:DP\t0/1:99:30\n",
+    )
+    for path in (FIXTURE_PLAN.reference_fasta, FIXTURE_PLAN.region_bed(sample_id)):
+        write_text_file(tmp_path / path)
+    builds: list[tuple[Path, Path]] = []
+    monkeypatch.setattr(
+        coverage_benchmarks, "write_normalized_bcf", fake_write_normalized_bcf_factory(builds)
+    )
+    monkeypatch.setattr(
+        coverage_benchmarks,
+        "load_normalized_bcf",
+        lambda path, *, bcftools="bcftools": [NormalizedVariant("chr1", 10, "A", "C", 30.0)],
+    )
+
+    def build(plan: CoverageBenchmarkPlan) -> None:
+        coverage_benchmarks.build_quality_table(
+            plan=plan,
+            samples=(sample_id,),
+            callers=(caller,),
+            coverages=(coverage,),
+            seeds=(seed,),
+            output_path=tmp_path / "tables" / "quality.tsv",
+            bcftools="bcftools",
+            force_quality=False,
+            force_analysis_cache=False,
+        )
+
+    build(plans[first])
+    assert len(builds) == 2  # the truth BCF and the query BCF
+    capsys.readouterr()
+
+    build(plans[second])
+
+    assert len(builds) == 2
+    assert "REUSE quality cache" in capsys.readouterr().out
+
+
+def test_a_cache_key_is_the_workspace_relative_path_inside_it_and_absolute_outside(
+    tmp_path: Path, monkeypatch
+) -> None:
+    workspace = tmp_path / "study"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+
+    key = coverage_benchmarks.cache_key
+    assert key(Path("results/x.tsv")) == "results/x.tsv"
+    assert key(workspace / "results" / "x.tsv") == "results/x.tsv"
+    assert key(Path("results/../results/./x.tsv")) == "results/x.tsv"
+    assert key(Path("../disk/x.vcf.gz")) == f"{tmp_path}/disk/x.vcf.gz"
+    assert key(tmp_path / "disk" / "x.vcf.gz") == f"{tmp_path}/disk/x.vcf.gz"

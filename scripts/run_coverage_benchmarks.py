@@ -244,17 +244,36 @@ def dependency_manifest_path(output_path: Path) -> Path:
     return Path(f"{output_path}.metadata.json")
 
 
+def cache_key(path: Path) -> str:
+    """How a dependency manifest names a path: one spelling per file.
+
+    Relative to the workspace (the working directory) when the path is inside
+    it, absolute otherwise -- normalized lexically, so `results/x`,
+    `<workspace>/results/x` and `results/../results/x` are one key, and a
+    machine configuration that switches relative roots for absolute ones
+    reuses every cache. Symbolic links are not followed: a study that reaches
+    its data through a link keeps its keys when the link is repointed, and a
+    study whose paths were always relative keeps the keys it has.
+    """
+    workspace = os.path.abspath(Path.cwd())
+    absolute = os.path.abspath(path)
+    relative = Path(os.path.relpath(absolute, workspace))
+    if relative.parts and relative.parts[0] == os.pardir:
+        return Path(absolute).as_posix()
+    return relative.as_posix()
+
+
 def file_fingerprint(path: Path) -> dict[str, object]:
     stat = path.stat()
     return {
-        "path": str(path),
+        "path": cache_key(path),
         "size_bytes": stat.st_size,
         "mtime_ns": stat.st_mtime_ns,
     }
 
 
 def _fingerprints_by_path(paths: Iterable[Path]) -> dict[str, dict[str, object]]:
-    return {str(path): file_fingerprint(path) for path in paths}
+    return {cache_key(path): file_fingerprint(path) for path in paths}
 
 
 def _manifest_entries_match(
@@ -893,7 +912,7 @@ def accuracy_fragment_parameters(
 
 
 def accuracy_fragment_command(summary_path: Path) -> list[str]:
-    return ["load_happy_summary", str(summary_path)]
+    return ["load_happy_summary", cache_key(summary_path)]
 
 
 def is_fresh_accuracy_fragment(
@@ -1007,7 +1026,7 @@ def build_accuracy_table(
             "samples": list(samples),
             "seeds": list(seeds),
         },
-        command=["aggregate_accuracy_fragments", str(output_path)],
+        command=["aggregate_accuracy_fragments", cache_key(output_path)],
         results_layout=plan.layout,
     )
 
@@ -1021,8 +1040,8 @@ def analysis_bcf_parameters(
         "filter": "PASS,.",
         "format": "BCF",
         "multiallelic_split": "-any",
-        "reference_fasta": str(reference_fasta),
-        "regions_bed": str(regions_bed),
+        "reference_fasta": cache_key(reference_fasta),
+        "regions_bed": cache_key(regions_bed),
     }
 
 
@@ -1038,26 +1057,26 @@ def analysis_bcf_command(
         bcftools,
         "view",
         "-R",
-        str(regions_bed),
+        cache_key(regions_bed),
         "-f",
         "PASS,.",
         "-Ou",
-        str(input_vcf),
+        cache_key(input_vcf),
         "|",
         bcftools,
         "norm",
         "-f",
-        str(reference_fasta),
+        cache_key(reference_fasta),
         "-m",
         "-any",
         "-Ob",
         "-o",
-        str(output_bcf),
+        cache_key(output_bcf),
         "|",
         bcftools,
         "index",
         "--force",
-        str(output_bcf),
+        cache_key(output_bcf),
     ]
 
 
@@ -1177,7 +1196,7 @@ def quality_cache_command(
     query_bcf: Path,
     truth_bcf: Path,
 ) -> list[str]:
-    return ["classify_quality_records", str(truth_bcf), str(query_bcf)]
+    return ["classify_quality_records", cache_key(truth_bcf), cache_key(query_bcf)]
 
 
 def quality_dependency_inputs(
@@ -1945,7 +1964,7 @@ def write_dashboard_materialized_quality_tables(
             inputs=(quality_table_path, *extra_inputs),
             outputs=(output_path,),
             parameters={
-                "source_table": str(quality_table_path),
+                "source_table": cache_key(quality_table_path),
                 "materialization": artifact_name,
             },
             command=["materialize_dashboard_quality_table", artifact_name],
@@ -2133,7 +2152,7 @@ def build_quality_table(
             "samples": list(samples),
             "seeds": list(seeds),
         },
-        command=["aggregate_quality_fragments", str(output_path)],
+        command=["aggregate_quality_fragments", cache_key(output_path)],
         results_layout=plan.layout,
     )
     write_dashboard_materialized_quality_tables(
