@@ -1,0 +1,345 @@
+"""The coverage benchmark's run config, and the plan it resolves to on a machine.
+
+The run config says what is measured -- which samples, callers, coverages and
+seeds, and where the study files its full-coverage arm -- and names no path to
+data. The machine configuration says where each sample's regions and truth and
+the reference are. These tests hold the two apart: a config with a missing or
+unknown value fails naming it, and a plan takes every path from the machine,
+including on a machine and a layout shaped like nothing the first study has.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import yaml
+
+from snp_pipeline.benchmark.coverage_benchmark_config import (
+    CONFIG_SCHEMA_VERSION,
+    EXAMPLE_CONFIG_NAME,
+    REGIONS_FIELD,
+    TRUTH_FIELD,
+    CoverageBenchmarkConfig,
+    load_coverage_benchmark_config,
+    resolve_coverage_benchmark_plan,
+)
+from snp_pipeline.benchmark.run_paths import ResultsLayout
+from snp_pipeline.errors import InputValidationError
+from snp_pipeline.project_config import load_machine_config
+
+EXAMPLE = Path(__file__).resolve().parents[1] / "config" / EXAMPLE_CONFIG_NAME
+
+
+def config_mapping() -> dict:
+    return {
+        "schema_version": CONFIG_SCHEMA_VERSION,
+        "dataset": "giab_trio",
+        "samples": ["HG002", "HG003"],
+        "callers": ["freebayes", "gatk"],
+        "region_stratum": "FIXTURE_REGIONS",
+        "downsampled": {"coverages": [5, 10], "seeds": [42, 43]},
+        "full_coverage": {
+            "coverage": 300,
+            "seed": 42,
+            "run_directory": "{sample_lower}_full",
+            "query_cache_directory": "analysis_cache/full_query",
+        },
+    }
+
+
+def write(tmp_path: Path, mapping: dict, name: str = "coverage_benchmark.yaml") -> Path:
+    path = tmp_path / name
+    path.write_text(yaml.safe_dump(mapping, sort_keys=False), encoding="utf-8")
+    return path
+
+
+# -- loading -------------------------------------------------------------------
+
+
+def test_the_example_shipped_with_the_toolkit_loads() -> None:
+    config = load_coverage_benchmark_config(EXAMPLE)
+
+    assert config.samples
+    assert config.callers
+    assert config.layout.full_coverage not in config.downsampled_coverages
+    # The coverages run in the order the matrix is written: downsampled, then full.
+    assert config.coverages == (*config.downsampled_coverages, config.layout.full_coverage)
+
+
+def test_the_example_names_nothing_of_the_first_study() -> None:
+    """The audit's point: a study's names are not a toolkit default."""
+    text = EXAMPLE.read_text(encoding="utf-8")
+
+    for name in ("selected_100", "bench_azar", "giav", "GRCh38_hg002"):
+        assert name not in text, name
+
+
+def test_a_config_is_read_whole(tmp_path: Path) -> None:
+    config = load_coverage_benchmark_config(write(tmp_path, config_mapping()))
+
+    assert config == CoverageBenchmarkConfig(
+        path=tmp_path / "coverage_benchmark.yaml",
+        dataset="giab_trio",
+        samples=("HG002", "HG003"),
+        callers=("freebayes", "gatk"),
+        region_stratum="FIXTURE_REGIONS",
+        downsampled_coverages=(5.0, 10.0),
+        seeds=(42, 43),
+        layout=ResultsLayout(
+            full_coverage=300.0,
+            full_coverage_seed=42,
+            run_directory="{sample_lower}_full",
+            query_cache_directory="analysis_cache/full_query",
+        ),
+    )
+
+
+def test_no_config_is_an_error_that_says_what_to_do() -> None:
+    with pytest.raises(InputValidationError) as raised:
+        load_coverage_benchmark_config(None)
+
+    assert raised.value.code == "COVERAGE_BENCHMARK_CONFIG_MISSING"
+    assert "--config" in str(raised.value)
+    assert EXAMPLE_CONFIG_NAME in str(raised.value)
+
+
+def test_a_config_that_is_not_there_is_named(tmp_path: Path) -> None:
+    missing = tmp_path / "nowhere.yaml"
+
+    with pytest.raises(InputValidationError) as raised:
+        load_coverage_benchmark_config(missing)
+
+    assert raised.value.code == "COVERAGE_BENCHMARK_CONFIG_MISSING"
+    assert str(missing) in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "schema_version",
+        "dataset",
+        "samples",
+        "callers",
+        "region_stratum",
+        "downsampled",
+        "full_coverage",
+        "downsampled.coverages",
+        "downsampled.seeds",
+        "full_coverage.run_directory",
+        "full_coverage.seed",
+    ],
+)
+def test_every_value_is_required_and_a_missing_one_is_named(
+    tmp_path: Path, missing: str
+) -> None:
+    mapping = config_mapping()
+    section, _, key = missing.rpartition(".")
+    del (mapping[section] if section else mapping)[key]
+
+    with pytest.raises(InputValidationError) as raised:
+        load_coverage_benchmark_config(write(tmp_path, mapping))
+
+    assert raised.value.code in {"COVERAGE_BENCHMARK_CONFIG_INVALID", "RESULTS_LAYOUT_INVALID"}
+    assert missing in str(raised.value)
+    assert "coverage_benchmark.yaml" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("section", "key"), [("", "tables"), ("downsampled", "replicates")]
+)
+def test_an_unknown_key_is_refused(tmp_path: Path, section: str, key: str) -> None:
+    mapping = config_mapping()
+    (mapping[section] if section else mapping)[key] = "surprise"
+
+    with pytest.raises(InputValidationError) as raised:
+        load_coverage_benchmark_config(write(tmp_path, mapping))
+
+    assert raised.value.code == "COVERAGE_BENCHMARK_CONFIG_INVALID"
+    assert key in str(raised.value)
+
+
+def test_another_schema_is_refused(tmp_path: Path) -> None:
+    mapping = config_mapping()
+    mapping["schema_version"] = "coverage-benchmark-config-v0"
+
+    with pytest.raises(InputValidationError) as raised:
+        load_coverage_benchmark_config(write(tmp_path, mapping))
+
+    assert raised.value.code == "COVERAGE_BENCHMARK_CONFIG_INVALID"
+    assert CONFIG_SCHEMA_VERSION in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("samples", ["HG002", "HG002"]),
+        ("samples", []),
+        ("callers", ["gatk", "gatk"]),
+        ("downsampled.coverages", [5, 5.0]),
+        ("downsampled.coverages", [0]),
+        ("downsampled.coverages", [300]),
+        ("downsampled.seeds", [42, 42]),
+        ("downsampled.seeds", [4.2]),
+        ("region_stratum", ""),
+        ("dataset", 7),
+    ],
+)
+def test_a_value_that_cannot_define_the_matrix_is_refused(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    mapping = config_mapping()
+    section, _, key = field.rpartition(".")
+    (mapping[section] if section else mapping)[key] = value
+
+    with pytest.raises(InputValidationError) as raised:
+        load_coverage_benchmark_config(write(tmp_path, mapping))
+
+    assert raised.value.code == "COVERAGE_BENCHMARK_CONFIG_INVALID"
+    assert field in str(raised.value)
+
+
+# -- resolving on a machine -------------------------------------------------------
+
+
+def test_every_path_of_the_plan_comes_from_the_machine(tmp_path: Path, machine) -> None:
+    config = load_coverage_benchmark_config(write(tmp_path, config_mapping()))
+
+    plan = resolve_coverage_benchmark_plan(config, machine)
+
+    dataset = machine.dataset("giab_trio")
+    assert plan.reference_fasta == machine.reference(dataset.reference).fasta
+    assert plan.results_root == machine.results_root
+    for sample_id in config.samples:
+        assert plan.region_bed(sample_id) == dataset.sample(sample_id)[REGIONS_FIELD]
+        assert plan.truth_vcf(sample_id) == dataset.sample(sample_id)[TRUTH_FIELD]
+    assert plan.query_vcf("HG002", "gatk", 300.0, 42) == (
+        machine.results_root / "hg002_full" / "gatk" / "HG002" / "normalized.vcf.gz"
+    )
+
+
+def _other_machine(tmp_path: Path, *, sdf: bool = True, drop_field: str | None = None):
+    """A machine with other samples, another dataset and data outside the study."""
+    data = tmp_path / "disk"
+    data.mkdir()
+    (data / "ref.fa").write_text(">chr1\nA\n")
+    samples = {}
+    for sample_id in ("NA12878", "NA24385"):
+        fields = {
+            "confident_bed": f"${{source}}/{sample_id}.bed",
+            "truth_vcf": f"${{source}}/{sample_id}.vcf.gz",
+        }
+        if drop_field is not None:
+            fields.pop(drop_field)
+        samples[sample_id] = fields
+    reference = {"fasta": "${source}/ref.fa"}
+    if sdf:
+        reference["vcfeval_sdf"] = "${data}/ref.sdf"
+    path = tmp_path / "machine.other.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "machine": {"id": "other"},
+                "roots": {
+                    "source": str(data),
+                    "data": str(tmp_path / "derived"),
+                    "results": str(tmp_path / "elsewhere"),
+                },
+                "references": {"t2t": reference},
+                "datasets": {"platinum": {"reference": "t2t", "samples": samples}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    return load_machine_config(path)
+
+
+def _other_config(tmp_path: Path) -> CoverageBenchmarkConfig:
+    mapping = config_mapping()
+    mapping.update(
+        dataset="platinum",
+        samples=["NA12878", "NA24385"],
+        downsampled={"coverages": [10, 30], "seeds": [1, 2]},
+        full_coverage={
+            "coverage": 100,
+            "seed": 9,
+            "run_directory": "full_arm",
+            "query_cache_directory": "caches/full_arm",
+        },
+    )
+    return load_coverage_benchmark_config(write(tmp_path, mapping, "other.yaml"))
+
+
+def test_another_study_s_samples_layout_and_machine_flow_through_the_plan(
+    tmp_path: Path,
+) -> None:
+    machine = _other_machine(tmp_path)
+    plan = resolve_coverage_benchmark_plan(_other_config(tmp_path), machine)
+
+    results = tmp_path / "elsewhere"
+    assert plan.reference_fasta == tmp_path / "disk" / "ref.fa"
+    assert plan.vcfeval_sdf == tmp_path / "derived" / "ref.sdf"
+    assert plan.region_bed("NA24385") == tmp_path / "disk" / "NA24385.bed"
+    assert plan.query_vcf("NA24385", "gatk", 100.0, 9) == (
+        results / "full_arm" / "gatk" / "NA24385" / "normalized.vcf.gz"
+    )
+    assert plan.happy_prefix("NA24385", "gatk", 100.0, 9) == (
+        results / "full_arm" / "benchmark" / "NA24385" / "gatk"
+    )
+    assert plan.analysis_bcf_path("NA12878", "gatk", 100.0, 9) == (
+        results / "caches" / "full_arm" / "NA12878" / "gatk.analysis_norm.bcf"
+    )
+    assert plan.query_vcf("NA12878", "gatk", 30.0, 2) == (
+        results / "coverage_30x.seed2" / "gatk" / "NA12878" / "normalized.vcf.gz"
+    )
+    assert plan.run_id("NA12878", 100.0, 9) == "coverage_na12878_100x_seed9"
+
+
+def test_the_full_coverage_arm_is_one_replicate_and_the_seeds_number_the_rest(
+    tmp_path: Path,
+) -> None:
+    plan = resolve_coverage_benchmark_plan(_other_config(tmp_path), _other_machine(tmp_path))
+
+    assert plan.replicate(10.0, 1) == 1
+    assert plan.replicate(10.0, 2) == 2
+    assert plan.replicate(100.0, 9) == 1
+
+
+def test_a_machine_without_an_sdf_still_plans_and_leaves_it_unset(tmp_path: Path) -> None:
+    plan = resolve_coverage_benchmark_plan(
+        _other_config(tmp_path), _other_machine(tmp_path, sdf=False)
+    )
+
+    assert plan.vcfeval_sdf is None
+
+
+@pytest.mark.parametrize("field", [REGIONS_FIELD, TRUTH_FIELD])
+def test_a_sample_the_machine_gives_no_regions_or_truth_is_refused_naming_it(
+    tmp_path: Path, field: str
+) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        resolve_coverage_benchmark_plan(
+            _other_config(tmp_path), _other_machine(tmp_path, drop_field=field)
+        )
+
+    assert raised.value.code == "MACHINE_CONFIG_SAMPLE_FIELD_MISSING"
+    assert field in str(raised.value)
+    assert "NA12878" in str(raised.value)
+
+
+def test_a_dataset_or_sample_the_machine_does_not_declare_is_refused(
+    tmp_path: Path, machine
+) -> None:
+    config = _other_config(tmp_path)
+
+    with pytest.raises(InputValidationError) as raised:
+        resolve_coverage_benchmark_plan(config, machine)
+    assert raised.value.code == "MACHINE_CONFIG_DATASET_UNKNOWN"
+
+    mapping = config_mapping()
+    mapping["samples"] = ["HG002", "HG009"]
+    with pytest.raises(InputValidationError) as raised:
+        resolve_coverage_benchmark_plan(
+            load_coverage_benchmark_config(write(tmp_path, mapping)), machine
+        )
+    assert raised.value.code == "MACHINE_CONFIG_SAMPLE_UNKNOWN"

@@ -1,0 +1,50 @@
+# A study's coverage benchmark: which runs hap.py measures, and where the
+# study's results layout files its full-coverage arm.
+#
+# Example only. A study copies this into its own config/ and pins the values
+# that define its experiment. No path to data appears here: each sample's
+# confident_bed (the regions hap.py evaluates inside) and truth_vcf, and the
+# dataset's reference with its vcfeval_sdf, come from the machine configuration
+# (config/machine.local.yaml), as they do for run_coverage_robustness_callers.py.
+# Nothing has a default -- a missing value is an error.
+#
+#   python <toolkit>/scripts/run_coverage_benchmarks.py --config <this file>
+#
+# The full_coverage block is the study's results layout, and its one
+# declaration. The runner records it in the sidecar of every table it writes;
+# the dashboards, the caller-version comparison and the false-negative builders
+# read it from there; the HipSTR and SSR run configs name this file
+# (results_layout:) to share it.
+
+schema_version: coverage-benchmark-config-v1
+
+# The machine-configuration dataset whose samples are benchmarked.
+dataset: giab_trio
+samples: [HG002, HG003, HG004]
+# Callers whose runs are benchmarked; the toolkit's runner knows freebayes,
+# gatk, deepvariant and join_per_sample.
+callers: [freebayes, gatk, deepvariant, join_per_sample]
+# The region_stratum label every accuracy row carries: name the regions, so a
+# table over other regions cannot be mistaken for this one.
+region_stratum: GIAB_CONFIDENT
+
+downsampled:
+  # Run under results/coverage_<label>.seed<seed>/ for every seed.
+  coverages: [5, 10, 15, 20, 30, 50]
+  seeds: [42, 43, 44]
+
+full_coverage:
+  # The undownsampled alignment, labelled with this nominal coverage and seed
+  # (its records' run id is coverage_<sample>_<coverage>x_seed<seed>) and
+  # benchmarked once. Its fragment caches go under
+  # results/coverage_<coverage>x.seed<seed>/.
+  coverage: 300
+  seed: 42
+  # The directory, under the results root, the full-coverage caller runs sit
+  # in: <run_directory>/<caller>/<SAMPLE>/, with hap.py outputs in
+  # <run_directory>/benchmark/. May use {sample} or {sample_lower}; without
+  # either, every sample shares it and hap.py outputs get a <SAMPLE>/ level.
+  run_directory: "{sample_lower}_full_coverage"
+  # Where the full-coverage query BCFs are normalized for analysis, under the
+  # results root.
+  query_cache_directory: analysis_cache/full_coverage_query

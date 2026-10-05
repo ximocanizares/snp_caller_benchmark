@@ -1,22 +1,25 @@
 """One run's artifacts have one address, and the run id is not it.
 
-`run_coverage_benchmarks.run_id` labels the full-coverage arm
-`coverage_<sample>_300x_seed42` and writes it under
-`results/<sample>_selected_100/`. Readers that inferred the directory from the
-label therefore looked in `results/coverage_300x.seed42/`, which holds the
-accuracy and quality fragment caches and nothing else, and reported artifacts
-missing that were on disk.
+`run_coverage_benchmarks` labels the full-coverage arm
+`coverage_<sample>_<label>_seed<seed>` and writes it wherever the study's
+results layout files that arm. Readers that inferred the directory from the
+label therefore looked in `results/coverage_<label>.seed<seed>/`, which holds
+the accuracy and quality fragment caches and nothing else, and reported
+artifacts missing that were on disk.
 
-Both branches are checked here, because the downsampled one is the branch that
-worked before the resolver existed and the one a fix could quietly break. The
-writer is checked against the resolver as well: it is the source these layouts
-were lifted from, and the only thing that keeps a reader honest is that the
-writer resolves through the same code.
+The full-coverage arm's place is the study's choice, so the toolkit holds no
+default for it: every resolution here is made against a `ResultsLayout` the
+test declares. Two layouts are exercised throughout -- one shaped like the
+first study's (a directory per sample, its query caches beside the truth's),
+and one shaped like nothing that study has (another full coverage, another
+seed, a directory shared by every sample, other samples) -- so a resolver that
+still assumed the first could not pass on the second.
 """
 
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,9 +27,11 @@ from pathlib import Path
 import pytest
 
 from snp_pipeline.benchmark.run_paths import (
-    FULL_COVERAGE,
-    FULL_COVERAGE_SEED,
+    RESULTS_LAYOUT_SCHEMA_VERSION,
+    ResultsLayout,
     RunPaths,
+    coverage_run_id,
+    recorded_results_layout,
     seed_from_run_id,
 )
 from snp_pipeline.errors import InputValidationError
@@ -47,6 +52,24 @@ coverage_benchmarks = load_coverage_benchmarks_module()
 
 CALLERS = ("freebayes", "gatk", "deepvariant", "join_per_sample")
 
+# Shaped like the first study's: one directory per sample at full coverage,
+# its query caches under analysis_cache/. Declared here, not imported: the
+# toolkit has no layout of its own to import.
+PER_SAMPLE = ResultsLayout(
+    full_coverage=300.0,
+    full_coverage_seed=42,
+    run_directory="{sample_lower}_selected_100",
+    query_cache_directory="analysis_cache/selected_100_query",
+)
+# Shaped like nothing that study has: another full coverage and seed, and one
+# directory every sample's full-coverage runs share.
+SHARED = ResultsLayout(
+    full_coverage=100.0,
+    full_coverage_seed=7,
+    run_directory="deep_arm",
+    query_cache_directory="caches/deep_arm_query",
+)
+
 
 @dataclass(frozen=True)
 class Row:
@@ -57,13 +80,164 @@ class Row:
     coverage: float
 
 
-def test_a_full_coverage_row_resolves_to_the_selected_100_layout() -> None:
+# -- the layout itself ---------------------------------------------------------
+
+
+def test_the_layout_is_read_from_the_block_a_run_config_declares() -> None:
+    layout = ResultsLayout.from_mapping(
+        {
+            "coverage": 100,
+            "seed": 7,
+            "run_directory": "{sample}_full",
+            "query_cache_directory": "cache/full_query",
+        },
+        where="study.yaml: full_coverage",
+    )
+
+    assert layout == ResultsLayout(
+        full_coverage=100.0,
+        full_coverage_seed=7,
+        run_directory="{sample}_full",
+        query_cache_directory="cache/full_query",
+    )
+    assert layout.full_coverage_root("HG001", "gatk") == Path("results/HG001_full")
+
+
+@pytest.mark.parametrize(
+    "missing", ["coverage", "seed", "run_directory", "query_cache_directory"]
+)
+def test_every_key_of_the_layout_is_required(missing: str) -> None:
+    block = {
+        "coverage": 300,
+        "seed": 42,
+        "run_directory": "{sample_lower}_full",
+        "query_cache_directory": "analysis_cache/full_query",
+    }
+    del block[missing]
+
+    with pytest.raises(InputValidationError) as raised:
+        ResultsLayout.from_mapping(block, where="study.yaml: full_coverage")
+
+    assert raised.value.code == "RESULTS_LAYOUT_INVALID"
+    assert f"full_coverage.{missing}" in str(raised.value)
+    assert "study.yaml" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("coverage", 0),
+        ("coverage", -5),
+        ("coverage", True),
+        ("coverage", "300"),
+        ("seed", 4.2),
+        ("seed", True),
+        ("run_directory", ""),
+        ("run_directory", "results/{sample}"),
+        ("run_directory", ".."),
+        ("run_directory", "{sample}_{coverage}"),
+        ("run_directory", "{0}_full"),
+        ("query_cache_directory", "/abs/cache"),
+        ("query_cache_directory", "../cache"),
+        ("query_cache_directory", ""),
+    ],
+)
+def test_a_layout_value_that_cannot_name_a_directory_is_refused(key: str, value: object) -> None:
+    block = {
+        "coverage": 300,
+        "seed": 42,
+        "run_directory": "{sample_lower}_full",
+        "query_cache_directory": "analysis_cache/full_query",
+        key: value,
+    }
+
+    with pytest.raises(InputValidationError) as raised:
+        ResultsLayout.from_mapping(block, where="study.yaml: full_coverage")
+
+    assert raised.value.code == "RESULTS_LAYOUT_INVALID"
+    assert f"full_coverage.{key}" in str(raised.value)
+
+
+def test_an_unknown_layout_key_is_refused_rather_than_ignored() -> None:
+    with pytest.raises(InputValidationError) as raised:
+        ResultsLayout.from_mapping(
+            {
+                "coverage": 300,
+                "seed": 42,
+                "run_directory": "{sample}_full",
+                "query_cache_directory": "c",
+                "run_dir": "typo",
+            },
+            where="study.yaml: full_coverage",
+        )
+
+    assert "run_dir" in str(raised.value)
+
+
+@pytest.mark.parametrize("layout", [PER_SAMPLE, SHARED])
+def test_the_layout_survives_the_record_a_table_carries(layout: ResultsLayout) -> None:
+    record = json.loads(json.dumps(layout.as_record()))
+
+    assert record["schema_version"] == RESULTS_LAYOUT_SCHEMA_VERSION
+    assert ResultsLayout.from_record(record, where="sidecar") == layout
+
+
+def test_a_record_of_another_schema_is_refused() -> None:
+    record = PER_SAMPLE.as_record()
+    record["schema_version"] = "results-layout-v0"
+
+    with pytest.raises(InputValidationError) as raised:
+        ResultsLayout.from_record(record, where="accuracy.tsv.metadata.json")
+
+    assert raised.value.code == "RESULTS_LAYOUT_INVALID"
+    assert "results-layout-v0" in str(raised.value)
+
+
+def test_a_reader_learns_the_layout_from_the_sidecar_of_the_table_it_read(
+    tmp_path: Path,
+) -> None:
+    table = tmp_path / "accuracy.tsv"
+    table.write_text("schema_version\n", encoding="utf-8")
+    Path(f"{table}.metadata.json").write_text(
+        json.dumps({"artifact_type": "accuracy_table", "results_layout": SHARED.as_record()}),
+        encoding="utf-8",
+    )
+
+    assert recorded_results_layout(table) == SHARED
+
+
+@pytest.mark.parametrize(
+    "sidecar",
+    [None, "not json", json.dumps({"artifact_type": "accuracy_table"})],
+    ids=["no sidecar", "unreadable sidecar", "sidecar without a layout"],
+)
+def test_a_table_that_records_no_layout_says_how_to_record_one(
+    tmp_path: Path, sidecar: str | None
+) -> None:
+    table = tmp_path / "accuracy.tsv"
+    table.write_text("schema_version\n", encoding="utf-8")
+    if sidecar is not None:
+        Path(f"{table}.metadata.json").write_text(sidecar, encoding="utf-8")
+
+    with pytest.raises(InputValidationError) as raised:
+        recorded_results_layout(table)
+
+    assert raised.value.code == "RESULTS_LAYOUT_NOT_RECORDED"
+    assert str(table) in str(raised.value)
+    assert "run_coverage_benchmarks.py --config" in str(raised.value)
+
+
+# -- resolving runs through it ---------------------------------------------------
+
+
+def test_a_full_coverage_row_resolves_to_the_layout_s_own_directory() -> None:
     """The defect, stated as the paths a reader must reach.
 
     The run id says `coverage_...seed42`; every one of these lives elsewhere.
     """
     paths = RunPaths.for_record(
-        Row(run_id="coverage_hg002_300x_seed42", sample_id="HG002", coverage=300.0)
+        Row(run_id="coverage_hg002_300x_seed42", sample_id="HG002", coverage=300.0),
+        layout=PER_SAMPLE,
     )
 
     assert paths.run_metadata("freebayes") == Path(
@@ -89,10 +263,53 @@ def test_a_full_coverage_row_resolves_to_the_selected_100_layout() -> None:
     )
 
 
-def test_a_downsampled_row_resolves_to_the_coverage_tree() -> None:
-    """The branch that worked before the resolver, pinned so it stays working."""
+def test_another_layout_moves_the_full_coverage_arm_and_nothing_else() -> None:
+    """Another full coverage, seed, directory and samples, through every path."""
     paths = RunPaths.for_record(
-        Row(run_id="coverage_hg002_10x_seed43", sample_id="HG002", coverage=10.0)
+        Row(run_id="coverage_na12878_100x_seed7", sample_id="NA12878", coverage=100.0),
+        layout=SHARED,
+        results_root=Path("/srv/study/out"),
+    )
+
+    assert paths.is_full_coverage
+    assert paths.run_metadata("gatk") == Path(
+        "/srv/study/out/deep_arm/gatk/NA12878/run_metadata.json"
+    )
+    # A directory every sample shares needs a sample level under benchmark/,
+    # as a downsampled run root has; otherwise the samples' hap.py outputs
+    # would overwrite each other.
+    assert paths.happy_summary("gatk") == Path(
+        "/srv/study/out/deep_arm/benchmark/NA12878/gatk.summary.csv"
+    )
+    assert paths.query_analysis_bcf("gatk") == Path(
+        "/srv/study/out/caches/deep_arm_query/NA12878/gatk.analysis_norm.bcf"
+    )
+    assert paths.accuracy_fragment("gatk") == Path(
+        "/srv/study/out/coverage_100x.seed7/accuracy/NA12878/gatk.tsv"
+    )
+    assert paths.truth_analysis_bcf() == Path(
+        "/srv/study/out/analysis_cache/truth/NA12878.analysis_norm.bcf"
+    )
+
+
+def test_a_coverage_is_full_only_by_the_layout_it_is_read_with() -> None:
+    """300x under a layout whose full arm is 100x is a downsampled run."""
+    paths = RunPaths(sample_id="HG002", coverage=300.0, seed=42, layout=SHARED)
+
+    assert not paths.is_full_coverage
+    assert paths.query_vcf("gatk") == Path(
+        "results/coverage_300x.seed42/gatk/HG002/normalized.vcf.gz"
+    )
+    assert RunPaths(sample_id="HG002", coverage=100.0, seed=7, layout=SHARED).is_full_coverage
+
+
+@pytest.mark.parametrize("layout", [PER_SAMPLE, SHARED])
+def test_a_downsampled_row_resolves_to_the_coverage_tree(layout: ResultsLayout) -> None:
+    """The branch that worked before the resolver, pinned so it stays working,
+    and the same whichever layout the full-coverage arm has."""
+    paths = RunPaths.for_record(
+        Row(run_id="coverage_hg002_10x_seed43", sample_id="HG002", coverage=10.0),
+        layout=layout,
     )
 
     assert paths.run_metadata("freebayes") == Path(
@@ -120,31 +337,34 @@ def test_the_truth_cache_does_not_branch_at_all() -> None:
     written.
     """
     full = RunPaths.for_record(
-        Row(run_id="coverage_hg003_300x_seed42", sample_id="HG003", coverage=300.0)
+        Row(run_id="coverage_hg003_300x_seed42", sample_id="HG003", coverage=300.0),
+        layout=PER_SAMPLE,
     )
     downsampled = RunPaths.for_record(
-        Row(run_id="coverage_hg003_10x_seed44", sample_id="HG003", coverage=10.0)
+        Row(run_id="coverage_hg003_10x_seed44", sample_id="HG003", coverage=10.0),
+        layout=PER_SAMPLE,
     )
-    selected_100_label = RunPaths.for_record(
-        Row(run_id="hg003_selected_100", sample_id="HG003", coverage=300.0)
+    directory_label = RunPaths.for_record(
+        Row(run_id="hg003_selected_100", sample_id="HG003", coverage=300.0),
+        layout=PER_SAMPLE,
     )
 
     expected = Path("results/analysis_cache/truth/HG003.analysis_norm.bcf")
     assert full.truth_analysis_bcf() == expected
     assert downsampled.truth_analysis_bcf() == expected
-    assert selected_100_label.truth_analysis_bcf() == expected
+    assert directory_label.truth_analysis_bcf() == expected
 
 
 def test_a_run_id_without_a_seed_still_resolves_the_full_coverage_arm() -> None:
-    """`run_metadata.json` carries `hg002_selected_100`; rows carry the other label.
-
-    Both name the same run, and the coverage is what they agree on.
-    """
+    """A bundle's `run_metadata.json` carries the directory name; rows carry the
+    other label. Both name the same run, and the coverage is what they agree on."""
     by_label = RunPaths.for_record(
-        Row(run_id="hg002_selected_100", sample_id="HG002", coverage=300.0)
+        Row(run_id="hg002_selected_100", sample_id="HG002", coverage=300.0),
+        layout=PER_SAMPLE,
     )
     by_run_id = RunPaths.for_record(
-        Row(run_id="coverage_hg002_300x_seed42", sample_id="HG002", coverage=300.0)
+        Row(run_id="coverage_hg002_300x_seed42", sample_id="HG002", coverage=300.0),
+        layout=PER_SAMPLE,
     )
 
     assert seed_from_run_id("hg002_selected_100") is None
@@ -155,37 +375,66 @@ def test_a_run_id_without_a_seed_still_resolves_the_full_coverage_arm() -> None:
 
 def test_a_downsampled_run_without_a_seed_refuses_to_guess_one() -> None:
     """There is no default seed to fall back on: 42, 43 and 44 are three runs."""
-    paths = RunPaths(sample_id="HG002", coverage=10.0, seed=None)
+    paths = RunPaths(sample_id="HG002", coverage=10.0, seed=None, layout=PER_SAMPLE)
 
     with pytest.raises(InputValidationError) as error:
         paths.run_metadata("freebayes")
     assert error.value.code == "RUN_SEED_MISSING"
 
 
-def test_the_variant_arm_keeps_its_two_spellings() -> None:
+def test_there_is_no_layout_to_fall_back_on() -> None:
+    """A resolver built without a layout is an error, not the first study's."""
+    with pytest.raises(TypeError):
+        RunPaths(sample_id="HG002", coverage=300.0, seed=42)  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize(
+    ("layout", "directory"),
+    [(PER_SAMPLE, "hg002_selected_100"), (SHARED, "deep_arm")],
+)
+def test_the_variant_arm_keeps_its_two_spellings(layout: ResultsLayout, directory: str) -> None:
     """`join_per_sample_no_dust_no_baq` names the experiment in one layout and
     the caller directory in the other, and hap.py keeps the full label in both."""
-    full = RunPaths(sample_id="HG002", coverage=FULL_COVERAGE, seed=FULL_COVERAGE_SEED)
-    downsampled = RunPaths(sample_id="HG002", coverage=10.0, seed=42)
+    full = RunPaths(
+        sample_id="HG002",
+        coverage=layout.full_coverage,
+        seed=layout.full_coverage_seed,
+        layout=layout,
+    )
+    downsampled = RunPaths(sample_id="HG002", coverage=10.0, seed=42, layout=layout)
     caller = "join_per_sample_no_dust_no_baq"
 
     assert full.run_metadata(caller) == Path(
-        "results/hg002_selected_100_no_dust_no_baq/join_per_sample/HG002/run_metadata.json"
+        f"results/{directory}_no_dust_no_baq/join_per_sample/HG002/run_metadata.json"
     )
-    assert full.happy_extended_csv(caller) == Path(
-        "results/hg002_selected_100_no_dust_no_baq/benchmark/"
-        "join_per_sample_no_dust_no_baq.extended.csv"
+    assert full.happy_extended_csv(caller).name == "join_per_sample_no_dust_no_baq.extended.csv"
+    assert full.happy_extended_csv(caller).is_relative_to(
+        Path(f"results/{directory}_no_dust_no_baq/benchmark")
     )
     assert downsampled.run_metadata(caller) == Path(
         "results/coverage_10x.seed42/join_per_sample_no_dust_no_baq/HG002/run_metadata.json"
     )
 
 
-def test_a_results_root_elsewhere_moves_every_path_with_it() -> None:
-    """Consumers that work from a project root pass one; the writer takes the default."""
+def test_the_directory_a_full_coverage_bundle_records_is_its_run_id() -> None:
+    assert PER_SAMPLE.full_coverage_run_id("HG002", "gatk") == "hg002_selected_100"
+    assert (
+        PER_SAMPLE.full_coverage_run_id("HG002", "join_per_sample_no_dust_no_baq")
+        == "hg002_selected_100_no_dust_no_baq"
+    )
+    assert SHARED.full_coverage_run_id("NA12878", "gatk") == "deep_arm"
+
+
+@pytest.mark.parametrize("layout", [PER_SAMPLE, SHARED])
+def test_a_results_root_elsewhere_moves_every_path_with_it(layout: ResultsLayout) -> None:
+    """Consumers that work from a project root pass one; the writer takes the machine's."""
     root = Path("/srv/study/results")
     paths = RunPaths(
-        sample_id="HG002", coverage=FULL_COVERAGE, seed=FULL_COVERAGE_SEED, results_root=root
+        sample_id="HG002",
+        coverage=layout.full_coverage,
+        seed=layout.full_coverage_seed,
+        layout=layout,
+        results_root=root,
     )
 
     for path in (
@@ -198,66 +447,100 @@ def test_a_results_root_elsewhere_moves_every_path_with_it() -> None:
         assert path.is_relative_to(root), path
 
 
-@pytest.mark.parametrize("coverage", [FULL_COVERAGE, 30.0, 5.0])
-def test_the_writer_resolves_through_the_shared_resolver(coverage: float) -> None:
+# -- the writer resolves through the same code ------------------------------------
+
+
+def _plan(machine, layout: ResultsLayout, samples=("HG002", "HG003", "HG004")):
+    from snp_pipeline.benchmark.coverage_benchmark_config import (
+        CoverageBenchmarkConfig,
+        resolve_coverage_benchmark_plan,
+    )
+
+    config = CoverageBenchmarkConfig(
+        path=Path("coverage_benchmark.yaml"),
+        dataset="giab_trio",
+        samples=tuple(samples),
+        callers=CALLERS,
+        region_stratum="FIXTURE_REGIONS",
+        downsampled_coverages=(5.0, 10.0, 15.0, 20.0, 30.0, 50.0),
+        seeds=(42, 43, 44),
+        layout=layout,
+    )
+    return resolve_coverage_benchmark_plan(config, machine)
+
+
+@pytest.mark.parametrize("layout", [PER_SAMPLE, SHARED])
+@pytest.mark.parametrize("downsampled", [30.0, 5.0, None])
+def test_the_writer_resolves_through_the_shared_resolver(
+    machine, layout: ResultsLayout, downsampled: float | None
+) -> None:
     """The writer is the source of these layouts, so it has to be the same code.
 
     If it keeps its own copy, a consumer can be right about a tree the writer
     no longer produces -- which is the shape of the defect this replaced.
     """
-    seed = FULL_COVERAGE_SEED if coverage == FULL_COVERAGE else 43
+    plan = _plan(machine, layout)
+    coverage = layout.full_coverage if downsampled is None else downsampled
+    seed = layout.full_coverage_seed if downsampled is None else 43
     for sample_id in ("HG002", "HG004"):
-        paths = RunPaths(sample_id=sample_id, coverage=coverage, seed=seed)
+        paths = RunPaths(
+            sample_id=sample_id,
+            coverage=coverage,
+            seed=seed,
+            layout=layout,
+            results_root=machine.results_root,
+        )
         for caller in (*CALLERS, "join_per_sample_no_dust_no_baq"):
-            assert coverage_benchmarks.query_vcf(sample_id, caller, coverage, seed) == (
-                paths.query_vcf(caller)
-            )
-            assert coverage_benchmarks.happy_summary(sample_id, caller, coverage, seed) == (
+            assert plan.query_vcf(sample_id, caller, coverage, seed) == paths.query_vcf(caller)
+            assert plan.happy_summary(sample_id, caller, coverage, seed) == (
                 paths.happy_summary(caller)
             )
-            assert coverage_benchmarks.happy_prefix(sample_id, caller, coverage, seed) == (
+            assert plan.happy_prefix(sample_id, caller, coverage, seed) == (
                 paths.happy_prefix(caller)
             )
-            assert coverage_benchmarks.analysis_bcf_path(sample_id, caller, coverage, seed) == (
+            assert plan.analysis_bcf_path(sample_id, caller, coverage, seed) == (
                 paths.query_analysis_bcf(caller)
             )
-            assert coverage_benchmarks.accuracy_fragment_path(
+            assert plan.accuracy_fragment_path(
                 sample_id, caller, coverage, seed
             ) == paths.accuracy_fragment(caller)
-            assert coverage_benchmarks.quality_cache_path(
-                sample_id, caller, coverage, seed
-            ) == paths.quality_cache(caller)
-        assert coverage_benchmarks.truth_analysis_bcf_path(sample_id) == (
-            paths.truth_analysis_bcf()
-        )
-        assert coverage_benchmarks.run_root(coverage, seed) == paths.coverage_run_root()
+            assert plan.quality_cache_path(sample_id, caller, coverage, seed) == (
+                paths.quality_cache(caller)
+            )
+        assert plan.truth_analysis_bcf_path(sample_id) == paths.truth_analysis_bcf()
+        assert plan.run_root(coverage, seed) == paths.coverage_run_root()
 
 
-def test_the_run_id_the_writer_mints_resolves_back_to_the_writer_s_paths() -> None:
+@pytest.mark.parametrize("layout", [PER_SAMPLE, SHARED])
+def test_the_run_id_the_writer_mints_resolves_back_to_the_writer_s_paths(
+    machine, layout: ResultsLayout
+) -> None:
     """A row's own label, read back through the resolver, must name the files
     the writer wrote for it -- at every coverage in the matrix."""
-    for coverage in (5.0, 10.0, 15.0, 20.0, 30.0, 50.0, FULL_COVERAGE):
-        seed = FULL_COVERAGE_SEED if coverage == FULL_COVERAGE else 44
-        run_id = coverage_benchmarks.run_id("HG002", coverage, seed)
+    plan = _plan(machine, layout)
+    for coverage in plan.config.coverages:
+        seed = layout.full_coverage_seed if layout.is_full_coverage(coverage) else 44
+        run_id = plan.run_id("HG002", coverage, seed)
         paths = RunPaths.for_record(
-            Row(run_id=run_id, sample_id="HG002", coverage=coverage)
+            Row(run_id=run_id, sample_id="HG002", coverage=coverage),
+            layout=layout,
+            results_root=machine.results_root,
         )
         for caller in CALLERS:
-            assert paths.query_vcf(caller) == coverage_benchmarks.query_vcf(
-                "HG002", caller, coverage, seed
-            )
-            assert paths.happy_summary(caller) == coverage_benchmarks.happy_summary(
+            assert paths.query_vcf(caller) == plan.query_vcf("HG002", caller, coverage, seed)
+            assert paths.happy_summary(caller) == plan.happy_summary(
                 "HG002", caller, coverage, seed
             )
             assert paths.query_analysis_bcf(caller) == (
-                coverage_benchmarks.analysis_bcf_path("HG002", caller, coverage, seed)
+                plan.analysis_bcf_path("HG002", caller, coverage, seed)
             )
 
 
-def test_the_writer_mints_its_run_ids_through_run_paths() -> None:
+def test_the_writer_mints_its_run_ids_through_run_paths(machine) -> None:
     """Readers that map a run id back to its bundle check it against
     `coverage_run_id`; the writer must spell it the same way."""
-    from snp_pipeline.benchmark.run_paths import coverage_run_id
+    plan = _plan(machine, PER_SAMPLE)
 
-    assert coverage_benchmarks.run_id("HG002", 300.0, 42) == coverage_run_id("HG002", 300.0, 42)
+    assert plan.run_id("HG002", 300.0, 42) == coverage_run_id("HG002", 300.0, 42)
     assert coverage_run_id("HG002", 7.5, 43) == "coverage_hg002_7p5x_seed43"
+    assert coverage_benchmarks.CALLERS == CALLERS

@@ -1054,6 +1054,10 @@ def build_loci_project(tmp_path: Path) -> dict[str, Path]:
     pop_var_caller["container_name"] = LOCI_RUN_CONFIG_OVERRIDES["container_name"]
     pop_var_caller["container_binary"] = LOCI_RUN_CONFIG_OVERRIDES["container_binary"]
     (study / "run.yaml").write_text(yaml.safe_dump(run_config))
+    # The coverage benchmark config the run config names for its results layout.
+    (study / run_config["results_layout"]).write_bytes(
+        (example.parent / run_config["results_layout"]).read_bytes()
+    )
 
     repository = tmp_path / "pvc"
     (repository / "target" / "release").mkdir(parents=True)

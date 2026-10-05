@@ -5,15 +5,18 @@ from __future__ import annotations
 import argparse
 import collections
 import csv
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from snp_pipeline.errors import PipelineError
 from snp_pipeline.reporting.caller_version_comparison import (
     RunVersions,
     account_rows,
     accuracy_rows_with_baseline,
     build_comparison_rows,
     collect_run_versions,
+    comparison_results_layout,
     write_accuracy_with_baseline,
     write_comparison_table,
 )
@@ -51,13 +54,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    # The study's results layout, as the current accuracy table's writer
+    # recorded it: where each row's run bundle is, in both trees.
+    try:
+        layout = comparison_results_layout(args.current_accuracy, args.baseline_accuracy)
+    except PipelineError as error:
+        print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)
+        return error.exit_code
     current_rows = _read_rows(args.current_accuracy)
     baseline_rows = _read_rows(args.baseline_accuracy)
     # Each tree is asked for the bundles of both tables' rows: a baseline row
     # is compared against the current revision of the same run.
     every_row = [*current_rows, *baseline_rows]
-    current_versions = collect_run_versions(args.current_results, every_row)
-    baseline_versions = collect_run_versions(args.baseline_results, every_row)
+    current_versions = collect_run_versions(args.current_results, every_row, layout=layout)
+    baseline_versions = collect_run_versions(args.baseline_results, every_row, layout=layout)
     accounting = account_rows(
         current_rows=current_rows,
         baseline_rows=baseline_rows,
@@ -78,7 +88,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         current_versions=current_versions,
         baseline_versions=baseline_versions,
     )
-    write_comparison_table(rows, args.output, inputs=inputs, accounting=accounting)
+    write_comparison_table(
+        rows, args.output, inputs=inputs, accounting=accounting, results_layout=layout
+    )
     if args.accuracy_output is not None:
         merged = accuracy_rows_with_baseline(
             current_rows=current_rows,
@@ -92,6 +104,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             fieldnames=list(current_rows[0].keys()),
             inputs=inputs,
             accounting=accounting,
+            results_layout=layout,
         )
         print(f"Wrote {len(merged)} accuracy rows to {args.accuracy_output}")
 

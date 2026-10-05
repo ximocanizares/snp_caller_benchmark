@@ -15,11 +15,16 @@ from pathlib import Path
 import pytest
 
 from snp_pipeline.benchmark.accuracy import load_accuracy_tsv
+from snp_pipeline.benchmark.coverage_benchmark_config import (
+    CoverageBenchmarkConfig,
+    CoverageBenchmarkPlan,
+)
 from snp_pipeline.benchmark.quality import (
     NormalizedVariant,
     QualityRecord,
     load_quality_tsv,
 )
+from snp_pipeline.benchmark.run_paths import ResultsLayout, recorded_results_layout
 
 
 def load_coverage_benchmarks_module():
@@ -34,6 +39,51 @@ def load_coverage_benchmarks_module():
 
 
 coverage_benchmarks = load_coverage_benchmarks_module()
+
+_PLAN_SAMPLES = ("HG002", "HG003", "HG004")
+# The layout these tests resolve through, declared here: the toolkit has none
+# of its own. Neutral names, so a path that still spelled the first study's
+# could not pass.
+FIXTURE_LAYOUT = ResultsLayout(
+    full_coverage=300.0,
+    full_coverage_seed=42,
+    run_directory="{sample_lower}_full",
+    query_cache_directory="analysis_cache/full_query",
+)
+
+
+def fixture_plan(
+    layout: ResultsLayout = FIXTURE_LAYOUT,
+    *,
+    samples: tuple[str, ...] = _PLAN_SAMPLES,
+    region_stratum: str = "FIXTURE_REGIONS",
+) -> CoverageBenchmarkPlan:
+    """A plan over paths relative to the test's working directory.
+
+    What a machine with relative roots resolves to; the tests `chdir` into
+    their own tmp_path, so every path lands there.
+    """
+    return CoverageBenchmarkPlan(
+        config=CoverageBenchmarkConfig(
+            path=Path("coverage_benchmark.yaml"),
+            dataset="giab_trio",
+            samples=samples,
+            callers=coverage_benchmarks.CALLERS,
+            region_stratum=region_stratum,
+            downsampled_coverages=(5.0, 10.0, 15.0, 20.0, 30.0, 50.0),
+            seeds=(42, 43, 44),
+            layout=layout,
+        ),
+        results_root=Path("results"),
+        reference_fasta=Path("source/reference.fa"),
+        vcfeval_sdf=Path("data/reference.sdf"),
+        reference_name="fixture_reference",
+        region_beds={sample: Path(f"source/{sample}.bed") for sample in samples},
+        truth_vcfs={sample: Path(f"source/{sample}.truth.vcf.gz") for sample in samples},
+    )
+
+
+FIXTURE_PLAN = fixture_plan()
 
 
 def write_happy_summary(path: Path, *, truth_tp: int = 90) -> None:
@@ -151,38 +201,39 @@ def test_resource_budget_rejects_conflicting_thread_options() -> None:
         )
 
 
-def test_full_coverage_uses_selected_100_paths() -> None:
-    assert coverage_benchmarks.query_vcf(
+def test_full_coverage_uses_the_layout_s_paths() -> None:
+    plan = FIXTURE_PLAN
+    assert plan.query_vcf(
         "HG002",
         "gatk",
         300.0,
         43,
-    ) == Path("results/hg002_selected_100/gatk/HG002/normalized.vcf.gz")
-    assert coverage_benchmarks.query_vcf(
+    ) == Path("results/hg002_full/gatk/HG002/normalized.vcf.gz")
+    assert plan.query_vcf(
         "HG003",
         "join_per_sample_no_dust_no_baq",
         300.0,
         44,
     ) == Path(
-        "results/hg003_selected_100_no_dust_no_baq/"
+        "results/hg003_full_no_dust_no_baq/"
         "join_per_sample/HG003/normalized.vcf.gz"
     )
-    assert coverage_benchmarks.happy_summary(
+    assert plan.happy_summary(
         "HG004",
         "join_per_sample_no_dust_no_baq",
         300.0,
         42,
     ) == Path(
-        "results/hg004_selected_100_no_dust_no_baq/"
+        "results/hg004_full_no_dust_no_baq/"
         "benchmark/join_per_sample_no_dust_no_baq.summary.csv"
     )
-    assert coverage_benchmarks.analysis_bcf_path(
+    assert plan.analysis_bcf_path(
         "HG002",
         "freebayes",
         300.0,
         42,
     ) == Path(
-        "results/analysis_cache/selected_100_query/"
+        "results/analysis_cache/full_query/"
         "HG002/freebayes.analysis_norm.bcf"
     )
 
@@ -190,6 +241,7 @@ def test_full_coverage_uses_selected_100_paths() -> None:
 def test_full_coverage_is_single_canonical_replicate() -> None:
     jobs = list(
         coverage_benchmarks.selected_jobs(
+            plan=FIXTURE_PLAN,
             samples=("HG002",),
             callers=("gatk",),
             coverages=(5.0, 300.0),
@@ -200,7 +252,7 @@ def test_full_coverage_is_single_canonical_replicate() -> None:
     assert [(job.coverage, job.seed) for job in jobs] == [
         (5.0, 43),
         (5.0, 44),
-        (300.0, coverage_benchmarks.FULL_COVERAGE_SEED),
+        (300.0, FIXTURE_LAYOUT.full_coverage_seed),
     ]
 
 
@@ -265,13 +317,13 @@ def test_accuracy_fragment_is_created_and_reused(
         coverage=5.0,
         seed=42,
     )
-    summary_path = coverage_benchmarks.happy_summary(
+    summary_path = FIXTURE_PLAN.happy_summary(
         job.sample_id,
         job.caller,
         job.coverage,
         job.seed,
     )
-    fragment_path = coverage_benchmarks.accuracy_fragment_path(
+    fragment_path = FIXTURE_PLAN.accuracy_fragment_path(
         job.sample_id,
         job.caller,
         job.coverage,
@@ -281,6 +333,7 @@ def test_accuracy_fragment_is_created_and_reused(
 
     records = coverage_benchmarks.load_or_build_accuracy_fragment(
         job,
+        plan=FIXTURE_PLAN,
         force_accuracy=False,
     )
 
@@ -290,6 +343,7 @@ def test_accuracy_fragment_is_created_and_reused(
     assert records[0].replicate == 1
     assert records[0].coverage == 5.0
     assert coverage_benchmarks.is_fresh_accuracy_fragment(
+        FIXTURE_PLAN,
         job,
         fragment_path,
         summary_path,
@@ -302,6 +356,7 @@ def test_accuracy_fragment_is_created_and_reused(
     assert str(fragment_path) in metadata["outputs"]
     assert coverage_benchmarks.load_or_build_accuracy_fragment(
         job,
+        plan=FIXTURE_PLAN,
         force_accuracy=False,
     ) == records
 
@@ -317,13 +372,13 @@ def test_stale_accuracy_fragment_is_rebuilt(
         coverage=10.0,
         seed=43,
     )
-    summary_path = coverage_benchmarks.happy_summary(
+    summary_path = FIXTURE_PLAN.happy_summary(
         job.sample_id,
         job.caller,
         job.coverage,
         job.seed,
     )
-    fragment_path = coverage_benchmarks.accuracy_fragment_path(
+    fragment_path = FIXTURE_PLAN.accuracy_fragment_path(
         job.sample_id,
         job.caller,
         job.coverage,
@@ -332,6 +387,7 @@ def test_stale_accuracy_fragment_is_rebuilt(
     write_happy_summary(summary_path, truth_tp=90)
     first_records = coverage_benchmarks.load_or_build_accuracy_fragment(
         job,
+        plan=FIXTURE_PLAN,
         force_accuracy=False,
     )
     write_happy_summary(summary_path, truth_tp=80)
@@ -340,6 +396,7 @@ def test_stale_accuracy_fragment_is_rebuilt(
 
     rebuilt_records = coverage_benchmarks.load_or_build_accuracy_fragment(
         job,
+        plan=FIXTURE_PLAN,
         force_accuracy=False,
     )
 
@@ -355,11 +412,12 @@ def test_global_accuracy_table_is_aggregated_from_fragments(
     monkeypatch.chdir(tmp_path)
     for caller in ("freebayes", "gatk"):
         write_happy_summary(
-            coverage_benchmarks.happy_summary("HG002", caller, 5.0, 42),
+            FIXTURE_PLAN.happy_summary("HG002", caller, 5.0, 42),
         )
     output_path = tmp_path / "tables" / "accuracy.tsv"
 
     coverage_benchmarks.build_accuracy_table(
+        plan=FIXTURE_PLAN,
         samples=("HG002",),
         callers=("freebayes", "gatk"),
         coverages=(5.0,),
@@ -372,7 +430,7 @@ def test_global_accuracy_table_is_aggregated_from_fragments(
     assert len(records) == 4
     assert {record.caller for record in records} == {"freebayes", "gatk"}
     assert all(
-        coverage_benchmarks.accuracy_fragment_path(
+        FIXTURE_PLAN.accuracy_fragment_path(
             "HG002",
             caller,
             5.0,
@@ -451,10 +509,10 @@ def test_quality_table_uses_analysis_bcf_caches(
     caller = "gatk"
     coverage = 5.0
     seed = 42
-    query_vcf = coverage_benchmarks.query_vcf(sample_id, caller, coverage, seed)
-    truth_vcf = coverage_benchmarks.TRUTH_VCFS[sample_id]
-    reference_fasta = coverage_benchmarks.REFERENCE_FASTA
-    regions_bed = coverage_benchmarks.REGION_BEDS[sample_id]
+    query_vcf = FIXTURE_PLAN.query_vcf(sample_id, caller, coverage, seed)
+    truth_vcf = FIXTURE_PLAN.truth_vcf(sample_id)
+    reference_fasta = FIXTURE_PLAN.reference_fasta
+    regions_bed = FIXTURE_PLAN.region_bed(sample_id)
     write_text_file(
         query_vcf,
         "##fileformat=VCFv4.2\n"
@@ -477,8 +535,8 @@ def test_quality_table_uses_analysis_bcf_caches(
         fake_write_normalized_bcf_factory(builds),
     )
 
-    truth_bcf = coverage_benchmarks.truth_analysis_bcf_path(sample_id)
-    query_bcf = coverage_benchmarks.analysis_bcf_path(
+    truth_bcf = FIXTURE_PLAN.truth_analysis_bcf_path(sample_id)
+    query_bcf = FIXTURE_PLAN.analysis_bcf_path(
         sample_id,
         caller,
         coverage,
@@ -508,6 +566,7 @@ def test_quality_table_uses_analysis_bcf_caches(
     output_path = tmp_path / "tables" / "quality.tsv"
 
     coverage_benchmarks.build_quality_table(
+        plan=FIXTURE_PLAN,
         samples=(sample_id,),
         callers=(caller,),
         coverages=(coverage,),
@@ -524,13 +583,13 @@ def test_quality_table_uses_analysis_bcf_caches(
         (20, "FP"),
     ]
     assert {output_bcf for _, output_bcf in builds} == {truth_bcf, query_bcf}
-    assert coverage_benchmarks.quality_cache_path(
+    assert FIXTURE_PLAN.quality_cache_path(
         sample_id,
         caller,
         coverage,
         seed,
     ).exists()
-    quality_cache_path = coverage_benchmarks.quality_cache_path(
+    quality_cache_path = FIXTURE_PLAN.quality_cache_path(
         sample_id,
         caller,
         coverage,
@@ -694,7 +753,7 @@ def write_genotype_quality_fixture(
                 f"{chrom}\t{pos}\t.\t{ref}\t{alt}\t50\tPASS\t.\tGT:GQ:DP\t0/1:99:40"
             )
         write_text_file(
-            coverage_benchmarks.TRUTH_VCFS[sample_id],
+            FIXTURE_PLAN.truth_vcf(sample_id),
             "##fileformat=VCFv4.2\n"
             f"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample_id}\n"
             + "\n".join(truth_lines)
@@ -702,7 +761,7 @@ def write_genotype_quality_fixture(
         )
 
         for coverage in coverages:
-            seed = coverage_benchmarks.FULL_COVERAGE_SEED
+            seed = FIXTURE_LAYOUT.full_coverage_seed
             for caller in callers:
                 rng = _fixture_rng(sample_id, caller, coverage)
                 query_lines = []
@@ -723,7 +782,7 @@ def write_genotype_quality_fixture(
                     )
                     records.append(
                         QualityRecord(
-                            run_id=coverage_benchmarks.run_id(sample_id, coverage, seed),
+                            run_id=FIXTURE_PLAN.run_id(sample_id, coverage, seed),
                             caller=caller,
                             sample_id=sample_id,
                             coverage=coverage,
@@ -738,7 +797,7 @@ def write_genotype_quality_fixture(
                         )
                     )
                 write_text_file(
-                    coverage_benchmarks.query_vcf(sample_id, caller, coverage, seed),
+                    FIXTURE_PLAN.query_vcf(sample_id, caller, coverage, seed),
                     "##fileformat=VCFv4.2\n"
                     "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t"
                     f"{sample_id}\n"
@@ -806,7 +865,7 @@ def test_genotype_quality_histogram_fixture_is_not_degenerate(
     """
     monkeypatch.chdir(tmp_path)
     records = write_genotype_quality_fixture()
-    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records)
+    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records, plan=FIXTURE_PLAN)
     rows = coverage_benchmarks.genotype_quality_histogram_rows(genotypes)
 
     gq_by_caller = {
@@ -870,7 +929,7 @@ def test_genotype_quality_histogram_bins_every_integer(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     records = write_genotype_quality_fixture()
-    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records)
+    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records, plan=FIXTURE_PLAN)
     rows = coverage_benchmarks.genotype_quality_histogram_rows(genotypes)
 
     for row in rows:
@@ -897,7 +956,7 @@ def test_genotype_quality_histogram_counts_each_genotype_once(
     """Per-bin counts, not cumulative ones, and no overlapping rollup rows."""
     monkeypatch.chdir(tmp_path)
     records = write_genotype_quality_fixture()
-    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records)
+    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records, plan=FIXTURE_PLAN)
     rows = coverage_benchmarks.genotype_quality_histogram_rows(genotypes)
 
     expected_gq = sum(1 for genotype in genotypes if genotype.gq is not None)
@@ -916,22 +975,22 @@ def test_genotype_quality_histogram_keeps_gq_and_dp_apart(
     monkeypatch.chdir(tmp_path)
     sample_id = "HG002"
     coverage = 30.0
-    seed = coverage_benchmarks.FULL_COVERAGE_SEED
+    seed = FIXTURE_LAYOUT.full_coverage_seed
     write_text_file(
-        coverage_benchmarks.TRUTH_VCFS[sample_id],
+        FIXTURE_PLAN.truth_vcf(sample_id),
         "##fileformat=VCFv4.2\n"
         f"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample_id}\n"
         "chr1\t10\t.\tA\tC\t50\tPASS\t.\tGT:GQ:DP\t0/1:99:40\n",
     )
     write_text_file(
-        coverage_benchmarks.query_vcf(sample_id, "gatk", coverage, seed),
+        FIXTURE_PLAN.query_vcf(sample_id, "gatk", coverage, seed),
         "##fileformat=VCFv4.2\n"
         f"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample_id}\n"
         "chr1\t10\t.\tA\tC\t40\tPASS\t.\tGT:GQ:DP\t0/1:7:61\n",
     )
     records = [
         QualityRecord(
-            run_id=coverage_benchmarks.run_id(sample_id, coverage, seed),
+            run_id=FIXTURE_PLAN.run_id(sample_id, coverage, seed),
             caller="gatk",
             sample_id=sample_id,
             coverage=coverage,
@@ -945,7 +1004,7 @@ def test_genotype_quality_histogram_keeps_gq_and_dp_apart(
             alt="C",
         )
     ]
-    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records)
+    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records, plan=FIXTURE_PLAN)
     rows = coverage_benchmarks.genotype_quality_histogram_rows(genotypes)
 
     assert _histogram_counts(rows, metric="GQ") == {7: 1}
@@ -973,22 +1032,22 @@ def test_genotype_quality_histogram_overflows_above_the_cap(
     monkeypatch.chdir(tmp_path)
     sample_id = "HG002"
     coverage = 300.0
-    seed = coverage_benchmarks.FULL_COVERAGE_SEED
+    seed = FIXTURE_LAYOUT.full_coverage_seed
     write_text_file(
-        coverage_benchmarks.TRUTH_VCFS[sample_id],
+        FIXTURE_PLAN.truth_vcf(sample_id),
         "##fileformat=VCFv4.2\n"
         f"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample_id}\n"
         "chr1\t10\t.\tA\tC\t50\tPASS\t.\tGT:GQ:DP\t0/1:99:400\n",
     )
     write_text_file(
-        coverage_benchmarks.query_vcf(sample_id, "gatk", coverage, seed),
+        FIXTURE_PLAN.query_vcf(sample_id, "gatk", coverage, seed),
         "##fileformat=VCFv4.2\n"
         f"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample_id}\n"
         f"chr1\t10\t.\tA\tC\t40\tPASS\t.\tGT:GQ:DP\t0/1:{gq}:{depth}\n",
     )
     records = [
         QualityRecord(
-            run_id=coverage_benchmarks.run_id(sample_id, coverage, seed),
+            run_id=FIXTURE_PLAN.run_id(sample_id, coverage, seed),
             caller="gatk",
             sample_id=sample_id,
             coverage=coverage,
@@ -1002,7 +1061,7 @@ def test_genotype_quality_histogram_overflows_above_the_cap(
             alt="C",
         )
     ]
-    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records)
+    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records, plan=FIXTURE_PLAN)
     rows = coverage_benchmarks.genotype_quality_histogram_rows(genotypes)
 
     by_metric = {row["metric"]: row for row in rows}
@@ -1032,7 +1091,7 @@ def test_genotype_quality_histogram_reproduces_the_coarse_marginals(
     """
     monkeypatch.chdir(tmp_path)
     records = write_genotype_quality_fixture()
-    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records)
+    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records, plan=FIXTURE_PLAN)
     histogram_rows = coverage_benchmarks.genotype_quality_histogram_rows(genotypes)
     summary_rows = coverage_benchmarks.genotype_quality_summary_rows(genotypes)
 
@@ -1088,7 +1147,7 @@ def test_genotype_quality_histogram_labels_each_row_with_its_own_sample(
     """
     monkeypatch.chdir(tmp_path)
     records = write_genotype_quality_fixture()
-    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records)
+    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records, plan=FIXTURE_PLAN)
     rows = coverage_benchmarks.genotype_quality_histogram_rows(genotypes)
 
     published = {genotype.sample_id for genotype in genotypes}
@@ -1141,3 +1200,351 @@ def test_published_qual_sweep_table_stays_per_run_and_bounded_by_one() -> None:
     assert sorted(
         float(row["f1"]) for row in rows if float(row["threshold"]) <= 10.0
     ) == [1.0, 1.0, 1.0]
+
+
+# -- the run config and the machine configuration -----------------------------------
+#
+# The matrix and the results layout are the study's run config; every input
+# path is the machine's. Nothing in the runner names a study.
+
+SHARED_LAYOUT = ResultsLayout(
+    full_coverage=100.0,
+    full_coverage_seed=7,
+    run_directory="deep_arm",
+    query_cache_directory="caches/deep_arm_query",
+)
+
+
+def _run_config_mapping(**overrides) -> dict:
+    mapping = {
+        "schema_version": "coverage-benchmark-config-v1",
+        "dataset": "giab_trio",
+        "samples": ["HG002", "HG003"],
+        "callers": ["freebayes", "gatk"],
+        "region_stratum": "FIXTURE_REGIONS",
+        "downsampled": {"coverages": [5, 10], "seeds": [42, 43]},
+        "full_coverage": {
+            "coverage": 300,
+            "seed": 42,
+            "run_directory": "{sample_lower}_full",
+            "query_cache_directory": "analysis_cache/full_query",
+        },
+    }
+    mapping.update(overrides)
+    return mapping
+
+
+def _write_run_config(tmp_path: Path, **overrides) -> Path:
+    import yaml
+
+    path = tmp_path / "coverage_benchmark.yaml"
+    path.write_text(yaml.safe_dump(_run_config_mapping(**overrides)), encoding="utf-8")
+    return path
+
+
+def test_the_runner_without_a_run_config_says_what_to_pass(
+    tmp_path: Path, machine, capsys
+) -> None:
+    code = coverage_benchmarks.main(
+        ["--machine-config", str(machine.path), "--skip-happy", "--tables-dir", str(tmp_path)]
+    )
+
+    error = capsys.readouterr().err
+    assert code != 0
+    assert "COVERAGE_BENCHMARK_CONFIG_MISSING" in error
+    assert "--config" in error
+    assert "coverage_benchmark.example.yaml" in error
+    assert not (tmp_path / "accuracy.tsv").exists()
+
+
+def test_the_runner_names_the_value_a_run_config_lacks(tmp_path: Path, machine, capsys) -> None:
+    config = _write_run_config(tmp_path)
+    text = config.read_text(encoding="utf-8")
+    config.write_text(text.replace("region_stratum: FIXTURE_REGIONS\n", ""), encoding="utf-8")
+
+    code = coverage_benchmarks.main(
+        ["--config", str(config), "--machine-config", str(machine.path), "--skip-happy"]
+    )
+
+    error = capsys.readouterr().err
+    assert code != 0
+    assert "COVERAGE_BENCHMARK_CONFIG_INVALID" in error
+    assert "region_stratum" in error
+
+
+def _write_summaries(plan: CoverageBenchmarkPlan, samples, callers, coverages, seeds) -> None:
+    for job in coverage_benchmarks.selected_jobs(
+        plan=plan, samples=samples, callers=callers, coverages=coverages, seeds=seeds
+    ):
+        write_happy_summary(
+            plan.happy_summary(job.sample_id, job.caller, job.coverage, job.seed),
+            truth_tp=60 + int(job.coverage) % 30,
+        )
+
+
+def test_a_skip_happy_run_builds_the_tables_of_the_run_config_s_matrix(
+    tmp_path: Path, machine, monkeypatch
+) -> None:
+    """End to end through main(): the run config's matrix, labels and layout,
+    the machine's paths, and the layout recorded where readers look for it."""
+    monkeypatch.chdir(tmp_path)
+    from snp_pipeline.benchmark.coverage_benchmark_config import (
+        load_coverage_benchmark_config,
+        resolve_coverage_benchmark_plan,
+    )
+
+    config_path = _write_run_config(tmp_path)
+    plan = resolve_coverage_benchmark_plan(load_coverage_benchmark_config(config_path), machine)
+    _write_summaries(
+        plan, ("HG002", "HG003"), ("freebayes", "gatk"), (5.0, 10.0, 300.0), (42, 43)
+    )
+    tables = tmp_path / "tables"
+    matrix = tmp_path / "matrix.yaml"
+
+    code = coverage_benchmarks.main(
+        [
+            "--config",
+            str(config_path),
+            "--machine-config",
+            str(machine.path),
+            "--skip-happy",
+            "--skip-quality",
+            "--tables-dir",
+            str(tables),
+            "--matrix-output",
+            str(matrix),
+        ]
+    )
+
+    assert code == 0
+    records = load_accuracy_tsv(tables / "accuracy.tsv")
+    # 2 samples x 2 callers x (2 coverages x 2 seeds + the full arm) x 2 filters
+    assert len(records) == 2 * 2 * 5 * 2
+    assert {record.region_stratum for record in records} == {"FIXTURE_REGIONS"}
+    full = [record for record in records if record.coverage == 300.0]
+    assert {record.run_id for record in full} == {
+        "coverage_hg002_300x_seed42",
+        "coverage_hg003_300x_seed42",
+    }
+    assert {record.replicate for record in full} == {1}
+    assert {
+        (record.coverage, record.replicate) for record in records if record.coverage == 5.0
+    } == {(5.0, 1), (5.0, 2)}
+    # The fragments land in the machine's results root, not the working directory's.
+    assert (machine.results_root / "coverage_300x.seed42" / "accuracy" / "HG002").is_dir()
+    assert not (tmp_path / "results").exists()
+    assert recorded_results_layout(tables / "accuracy.tsv") == plan.layout
+    summary = json.loads((tables / "coverage_benchmark_run_summary.json").read_text())
+    assert summary["run_config"]["path"] == str(config_path)
+    assert summary["results_layout"] == plan.layout.as_record()
+    import yaml
+
+    entries = yaml.safe_load(matrix.read_text(encoding="utf-8"))["entries"]
+    assert {entry["region_stratum"] for entry in entries} == {"FIXTURE_REGIONS"}
+    assert {entry["summary"] for entry in entries if entry["coverage"] == 300.0} == {
+        str(plan.happy_summary(sample, caller, 300.0, 42))
+        for sample in ("HG002", "HG003")
+        for caller in ("freebayes", "gatk")
+    }
+
+
+@pytest.mark.parametrize(
+    ("flag", "value", "message"),
+    [
+        ("--sample", "HG004", "Unsupported sample: HG004"),
+        ("--caller", "deepvariant", "Unsupported caller: deepvariant"),
+        ("--coverage", "20", "Unsupported coverage: 20"),
+        ("--seed", "44", "Unsupported seed: 44"),
+    ],
+)
+def test_a_selection_outside_the_run_config_is_refused(
+    tmp_path: Path, machine, flag: str, value: str, message: str
+) -> None:
+    with pytest.raises(SystemExit, match=message):
+        coverage_benchmarks.main(
+            [
+                "--config",
+                str(_write_run_config(tmp_path)),
+                "--machine-config",
+                str(machine.path),
+                "--skip-happy",
+                flag,
+                value,
+            ]
+        )
+
+
+def test_a_run_config_sample_the_accuracy_table_cannot_hold_is_refused_up_front(
+    tmp_path: Path, machine
+) -> None:
+    """The accuracy schema accepts the GIAB trio only; say so before any work."""
+    import yaml
+
+    machine_path = Path(machine.path)
+    raw = yaml.safe_load(machine_path.read_text(encoding="utf-8"))
+    raw["datasets"]["giab_trio"]["samples"]["HG001"] = dict(
+        raw["datasets"]["giab_trio"]["samples"]["HG002"]
+    )
+    machine_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+    with pytest.raises(SystemExit, match="HG001"):
+        coverage_benchmarks.main(
+            [
+                "--config",
+                str(_write_run_config(tmp_path, samples=["HG001", "HG002"])),
+                "--machine-config",
+                str(machine_path),
+                "--skip-happy",
+            ]
+        )
+
+
+def test_hap_py_needs_an_sdf_and_says_where_to_declare_it(tmp_path: Path, machine) -> None:
+    with pytest.raises(SystemExit, match=r"references\.grch38_giab\.vcfeval_sdf"):
+        coverage_benchmarks.main(
+            [
+                "--config",
+                str(_write_run_config(tmp_path)),
+                "--machine-config",
+                str(machine.path),
+            ]
+        )
+
+
+def test_the_quality_table_records_the_layout_too(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    plan = fixture_plan(SHARED_LAYOUT)
+    output = tmp_path / "tables" / "quality.tsv"
+    coverage_benchmarks.write_quality_tsv([], output)
+    coverage_benchmarks.write_dependency_manifest(
+        manifest_path=coverage_benchmarks.dependency_manifest_path(output),
+        artifact_type="quality_table",
+        inputs=(),
+        outputs=(output,),
+        parameters={},
+        command=[],
+        results_layout=plan.layout,
+    )
+
+    assert recorded_results_layout(output) == SHARED_LAYOUT
+
+
+def test_another_layout_flows_through_the_accuracy_table(tmp_path: Path, monkeypatch) -> None:
+    """Another full coverage, seed and run directory, through the table builder:
+    the summaries are read where that layout puts them and the rows say so."""
+    monkeypatch.chdir(tmp_path)
+    plan = fixture_plan(SHARED_LAYOUT, region_stratum="OTHER_REGIONS")
+    _write_summaries(plan, ("HG002", "HG004"), ("gatk",), (100.0,), (42,))
+    output = tmp_path / "tables" / "accuracy.tsv"
+
+    coverage_benchmarks.build_accuracy_table(
+        plan=plan,
+        samples=("HG002", "HG004"),
+        callers=("gatk",),
+        coverages=(100.0,),
+        seeds=(42, 43),
+        output_path=output,
+        force_accuracy=False,
+    )
+
+    assert Path("results/deep_arm/benchmark/HG004/gatk.summary.csv").is_file()
+    records = load_accuracy_tsv(output)
+    assert {record.run_id for record in records} == {
+        "coverage_hg002_100x_seed7",
+        "coverage_hg004_100x_seed7",
+    }
+    assert {record.region_stratum for record in records} == {"OTHER_REGIONS"}
+    assert Path("results/coverage_100x.seed7/accuracy/HG004/gatk.tsv").is_file()
+    assert recorded_results_layout(output) == SHARED_LAYOUT
+
+
+def test_the_hap_py_command_passes_workspace_paths_as_written(tmp_path: Path) -> None:
+    """For a machine whose roots are inside the workspace, the command is the
+    one this runner has always issued: the workspace mounted, paths as given."""
+    job = coverage_benchmarks.BenchmarkJob(
+        sample_id="HG003", caller="gatk", coverage=300.0, seed=42
+    )
+
+    command = coverage_benchmarks.build_happy_command(
+        plan=FIXTURE_PLAN,
+        job=job,
+        happy_image="docker.io/jmcdani20/hap.py:v0.3.12",
+        sdf_dir=Path("data/reference.sdf"),
+        threads=4,
+        workspace=tmp_path,
+    )
+
+    assert command == [
+        "podman",
+        "run",
+        "--rm",
+        "-v",
+        f"{tmp_path}:/workspace",
+        "-w",
+        "/workspace",
+        "docker.io/jmcdani20/hap.py:v0.3.12",
+        "/opt/hap.py/bin/hap.py",
+        "source/HG003.truth.vcf.gz",
+        "results/hg003_full/gatk/HG003/normalized.vcf.gz",
+        "-f",
+        "source/HG003.bed",
+        "-r",
+        "source/reference.fa",
+        "-o",
+        "results/hg003_full/benchmark/gatk",
+        "--engine=vcfeval",
+        "--engine-vcfeval-template",
+        "data/reference.sdf",
+        "--threads=4",
+    ]
+
+
+def test_the_hap_py_command_mounts_data_outside_the_workspace(tmp_path: Path, machine) -> None:
+    """A machine may keep its data on another disk. hap.py's container sees the
+    workspace only, so each directory outside it is mounted at its own path --
+    inputs read-only, the output directory writable -- and named absolutely."""
+    from snp_pipeline.benchmark.coverage_benchmark_config import resolve_coverage_benchmark_plan
+
+    workspace = tmp_path / "study"
+    workspace.mkdir()
+    config = CoverageBenchmarkConfig(
+        path=Path("c.yaml"),
+        dataset="giab_trio",
+        samples=("HG002",),
+        callers=("gatk",),
+        region_stratum="R",
+        downsampled_coverages=(10.0,),
+        seeds=(42,),
+        layout=SHARED_LAYOUT,
+    )
+    plan = resolve_coverage_benchmark_plan(config, machine)
+    job = coverage_benchmarks.BenchmarkJob(sample_id="HG002", caller="gatk", coverage=10.0, seed=42)
+    sdf = tmp_path / "data" / "ref.sdf"
+
+    command = coverage_benchmarks.build_happy_command(
+        plan=plan, job=job, happy_image="image", sdf_dir=sdf, threads=2, workspace=workspace
+    )
+
+    volumes = [command[index + 1] for index, token in enumerate(command) if token == "-v"]
+    source = tmp_path / "src"
+    out = machine.results_root
+    assert volumes[0] == f"{workspace}:/workspace"
+    assert f"{source}:{source}:ro" in volumes
+    assert f"{tmp_path / 'data'}:{tmp_path / 'data'}:ro" in volumes
+    prefix = out / "coverage_10x.seed42" / "benchmark" / "HG002" / "gatk"
+    assert f"{prefix.parent}:{prefix.parent}:rw" in volumes
+    assert str(source / "HG002.truth.vcf.gz") in command
+    assert str(source / "HG002.bed") in command
+    assert str(source / "ref.fa") in command
+    assert str(prefix) in command
+    # Every path handed to hap.py is inside a mounted directory.
+    mounted = [Path(volume.split(":")[0]) for volume in volumes[1:]]
+    for path in (
+        plan.truth_vcf("HG002"),
+        plan.query_vcf("HG002", "gatk", 10.0, 42),
+        plan.region_bed("HG002"),
+        plan.reference_fasta,
+        sdf,
+        prefix,
+    ):
+        assert any(path.parent == directory for directory in mounted), path

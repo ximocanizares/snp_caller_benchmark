@@ -8,8 +8,9 @@ resolved through the machine's own configuration:
   manifest pinning both (``snp_pipeline.hipstr_loci``);
 * the truth: each sample's small-variant truth VCF;
 * per (sample, coverage, seed): HipSTR's run and the small-variant callers'
-  runs, where the results layout (``benchmark.run_paths``) puts them, and
-  hap.py's per-variant output for each caller.
+  runs, where the study's results layout puts them -- the layout the run
+  config's ``results_layout`` names, resolved through ``benchmark.run_paths``
+  -- and hap.py's per-variant output for each caller.
 
 Which VCF is a caller's genotype
 --------------------------------
@@ -55,7 +56,11 @@ from pathlib import Path
 
 import yaml
 
-from snp_pipeline.benchmark.run_paths import FULL_COVERAGE, RunPaths
+from snp_pipeline.benchmark.coverage_benchmark_config import (
+    check_full_coverage_cell,
+    referenced_results_layout,
+)
+from snp_pipeline.benchmark.run_paths import ResultsLayout, RunPaths
 from snp_pipeline.coverage import coverage_label
 from snp_pipeline.errors import (
     ComparisonError,
@@ -113,13 +118,16 @@ from snp_pipeline.ssr_tables import (
     write_ssr_table,
 )
 
-CONFIG_SCHEMA_VERSION = "ssr-benchmark-config-v1"
+# v2: names the study's results layout (results_layout) instead of assuming
+# one; v1 configs lack the key.
+CONFIG_SCHEMA_VERSION = "ssr-benchmark-config-v2"
 BUILD_MANIFEST_SCHEMA_VERSION = "ssr-build-manifest-v1"
 BUILD_MANIFEST_NAME = "ssr_build_manifest.json"
 TABLES_SUBDIRECTORY = "tables"
 TOP_LEVEL_KEYS = (
     "schema_version",
     "study",
+    "results_layout",
     "dataset",
     "samples",
     "regions_field",
@@ -209,6 +217,7 @@ class SsrBenchmarkConfig:
     loci_directory: Path
     pass_filters: frozenset[str]
     output_directory: Path
+    layout: ResultsLayout
 
     @property
     def cells(self) -> tuple[tuple[float, int], ...]:
@@ -301,18 +310,14 @@ def load_ssr_benchmark_config(path: Path) -> SsrBenchmarkConfig:
     samples = _distinct_list(
         raw["samples"], path=path, name="samples", kind=str, kind_name="sample ids"
     )
+    def fail(message: str, field_name: str) -> InputValidationError:
+        return _config_error(path, message, field_name)
+
+    layout = referenced_results_layout(raw, path=path, fail=fail)
     full = raw["full_coverage"]
     full_coverage = _required(full, "coverage", path=path, prefix="full_coverage")
-    if full_coverage != FULL_COVERAGE:
-        raise _config_error(
-            path,
-            f"full_coverage.coverage must be {FULL_COVERAGE:g}, the coverage the results "
-            "layout (benchmark.run_paths) files under <sample>_selected_100/.",
-            "full_coverage.coverage",
-        )
     full_seed = _required(full, "seed", path=path, prefix="full_coverage")
-    if not isinstance(full_seed, int) or isinstance(full_seed, bool):
-        raise _config_error(path, "full_coverage.seed must be an integer.", "full_coverage.seed")
+    check_full_coverage_cell(layout, coverage=full_coverage, seed=full_seed, fail=fail)
     downsampled = raw["downsampled"]
     coverages = _distinct_list(
         _required(downsampled, "coverages", path=path, prefix="downsampled"),
@@ -321,10 +326,11 @@ def load_ssr_benchmark_config(path: Path) -> SsrBenchmarkConfig:
         kind=(int, float),
         kind_name="numbers",
     )
-    if any(coverage <= 0 or float(coverage) == FULL_COVERAGE for coverage in coverages):
+    if any(coverage <= 0 or layout.is_full_coverage(coverage) for coverage in coverages):
         raise _config_error(
             path,
-            f"downsampled.coverages must be positive and exclude {FULL_COVERAGE:g}.",
+            f"downsampled.coverages must be positive and exclude {layout.full_coverage:g}, "
+            "the results layout's full coverage.",
             "downsampled.coverages",
         )
     seeds = _distinct_list(
@@ -385,6 +391,7 @@ def load_ssr_benchmark_config(path: Path) -> SsrBenchmarkConfig:
         loci_directory=_relative(raw["loci"], "directory", path=path, prefix="loci"),
         pass_filters=frozenset(pass_filters),
         output_directory=_relative(raw["outputs"], "directory", path=path, prefix="outputs"),
+        layout=layout,
     )
 
 
@@ -1107,6 +1114,7 @@ def plan_runs(config: SsrBenchmarkConfig, machine: MachineConfig) -> list[Planne
                 sample_id=sample_id,
                 coverage=coverage,
                 seed=seed,
+                layout=config.layout,
                 results_root=machine.results_root,
             )
             for tool in config.tools:

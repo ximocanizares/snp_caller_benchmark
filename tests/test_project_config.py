@@ -592,3 +592,31 @@ def test_container_mounts_cli_takes_reserved_destinations(
 
     assert main(["--config", str(config), "--container-mounts", "--reserve", str(root)]) == 2
     assert "container.data_mounts.disk.root" in capsys.readouterr().err
+
+
+# -- the vcfeval SDF a reference may declare ------------------------------------
+
+
+def test_a_reference_may_declare_where_its_vcfeval_sdf_is(tmp_path: Path) -> None:
+    """hap.py's vcfeval engine reads the reference as an RTG SDF, which the
+    coverage benchmark builds once per reference; where it goes is this
+    machine's to say, like the repeat catalog's."""
+    path = _write(tmp_path)
+    path.write_text(
+        path.read_text().replace(
+            "    repeat_catalog: ${data}/ref.repeats.parquet\n",
+            "    repeat_catalog: ${data}/ref.repeats.parquet\n"
+            "    vcfeval_sdf: ${data}/ref.sdf\n",
+        )
+    )
+
+    config = load_machine_config(path)
+
+    assert config.reference("grch38").vcfeval_sdf == tmp_path / "ref.sdf"
+    # The runner builds it, so a machine that has not built it yet is not
+    # missing an input.
+    config.require_existing()
+
+
+def test_a_reference_without_a_vcfeval_sdf_declares_none(tmp_path: Path) -> None:
+    assert load_machine_config(_write(tmp_path)).reference("grch38").vcfeval_sdf is None

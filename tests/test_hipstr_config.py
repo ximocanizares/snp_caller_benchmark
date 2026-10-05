@@ -15,6 +15,7 @@ def config_mapping() -> dict:
     return {
         "schema_version": hipstr_config.CONFIG_SCHEMA_VERSION,
         "study": {"id": "fixture_study", "description": "fixture"},
+        "results_layout": "coverage_benchmark.yaml",
         "dataset": "giab_trio",
         "samples": ["HG002", "HG003"],
         "regions_field": "confident_bed",
@@ -74,7 +75,30 @@ def config_mapping() -> dict:
     }
 
 
-def write(tmp_path: Path, mapping: dict) -> Path:
+def coverage_benchmark_mapping(**full_coverage) -> dict:
+    return {
+        "schema_version": "coverage-benchmark-config-v1",
+        "dataset": "giab_trio",
+        "samples": ["HG002", "HG003"],
+        "callers": ["gatk"],
+        "region_stratum": "FIXTURE_REGIONS",
+        "downsampled": {"coverages": [5, 10], "seeds": [42, 43]},
+        "full_coverage": {
+            "coverage": 300,
+            "seed": 42,
+            "run_directory": "{sample_lower}_full",
+            "query_cache_directory": "analysis_cache/full_query",
+            **full_coverage,
+        },
+    }
+
+
+def write(tmp_path: Path, mapping: dict, *, layout: dict | None = None) -> Path:
+    """The HipSTR config, beside the coverage benchmark config it names."""
+    (tmp_path / "coverage_benchmark.yaml").write_text(
+        yaml.safe_dump(layout or coverage_benchmark_mapping(), sort_keys=False),
+        encoding="utf-8",
+    )
     path = tmp_path / "hipstr.run.yaml"
     path.write_text(yaml.safe_dump(mapping, sort_keys=False), encoding="utf-8")
     return path
@@ -141,9 +165,9 @@ def test_the_image_must_be_pinned_by_a_sha256_digest(tmp_path: Path) -> None:
 def test_full_coverage_must_be_the_coverage_the_results_layout_calls_full(
     tmp_path: Path,
 ) -> None:
-    """run_paths puts the full-coverage arm under <sample>_selected_100/ only
-    for FULL_COVERAGE; any other number would land in a coverage_<label>
-    directory nothing reads for full coverage."""
+    """The layout files only its own full coverage under its run directory;
+    any other number would land in a coverage_<label> directory nothing reads
+    for full coverage."""
     mapping = config_mapping()
     mapping["full_coverage"]["coverage"] = 250
 
@@ -151,6 +175,58 @@ def test_full_coverage_must_be_the_coverage_the_results_layout_calls_full(
         hipstr_config.load_hipstr_study_config(write(tmp_path, mapping))
 
     assert "full_coverage.coverage" in str(raised.value)
+    assert "300x" in str(raised.value)
+
+
+def test_full_coverage_seed_must_be_the_one_the_results_layout_labels_it_with(
+    tmp_path: Path,
+) -> None:
+    mapping = config_mapping()
+    mapping["full_coverage"]["seed"] = 43
+
+    with pytest.raises(InputValidationError) as raised:
+        hipstr_config.load_hipstr_study_config(write(tmp_path, mapping))
+
+    assert "full_coverage.seed" in str(raised.value)
+
+
+def test_another_full_coverage_is_accepted_when_the_layout_declares_it(
+    tmp_path: Path,
+) -> None:
+    """No number is the toolkit's: 100x is full coverage if the study says so."""
+    mapping = config_mapping()
+    mapping["full_coverage"].update(coverage=100, seed=7)
+    mapping["downsampled"]["coverages"] = [5, 10, 300]
+
+    config = hipstr_config.load_hipstr_study_config(
+        write(
+            tmp_path,
+            mapping,
+            layout=coverage_benchmark_mapping(coverage=100, seed=7, run_directory="deep"),
+        )
+    )
+
+    assert config.full_coverage.coverage == 100.0
+    assert config.layout.full_coverage == 100.0
+    assert config.layout.run_directory == "deep"
+    assert 300.0 in config.downsampled.coverages
+
+
+@pytest.mark.parametrize("value", [None, "", "missing.yaml"])
+def test_the_results_layout_must_name_a_coverage_benchmark_config(
+    tmp_path: Path, value: str | None
+) -> None:
+    mapping = config_mapping()
+    if value is None:
+        del mapping["results_layout"]
+    else:
+        mapping["results_layout"] = value
+
+    with pytest.raises(InputValidationError) as raised:
+        hipstr_config.load_hipstr_study_config(write(tmp_path, mapping))
+
+    assert raised.value.code == "HIPSTR_CONFIG_INVALID"
+    assert "results_layout" in str(raised.value)
 
 
 def test_hipstr_and_type_regions_must_share_the_microsatellite_ceiling(

@@ -13,7 +13,26 @@ from snp_pipeline.benchmark.false_negatives import (
     write_false_negative_snps_tsv,
 )
 from snp_pipeline.benchmark.quality import NormalizedVariant
-from snp_pipeline.errors import ComparisonError
+from snp_pipeline.benchmark.run_paths import ResultsLayout
+from snp_pipeline.errors import ComparisonError, InputValidationError
+
+# The layout the fixture trees are laid out in, recorded beside each accuracy
+# table as the coverage benchmark records it.
+LAYOUT = ResultsLayout(
+    full_coverage=300.0,
+    full_coverage_seed=42,
+    run_directory="{sample_lower}_selected_100",
+    query_cache_directory="analysis_cache/selected_100_query",
+)
+
+
+def record_layout(table: Path, layout: ResultsLayout = LAYOUT) -> None:
+    import json
+
+    Path(f"{table}.metadata.json").write_text(
+        json.dumps({"artifact_type": "accuracy_table", "results_layout": layout.as_record()}),
+        encoding="utf-8",
+    )
 
 
 _BUILDER_PATH = Path(__file__).resolve().parents[1] / "scripts" / (
@@ -159,6 +178,7 @@ def test_build_false_negative_snps_uses_accuracy_runs(
         ],
         accuracy_path,
     )
+    record_layout(accuracy_path)
     truth_bcf = (
         tmp_path
         / "results"
@@ -239,6 +259,7 @@ def test_build_false_negative_snps_reads_a_full_coverage_run_where_it_was_writte
         ],
         accuracy_path,
     )
+    record_layout(accuracy_path)
     truth_bcf = (
         tmp_path / "results" / "analysis_cache" / "truth" / "HG002.analysis_norm.bcf"
     )
@@ -277,3 +298,85 @@ def test_build_false_negative_snps_reads_a_full_coverage_run_where_it_was_writte
     assert [(record.chrom, record.pos, record.ref, record.alt) for record in records] == [
         ("chr1", 20, "G", "T")
     ]
+
+
+def _full_coverage_accuracy(path: Path, *, coverage: float, run_id: str) -> None:
+    write_accuracy_tsv(
+        [
+            AccuracyRecord(
+                run_id=run_id,
+                caller="freebayes",
+                sample_id="HG002",
+                family_role="child",
+                variant_type="SNP",
+                region_stratum="FIXTURE_REGIONS",
+                filter_mode="PASS",
+                coverage=coverage,
+                replicate=1,
+                truth_tp=1,
+                query_tp=1,
+                fp=0,
+                fn=1,
+            ),
+        ],
+        path,
+    )
+
+
+def test_another_layout_moves_the_full_coverage_query_cache_it_reads(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """The layout the table records says where the full arm's BCFs are: here
+    100x, cached under caches/deep_arm_query/."""
+    accuracy_path = tmp_path / "accuracy.tsv"
+    _full_coverage_accuracy(accuracy_path, coverage=100.0, run_id="coverage_hg002_100x_seed7")
+    record_layout(
+        accuracy_path,
+        ResultsLayout(
+            full_coverage=100.0,
+            full_coverage_seed=7,
+            run_directory="deep_arm",
+            query_cache_directory="caches/deep_arm_query",
+        ),
+    )
+    truth_bcf = tmp_path / "results" / "analysis_cache" / "truth" / "HG002.analysis_norm.bcf"
+    query_bcf = (
+        tmp_path / "results" / "caches" / "deep_arm_query" / "HG002" / "freebayes.analysis_norm.bcf"
+    )
+    for path in (truth_bcf, query_bcf):
+        path.parent.mkdir(parents=True)
+        path.write_text("x\n", encoding="utf-8")
+
+    def fake_load_normalized_bcf(path: Path, *, bcftools: str):
+        if path == truth_bcf:
+            return [NormalizedVariant("chr1", 20, "G", "T", 50)]
+        if path == query_bcf:
+            return []
+        raise AssertionError(path)
+
+    monkeypatch.setattr(builder, "load_normalized_bcf", fake_load_normalized_bcf)
+
+    records = builder.build_false_negative_snp_records(
+        accuracy_path=accuracy_path,
+        project_root=tmp_path,
+        filter_mode="PASS",
+        bcftools="bcftools",
+    )
+
+    assert [(record.pos, record.coverage) for record in records] == [(20, 100.0)]
+
+
+def test_an_accuracy_table_that_records_no_layout_is_refused(tmp_path: Path) -> None:
+    accuracy_path = tmp_path / "accuracy.tsv"
+    _full_coverage_accuracy(accuracy_path, coverage=300.0, run_id="coverage_hg002_300x_seed42")
+
+    with pytest.raises(InputValidationError) as raised:
+        builder.build_false_negative_snp_records(
+            accuracy_path=accuracy_path,
+            project_root=tmp_path,
+            filter_mode="PASS",
+            bcftools="bcftools",
+        )
+
+    assert raised.value.code == "RESULTS_LAYOUT_NOT_RECORDED"

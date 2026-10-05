@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from snp_pipeline.benchmark.accuracy import load_accuracy_tsv
 from snp_pipeline.benchmark.quality import load_normalized_bcf
-from snp_pipeline.benchmark.run_paths import RunPaths
+from snp_pipeline.benchmark.run_paths import ResultsLayout, RunPaths, recorded_results_layout
 
 
 MODES = ("join_per_sample", "join_per_sample_no_dust_no_baq")
@@ -103,14 +103,15 @@ TRACE_SUMMARY_FIELDS = (
 )
 
 
-def run_paths(project_root: Path, record: object) -> RunPaths:
+def run_paths(project_root: Path, record: object, layout: ResultsLayout) -> RunPaths:
     """Resolve one accuracy row's run through the layout its writer used.
 
     The run id is a label: the full-coverage rows are called
-    `coverage_<sample>_300x_seed42` and written under the selected_100 layout,
-    so only the coverage on the row says which tree holds the artifacts.
+    `coverage_<sample>_<label>_seed<seed>` and written under the study's
+    full-coverage layout, which the accuracy table records, so only the
+    coverage on the row says which tree holds the artifacts.
     """
-    return RunPaths.for_record(record, results_root=project_root / "results")
+    return RunPaths.for_record(record, layout=layout, results_root=project_root / "results")
 
 
 def open_vcf(path: Path):
@@ -366,13 +367,14 @@ def build_tables(
     query_cache = {}
     fn_records = []
     trace_records = []
+    layout = recorded_results_layout(accuracy_path)
 
     for idx, record in enumerate(accuracy_records, start=1):
         sample = record.sample_id
         mode = record.caller
         coverage = float(record.coverage)
         run_id = record.run_id
-        paths = run_paths(project_root, record)
+        paths = run_paths(project_root, record, layout)
         root = paths.caller_run_dir(mode)
         t_bcf = paths.truth_analysis_bcf()
         q_bcf = paths.query_analysis_bcf(mode)

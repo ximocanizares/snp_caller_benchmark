@@ -11,7 +11,6 @@ def _():
     from matplotlib.colors import LinearSegmentedColormap
     from matplotlib.patches import Rectangle
 
-    from snp_pipeline.benchmark.run_paths import FULL_COVERAGE
     from snp_pipeline.reporting.accuracy import CALLER_COLORS
     from snp_pipeline.reporting.dashboard_views import folded_table
     from snp_pipeline.reporting.export import figure_to_svg_bytes, rows_to_tsv_bytes
@@ -24,7 +23,6 @@ def _():
         STRATUM_LABELS,
         coverage_series,
         coverage_series_rows,
-        coverage_text,
         error_type_breakdown,
         flag_count_rows,
         load_ssr_build_manifest,
@@ -32,6 +30,7 @@ def _():
         locus_explorer_rows,
         locus_overview_rows,
         pair_agreement_series,
+        recorded_full_coverage,
         ssr_build_status,
         ssr_dashboard_root,
         ssr_empty_reason,
@@ -39,6 +38,9 @@ def _():
         stratum_truth_label,
         tool_concordance_matrix,
         tool_label,
+    )
+    from snp_pipeline.reporting.ssr_dashboard_tables import (
+        coverage_text as coverage_text_of,
     )
     from snp_pipeline.ssr_genotypes import ERROR_FAMILIES, ERROR_TYPES
     from snp_pipeline.ssr_tables import LENGTH_ONLY_CAVEAT, TABLE_DEFINITIONS
@@ -50,7 +52,6 @@ def _():
         ERROR_FAMILY_LABELS,
         ERROR_TYPES,
         ERROR_TYPE_LABELS,
-        FULL_COVERAGE,
         LENGTH_ONLY_CAVEAT,
         LinearSegmentedColormap,
         PERIOD_CLASS_LABELS,
@@ -60,7 +61,7 @@ def _():
         TABLE_DEFINITIONS,
         coverage_series,
         coverage_series_rows,
-        coverage_text,
+        coverage_text_of,
         error_type_breakdown,
         figure_to_svg_bytes,
         flag_count_rows,
@@ -72,6 +73,7 @@ def _():
         mo,
         pair_agreement_series,
         plt,
+        recorded_full_coverage,
         rows_to_tsv_bytes,
         ssr_build_status,
         ssr_dashboard_root,
@@ -84,7 +86,13 @@ def _():
 
 
 @app.cell
-def _(load_ssr_build_manifest, load_ssr_dashboard_tables, ssr_dashboard_root):
+def _(
+    coverage_text_of,
+    load_ssr_build_manifest,
+    load_ssr_dashboard_tables,
+    recorded_full_coverage,
+    ssr_dashboard_root,
+):
     # SSR_DASHBOARD_ROOT names the build's directory; its tables are under
     # tables/. Every table is read through one checked call: a table at a
     # version this page was not written for, with moved columns, or not the
@@ -103,10 +111,19 @@ def _(load_ssr_build_manifest, load_ssr_dashboard_tables, ssr_dashboard_root):
     coverage_consistency_rows = dashboard_tables["coverage_consistency"].rows
     tool_concordance_rows = dashboard_tables["tool_concordance"].rows
     small_variant_stratum_rows = dashboard_tables["small_variant_strata"].rows
+    # Which coverage is the full-coverage arm is the study's results layout's,
+    # and the build records the one it read: the page labels that one "full".
+    full_coverage = recorded_full_coverage(build_manifest)
+
+    def coverage_text(coverage):
+        return coverage_text_of(coverage, full_coverage=full_coverage)
+
     return (
         build_manifest,
         coverage_consistency_rows,
+        coverage_text,
         dashboard_tables,
+        full_coverage,
         genotype_rows,
         input_run_rows,
         loci_rows,
@@ -208,7 +225,7 @@ def _(dashboard_tables, mo, ssr_empty_reason):
 
 
 @app.cell
-def _(CALLER_COLORS, FULL_COVERAGE, SSR_TOOL_MARKERS, tool_label):
+def _(CALLER_COLORS, SSR_TOOL_MARKERS, full_coverage, tool_label):
     # One look for every figure: thin marks, hairline solid grid, text in ink
     # tokens rather than series colours, SVG text kept as text.
     FIGURE_STYLE = {
@@ -241,7 +258,9 @@ def _(CALLER_COLORS, FULL_COVERAGE, SSR_TOOL_MARKERS, tool_label):
         axis.set_xticks(_ticks)
         axis.set_xticklabels(
             [
-                f"{_value:g}\n(full)" if _value >= FULL_COVERAGE else f"{_value:g}"
+                f"{_value:g}\n(full)"
+                if full_coverage is not None and _value >= full_coverage
+                else f"{_value:g}"
                 for _value in _ticks
             ]
         )
@@ -484,6 +503,7 @@ def _(
     figure_to_svg_bytes,
     flag_count_rows,
     folded_table,
+    full_coverage,
     mo,
     period_selector,
     rows_to_tsv_bytes,
@@ -535,12 +555,14 @@ def _(
                 locus_set=selected_locus_set,
             ),
             value=_metric,
+            full_coverage=full_coverage,
         )
     ]
     _flags = flag_count_rows(
         truth_concordance_rows,
         sample_id=sample_selector.value,
         period_class=period_selector.value,
+        full_coverage=full_coverage,
     )
     _definitions = TABLE_DEFINITIONS["truth_concordance"]
     _genotype_definitions = TABLE_DEFINITIONS["genotypes"]
@@ -891,6 +913,7 @@ def _(
     fig_consistency,
     figure_to_svg_bytes,
     folded_table,
+    full_coverage,
     mo,
     period_selector,
     rows_to_tsv_bytes,
@@ -916,6 +939,7 @@ def _(
                 locus_set=selected_locus_set,
             ),
             value=_metric,
+            full_coverage=full_coverage,
         )
     ]
     _definitions = TABLE_DEFINITIONS["coverage_consistency"]

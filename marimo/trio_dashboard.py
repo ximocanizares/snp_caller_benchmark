@@ -14,8 +14,8 @@ def _():
     from snp_pipeline.benchmark.accuracy import CALLER_ORDER, load_accuracy_tsv
     from snp_pipeline.benchmark.false_negatives import load_false_negative_snps_tsv
     from snp_pipeline.benchmark.quality import load_quality_tsv
-    from snp_pipeline.benchmark.run_paths import RunPaths
-    from snp_pipeline.errors import ComparisonError
+    from snp_pipeline.benchmark.run_paths import RunPaths, recorded_results_layout
+    from snp_pipeline.errors import ComparisonError, InputValidationError
     from snp_pipeline.reporting.accuracy import (
         CALLER_LABELS,
         plot_accuracy_metrics,
@@ -82,6 +82,7 @@ def _():
         CALLER_ORDER,
         ComparisonError,
         GENOTYPE_QUALITY_TABLE_COMMAND,
+        InputValidationError,
         Path,
         RunPaths,
         best_genotype_quality_thresholds,
@@ -125,6 +126,7 @@ def _():
         plot_titv,
         quality_panel_points,
         quality_sweep_by_run,
+        recorded_results_layout,
         report_callers,
         rows_to_tsv_bytes,
         select_histogram_rows,
@@ -154,6 +156,7 @@ def _(CALLER_LABELS, mo, os):
 @app.cell
 def _(
     ComparisonError,
+    InputValidationError,
     Path,
     genotype_quality_histogram_path,
     load_accuracy_tsv,
@@ -162,6 +165,7 @@ def _(
     load_quality_tsv,
     mo,
     os,
+    recorded_results_layout,
     report_callers,
 ):
     # Prefer the table that carries the previous caller binary as its own
@@ -171,6 +175,16 @@ def _(
     accuracy_path = results_root("trio_benchmark", "tables", "accuracy_with_baseline.tsv")
     if not accuracy_path.is_file():
         accuracy_path = results_root("trio_benchmark", "tables", "accuracy.tsv")
+    # Where the rows' runs are is the study's results layout, which the
+    # table's writer recorded beside it; the runtime and Ti/Tv panels read the
+    # runs through it. A table that records none costs those two panels only.
+    results_layout = None
+    results_layout_problem = None
+    if accuracy_path.is_file():
+        try:
+            results_layout = recorded_results_layout(accuracy_path)
+        except InputValidationError as _layout_error:
+            results_layout_problem = str(_layout_error)
     quality_path = results_root("trio_benchmark", "tables", "quality.tsv")
     # The genotype panels read this one. It replaces the VCF walk they used to
     # do in a cell; there is no fallback to that walk, because reopening the
@@ -265,6 +279,8 @@ def _(
         genotype_histogram_problem,
         genotype_histogram_rows,
         quality_records,
+        results_layout,
+        results_layout_problem,
     )
 
 
@@ -857,18 +873,20 @@ def _(CALLER_LABELS, mo):
 
 
 @app.cell
-def _(RunPaths, load_runtime_rows, selected_records):
+def _(RunPaths, load_runtime_rows, results_layout, selected_records):
     # A run id is a label, not an address. `run_coverage_benchmarks` mints
-    # `coverage_<sample>_300x_seed42` for the full-coverage arm but writes that
-    # arm under `results/<sample>_selected_100/`, so resolving the directory by
-    # reading the run id sent every full-coverage lookup into the coverage tree,
-    # which holds only the fragment caches. The shared resolver branches on the
-    # coverage instead, exactly as the writer does.
+    # `coverage_<sample>_<label>_seed<seed>` for the full-coverage arm but
+    # writes that arm under the study's own run directory, so resolving the
+    # directory by reading the run id sent every full-coverage lookup into the
+    # coverage tree, which holds only the fragment caches. The shared resolver
+    # branches on the coverage instead, under the layout the accuracy table
+    # records, exactly as the writer does.
     from snp_pipeline.project_config import results_root as _results_root
 
-    if selected_records:
+    if selected_records and results_layout is not None:
         _paths = RunPaths.for_record(
             selected_records[0],
+            layout=results_layout,
             results_root=_results_root(),
         )
         _runtime_paths = {
@@ -894,6 +912,7 @@ def _(
     metadata_to_json_bytes,
     mo,
     plot_runtime_resources,
+    results_layout_problem,
     rows_to_tsv_bytes,
     runtime_rows,
     selected_records,
@@ -946,6 +965,13 @@ def _(
                     ],
                     justify="start",
                 ),
+            ]
+        )
+    elif results_layout_problem is not None:
+        _runtime_view = mo.vstack(
+            [
+                mo.md("_No run metadata found for this selection._"),
+                mo.callout(mo.md(results_layout_problem), kind="warn"),
             ]
         )
     else:
@@ -1287,15 +1313,16 @@ def _(mo):
 
 
 @app.cell
-def _(RunPaths, load_titv_rows, selected_records):
+def _(RunPaths, load_titv_rows, results_layout, selected_records):
     # Same resolution as the runtime panel: the hap.py outputs of a
-    # full-coverage run are `results/<sample>_selected_100/benchmark/`, whatever
-    # the run id says.
+    # full-coverage run are under the layout's run directory, whatever the run
+    # id says.
     from snp_pipeline.project_config import results_root as _results_root
 
-    if selected_records:
+    if selected_records and results_layout is not None:
         _paths = RunPaths.for_record(
             selected_records[0],
+            layout=results_layout,
             results_root=_results_root(),
         )
         _extended_paths = {
@@ -1320,6 +1347,7 @@ def _(
     metadata_to_json_bytes,
     mo,
     plot_titv,
+    results_layout_problem,
     rows_to_tsv_bytes,
     selected_records,
     titv_rows,
@@ -1364,6 +1392,13 @@ def _(
                     ],
                     justify="start",
                 ),
+            ]
+        )
+    elif results_layout_problem is not None:
+        _titv_view = mo.vstack(
+            [
+                mo.md("_No hap.py extended CSV files found for this run._"),
+                mo.callout(mo.md(results_layout_problem), kind="warn"),
             ]
         )
     else:

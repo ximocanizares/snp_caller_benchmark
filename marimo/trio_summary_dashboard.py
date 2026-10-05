@@ -35,7 +35,6 @@ def _():
 
     # The builder keeps these callers, in this order; the page draws them.
     report_callers = TRIO_SUMMARY_CALLERS
-    sample_ids = ("HG002", "HG003", "HG004")
     # The smallest span the Pareto's Mendelian axis is drawn over.
     MENDELIAN_RATE_AXIS_MIN_SPAN = 0.002
     return (
@@ -60,7 +59,6 @@ def _():
         rate_axis_limits,
         report_callers,
         rows_to_tsv_bytes,
-        sample_ids,
         select_rows,
     )
 
@@ -1103,37 +1101,82 @@ def _(
 
 
 @app.cell
-def _(load_runtime_rows, report_callers, sample_ids):
+def _(input_state, load_runtime_rows, report_callers):
+    # The full-coverage runs are where the study's results layout files them.
+    # The page has no run config: it takes the layout, and the samples, from
+    # what the summary recorded about its accuracy input -- the layout that
+    # table's writer recorded beside it.
+    from snp_pipeline.benchmark.run_paths import ResultsLayout as _ResultsLayout
+    from snp_pipeline.benchmark.run_paths import RunPaths as _RunPaths
+    from snp_pipeline.errors import PipelineError as _PipelineError
     from snp_pipeline.project_config import results_root as _results_root
 
+    _accuracy_state = input_state("accuracy")
+    _layout_record = _accuracy_state.get("results_layout")
+    runtime_layout_problem = None
     runtime_rows = []
-    for _sample_id in sample_ids:
-        _run_id = f"{_sample_id.lower()}_selected_100"
-        _paths = {
-            caller: _results_root(_run_id, caller, _sample_id, "run_metadata.json")
-            for caller in ("freebayes", "gatk", "deepvariant", "join_per_sample")
-        }
-        _paths["join_per_sample_no_dust_no_baq"] = _results_root(
-            f"{_run_id}_no_dust_no_baq",
-            "join_per_sample",
-            _sample_id,
-            "run_metadata.json",
+    if _accuracy_state and _layout_record is None:
+        runtime_layout_problem = (
+            "The accuracy table the summary was built from records no results "
+            "layout, so the full-coverage runs cannot be located. Rebuild it with "
+            "`run_coverage_benchmarks.py --config <the study's coverage benchmark run "
+            "config> --skip-happy`, then the summary tables."
         )
-        runtime_rows.extend(load_runtime_rows(_paths))
+    elif _layout_record is not None:
+        try:
+            _layout = _ResultsLayout.from_record(
+                _layout_record, where="the trio summary's accuracy input"
+            )
+        except _PipelineError as _error:
+            runtime_layout_problem = str(_error)
+        else:
+            for _sample_id in _accuracy_state.get("sample_ids") or ():
+                _paths = _RunPaths(
+                    sample_id=_sample_id,
+                    coverage=_layout.full_coverage,
+                    seed=_layout.full_coverage_seed,
+                    layout=_layout,
+                    results_root=_results_root(),
+                )
+                runtime_rows.extend(
+                    load_runtime_rows(
+                        {
+                            caller: _paths.run_metadata(caller)
+                            for caller in (
+                                "freebayes",
+                                "gatk",
+                                "deepvariant",
+                                "join_per_sample",
+                                "join_per_sample_no_dust_no_baq",
+                            )
+                        }
+                    )
+                )
     runtime_rows = [
         row for row in runtime_rows if row["caller"] in report_callers
     ]
-    return (runtime_rows,)
+    return runtime_layout_problem, runtime_rows
 
 
 @app.cell
-def _(folded_table, mo, runtime_rows):
+def _(folded_table, mo, runtime_layout_problem, runtime_rows):
+    # The table folds like every other on the page; the empty-state note, and
+    # why the runs could not be located, stay in view, outside any fold.
+    if runtime_rows:
+        _runtime_view = folded_table("Runtime and memory across the trio", runtime_rows)
+    elif runtime_layout_problem is not None:
+        _runtime_view = mo.vstack(
+            [
+                mo.md("_Runtime data are not available yet._"),
+                mo.callout(mo.md(runtime_layout_problem), kind="warn"),
+            ]
+        )
+    else:
+        _runtime_view = mo.md("_Runtime data are not available yet._")
     mo.vstack(
         [
             mo.md("## Runtime and memory across the trio"),
-            folded_table("Runtime and memory across the trio", runtime_rows)
-            if runtime_rows
-            else mo.md("_Runtime data are not available yet._"),
+            _runtime_view,
         ]
     )
     return

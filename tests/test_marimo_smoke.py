@@ -1399,6 +1399,22 @@ _EXTENDED_CSV_COLUMNS = (
 )
 
 
+def _trio_page_layout():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from snp_pipeline.benchmark.run_paths import ResultsLayout  # noqa: PLC0415
+
+    return ResultsLayout(
+        full_coverage=300.0,
+        full_coverage_seed=42,
+        run_directory="{sample_lower}_full",
+        query_cache_directory="analysis_cache/full_query",
+    )
+
+
+# The layout the trio page's fixture runs are laid out in, declared here.
+TRIO_PAGE_LAYOUT = _trio_page_layout()
+
+
 def _write_run_artifacts(
     results_root: Path,
     *,
@@ -1406,12 +1422,16 @@ def _write_run_artifacts(
     coverage: float,
     seed: int,
     sample_id: str = "HG002",
+    layout=None,
+    record_layout: bool = True,
 ) -> dict[str, dict[str, float]]:
     """Write one run's accuracy table, run metadata and hap.py extended CSVs.
 
     The layout comes from the shared resolver rather than from strings spelled
     here, so this fixture cannot drift from the writer -- and the assertions
-    below stay about what the page shows.
+    below stay about what the page shows. The results layout is recorded
+    beside the accuracy table, as the coverage benchmark records it, unless
+    ``record_layout`` is False.
     """
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
     from snp_pipeline.benchmark.accuracy import (  # noqa: PLC0415
@@ -1419,6 +1439,8 @@ def _write_run_artifacts(
         write_accuracy_tsv,
     )
     from snp_pipeline.benchmark.run_paths import RunPaths  # noqa: PLC0415
+
+    layout = TRIO_PAGE_LAYOUT if layout is None else layout
 
     callers = ("freebayes", "gatk")
     write_accuracy_tsv(
@@ -1443,9 +1465,19 @@ def _write_run_artifacts(
         ],
         results_root / "trio_benchmark" / "tables" / "accuracy.tsv",
     )
+    if record_layout:
+        accuracy_path = results_root / "trio_benchmark" / "tables" / "accuracy.tsv"
+        Path(f"{accuracy_path}.metadata.json").write_text(
+            json.dumps({"artifact_type": "accuracy_table", "results_layout": layout.as_record()}),
+            encoding="utf-8",
+        )
 
     paths = RunPaths(
-        sample_id=sample_id, coverage=coverage, seed=seed, results_root=results_root
+        sample_id=sample_id,
+        coverage=coverage,
+        seed=seed,
+        layout=layout,
+        results_root=results_root,
     )
     # Two callers with values that differ, so a panel reading one caller's file
     # for both cannot pass.
@@ -1511,7 +1543,7 @@ def test_the_trio_dashboard_finds_a_run_where_its_writer_put_it(
 
     These two panels used to infer that directory from the run id, and the
     full-coverage arm is labelled `coverage_<sample>_300x_seed42` while living
-    under `results/<sample>_selected_100/`. Both panels rendered their empty
+    under the study's own run directory. Both panels rendered their empty
     state over a complete set of files. The downsampled case is here because it
     is the case that worked: a fix that traded one branch for the other would
     pass on the first parameter alone.
@@ -2873,5 +2905,83 @@ def test_the_contig_page_keeps_its_empty_state_notes_in_view(tmp_path: Path) -> 
         (
             "No manifest was inspected, so there are no sources to list.",
             "No manifest was inspected, so there are no contigs to list.",
+        ),
+    )
+
+
+# -- The trio page reads the results layout its accuracy table records ------------
+#
+# Kept as one block at the end of the file. The page has no run config: the
+# runtime and Ti/Tv panels locate their runs through the layout the accuracy
+# table's writer recorded beside it.
+
+
+def test_the_trio_dashboard_finds_a_run_of_another_layout(tmp_path: Path) -> None:
+    """A layout shaped like nothing the first study has: full coverage 100x,
+    seed 7, one directory every sample's full-coverage runs share."""
+    from snp_pipeline.benchmark.run_paths import ResultsLayout  # noqa: PLC0415
+    from snp_pipeline.reporting.caller_labels import caller_label  # noqa: PLC0415
+
+    layout = ResultsLayout(
+        full_coverage=100.0,
+        full_coverage_seed=7,
+        run_directory="deep_arm",
+        query_cache_directory="caches/deep_arm_query",
+    )
+    results_root = tmp_path / "results"
+    expected = _write_run_artifacts(
+        results_root,
+        run_id="coverage_hg002_100x_seed7",
+        coverage=100.0,
+        seed=7,
+        layout=layout,
+    )
+    assert (results_root / "deep_arm" / "benchmark" / "HG002" / "gatk.extended.csv").is_file()
+
+    page = _export_notebook(
+        Path(__file__).resolve().parents[1] / "marimo" / "trio_dashboard.py",
+        results_root,
+        tmp_path,
+        label="other_layout",
+    )
+
+    assert failed_cells(page) == []
+    assert "No run metadata found for this selection." not in page
+    assert "No hap.py extended CSV files found for this run." not in page
+    runtime = _rendered_table_with(_rendered_tables(page), {"duration_seconds", "max_rss_mb"})
+    shown = {row["caller"]: row for row in runtime}
+    for caller, values in expected.items():
+        assert shown[caller_label(caller)]["duration_seconds"] == values["duration_seconds"]
+    # The runtime table is folded, as every table on the page is.
+    assert "Caller runtime and memory" in [
+        name for cell in session_cells(page) for name in _folded_table_labels(_cell_html(cell))
+    ]
+
+
+def test_the_trio_dashboard_says_when_its_table_records_no_layout(tmp_path: Path) -> None:
+    results_root = tmp_path / "results"
+    _write_run_artifacts(
+        results_root,
+        run_id="coverage_hg002_300x_seed42",
+        coverage=300.0,
+        seed=42,
+        record_layout=False,
+    )
+
+    page = _export_notebook(
+        Path(__file__).resolve().parents[1] / "marimo" / "trio_dashboard.py",
+        results_root,
+        tmp_path,
+        label="no_layout",
+    )
+
+    # The notes and the reason stay in view, outside any fold.
+    assert_empty_states_in_view(
+        page,
+        (
+            "No run metadata found for this selection.",
+            "No hap.py extended CSV files found for this run.",
+            "records no results layout",
+            "run_coverage_benchmarks.py --config",
         ),
     )

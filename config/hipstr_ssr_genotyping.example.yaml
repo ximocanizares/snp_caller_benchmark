@@ -10,7 +10,12 @@
 #   build the loci:  python -m snp_pipeline.hipstr_loci --run-config <this file>
 #   run the matrix:  python -m snp_pipeline.hipstr_matrix --run-config <this file>
 
-schema_version: hipstr-ssr-genotyping-config-v1
+schema_version: hipstr-ssr-genotyping-config-v2
+
+# The study's coverage benchmark run config, relative to this file. Its
+# full_coverage block is where the study files its full-coverage runs; the
+# HipSTR cell of that arm lands beside the callers' runs of it.
+results_layout: coverage_benchmark.example.yaml
 
 study:
   id: example_hipstr_ssr
@@ -24,9 +29,9 @@ samples: [HG002, HG003, HG004]
 # The per-sample field naming the BED the loci are typed over.
 regions_field: confident_bed
 
-# The undownsampled alignment. `coverage` must be benchmark.run_paths
-# FULL_COVERAGE (300): that is the number the results layout files under
-# <sample>_selected_100/ rather than coverage_<label>.seed<seed>/.
+# The undownsampled alignment. `coverage` and `seed` must be the results
+# layout's full_coverage ones: that is the cell the layout files under its run
+# directory rather than under coverage_<label>.seed<seed>/.
 full_coverage:
   coverage: 300
   seed: 42

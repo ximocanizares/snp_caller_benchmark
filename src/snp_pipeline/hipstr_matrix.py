@@ -7,9 +7,10 @@ single-sample over that sample's own loci, so there is nothing to share between
 runs and they go one at a time.
 
 Each run lands where the callers' runs of the same cell land, as resolved by
-`benchmark.run_paths`, with `hipstr` as its tool directory:
+`benchmark.run_paths` under the study's results layout (the run config's
+``results_layout``), with `hipstr` as its tool directory:
 
-    full coverage   results/<sample>_selected_100/hipstr/<SAMPLE>/
+    full coverage   results/<the layout's run directory>/hipstr/<SAMPLE>/
     downsampled     results/coverage_<label>.seed<seed>/hipstr/<SAMPLE>/
 
 and its manifest beside the callers' in `<run root>/manifests/<SAMPLE>/`.
@@ -120,6 +121,7 @@ def run_id_for(sample_id: str, coverage: float, seed: int) -> str:
 
 def _cell(
     machine: MachineConfig,
+    config: HipstrStudyConfig,
     *,
     sample_id: str,
     coverage: float,
@@ -127,10 +129,14 @@ def _cell(
     alignment: Path,
 ) -> HipstrCell:
     paths = RunPaths(
-        sample_id=sample_id, coverage=coverage, seed=seed, results_root=machine.results_root
+        sample_id=sample_id,
+        coverage=coverage,
+        seed=seed,
+        layout=config.layout,
+        results_root=machine.results_root,
     )
     run_root = (
-        paths.selected_100_root(hipstr.TOOL_LABEL)
+        paths.full_coverage_root(hipstr.TOOL_LABEL)
         if paths.is_full_coverage
         else paths.coverage_run_root()
     )
@@ -167,6 +173,7 @@ def plan_matrix(config: HipstrStudyConfig, machine: MachineConfig) -> list[Hipst
                 cells.append(
                     _cell(
                         machine,
+                        config,
                         sample_id=sample_id,
                         coverage=coverage,
                         seed=seed,
@@ -186,6 +193,7 @@ def plan_matrix(config: HipstrStudyConfig, machine: MachineConfig) -> list[Hipst
         cells.append(
             _cell(
                 machine,
+                config,
                 sample_id=sample_id,
                 coverage=config.full_coverage.coverage,
                 seed=config.full_coverage.seed,

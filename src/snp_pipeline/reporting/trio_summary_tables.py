@@ -73,6 +73,7 @@ from pathlib import Path
 from snp_pipeline.benchmark.accuracy import AccuracyRecord, load_accuracy_tsv
 from snp_pipeline.benchmark.mendelian import MendelianRecord, load_mendelian_tsv
 from snp_pipeline.benchmark.quality import QualityRecord, load_quality_tsv
+from snp_pipeline.benchmark.run_paths import recorded_results_layout
 from snp_pipeline.errors import InputValidationError, PipelineError, ReportingError
 from snp_pipeline.reporting.accuracy import CALLER_LABELS
 from snp_pipeline.reporting import quality as quality_reporting
@@ -627,6 +628,14 @@ def _read_trio_summary_inputs(paths, fingerprints, reported, present) -> LoadedI
     )
     fingerprints["accuracy"]["records"] = len(accuracy)
     fingerprints["accuracy"]["samples"] = len({record.sample_id for record in accuracy})
+    # Carried for the page, which draws the full-coverage runs' runtimes and
+    # has no run config: which samples the sweep holds, and the results layout
+    # the accuracy table's writer recorded beside it (None if it records none).
+    # Neither enters a table.
+    fingerprints["accuracy"]["sample_ids"] = sorted({record.sample_id for record in accuracy})
+    fingerprints["accuracy"]["results_layout"] = (
+        _recorded_layout_record(paths["accuracy"]) if present("accuracy") else None
+    )
     fingerprints["pareto_accuracy"]["records"] = len(pareto_accuracy)
     fingerprints["pareto_accuracy"]["samples"] = len(
         {record.sample_id for record in pareto_accuracy}
@@ -642,6 +651,19 @@ def _read_trio_summary_inputs(paths, fingerprints, reported, present) -> LoadedI
         genotype_quality_summary=genotype,
         fingerprints=fingerprints,
     )
+
+
+def _recorded_layout_record(table: Path) -> dict[str, object] | None:
+    """The results layout recorded beside a table, as a record; None without one.
+
+    The summary tables do not depend on it, so a table that records none, or
+    an unreadable one, is not a reason to refuse the build: the page says the
+    runs cannot be located instead.
+    """
+    try:
+        return recorded_results_layout(table).as_record()
+    except InputValidationError:
+        return None
 
 
 # -- building (pure) ---------------------------------------------------------------------

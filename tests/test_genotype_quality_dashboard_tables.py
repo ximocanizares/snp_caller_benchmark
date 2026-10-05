@@ -60,6 +60,8 @@ from snp_pipeline.reporting.quality import (
 # second thing to keep true.
 from test_coverage_benchmarks import (  # noqa: E402
     _FIXTURE_VARIANTS,
+    FIXTURE_LAYOUT,
+    FIXTURE_PLAN,
     coverage_benchmarks,
     write_genotype_quality_fixture,
 )
@@ -76,7 +78,7 @@ def materialize_fixture_table() -> tuple[list[QualityRecord], list]:
     rather than two lists that happen to be typed the same today.
     """
     records = write_genotype_quality_fixture()
-    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records)
+    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records, plan=FIXTURE_PLAN)
     table_path = genotype_quality_histogram_path(TABLES_DIR)
     coverage_benchmarks.write_dict_tsv(
         coverage_benchmarks.genotype_quality_histogram_rows(genotypes),
@@ -100,11 +102,11 @@ def rewrite_caller_vcf(
     GQ cap -- are reached by editing one of its callsets rather than by
     building a second fixture whose shapes nobody has measured.
     """
-    path = coverage_benchmarks.query_vcf(
+    path = FIXTURE_PLAN.query_vcf(
         sample_id,
         caller,
         coverage,
-        coverage_benchmarks.FULL_COVERAGE_SEED,
+        FIXTURE_LAYOUT.full_coverage_seed,
     )
     with gzip.open(path, mode="rt", encoding="utf-8") as handle:
         lines = handle.read().splitlines()
@@ -197,7 +199,7 @@ def legacy_genotype_quality_records(
         sample_id: {
             record.key: record
             for record in load_vcf_qualities(
-                coverage_benchmarks.TRUTH_VCFS[sample_id],
+                FIXTURE_PLAN.truth_vcf(sample_id),
                 sample_id=sample_id,
             )
         }
@@ -213,7 +215,7 @@ def legacy_genotype_quality_records(
     for run_id_value, caller, sample_id, coverage in run_keys:
         seed = coverage_benchmarks._seed_from_run_id(run_id_value)
         assert seed is not None
-        vcf_path = coverage_benchmarks.query_vcf(sample_id, caller, coverage, seed)
+        vcf_path = FIXTURE_PLAN.query_vcf(sample_id, caller, coverage, seed)
         for variant in load_vcf_qualities(vcf_path, sample_id=sample_id):
             if filter_mode != "ALL" and variant.filter_value not in {"PASS", "."}:
                 continue
@@ -428,7 +430,7 @@ def test_the_selection_the_page_makes_reaches_one_arm(
     assert {row.sample_id for row in rows} == {"HG003"}
     assert {row.coverage for row in rows} == {300.0}
     assert {row.run_id for row in rows} == {
-        coverage_benchmarks.run_id("HG003", 300.0, coverage_benchmarks.FULL_COVERAGE_SEED)
+        FIXTURE_PLAN.run_id("HG003", 300.0, FIXTURE_LAYOUT.full_coverage_seed)
     }
 
     one_caller = select_histogram_rows(table_rows, callers={"gatk"})
@@ -457,7 +459,7 @@ def test_the_depth_view_skips_genotypes_that_never_had_a_gq(
     monkeypatch.chdir(tmp_path)
     quality_records = write_genotype_quality_fixture()
     rewrite_caller_vcf("HG002", "gatk", 30.0, drop_gq)
-    genotypes, _inputs = coverage_benchmarks.classify_genotypes(quality_records)
+    genotypes, _inputs = coverage_benchmarks.classify_genotypes(quality_records, plan=FIXTURE_PLAN)
     table_path = genotype_quality_histogram_path(TABLES_DIR)
     coverage_benchmarks.write_dict_tsv(
         coverage_benchmarks.genotype_quality_histogram_rows(genotypes),
@@ -509,7 +511,7 @@ def test_a_gq_above_the_cap_is_reported_rather_than_guessed(
     monkeypatch.chdir(tmp_path)
     quality_records = write_genotype_quality_fixture()
     rewrite_caller_vcf("HG002", "gatk", 30.0, raise_gq_above_cap)
-    genotypes, _inputs = coverage_benchmarks.classify_genotypes(quality_records)
+    genotypes, _inputs = coverage_benchmarks.classify_genotypes(quality_records, plan=FIXTURE_PLAN)
     table_path = genotype_quality_histogram_path(TABLES_DIR)
     coverage_benchmarks.write_dict_tsv(
         coverage_benchmarks.genotype_quality_histogram_rows(genotypes),
@@ -614,6 +616,7 @@ def materialize_all(records, tables_dir: Path) -> None:
         # The manifests fingerprint it as their input, so it has to be there.
         coverage_benchmarks.write_quality_tsv(records, quality_table_path)
     coverage_benchmarks.write_dashboard_materialized_quality_tables(
+        plan=FIXTURE_PLAN,
         records=records,
         quality_table_path=quality_table_path,
         tables_dir=tables_dir,
@@ -644,12 +647,12 @@ def test_the_walk_records_the_filter_but_does_not_judge_it(
 
     # The fixture as written passes: the invariant is not vacuous here, it is
     # simply true, as it is of the study.
-    genotypes, _inputs = coverage_benchmarks.classify_genotypes(quality_records)
+    genotypes, _inputs = coverage_benchmarks.classify_genotypes(quality_records, plan=FIXTURE_PLAN)
     assert genotypes
     assert coverage_benchmarks.non_pass_alt_genotypes(genotypes) == []
 
     break_the_filter_invariant()
-    broken, _inputs = coverage_benchmarks.classify_genotypes(quality_records)
+    broken, _inputs = coverage_benchmarks.classify_genotypes(quality_records, plan=FIXTURE_PLAN)
     assert len(broken) == len(genotypes)
     offenders = coverage_benchmarks.non_pass_alt_genotypes(broken)
     assert offenders

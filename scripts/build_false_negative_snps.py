@@ -15,18 +15,19 @@ from snp_pipeline.benchmark.false_negatives import (
 )
 from snp_pipeline.benchmark.quality import load_normalized_bcf
 from snp_pipeline.benchmark.quality import NormalizedVariant
-from snp_pipeline.benchmark.run_paths import RunPaths
+from snp_pipeline.benchmark.run_paths import ResultsLayout, RunPaths, recorded_results_layout
 
 
-def _run_paths(record: object, *, project_root: Path) -> RunPaths:
+def _run_paths(record: object, *, project_root: Path, layout: ResultsLayout) -> RunPaths:
     """Resolve where this accuracy row's BCFs were written.
 
     The run id alone cannot say: `run_coverage_benchmarks` labels the
-    full-coverage rows `coverage_<sample>_300x_seed42` while writing their
-    artifacts under the selected_100 layout. The coverage on the row is what
-    decides, and the shared resolver is what the writer lays them down with.
+    full-coverage rows `coverage_<sample>_<label>_seed<seed>` while writing
+    their artifacts under the study's full-coverage layout. The coverage on
+    the row is what decides, under the layout the accuracy table records, and
+    the shared resolver is what the writer lays them down with.
     """
-    return RunPaths.for_record(record, results_root=project_root / "results")
+    return RunPaths.for_record(record, layout=layout, results_root=project_root / "results")
 
 
 def _require_existing(path: Path, *, label: str) -> Path:
@@ -45,13 +46,14 @@ def build_false_negative_snp_records(
     records: list[FalseNegativeSnpRecord] = []
     truth_cache: dict[Path, list[NormalizedVariant]] = {}
     query_cache: dict[Path, list[NormalizedVariant]] = {}
+    layout = recorded_results_layout(accuracy_path)
     selected_accuracy = [
         record
         for record in load_accuracy_tsv(accuracy_path)
         if record.variant_type == "SNP" and record.filter_mode == filter_mode
     ]
     for record in selected_accuracy:
-        paths = _run_paths(record, project_root=project_root)
+        paths = _run_paths(record, project_root=project_root, layout=layout)
         truth_bcf = _require_existing(
             paths.truth_analysis_bcf(),
             label=f"truth BCF for {record.sample_id}",

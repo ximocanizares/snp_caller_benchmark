@@ -57,16 +57,17 @@ def test_a_downsampled_cell_lands_beside_the_callers_of_the_same_cell(machine, c
     assert not cell.is_full_coverage
 
 
-def test_the_full_coverage_cell_lands_beside_the_selected_100_callers(machine, config) -> None:
-    """At full coverage the callers' runs live under <sample>_selected_100/,
-    and the alignment is the one those runs used (source_alignment)."""
+def test_the_full_coverage_cell_lands_beside_the_full_coverage_callers(machine, config) -> None:
+    """At full coverage the callers' runs live under the layout's run
+    directory, and the alignment is the one those runs used (source_alignment)."""
     cell = next(
         cell
         for cell in hipstr_matrix.plan_matrix(config, machine)
         if cell.run_id == "coverage_hg002_300x_seed42_hipstr"
     )
 
-    root = machine.results_root / "hg002_selected_100"
+    root = machine.results_root / config.layout.full_coverage_run_id("HG002", "hipstr")
+    assert root.name == "hg002_full_coverage"
     assert cell.output_dir == root / "hipstr" / "HG002"
     assert cell.manifest_path == root / "manifests" / "HG002" / "hipstr.yaml"
     assert cell.alignment == machine.dataset("giab_trio").sample("HG002")["source_alignment"]
@@ -577,6 +578,8 @@ def build_matrix_study(tmp_path: Path) -> dict[str, Path]:
     run_config["downsampled"]["coverages"] = [5]
     run_config["downsampled"]["seeds"] = [42]
     (study / "run.yaml").write_text(yaml.safe_dump(run_config))
+    # The coverage benchmark config the run config names for its results layout.
+    shutil.copy(EXAMPLE.parent / run_config["results_layout"], study)
 
     state = tmp_path / "engine_state.json"
     state.write_text(
@@ -625,7 +628,7 @@ def test_main_runs_every_cell_then_resumes_by_skipping_them(tmp_path, monkeypatc
     state = json.loads(study["state"].read_text())
     assert ["rm", "hipstr_coverage_hg002_5x_seed42_hipstr"] in state["calls"]
     for directory in ("results/coverage_5x.seed42/hipstr/HG002",
-                      "results/hg002_selected_100/hipstr/HG002"):
+                      "results/hg002_full_coverage/hipstr/HG002"):
         assert (study["study"] / directory / "raw.vcf.gz.tbi").is_file()
 
     assert run_matrix_main(study) == 0
@@ -645,3 +648,34 @@ def test_main_records_a_broken_cell_and_finishes_the_others(tmp_path, monkeypatc
     rows = read_run_table(study)
     assert {row["status"] for row in rows} == {"failed"}
     assert {row["error_code"] for row in rows} == {"LOCI_MANIFEST_INVALID"}
+
+
+def test_another_layout_moves_the_full_coverage_cell_with_it(machine, config) -> None:
+    """Another full coverage and a directory every sample shares: the HipSTR
+    cell of that arm follows the layout, not a number or a name of its own."""
+    from dataclasses import replace
+
+    from snp_pipeline.benchmark.run_paths import ResultsLayout
+
+    layout = ResultsLayout(
+        full_coverage=100.0,
+        full_coverage_seed=7,
+        run_directory="deep_arm",
+        query_cache_directory="caches/deep_arm_query",
+    )
+    other = replace(
+        config,
+        layout=layout,
+        full_coverage=replace(config.full_coverage, coverage=100.0, seed=7),
+    )
+
+    cell = next(
+        cell
+        for cell in hipstr_matrix.plan_matrix(other, machine)
+        if cell.run_id == "coverage_hg003_100x_seed7_hipstr"
+    )
+
+    root = machine.results_root / "deep_arm"
+    assert cell.is_full_coverage
+    assert cell.output_dir == root / "hipstr" / "HG003"
+    assert cell.manifest_path == root / "manifests" / "HG003" / "hipstr.yaml"

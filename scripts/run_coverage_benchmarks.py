@@ -1,9 +1,24 @@
 #!/usr/bin/env python3
+"""Run hap.py over a study's coverage benchmark and rebuild its tables.
+
+What is measured comes from the study's run config (``--config``; the
+toolkit's ``config/coverage_benchmark.example.yaml`` documents it): samples,
+callers, downsampled coverages and seeds, the region stratum label, and the
+results layout of the full-coverage arm. Where the inputs are comes from the
+machine configuration (``--machine-config``, by default
+``config/machine.local.yaml``): the dataset's reference and its vcfeval SDF,
+and each sample's ``confident_bed`` and ``truth_vcf``. Nothing names a study.
+
+The layout is recorded in the sidecar of the accuracy and quality tables, which
+is where every reader of those tables takes it from.
+"""
 from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -26,6 +41,11 @@ from snp_pipeline.benchmark.accuracy import (
     load_accuracy_tsv,
     write_accuracy_tsv,
 )
+from snp_pipeline.benchmark.coverage_benchmark_config import (
+    CoverageBenchmarkPlan,
+    load_coverage_benchmark_config,
+    resolve_coverage_benchmark_plan,
+)
 from snp_pipeline.benchmark.happy import load_happy_summary
 from snp_pipeline.benchmark.mendelian import (
     VariantQuality,
@@ -46,17 +66,13 @@ from snp_pipeline.benchmark.quality import (
     write_quality_tsv,
 )
 from snp_pipeline.benchmark.run_paths import (
-    FULL_COVERAGE,
-    FULL_COVERAGE_SEED,
-    RunPaths,
-    coverage_run_id,
-    coverage_run_root,
-    is_full_coverage,
+    RESULTS_LAYOUT_KEY,
+    ResultsLayout,
     seed_from_run_id,
-    truth_analysis_bcf_path,
 )
 from snp_pipeline.coverage import coverage_label
-from snp_pipeline.errors import ComparisonError
+from snp_pipeline.errors import ComparisonError, PipelineError
+from snp_pipeline.project_config import load_machine_config
 from snp_pipeline.reporting.accuracy import summarize_caller_overlap
 
 # The genotype histogram's schema version and columns are imported from the
@@ -72,11 +88,8 @@ from snp_pipeline.reporting.genotype_quality_tables import (
 from snp_pipeline.reporting.quality import quality_sweep
 
 
-SAMPLES = ("HG002", "HG003", "HG004")
-# The last entry is the undownsampled arm, which the resolver gives its own
-# results layout; naming the constant is what says the two are the same thing.
-COVERAGES = (5.0, 10.0, 15.0, 20.0, 30.0, 50.0, FULL_COVERAGE)
-SEEDS = (42, 43, 44)
+# The callers this runner knows. A run config selects among them; the
+# caller-overlap table has one column per entry, in this order.
 CALLERS = (
     "freebayes",
     "gatk",
@@ -89,20 +102,10 @@ CALLERS = (
 # by the previous caller version, and benchmarking them here would put two
 # caller versions in one accuracy table under labels that do not say so. The
 # helpers below still resolve the label, so the archived runs stay readable.
-SEED_REPLICATES = {seed: index for index, seed in enumerate(SEEDS, start=1)}
-REFERENCE_FASTA = Path("source/genomes/GRCh38_hg002.fna")
-DEFAULT_SDF_DIR = Path("source/genomes/GRCh38_hg002.sdf")
 RTG_BIN = "/opt/hap.py/libexec/rtg-tools-install/rtg"
-REGION_BEDS = {
-    sample_id: Path(f"source/giav/{sample_id}_bench_azar_merged_100.bed")
-    for sample_id in SAMPLES
-}
-TRUTH_VCFS = {
-    sample_id: Path(
-        f"source/reference_vcfs/{sample_id}_GRCh38_1_22_v4.2.1_benchmark.selected_100.vcf.gz"
-    )
-    for sample_id in SAMPLES
-}
+DEFAULT_HAPPY_IMAGE = "docker.io/jmcdani20/hap.py:v0.3.12"
+# Where hap.py's container sees the working directory.
+WORKSPACE_MOUNT = "/workspace"
 DEPENDENCY_MANIFEST_SCHEMA_VERSION = "giab-dependency-manifest-v1"
 QUAL_HISTOGRAM_SCHEMA_VERSION = "giab-qual-histogram-v1"
 # v2: threshold is a bounded grid taken at ranks of the variants, where v1
@@ -231,49 +234,10 @@ class ResourceBudget:
         return self.jobs * self.memory_per_job_gb
 
 
-# Every path below is the shared resolver's, called through a signature this
-# script and its tests already spell. The layouts themselves live in
-# `snp_pipeline.benchmark.run_paths` so that the dashboards and the table
-# builders resolve a run exactly as this writer laid it down.
-def _paths(sample_id: str, coverage: float, seed: int) -> RunPaths:
-    return RunPaths(sample_id=sample_id, coverage=coverage, seed=seed)
-
-
-def run_root(coverage: float, seed: int) -> Path:
-    return coverage_run_root(coverage, seed)
-
-
-def run_id(sample_id: str, coverage: float, seed: int) -> str:
-    return coverage_run_id(sample_id, coverage, seed)
-
-
-def query_vcf(sample_id: str, caller: str, coverage: float, seed: int) -> Path:
-    return _paths(sample_id, coverage, seed).query_vcf(caller)
-
-
-def happy_prefix(sample_id: str, caller: str, coverage: float, seed: int) -> Path:
-    return _paths(sample_id, coverage, seed).happy_prefix(caller)
-
-
-def happy_summary(sample_id: str, caller: str, coverage: float, seed: int) -> Path:
-    return _paths(sample_id, coverage, seed).happy_summary(caller)
-
-
-def accuracy_fragment_path(
-    sample_id: str,
-    caller: str,
-    coverage: float,
-    seed: int,
-) -> Path:
-    return _paths(sample_id, coverage, seed).accuracy_fragment(caller)
-
-
-def quality_cache_path(sample_id: str, caller: str, coverage: float, seed: int) -> Path:
-    return _paths(sample_id, coverage, seed).quality_cache(caller)
-
-
-def analysis_bcf_path(sample_id: str, caller: str, coverage: float, seed: int) -> Path:
-    return _paths(sample_id, coverage, seed).query_analysis_bcf(caller)
+# Every path this runner names is the plan's: the run config's matrix and
+# layout, resolved on this machine through `snp_pipeline.benchmark.run_paths`,
+# so that the dashboards and the table builders resolve a run exactly as this
+# writer laid it down.
 
 
 def dependency_manifest_path(output_path: Path) -> Path:
@@ -311,7 +275,14 @@ def write_dependency_manifest(
     parameters: dict[str, object],
     command: list[str],
     tool_versions: dict[str, str | None] | None = None,
+    results_layout: ResultsLayout | None = None,
 ) -> None:
+    """Record what an artifact was built from.
+
+    ``results_layout`` is recorded on the tables whose rows name runs, so that
+    a reader can locate those runs without the run config (see
+    `run_paths.recorded_results_layout`).
+    """
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     manifest = {
         "schema_version": DEPENDENCY_MANIFEST_SCHEMA_VERSION,
@@ -322,6 +293,8 @@ def write_dependency_manifest(
         "command": command,
         "tool_versions": tool_versions or {},
     }
+    if results_layout is not None:
+        manifest[RESULTS_LAYOUT_KEY] = results_layout.as_record()
     manifest_path.write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -380,6 +353,8 @@ def write_run_summary(
     seeds: tuple[int, ...],
     budget: ResourceBudget,
     status: str,
+    run_config: Path | None = None,
+    results_layout: ResultsLayout | None = None,
 ) -> None:
     history_path = tables_dir / "coverage_benchmark_run_history.tsv"
     previous_duration = latest_success_duration(history_path)
@@ -422,6 +397,13 @@ def write_run_summary(
             "seeds": list(seeds),
         },
     }
+    if run_config is not None:
+        summary["run_config"] = {
+            "path": str(run_config),
+            "sha256": hashlib.sha256(Path(run_config).read_bytes()).hexdigest(),
+        }
+    if results_layout is not None:
+        summary[RESULTS_LAYOUT_KEY] = results_layout.as_record()
     tables_dir.mkdir(parents=True, exist_ok=True)
     (tables_dir / "coverage_benchmark_run_summary.json").write_text(
         json.dumps(summary, indent=2, sort_keys=True) + "\n",
@@ -566,20 +548,29 @@ def describe_resource_budget(budget: ResourceBudget) -> str:
 
 def selected_jobs(
     *,
+    plan: CoverageBenchmarkPlan,
     samples: Iterable[str],
     callers: Iterable[str],
     coverages: Iterable[float],
     seeds: Iterable[int],
 ) -> Iterable[BenchmarkJob]:
+    """Every job of a selection, in the order the tables list them.
+
+    The full-coverage arm is one run per sample and caller, labelled with the
+    layout's seed whichever seeds are selected.
+    """
+    samples = tuple(samples)
+    callers = tuple(callers)
+    seeds = tuple(seeds)
     for coverage in coverages:
-        if is_full_coverage(coverage):
+        if plan.layout.is_full_coverage(coverage):
             for sample_id in samples:
                 for caller in callers:
                     yield BenchmarkJob(
                         sample_id=sample_id,
                         caller=caller,
                         coverage=coverage,
-                        seed=FULL_COVERAGE_SEED,
+                        seed=plan.layout.full_coverage_seed,
                     )
             continue
         for seed in seeds:
@@ -601,10 +592,59 @@ def is_ready_sdf(sdf_dir: Path) -> bool:
     )
 
 
+def _inside_workspace(path: Path, workspace: Path) -> bool:
+    """Whether hap.py's container sees this path as given: relative, and not
+    climbing out of the workspace it mounts at /workspace."""
+    if Path(path).is_absolute():
+        return False
+    parts = Path(os.path.normpath(path)).parts
+    return not parts or parts[0] != ".."
+
+
+def container_argument(path: Path, *, workspace: Path) -> str:
+    """The spelling of a path inside hap.py's container.
+
+    A relative path inside the workspace is passed as written, since the
+    container works in /workspace. Anything else -- a data disk a machine
+    configuration names by absolute path, a relative path that climbs out --
+    is passed absolute, at the place `container_volumes` mounts it.
+    """
+    if _inside_workspace(path, workspace):
+        return str(path)
+    return os.path.normpath(Path(workspace) / path)
+
+
+def container_volumes(
+    *,
+    inputs: Sequence[Path],
+    outputs: Sequence[Path],
+    workspace: Path,
+) -> list[str]:
+    """The `-v` arguments hap.py's container needs to see every path it is given.
+
+    The workspace at /workspace, as always; and the directory holding each
+    path outside it, at its own host path -- read-only for an input, writable
+    for an output -- so that index files beside an input are found too.
+    """
+    modes: dict[str, str] = {}
+    for paths, mode in ((inputs, "ro"), (outputs, "rw")):
+        for path in paths:
+            if _inside_workspace(path, workspace):
+                continue
+            directory = os.path.dirname(container_argument(path, workspace=workspace))
+            if modes.get(directory) != "rw":
+                modes[directory] = mode
+    volumes = ["-v", f"{workspace}:{WORKSPACE_MOUNT}"]
+    for directory, mode in sorted(modes.items()):
+        volumes.extend(["-v", f"{directory}:{directory}:{mode}"])
+    return volumes
+
+
 def prepare_vcfeval_template(
     *,
     happy_image: str,
     sdf_dir: Path,
+    reference_fasta: Path,
     force: bool,
 ) -> None:
     if is_ready_sdf(sdf_dir) and not force:
@@ -621,20 +661,20 @@ def prepare_vcfeval_template(
         else:
             sdf_dir.unlink()
     sdf_dir.parent.mkdir(parents=True, exist_ok=True)
+    workspace = Path.cwd()
     command = [
         "podman",
         "run",
         "--rm",
-        "-v",
-        f"{Path.cwd()}:/workspace",
+        *container_volumes(inputs=(reference_fasta,), outputs=(sdf_dir,), workspace=workspace),
         "-w",
-        "/workspace",
+        WORKSPACE_MOUNT,
         happy_image,
         RTG_BIN,
         "format",
         "-o",
-        str(sdf_dir),
-        str(REFERENCE_FASTA),
+        container_argument(sdf_dir, workspace=workspace),
+        container_argument(reference_fasta, workspace=workspace),
     ]
     print("RUN " + " ".join(command), flush=True)
     subprocess.run(command, check=True)
@@ -644,34 +684,46 @@ def prepare_vcfeval_template(
 
 def build_happy_command(
     *,
+    plan: CoverageBenchmarkPlan,
     job: BenchmarkJob,
     happy_image: str,
     sdf_dir: Path,
     threads: int,
+    workspace: Path | None = None,
 ) -> list[str]:
-    vcf_path = query_vcf(job.sample_id, job.caller, job.coverage, job.seed)
-    prefix = happy_prefix(job.sample_id, job.caller, job.coverage, job.seed)
+    workspace = Path.cwd() if workspace is None else workspace
+    truth_vcf = plan.truth_vcf(job.sample_id)
+    vcf_path = plan.query_vcf(job.sample_id, job.caller, job.coverage, job.seed)
+    regions_bed = plan.region_bed(job.sample_id)
+    prefix = plan.happy_prefix(job.sample_id, job.caller, job.coverage, job.seed)
+
+    def argument(path: Path) -> str:
+        return container_argument(path, workspace=workspace)
+
     return [
         "podman",
         "run",
         "--rm",
-        "-v",
-        f"{Path.cwd()}:/workspace",
+        *container_volumes(
+            inputs=(truth_vcf, vcf_path, regions_bed, plan.reference_fasta, sdf_dir),
+            outputs=(prefix,),
+            workspace=workspace,
+        ),
         "-w",
-        "/workspace",
+        WORKSPACE_MOUNT,
         happy_image,
         "/opt/hap.py/bin/hap.py",
-        str(TRUTH_VCFS[job.sample_id]),
-        str(vcf_path),
+        argument(truth_vcf),
+        argument(vcf_path),
         "-f",
-        str(REGION_BEDS[job.sample_id]),
+        argument(regions_bed),
         "-r",
-        str(REFERENCE_FASTA),
+        argument(plan.reference_fasta),
         "-o",
-        str(prefix),
+        argument(prefix),
         "--engine=vcfeval",
         "--engine-vcfeval-template",
-        str(sdf_dir),
+        argument(sdf_dir),
         f"--threads={threads}",
     ]
 
@@ -679,18 +731,20 @@ def build_happy_command(
 def run_one_happy_job(
     job: BenchmarkJob,
     *,
+    plan: CoverageBenchmarkPlan,
     happy_image: str,
     sdf_dir: Path,
     threads: int,
 ) -> Path:
-    vcf_path = query_vcf(job.sample_id, job.caller, job.coverage, job.seed)
+    vcf_path = plan.query_vcf(job.sample_id, job.caller, job.coverage, job.seed)
     if not vcf_path.exists():
         raise SystemExit(f"Missing caller VCF: {vcf_path}")
-    prefix = happy_prefix(job.sample_id, job.caller, job.coverage, job.seed)
+    prefix = plan.happy_prefix(job.sample_id, job.caller, job.coverage, job.seed)
     prefix.parent.mkdir(parents=True, exist_ok=True)
     stdout_path = prefix.with_suffix(".happy.stdout.log")
     stderr_path = prefix.with_suffix(".happy.stderr.log")
     command = build_happy_command(
+        plan=plan,
         job=job,
         happy_image=happy_image,
         sdf_dir=sdf_dir,
@@ -713,7 +767,7 @@ def run_one_happy_job(
         raise RuntimeError(
             f"hap.py failed for {job.label}; see {stdout_path} and {stderr_path}"
         ) from exc
-    summary_path = happy_summary(job.sample_id, job.caller, job.coverage, job.seed)
+    summary_path = plan.happy_summary(job.sample_id, job.caller, job.coverage, job.seed)
     if not summary_path.exists():
         raise RuntimeError(f"hap.py did not create expected summary: {summary_path}")
     return summary_path
@@ -721,6 +775,7 @@ def run_one_happy_job(
 
 def run_happy_jobs(
     *,
+    plan: CoverageBenchmarkPlan,
     samples: tuple[str, ...],
     callers: tuple[str, ...],
     coverages: tuple[float, ...],
@@ -732,12 +787,13 @@ def run_happy_jobs(
 ) -> None:
     pending_jobs = []
     for job in selected_jobs(
+        plan=plan,
         samples=samples,
         callers=callers,
         coverages=coverages,
         seeds=seeds,
     ):
-        summary_path = happy_summary(job.sample_id, job.caller, job.coverage, job.seed)
+        summary_path = plan.happy_summary(job.sample_id, job.caller, job.coverage, job.seed)
         if summary_path.exists() and not force:
             print(f"SKIP {summary_path}", flush=True)
             continue
@@ -749,6 +805,7 @@ def run_happy_jobs(
         for job in pending_jobs:
             summary_path = run_one_happy_job(
                 job,
+                plan=plan,
                 happy_image=happy_image,
                 sdf_dir=sdf_dir,
                 threads=budget.threads_per_job,
@@ -764,6 +821,7 @@ def run_happy_jobs(
             executor.submit(
                 run_one_happy_job,
                 job,
+                plan=plan,
                 happy_image=happy_image,
                 sdf_dir=sdf_dir,
                 threads=budget.threads_per_job,
@@ -778,6 +836,7 @@ def run_happy_jobs(
 
 def matrix_entries(
     *,
+    plan: CoverageBenchmarkPlan,
     samples: tuple[str, ...],
     callers: tuple[str, ...],
     coverages: tuple[float, ...],
@@ -785,6 +844,7 @@ def matrix_entries(
 ) -> list[dict[str, object]]:
     entries: list[dict[str, object]] = []
     for job in selected_jobs(
+        plan=plan,
         samples=samples,
         callers=callers,
         coverages=coverages,
@@ -793,15 +853,15 @@ def matrix_entries(
         entries.append(
             {
                 "summary": str(
-                    happy_summary(job.sample_id, job.caller, job.coverage, job.seed)
+                    plan.happy_summary(job.sample_id, job.caller, job.coverage, job.seed)
                 ),
                 "caller": job.caller,
-                "run_id": run_id(job.sample_id, job.coverage, job.seed),
+                "run_id": plan.run_id(job.sample_id, job.coverage, job.seed),
                 "sample_id": job.sample_id,
                 "family_role": SAMPLE_ROLES[job.sample_id],
-                "region_stratum": "GIAB_CONFIDENT_SELECTED_100",
+                "region_stratum": plan.config.region_stratum,
                 "coverage": job.coverage,
-                "replicate": SEED_REPLICATES[job.seed],
+                "replicate": plan.replicate(job.coverage, job.seed),
                 "filters": ["ALL", "PASS"],
             }
         )
@@ -816,15 +876,17 @@ def write_matrix(entries: list[dict[str, object]], output_path: Path) -> None:
     )
 
 
-def accuracy_fragment_parameters(job: BenchmarkJob) -> dict[str, object]:
+def accuracy_fragment_parameters(
+    plan: CoverageBenchmarkPlan, job: BenchmarkJob
+) -> dict[str, object]:
     return {
         "caller": job.caller,
         "coverage": job.coverage,
         "family_role": SAMPLE_ROLES[job.sample_id],
         "filters": ["ALL", "PASS"],
-        "region_stratum": "GIAB_CONFIDENT_SELECTED_100",
-        "replicate": SEED_REPLICATES[job.seed],
-        "run_id": run_id(job.sample_id, job.coverage, job.seed),
+        "region_stratum": plan.config.region_stratum,
+        "replicate": plan.replicate(job.coverage, job.seed),
+        "run_id": plan.run_id(job.sample_id, job.coverage, job.seed),
         "sample_id": job.sample_id,
         "seed": job.seed,
     }
@@ -835,6 +897,7 @@ def accuracy_fragment_command(summary_path: Path) -> list[str]:
 
 
 def is_fresh_accuracy_fragment(
+    plan: CoverageBenchmarkPlan,
     job: BenchmarkJob,
     fragment_path: Path,
     summary_path: Path,
@@ -848,24 +911,26 @@ def is_fresh_accuracy_fragment(
         artifact_type="accuracy_fragment",
         inputs=(summary_path,),
         outputs=(fragment_path,),
-        parameters=accuracy_fragment_parameters(job),
+        parameters=accuracy_fragment_parameters(plan, job),
         command=accuracy_fragment_command(summary_path),
     )
 
 
-def build_accuracy_fragment(job: BenchmarkJob, output_path: Path) -> list[AccuracyRecord]:
-    summary_path = happy_summary(job.sample_id, job.caller, job.coverage, job.seed)
+def build_accuracy_fragment(
+    plan: CoverageBenchmarkPlan, job: BenchmarkJob, output_path: Path
+) -> list[AccuracyRecord]:
+    summary_path = plan.happy_summary(job.sample_id, job.caller, job.coverage, job.seed)
     if not summary_path.exists():
         raise SystemExit(f"Missing hap.py summary for accuracy fragment: {summary_path}")
     records = load_happy_summary(
         summary_path,
         caller=job.caller,
-        run_id=run_id(job.sample_id, job.coverage, job.seed),
+        run_id=plan.run_id(job.sample_id, job.coverage, job.seed),
         sample_id=job.sample_id,
         family_role=SAMPLE_ROLES[job.sample_id],
-        region_stratum="GIAB_CONFIDENT_SELECTED_100",
+        region_stratum=plan.config.region_stratum,
         coverage=job.coverage,
-        replicate=SEED_REPLICATES[job.seed],
+        replicate=plan.replicate(job.coverage, job.seed),
         filters=("ALL", "PASS"),
     )
     write_accuracy_tsv(records, output_path)
@@ -874,7 +939,7 @@ def build_accuracy_fragment(job: BenchmarkJob, output_path: Path) -> list[Accura
         artifact_type="accuracy_fragment",
         inputs=(summary_path,),
         outputs=(output_path,),
-        parameters=accuracy_fragment_parameters(job),
+        parameters=accuracy_fragment_parameters(plan, job),
         command=accuracy_fragment_command(summary_path),
     )
     return records
@@ -883,29 +948,31 @@ def build_accuracy_fragment(job: BenchmarkJob, output_path: Path) -> list[Accura
 def load_or_build_accuracy_fragment(
     job: BenchmarkJob,
     *,
+    plan: CoverageBenchmarkPlan,
     force_accuracy: bool,
 ) -> list[AccuracyRecord]:
-    fragment_path = accuracy_fragment_path(
+    fragment_path = plan.accuracy_fragment_path(
         job.sample_id,
         job.caller,
         job.coverage,
         job.seed,
     )
-    summary_path = happy_summary(job.sample_id, job.caller, job.coverage, job.seed)
+    summary_path = plan.happy_summary(job.sample_id, job.caller, job.coverage, job.seed)
     if (
         not force_accuracy
         and summary_path.exists()
-        and is_fresh_accuracy_fragment(job, fragment_path, summary_path)
+        and is_fresh_accuracy_fragment(plan, job, fragment_path, summary_path)
     ):
         print(f"REUSE accuracy fragment {fragment_path}", flush=True)
         return load_accuracy_tsv(fragment_path)
     print(f"BUILD accuracy fragment {fragment_path}", flush=True)
     fragment_path.parent.mkdir(parents=True, exist_ok=True)
-    return build_accuracy_fragment(job, fragment_path)
+    return build_accuracy_fragment(plan, job, fragment_path)
 
 
 def build_accuracy_table(
     *,
+    plan: CoverageBenchmarkPlan,
     samples: tuple[str, ...],
     callers: tuple[str, ...],
     coverages: tuple[float, ...],
@@ -916,16 +983,17 @@ def build_accuracy_table(
     records = []
     fragment_paths = []
     for job in selected_jobs(
+        plan=plan,
         samples=samples,
         callers=callers,
         coverages=coverages,
         seeds=seeds,
     ):
         fragment_paths.append(
-            accuracy_fragment_path(job.sample_id, job.caller, job.coverage, job.seed)
+            plan.accuracy_fragment_path(job.sample_id, job.caller, job.coverage, job.seed)
         )
         records.extend(
-            load_or_build_accuracy_fragment(job, force_accuracy=force_accuracy)
+            load_or_build_accuracy_fragment(job, plan=plan, force_accuracy=force_accuracy)
         )
     write_accuracy_tsv(records, output_path)
     write_dependency_manifest(
@@ -940,6 +1008,7 @@ def build_accuracy_table(
             "seeds": list(seeds),
         },
         command=["aggregate_accuracy_fragments", str(output_path)],
+        results_layout=plan.layout,
     )
 
 
@@ -1091,11 +1160,13 @@ def load_or_build_analysis_bcf(
     return output_bcf
 
 
-def quality_cache_parameters(job: BenchmarkJob) -> dict[str, object]:
+def quality_cache_parameters(
+    plan: CoverageBenchmarkPlan, job: BenchmarkJob
+) -> dict[str, object]:
     return {
         "caller": job.caller,
         "coverage": job.coverage,
-        "run_id": run_id(job.sample_id, job.coverage, job.seed),
+        "run_id": plan.run_id(job.sample_id, job.coverage, job.seed),
         "sample_id": job.sample_id,
         "seed": job.seed,
     }
@@ -1111,15 +1182,16 @@ def quality_cache_command(
 
 def quality_dependency_inputs(
     *,
+    plan: CoverageBenchmarkPlan,
     job: BenchmarkJob,
     query_bcf: Path,
     truth_bcf: Path,
 ) -> tuple[Path, ...]:
     return (
-        query_vcf(job.sample_id, job.caller, job.coverage, job.seed),
-        TRUTH_VCFS[job.sample_id],
-        REFERENCE_FASTA,
-        REGION_BEDS[job.sample_id],
+        plan.query_vcf(job.sample_id, job.caller, job.coverage, job.seed),
+        plan.truth_vcf(job.sample_id),
+        plan.reference_fasta,
+        plan.region_bed(job.sample_id),
         query_bcf,
         normalized_bcf_index_path(query_bcf),
         truth_bcf,
@@ -1131,6 +1203,7 @@ def is_fresh_quality_cache(
     cache_path: Path,
     input_paths: Iterable[Path],
     *,
+    plan: CoverageBenchmarkPlan,
     job: BenchmarkJob,
     query_bcf: Path,
     truth_bcf: Path,
@@ -1147,7 +1220,7 @@ def is_fresh_quality_cache(
         artifact_type="quality_fragment",
         inputs=input_paths,
         outputs=(cache_path,),
-        parameters=quality_cache_parameters(job),
+        parameters=quality_cache_parameters(plan, job),
         command=quality_cache_command(query_bcf=query_bcf, truth_bcf=truth_bcf),
         tool_versions={bcftools: first_tool_version_line(bcftools)},
     )
@@ -1432,6 +1505,8 @@ class ClassifiedGenotype:
 
 def classify_genotypes(
     records: Iterable[QualityRecord],
+    *,
+    plan: CoverageBenchmarkPlan,
 ) -> tuple[list[ClassifiedGenotype], tuple[Path, ...]]:
     """Read the caller and truth VCFs once and compare their genotypes.
 
@@ -1475,8 +1550,8 @@ def classify_genotypes(
         seed = _seed_from_run_id(run_id_value)
         if seed is None:
             continue
-        truth_path = TRUTH_VCFS[sample_id]
-        query_path = query_vcf(sample_id, caller, coverage, seed)
+        truth_path = plan.truth_vcf(sample_id)
+        query_path = plan.query_vcf(sample_id, caller, coverage, seed)
         if not truth_path.exists() or not query_path.exists():
             continue
         input_paths.update((truth_path, query_path))
@@ -1811,6 +1886,7 @@ def non_pass_alt_error(
 
 def write_dashboard_materialized_quality_tables(
     *,
+    plan: CoverageBenchmarkPlan,
     records: list[QualityRecord],
     quality_table_path: Path,
     tables_dir: Path,
@@ -1825,7 +1901,7 @@ def write_dashboard_materialized_quality_tables(
     then fails, because a caller whose non-PASS ALT calls have started
     reaching these tables is a thing to decide about, not to warn about.
     """
-    genotypes, genotype_quality_inputs = classify_genotypes(records)
+    genotypes, genotype_quality_inputs = classify_genotypes(records, plan=plan)
     offenders = non_pass_alt_genotypes(genotypes)
     outputs = {
         "qual_histograms": (
@@ -1886,6 +1962,7 @@ def write_dashboard_materialized_quality_tables(
 
 def load_or_build_quality_cache(
     *,
+    plan: CoverageBenchmarkPlan,
     job: BenchmarkJob,
     truth_bcf: Path,
     truth_variants: list[NormalizedVariant],
@@ -1893,15 +1970,16 @@ def load_or_build_quality_cache(
     force_quality: bool,
     force_analysis_cache: bool,
 ) -> list[QualityRecord]:
-    cache_path = quality_cache_path(job.sample_id, job.caller, job.coverage, job.seed)
-    query_path = query_vcf(job.sample_id, job.caller, job.coverage, job.seed)
-    query_bcf = analysis_bcf_path(
+    cache_path = plan.quality_cache_path(job.sample_id, job.caller, job.coverage, job.seed)
+    query_path = plan.query_vcf(job.sample_id, job.caller, job.coverage, job.seed)
+    query_bcf = plan.analysis_bcf_path(
         job.sample_id,
         job.caller,
         job.coverage,
         job.seed,
     )
     quality_inputs = quality_dependency_inputs(
+        plan=plan,
         job=job,
         query_bcf=query_bcf,
         truth_bcf=truth_bcf,
@@ -1912,6 +1990,7 @@ def load_or_build_quality_cache(
         and is_fresh_quality_cache(
             cache_path,
             quality_inputs,
+            plan=plan,
             job=job,
             query_bcf=query_bcf,
             truth_bcf=truth_bcf,
@@ -1926,8 +2005,8 @@ def load_or_build_quality_cache(
     query_bcf = load_or_build_analysis_bcf(
         input_vcf=query_path,
         output_bcf=query_bcf,
-        reference_fasta=REFERENCE_FASTA,
-        regions_bed=REGION_BEDS[job.sample_id],
+        reference_fasta=plan.reference_fasta,
+        regions_bed=plan.region_bed(job.sample_id),
         bcftools=bcftools,
         force_cache=force_analysis_cache,
     )
@@ -1935,7 +2014,7 @@ def load_or_build_quality_cache(
         truth_variants=truth_variants,
         query_variants=load_normalized_bcf(query_bcf, bcftools=bcftools),
         caller=job.caller,
-        run_id=run_id(job.sample_id, job.coverage, job.seed),
+        run_id=plan.run_id(job.sample_id, job.coverage, job.seed),
         sample_id=job.sample_id,
         coverage=job.coverage,
     )
@@ -1944,12 +2023,13 @@ def load_or_build_quality_cache(
         manifest_path=dependency_manifest_path(cache_path),
         artifact_type="quality_fragment",
         inputs=quality_dependency_inputs(
+            plan=plan,
             job=job,
             query_bcf=query_bcf,
             truth_bcf=truth_bcf,
         ),
         outputs=(cache_path,),
-        parameters=quality_cache_parameters(job),
+        parameters=quality_cache_parameters(plan, job),
         command=quality_cache_command(query_bcf=query_bcf, truth_bcf=truth_bcf),
         tool_versions={bcftools: first_tool_version_line(bcftools)},
     )
@@ -1958,6 +2038,7 @@ def load_or_build_quality_cache(
 
 def build_quality_table(
     *,
+    plan: CoverageBenchmarkPlan,
     samples: tuple[str, ...],
     callers: tuple[str, ...],
     coverages: tuple[float, ...],
@@ -1972,27 +2053,29 @@ def build_quality_table(
     truth_bcf_cache: dict[str, Path] = {}
     truth_variants_cache: dict[str, list[NormalizedVariant]] = {}
     for job in selected_jobs(
+        plan=plan,
         samples=samples,
         callers=callers,
         coverages=coverages,
         seeds=seeds,
     ):
-        cache_path = quality_cache_path(
+        cache_path = plan.quality_cache_path(
             job.sample_id,
             job.caller,
             job.coverage,
             job.seed,
         )
         quality_fragment_paths.append(cache_path)
-        query_path = query_vcf(job.sample_id, job.caller, job.coverage, job.seed)
-        query_bcf = analysis_bcf_path(
+        query_path = plan.query_vcf(job.sample_id, job.caller, job.coverage, job.seed)
+        query_bcf = plan.analysis_bcf_path(
             job.sample_id,
             job.caller,
             job.coverage,
             job.seed,
         )
-        truth_bcf = truth_analysis_bcf_path(job.sample_id)
+        truth_bcf = plan.truth_analysis_bcf_path(job.sample_id)
         quality_inputs = quality_dependency_inputs(
+            plan=plan,
             job=job,
             query_bcf=query_bcf,
             truth_bcf=truth_bcf,
@@ -2003,6 +2086,7 @@ def build_quality_table(
             and is_fresh_quality_cache(
                 cache_path,
                 quality_inputs,
+                plan=plan,
                 job=job,
                 query_bcf=query_bcf,
                 truth_bcf=truth_bcf,
@@ -2014,10 +2098,10 @@ def build_quality_table(
             continue
         if job.sample_id not in truth_bcf_cache:
             truth_bcf_cache[job.sample_id] = load_or_build_analysis_bcf(
-                input_vcf=TRUTH_VCFS[job.sample_id],
-                output_bcf=truth_analysis_bcf_path(job.sample_id),
-                reference_fasta=REFERENCE_FASTA,
-                regions_bed=REGION_BEDS[job.sample_id],
+                input_vcf=plan.truth_vcf(job.sample_id),
+                output_bcf=plan.truth_analysis_bcf_path(job.sample_id),
+                reference_fasta=plan.reference_fasta,
+                regions_bed=plan.region_bed(job.sample_id),
                 bcftools=bcftools,
                 force_cache=force_analysis_cache,
             )
@@ -2028,6 +2112,7 @@ def build_quality_table(
             )
         records.extend(
             load_or_build_quality_cache(
+                plan=plan,
                 job=job,
                 truth_bcf=truth_bcf_cache[job.sample_id],
                 truth_variants=truth_variants_cache[job.sample_id],
@@ -2049,22 +2134,82 @@ def build_quality_table(
             "seeds": list(seeds),
         },
         command=["aggregate_quality_fragments", str(output_path)],
+        results_layout=plan.layout,
     )
     write_dashboard_materialized_quality_tables(
+        plan=plan,
         records=records,
         quality_table_path=output_path,
         tables_dir=output_path.parent,
     )
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Run hap.py and rebuild dashboard tables for coverage robustness runs."
+def resolve_selection(
+    *,
+    plan: CoverageBenchmarkPlan,
+    samples: Sequence[str] | None,
+    callers: Sequence[str] | None,
+    coverages: Sequence[float] | None,
+    seeds: Sequence[int] | None,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[float, ...], tuple[int, ...]]:
+    """A sitting's selection: the run config's matrix, or a subset of it.
+
+    The run config bounds what may be selected, so a value outside it is
+    refused rather than run against a layout nothing declared for it. The
+    config's own callers must be ones this runner knows, and its samples ones
+    the accuracy table accepts.
+    """
+    config = plan.config
+    validate_selection(config.callers, CALLERS, "caller in the run config")
+    roles_missing = [sample for sample in config.samples if sample not in SAMPLE_ROLES]
+    if roles_missing:
+        raise SystemExit(
+            f"Unsupported sample in the run config: {', '.join(roles_missing)}. The "
+            "accuracy table records a GIAB trio family role per sample "
+            f"(benchmark.accuracy.SAMPLE_ROLES: {', '.join(sorted(SAMPLE_ROLES))}) and "
+            "accepts no other sample yet."
+        )
+    return (
+        validate_selection(samples or config.samples, config.samples, "sample"),
+        validate_selection(callers or config.callers, config.callers, "caller"),
+        validate_selection(
+            [float(value) for value in coverages] if coverages else config.coverages,
+            config.coverages,
+            "coverage",
+        ),
+        validate_selection(seeds or config.seeds, config.seeds, "seed"),
     )
-    parser.add_argument("--sample", action="append", choices=SAMPLES)
-    parser.add_argument("--caller", action="append", choices=CALLERS)
-    parser.add_argument("--coverage", action="append", type=float, choices=COVERAGES)
-    parser.add_argument("--seed", action="append", type=int, choices=SEEDS)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run hap.py over a study's coverage benchmark and rebuild its dashboard "
+            "tables. The matrix and the results layout come from the run config "
+            "(--config); every input path from the machine configuration."
+        )
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help=(
+            "The study's coverage benchmark run config (required; see the toolkit's "
+            "config/coverage_benchmark.example.yaml)."
+        ),
+    )
+    parser.add_argument(
+        "--machine-config",
+        type=Path,
+        default=None,
+        help="Machine data layout (default: config/machine.local.yaml, or SNP_PIPELINE_CONFIG).",
+    )
+    parser.add_argument("--sample", action="append", help="Restrict to a run-config sample.")
+    parser.add_argument("--caller", action="append", help="Restrict to a run-config caller.")
+    parser.add_argument(
+        "--coverage", action="append", type=float, help="Restrict to a run-config coverage."
+    )
+    parser.add_argument("--seed", action="append", type=int, help="Restrict to a run-config seed.")
     parser.add_argument(
         "--threads",
         type=int,
@@ -2086,11 +2231,16 @@ def main() -> int:
     parser.add_argument("--force-quality", action="store_true")
     parser.add_argument("--force-analysis-cache", action="store_true")
     parser.add_argument("--bcftools", default="bcftools")
+    parser.add_argument("--happy-image", default=DEFAULT_HAPPY_IMAGE)
     parser.add_argument(
-        "--happy-image",
-        default="docker.io/jmcdani20/hap.py:v0.3.12",
+        "--sdf-dir",
+        type=Path,
+        default=None,
+        help=(
+            "The vcfeval SDF of the reference (default: the machine configuration's "
+            "references.<reference>.vcfeval_sdf). Only a hap.py run needs it."
+        ),
     )
-    parser.add_argument("--sdf-dir", type=Path, default=DEFAULT_SDF_DIR)
     parser.add_argument(
         "--matrix-output",
         type=Path,
@@ -2099,16 +2249,36 @@ def main() -> int:
     parser.add_argument(
         "--tables-dir",
         type=Path,
-        default=Path("results/trio_benchmark/tables"),
+        default=None,
+        help="Where the tables are written (default: <results>/trio_benchmark/tables).",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     started_at = datetime.now(timezone.utc)
     started_seconds = time.perf_counter()
 
-    samples = validate_selection(args.sample or SAMPLES, SAMPLES, "sample")
-    callers = validate_selection(args.caller or CALLERS, CALLERS, "caller")
-    coverages = validate_selection(args.coverage or COVERAGES, COVERAGES, "coverage")
-    seeds = validate_selection(args.seed or SEEDS, SEEDS, "seed")
+    # Load and validate both configurations up front: a run that names data
+    # this machine does not have, or a matrix nothing declared, should say so
+    # now, not an hour in.
+    try:
+        config = load_coverage_benchmark_config(args.config)
+        machine = load_machine_config(args.machine_config)
+        machine.require_existing()
+        plan = resolve_coverage_benchmark_plan(config, machine)
+    except PipelineError as error:
+        print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)
+        return error.exit_code
+    samples, callers, coverages, seeds = resolve_selection(
+        plan=plan,
+        samples=args.sample,
+        callers=args.caller,
+        coverages=args.coverage,
+        seeds=args.seed,
+    )
+    tables_dir = (
+        args.tables_dir
+        if args.tables_dir is not None
+        else machine.results("trio_benchmark", "tables")
+    )
     resource_budget = resolve_resource_budget(
         jobs=args.jobs,
         threads=args.threads,
@@ -2118,26 +2288,36 @@ def main() -> int:
         max_memory_gb=args.max_memory_gb,
     )
 
-    if not args.skip_happy and not args.skip_sdf:
-        prepare_vcfeval_template(
-            happy_image=args.happy_image,
-            sdf_dir=args.sdf_dir,
-            force=args.force_sdf,
-        )
-
     if not args.skip_happy:
+        sdf_dir = args.sdf_dir if args.sdf_dir is not None else plan.vcfeval_sdf
+        if sdf_dir is None:
+            raise SystemExit(
+                f"hap.py needs the vcfeval SDF of reference {plan.reference_name}, and "
+                f"{machine.path} declares none. Add references.{plan.reference_name}."
+                "vcfeval_sdf (the runner builds it there on its first run), or pass "
+                "--sdf-dir."
+            )
+        if not args.skip_sdf:
+            prepare_vcfeval_template(
+                happy_image=args.happy_image,
+                sdf_dir=sdf_dir,
+                reference_fasta=plan.reference_fasta,
+                force=args.force_sdf,
+            )
         run_happy_jobs(
+            plan=plan,
             samples=samples,
             callers=callers,
             coverages=coverages,
             seeds=seeds,
             happy_image=args.happy_image,
-            sdf_dir=args.sdf_dir,
+            sdf_dir=sdf_dir,
             budget=resource_budget,
             force=args.force,
         )
 
     entries = matrix_entries(
+        plan=plan,
         samples=samples,
         callers=callers,
         coverages=coverages,
@@ -2146,27 +2326,29 @@ def main() -> int:
     write_matrix(entries, args.matrix_output)
     if not args.skip_accuracy:
         build_accuracy_table(
+            plan=plan,
             samples=samples,
             callers=callers,
             coverages=coverages,
             seeds=seeds,
-            output_path=args.tables_dir / "accuracy.tsv",
+            output_path=tables_dir / "accuracy.tsv",
             force_accuracy=args.force_accuracy,
         )
     if not args.skip_quality:
         build_quality_table(
+            plan=plan,
             samples=samples,
             callers=callers,
             coverages=coverages,
             seeds=seeds,
-            output_path=args.tables_dir / "quality.tsv",
+            output_path=tables_dir / "quality.tsv",
             bcftools=args.bcftools,
             force_quality=args.force_quality,
             force_analysis_cache=args.force_analysis_cache,
         )
     finished_at = datetime.now(timezone.utc)
     write_run_summary(
-        tables_dir=args.tables_dir,
+        tables_dir=tables_dir,
         started_at=started_at,
         finished_at=finished_at,
         duration_seconds=time.perf_counter() - started_seconds,
@@ -2176,6 +2358,8 @@ def main() -> int:
         seeds=seeds,
         budget=resource_budget,
         status="success",
+        run_config=config.path,
+        results_layout=plan.layout,
     )
     return 0
 

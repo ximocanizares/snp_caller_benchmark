@@ -53,6 +53,9 @@ class Reference:
     fasta: Path
     fai: Path
     repeat_catalog: Path | None
+    # The RTG SDF hap.py's vcfeval engine reads the reference as. Not an
+    # input: the coverage benchmark builds it, so --check does not require it.
+    vcfeval_sdf: Path | None = None
 
     def inputs(self) -> list[tuple[str, Path]]:
         found = [(f"references.{self.name}.fasta", self.fasta)]
@@ -500,7 +503,10 @@ def _reference(name: str, body: object, expand) -> Reference:
     # chances for them to disagree about which reference this is.
     fai = expand(str(body["fai"])) if body.get("fai") else Path(f"{fasta}.fai")
     catalog = expand(str(body["repeat_catalog"])) if body.get("repeat_catalog") else None
-    return Reference(name=name, fasta=fasta, fai=fai, repeat_catalog=catalog)
+    sdf = expand(str(body["vcfeval_sdf"])) if body.get("vcfeval_sdf") else None
+    return Reference(
+        name=name, fasta=fasta, fai=fai, repeat_catalog=catalog, vcfeval_sdf=sdf
+    )
 
 
 def _dataset(name: str, body: object, expand) -> Dataset:

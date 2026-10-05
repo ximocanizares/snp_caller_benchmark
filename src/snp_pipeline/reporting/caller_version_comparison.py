@@ -8,6 +8,12 @@ produced it, so a reader cannot mistake one for the other.
 Only the re-run caller contributes baseline rows. The callers that were not
 re-run are the same binary in both tables, and copying them would assert a
 version difference that does not exist.
+
+Rows are traced to their run bundles through the study's results layout. One
+comparison resolves both trees with one layout -- the one the current accuracy
+table records beside it (`run_paths.recorded_results_layout`) -- because it
+compares the same cells in each; a baseline table that records another layout
+is refused rather than read against the wrong one.
 """
 
 from __future__ import annotations
@@ -20,11 +26,12 @@ from pathlib import Path
 from typing import Any
 
 from snp_pipeline.benchmark.run_paths import (
+    RESULTS_LAYOUT_KEY,
+    ResultsLayout,
     RunPaths,
     coverage_run_id,
-    is_full_coverage,
+    recorded_results_layout,
     seed_from_run_id,
-    selected_100_root,
 )
 from snp_pipeline.errors import InputValidationError
 
@@ -166,18 +173,19 @@ class BundleAddress:
     recorded_run_ids: frozenset[str]
 
 
-def locate_bundle(row: Mapping[str, str]) -> BundleAddress:
+def locate_bundle(row: Mapping[str, str], layout: ResultsLayout) -> BundleAddress:
     """The run bundle an accuracy row was measured from.
 
     A run id the coverage writer mints, `coverage_<sample>_<label>_seed<N>`,
-    is resolved through `snp_pipeline.benchmark.run_paths.RunPaths`, the
-    mapping `run_coverage_benchmarks.py` used to find the query VCF. At full
-    coverage that is `<sample>_selected_100/`, whose bundle records
-    `<sample>_selected_100` as its own run id, so matching run ids lost every
-    full-coverage row. A `<sample>_selected_100` run id names that layout
+    is resolved through `snp_pipeline.benchmark.run_paths.RunPaths` under the
+    study's ``layout``, the mapping `run_coverage_benchmarks.py` used to find
+    the query VCF. At full coverage that is the layout's run directory, whose
+    bundle records the directory's name as its own run id, so matching run ids
+    lost every full-coverage row. A run id that is that name names the layout
     directly. Any other run id names its own experiment directory,
-    `<run_id>/<caller>/<SAMPLE>/` -- `trio_common_100` is one, at coverage 300
-    too, which is why the coverage alone cannot pick the layout.
+    `<run_id>/<caller>/<SAMPLE>/` -- a study's cohort run over a shared BED is
+    one, at the full coverage too, which is why the coverage alone cannot pick
+    the layout.
 
     Raises `InputValidationError` for a row that names no bundle: a coverage
     that is not a number, a `coverage_` run id the writer would not have
@@ -206,7 +214,7 @@ def locate_bundle(row: Mapping[str, str]) -> BundleAddress:
                 context=context,
             )
 
-    full_coverage_run_id = selected_100_root(sample_id, caller).name
+    full_coverage_run_id = layout.full_coverage_run_id(sample_id, caller)
     if run_id.startswith("coverage_"):
         seed = seed_from_run_id(run_id)
         if seed is None or coverage_run_id(sample_id, coverage, seed) != run_id:
@@ -216,29 +224,33 @@ def locate_bundle(row: Mapping[str, str]) -> BundleAddress:
                 code="RUN_UNADDRESSABLE",
                 context=context,
             )
-        paths = RunPaths(sample_id=sample_id, coverage=coverage, seed=seed, results_root=Path())
+        paths = RunPaths(
+            sample_id=sample_id, coverage=coverage, seed=seed, layout=layout, results_root=Path()
+        )
         path = paths.caller_run_dir(caller).as_posix()
         if paths.is_full_coverage:
             return BundleAddress(path, frozenset({full_coverage_run_id}))
         return BundleAddress(path, frozenset({run_id, f"{run_id}_{caller}"}))
     if run_id == full_coverage_run_id:
-        if not is_full_coverage(coverage):
+        if not layout.is_full_coverage(coverage):
             raise InputValidationError(
                 f"Run id {run_id} names the full-coverage layout, but the row is at "
                 f"{coverage:g}x.",
                 code="RUN_UNADDRESSABLE",
                 context=context,
             )
-        paths = RunPaths(sample_id=sample_id, coverage=coverage, results_root=Path())
+        paths = RunPaths(
+            sample_id=sample_id, coverage=coverage, layout=layout, results_root=Path()
+        )
         return BundleAddress(paths.caller_run_dir(caller).as_posix(), frozenset({run_id}))
     return BundleAddress(
         f"{run_id}/{caller}/{sample_id}", frozenset({run_id, f"{run_id}_{caller}"})
     )
 
 
-def bundle_of(row: Mapping[str, str]) -> str:
+def bundle_of(row: Mapping[str, str], layout: ResultsLayout) -> str:
     """The bundle path of `locate_bundle`, relative to a results root."""
-    return locate_bundle(row).path
+    return locate_bundle(row, layout).path
 
 
 def _is_path_component(value: str) -> bool:
@@ -251,15 +263,17 @@ class RunVersions:
 
     `versions` and `unresolved` are keyed by bundle path relative to
     `results_root` (see `bundle_of`); a bundle is in exactly one of them.
+    `layout` is the results layout the bundles were located through.
     """
 
+    layout: ResultsLayout
     versions: Mapping[str, str] = field(default_factory=dict)
     unresolved: Mapping[str, str] = field(default_factory=dict)
 
     def resolve(self, row: Mapping[str, str]) -> tuple[str | None, str, str | None]:
         """Return `(bundle, version, reason)`; `reason` is None when resolved."""
         try:
-            bundle = bundle_of(row)
+            bundle = bundle_of(row, self.layout)
         except InputValidationError:
             return None, UNKNOWN_VERSION, UNRESOLVED_RUN_UNADDRESSABLE
         version = self.versions.get(bundle)
@@ -273,7 +287,9 @@ class RunVersions:
         return self.resolve(row)[1]
 
 
-def collect_run_versions(results_root: Path, rows: Iterable[Mapping[str, str]]) -> RunVersions:
+def collect_run_versions(
+    results_root: Path, rows: Iterable[Mapping[str, str]], *, layout: ResultsLayout
+) -> RunVersions:
     """Read the revision of the bundle each row was measured from.
 
     Only the bundles the rows name are read, each through `locate_bundle`, so
@@ -281,7 +297,7 @@ def collect_run_versions(results_root: Path, rows: Iterable[Mapping[str, str]]) 
     revision is pinned to the bundle rather than to the caller label because
     one label legitimately spans several binaries: this project's own archive
     holds `join_per_sample` runs of the coverage matrix and of the
-    selected_100 family made months apart.
+    full-coverage arm made months apart.
     """
     results_root = Path(results_root)
     versions: dict[str, str] = {}
@@ -289,7 +305,7 @@ def collect_run_versions(results_root: Path, rows: Iterable[Mapping[str, str]]) 
     bundles_by_caller: defaultdict[str, set[str]] = defaultdict(set)
     for row in rows:
         try:
-            address = locate_bundle(row)
+            address = locate_bundle(row, layout)
         except InputValidationError:
             continue
         bundles_by_caller[str(row.get("caller", ""))].add(address.path)
@@ -308,7 +324,7 @@ def collect_run_versions(results_root: Path, rows: Iterable[Mapping[str, str]]) 
         if all(unresolved.get(b) == UNRESOLVED_RUN_METADATA_MISSING for b in bundles):
             for bundle in bundles:
                 unresolved[bundle] = UNRESOLVED_CALLER_NOT_ARCHIVED
-    return RunVersions(versions=versions, unresolved=unresolved)
+    return RunVersions(layout=layout, versions=versions, unresolved=unresolved)
 
 
 def _read_bundle_version(
@@ -337,6 +353,38 @@ def _read_bundle_version(
     if version == UNKNOWN_VERSION:
         return None, UNRESOLVED_CALLER_VERSION_UNKNOWN
     return version, ""
+
+
+def comparison_results_layout(
+    current_accuracy: Path, baseline_accuracy: Path
+) -> ResultsLayout:
+    """The one layout a comparison locates both trees' bundles through.
+
+    The current accuracy table's, as its writer recorded it: a table that
+    records none is refused with what to run. A baseline table recording a
+    layout of its own must record the same one; one that records none -- an
+    archive written before layouts were recorded -- is read through the
+    current table's, since the archive keeps its runs at their original paths.
+    """
+    layout = recorded_results_layout(current_accuracy)
+    try:
+        baseline = recorded_results_layout(baseline_accuracy)
+    except InputValidationError as error:
+        if error.code != "RESULTS_LAYOUT_NOT_RECORDED":
+            raise
+        return layout
+    if baseline != layout:
+        raise InputValidationError(
+            f"{baseline_accuracy} records another results layout than {current_accuracy} "
+            f"({baseline.as_mapping()} against {layout.as_mapping()}), so one comparison "
+            "cannot locate both trees' runs. Compare tables of one layout.",
+            code="RESULTS_LAYOUT_MISMATCH",
+            context={
+                "current_accuracy": str(current_accuracy),
+                "baseline_accuracy": str(baseline_accuracy),
+            },
+        )
+    return layout
 
 
 def account_rows(
@@ -404,11 +452,14 @@ def write_comparison_table(
     *,
     inputs: Mapping[str, Any],
     accounting: Mapping[str, Any] | None = None,
+    results_layout: ResultsLayout | None = None,
 ) -> None:
     """Write the table plus the machine-readable sidecar the dashboards expect.
 
     `accounting` is `account_rows`' report, recorded beside the row count so
-    the sidecar says what the table does not hold and why.
+    the sidecar says what the table does not hold and why. `results_layout`,
+    the layout the rows' bundles were located through, is recorded for the
+    readers that locate them again.
     """
     import csv
 
@@ -425,6 +476,8 @@ def write_comparison_table(
         "inputs": dict(inputs),
         **dict(accounting or {}),
     }
+    if results_layout is not None:
+        metadata[RESULTS_LAYOUT_KEY] = results_layout.as_record()
     Path(f"{output_path}.metadata.json").write_text(
         json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
@@ -485,11 +538,14 @@ def write_accuracy_with_baseline(
     fieldnames: Sequence[str],
     inputs: Mapping[str, Any],
     accounting: Mapping[str, Any],
+    results_layout: ResultsLayout | None = None,
 ) -> None:
     """Write the accuracy-schema table with both binaries, and its sidecar.
 
     The rows keep the accuracy table's own schema, which the sidecar records
-    as found in them, so a loader can check it as it checks `accuracy.tsv`.
+    as found in them, so a loader can check it as it checks `accuracy.tsv` --
+    and the results layout, so a reader of this table locates the rows' runs
+    as a reader of `accuracy.tsv` does.
     """
     import csv
 
@@ -507,6 +563,8 @@ def write_accuracy_with_baseline(
         "inputs": dict(inputs),
         **dict(accounting),
     }
+    if results_layout is not None:
+        metadata[RESULTS_LAYOUT_KEY] = results_layout.as_record()
     Path(f"{output_path}.metadata.json").write_text(
         json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )

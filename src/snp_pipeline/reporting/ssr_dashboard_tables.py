@@ -31,7 +31,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from statistics import mean
 
-from snp_pipeline.benchmark.run_paths import FULL_COVERAGE
 from snp_pipeline.errors import InputValidationError
 from snp_pipeline.reporting.accuracy import CALLER_LABELS
 from snp_pipeline.reporting.pop_dashboard_tables import PopDashboardEmptyReason
@@ -130,8 +129,16 @@ def tool_label(tool: str) -> str:
     return CALLER_LABELS.get(tool, tool)
 
 
-def coverage_text(coverage: float) -> str:
-    return f"{coverage:g}x (full)" if coverage >= FULL_COVERAGE else f"{coverage:g}x"
+def coverage_text(coverage: float, *, full_coverage: float | None) -> str:
+    """A coverage as the page labels it: the full-coverage arm says so.
+
+    ``full_coverage`` is the build's, as its manifest records it
+    (`recorded_full_coverage`); None, when no manifest was read, labels no
+    coverage as full rather than guessing which one is.
+    """
+    if full_coverage is not None and coverage >= full_coverage:
+        return f"{coverage:g}x (full)"
+    return f"{coverage:g}x"
 
 
 # -- reading ---------------------------------------------------------------------------------
@@ -190,6 +197,20 @@ def load_ssr_build_manifest(tables_root: Path) -> SsrManifestRead:
             f"Rebuild with `{BUILD_COMMAND}`.",
         )
     return SsrManifestRead(path, payload, None)
+
+
+def recorded_full_coverage(manifest: SsrManifestRead) -> float | None:
+    """The full coverage the build ran at, as its manifest records it.
+
+    The study's results layout decides which coverage is the full-coverage
+    arm, and the build records the cell it read as that arm; None when no
+    manifest was read or it records none.
+    """
+    selection = (manifest.manifest or {}).get("selection") or {}
+    recorded = (selection.get("full_coverage") or {}).get("coverage")
+    if isinstance(recorded, bool) or not isinstance(recorded, (int, float)):
+        return None
+    return float(recorded)
 
 
 def _sha256(path: Path) -> str:
@@ -510,13 +531,16 @@ def pair_agreement_series(
 
 
 def coverage_series_rows(
-    series: Mapping[str, Sequence[CoveragePoint]], *, value: str
+    series: Mapping[str, Sequence[CoveragePoint]],
+    *,
+    value: str,
+    full_coverage: float | None,
 ) -> list[dict[str, object]]:
     """The same series as table rows, for the page's table and TSV download."""
     return [
         {
             "tool": tool_label(tool),
-            "coverage": coverage_text(point.coverage),
+            "coverage": coverage_text(point.coverage, full_coverage=full_coverage),
             f"{value}_mean": round(point.mean, 6),
             f"{value}_min": round(point.low, 6),
             f"{value}_max": round(point.high, 6),
@@ -618,7 +642,11 @@ FLAG_COLUMNS = (
 
 
 def flag_count_rows(
-    rows: Iterable[Mapping[str, str]], *, sample_id: str, period_class: str
+    rows: Iterable[Mapping[str, str]],
+    *,
+    sample_id: str,
+    period_class: str,
+    full_coverage: float | None,
 ) -> list[dict[str, object]]:
     """Per tool and coverage, the edge-flag counts as means over seeds."""
     grouped: dict[tuple[str, float], list[Mapping[str, str]]] = {}
@@ -632,7 +660,7 @@ def flag_count_rows(
             output.append(
                 {
                     "tool": tool_label(tool),
-                    "coverage": coverage_text(coverage),
+                    "coverage": coverage_text(coverage, full_coverage=full_coverage),
                     "seeds": len(items),
                     "loci": mean(_int(item["loci"]) for item in items),
                     **{

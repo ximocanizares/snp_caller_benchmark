@@ -732,3 +732,110 @@ def test_a_refused_table_of_missing_points_is_named_in_its_place(tmp_path: Path)
     assert "trio_summary_pareto_missing.tsv" in readable
     assert "checksum" in readable
     assert "coverage points without a Mendelian row" not in _folded_table_labels(html)
+
+
+# -- the full-coverage runtimes, through the recorded results layout ----------------
+#
+# The page has no run config. The full-coverage runs it reads runtimes from
+# are located through the layout the accuracy table's writer recorded beside
+# it, which the summary carries; samples come from the same recorded input.
+
+
+def _runtime_page(tmp_path: Path, layout, *, samples=("HG002", "HG003", "HG004")) -> str:
+    import json
+
+    from snp_pipeline.benchmark.run_paths import RunPaths
+
+    results_root = tmp_path / "results"
+    _write_summary_tables(results_root)
+    accuracy = results_root / "trio_benchmark" / "tables" / "accuracy.tsv"
+    if layout is not None:
+        Path(f"{accuracy}.metadata.json").write_text(
+            json.dumps({"artifact_type": "accuracy_table", "results_layout": layout.as_record()}),
+            encoding="utf-8",
+        )
+        for index, sample_id in enumerate(samples):
+            paths = RunPaths(
+                sample_id=sample_id,
+                coverage=layout.full_coverage,
+                seed=layout.full_coverage_seed,
+                layout=layout,
+                results_root=results_root,
+            )
+            for offset, caller in enumerate(CALLERS):
+                metadata = paths.run_metadata(caller)
+                metadata.parent.mkdir(parents=True, exist_ok=True)
+                metadata.write_text(
+                    json.dumps(
+                        {
+                            "caller": caller,
+                            "run_id": layout.full_coverage_run_id(sample_id, caller),
+                            "sample_id": sample_id,
+                            "duration_seconds": 100.0 * (index + 1) + offset,
+                            "max_rss_mb": 512.0 + offset,
+                            "memory_sampling_interval_seconds": 1.0,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+    _build_summary(results_root)
+    page = _export_notebook(NOTEBOOK, results_root, tmp_path, label="runtime")
+    assert failed_cells(page) == []
+    return page
+
+
+def test_the_runtime_panel_reads_the_runs_the_recorded_layout_names(tmp_path: Path) -> None:
+    """A layout shaped like nothing the first study has: another full coverage
+    and seed, and one directory every sample's full-coverage runs share."""
+    from snp_pipeline.benchmark.run_paths import ResultsLayout
+
+    layout = ResultsLayout(
+        full_coverage=100.0,
+        full_coverage_seed=7,
+        run_directory="deep_arm",
+        query_cache_directory="caches/deep_arm_query",
+    )
+
+    page = _runtime_page(tmp_path, layout)
+
+    runtime = [
+        row
+        for rows in _rendered_tables(page)
+        for row in rows
+        if isinstance(row, dict) and "duration_seconds" in row
+    ]
+    expected = {
+        100.0 * (index + 1) + offset
+        for index in range(len(SAMPLES))
+        for offset in range(len(CALLERS))
+    }
+    shown = [row["duration_seconds"] for row in runtime]
+    # The page's table preview holds its first rows; every one it shows is a
+    # run the layout names, and the first two samples' runs are all there.
+    assert shown and set(shown) <= expected
+    assert {100.0 + offset for offset in range(len(CALLERS))} <= set(shown)
+    assert {200.0 + offset for offset in range(len(CALLERS))} <= set(shown)
+    assert "records no results layout" not in _readable(page)
+    # Folded like every table on the page, with every run counted.
+    from test_marimo_smoke import _folded_tables  # noqa: PLC0415
+
+    folds = dict(
+        fold for cell in session_cells(page) for fold in _folded_tables(_cell_html(cell))
+    )
+    assert folds["Runtime and memory across the trio"] == len(SAMPLES) * len(CALLERS)
+
+
+def test_without_a_recorded_layout_the_runtime_panel_says_what_to_rebuild(
+    tmp_path: Path,
+) -> None:
+    page = _runtime_page(tmp_path, None)
+
+    # The note and the reason stay in view; there is no table to fold.
+    assert_empty_states_in_view(
+        page,
+        (
+            "Runtime data are not available yet.",
+            "records no results layout",
+            "run_coverage_benchmarks.py --config",
+        ),
+    )

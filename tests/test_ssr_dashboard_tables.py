@@ -66,11 +66,31 @@ def test_the_build_command_names_no_studys_config() -> None:
     assert "<run config>" in BUILD_COMMAND
 
 
-def test_the_full_coverage_label_follows_the_results_layouts_constant() -> None:
-    from snp_pipeline.benchmark.run_paths import FULL_COVERAGE
+@pytest.mark.parametrize("full_coverage", [300.0, 100.0])
+def test_the_full_coverage_label_follows_the_build_s_full_coverage(full_coverage: float) -> None:
+    assert coverage_text(full_coverage, full_coverage=full_coverage) == (
+        f"{full_coverage:g}x (full)"
+    )
+    assert coverage_text(full_coverage - 1, full_coverage=full_coverage) == (
+        f"{full_coverage - 1:g}x"
+    )
 
-    assert coverage_text(FULL_COVERAGE) == f"{FULL_COVERAGE:g}x (full)"
-    assert coverage_text(FULL_COVERAGE - 1) == f"{FULL_COVERAGE - 1:g}x"
+
+def test_without_a_manifest_no_coverage_is_labelled_full() -> None:
+    assert coverage_text(300.0, full_coverage=None) == "300x"
+
+
+def test_the_full_coverage_is_the_one_the_build_manifest_records(tmp_path: Path) -> None:
+    from snp_pipeline.reporting.ssr_dashboard_tables import recorded_full_coverage
+
+    tables = built_tables(tmp_path)
+    manifest = load_ssr_build_manifest(tables)
+
+    assert recorded_full_coverage(manifest) == (
+        manifest.manifest["selection"]["full_coverage"]["coverage"]
+    )
+    assert recorded_full_coverage(manifest) == 300.0
+    assert recorded_full_coverage(load_ssr_build_manifest(tmp_path / "nowhere")) is None
 
 
 def test_every_error_family_has_a_label() -> None:
@@ -319,7 +339,12 @@ def flags_row(tool, seed, flagged, *, coverage="5.0"):
 
 def test_flag_counts_are_reported_per_tool_and_coverage_as_seed_means() -> None:
     rows = [flags_row("hipstr", 42, 2), flags_row("hipstr", 43, 4), flags_row("gatk", 42, 1)]
-    out = {row["tool"]: row for row in flag_count_rows(rows, sample_id="ALL", period_class="ALL")}
+    out = {
+        row["tool"]: row
+        for row in flag_count_rows(
+            rows, sample_id="ALL", period_class="ALL", full_coverage=300.0
+        )
+    }
     assert out["HipSTR"]["flagged_loci"] == pytest.approx(3.0)
     assert (out["HipSTR"]["seeds"], out["GATK"]["flagged_loci"]) == (2, 1.0)
 

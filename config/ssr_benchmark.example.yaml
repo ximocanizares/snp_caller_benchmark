@@ -16,7 +16,12 @@
 # --allow-partial to build from the runs there are, and the manifest, the
 # tables and the dashboard say the build is partial.
 
-schema_version: ssr-benchmark-config-v1
+schema_version: ssr-benchmark-config-v2
+
+# The study's coverage benchmark run config, relative to this file. Its
+# full_coverage block says where the full-coverage runs are; this config's
+# full_coverage must be that arm.
+results_layout: coverage_benchmark.example.yaml
 
 study:
   id: giab_trio_ssr_benchmark
@@ -41,8 +46,8 @@ truth:
   label: GIAB v4.2.1
 
 # The coverage cells. Full coverage is the undownsampled alignment, which the
-# results layout (snp_pipeline.benchmark.run_paths) files under
-# results/<sample>_selected_100/ and labels 300x with this seed.
+# results layout (results_layout above) files under its run directory and
+# labels with its coverage and seed; both must be the layout's.
 full_coverage:
   coverage: 300
   seed: 42

@@ -65,6 +65,11 @@ references:
     # `pop_var_caller repeat-catalog --reference <fasta>`; it is specific to
     # the reference and is NOT portable between machines with different ones.
     repeat_catalog: "${data}/repeat_catalogs/GRCh38_hg002.repeats.parquet"
+    # The RTG SDF hap.py's vcfeval engine reads this reference as. The coverage
+    # benchmark (run_coverage_benchmarks.py) builds it here on its first hap.py
+    # run, so --check does not require it to exist; declare it only for a
+    # reference hap.py evaluates against.
+    vcfeval_sdf: "${data}/rtg_sdf/grch38_giab.sdf"
 
   grch38_1000g:
     fasta: "${source}/genomes/genome_1000g/GRCh38_full_analysis_set_plus_decoy_hla.fa"

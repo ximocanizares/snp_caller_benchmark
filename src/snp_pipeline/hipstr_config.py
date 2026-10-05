@@ -7,6 +7,12 @@ writes are named relative to the machine's data and results roots. What the
 file does pin is what makes one experiment comparable to another: the pinned
 HipSTR image, every HipSTR option, and every type-regions threshold the loci
 are built under. Nothing has a default: a missing value is an error naming it.
+
+Where the full-coverage runs go is not restated here. ``results_layout`` names
+the study's coverage benchmark run config (relative to this file), whose
+``full_coverage`` block is the study's one declaration of its results layout;
+``full_coverage.coverage`` and ``seed`` below must be that layout's, so the
+HipSTR cell of the full-coverage arm lands beside the callers' runs of it.
 """
 
 from __future__ import annotations
@@ -16,15 +22,22 @@ from pathlib import Path
 
 import yaml
 
-from snp_pipeline.benchmark.run_paths import FULL_COVERAGE
+from snp_pipeline.benchmark.coverage_benchmark_config import (
+    check_full_coverage_cell,
+    referenced_results_layout,
+)
+from snp_pipeline.benchmark.run_paths import ResultsLayout
 from snp_pipeline.errors import InputValidationError
 from snp_pipeline.hipstr import DIGEST_PATTERN, validate_hipstr_params
 from snp_pipeline.hipstr_loci import TYPE_REGIONS_THRESHOLD_FLAGS
 
-CONFIG_SCHEMA_VERSION = "hipstr-ssr-genotyping-config-v1"
+# v2: names the study's results layout (results_layout) instead of assuming
+# one; v1 configs lack the key.
+CONFIG_SCHEMA_VERSION = "hipstr-ssr-genotyping-config-v2"
 TOP_LEVEL_KEYS = (
     "schema_version",
     "study",
+    "results_layout",
     "dataset",
     "samples",
     "regions_field",
@@ -100,6 +113,7 @@ class HipstrStudyConfig:
     resources: dict[str, object]
     runtime: dict[str, object]
     matrix_directory: Path
+    layout: ResultsLayout
 
 
 def _fail(path: Path, message: str, field: str) -> InputValidationError:
@@ -145,7 +159,9 @@ def _integers(values: object, *, path: Path, field: str) -> tuple[int, ...]:
     return tuple(values)
 
 
-def _coverages(values: object, *, path: Path, field: str) -> tuple[float, ...]:
+def _coverages(
+    values: object, *, path: Path, field: str, full_coverage: float
+) -> tuple[float, ...]:
     if (
         not isinstance(values, list)
         or not values
@@ -155,8 +171,8 @@ def _coverages(values: object, *, path: Path, field: str) -> tuple[float, ...]:
     coverages = tuple(float(v) for v in values)
     if len(set(coverages)) != len(coverages):
         raise _fail(path, f"{field} lists a coverage twice.", field)
-    if FULL_COVERAGE in coverages:
-        raise _fail(path, f"{field} must not include the full coverage {FULL_COVERAGE:g}.", field)
+    if full_coverage in coverages:
+        raise _fail(path, f"{field} must not include the full coverage {full_coverage:g}.", field)
     return coverages
 
 
@@ -192,18 +208,14 @@ def load_hipstr_study_config(path: Path) -> HipstrStudyConfig:
     ):
         raise _fail(path, "samples must be a non-empty list of distinct sample ids.", "samples")
 
+    def fail(message: str, field: str) -> InputValidationError:
+        return _fail(path, message, field)
+
+    layout = referenced_results_layout(raw, path=path, fail=fail)
     full = _get(raw, "full_coverage", path=path, prefix="")
     full_coverage_value = _get(full, "coverage", path=path, prefix="full_coverage")
-    if full_coverage_value != FULL_COVERAGE:
-        raise _fail(
-            path,
-            f"full_coverage.coverage must be {FULL_COVERAGE:g}, the coverage the results "
-            "layout (benchmark.run_paths) files under <sample>_selected_100/.",
-            "full_coverage.coverage",
-        )
     full_seed = _get(full, "seed", path=path, prefix="full_coverage")
-    if not isinstance(full_seed, int) or isinstance(full_seed, bool):
-        raise _fail(path, "full_coverage.seed must be an integer.", "full_coverage.seed")
+    check_full_coverage_cell(layout, coverage=full_coverage_value, seed=full_seed, fail=fail)
 
     downsampled = _get(raw, "downsampled", path=path, prefix="")
     loci = _get(raw, "loci", path=path, prefix="")
@@ -261,6 +273,7 @@ def load_hipstr_study_config(path: Path) -> HipstrStudyConfig:
                 _get(downsampled, "coverages", path=path, prefix="downsampled"),
                 path=path,
                 field="downsampled.coverages",
+                full_coverage=layout.full_coverage,
             ),
             seeds=_integers(
                 _get(downsampled, "seeds", path=path, prefix="downsampled"),
@@ -296,6 +309,7 @@ def load_hipstr_study_config(path: Path) -> HipstrStudyConfig:
         hipstr_params=validated_params,
         resources=dict(resources),  # type: ignore[arg-type]
         runtime=dict(runtime),  # type: ignore[arg-type]
+        layout=layout,
         matrix_directory=_relative_directory(
             outputs, "matrix_directory", path=path, prefix="outputs"
         ),

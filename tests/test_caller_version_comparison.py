@@ -5,16 +5,29 @@ from pathlib import Path
 
 import pytest
 
+from snp_pipeline.benchmark.run_paths import ResultsLayout
 from snp_pipeline.reporting.caller_version_comparison import (
     CALLER_VERSION_COMPARISON_SCHEMA_VERSION,
     RunVersions,
     account_rows,
     build_comparison_rows,
-    bundle_of,
     collect_run_versions,
 )
+from snp_pipeline.reporting.caller_version_comparison import bundle_of as _bundle_of
 
 RUN_ID = "coverage_hg002_5x_seed42"
+# The layout these trees are laid out in, declared here as a study declares
+# it: the first study's, whose archives the comparison was written against.
+LAYOUT = ResultsLayout(
+    full_coverage=300.0,
+    full_coverage_seed=42,
+    run_directory="{sample_lower}_selected_100",
+    query_cache_directory="analysis_cache/selected_100_query",
+)
+
+
+def bundle_of(row: dict[str, str], layout: ResultsLayout = LAYOUT) -> str:
+    return _bundle_of(row, layout)
 
 
 def _accuracy_row(**overrides: str) -> dict[str, str]:
@@ -39,6 +52,7 @@ def _accuracy_row(**overrides: str) -> dict[str, str]:
 def _versions(**by_caller: str) -> RunVersions:
     """Versions for the default row's bundle, one per caller label."""
     return RunVersions(
+        layout=LAYOUT,
         versions={bundle_of(_accuracy_row(caller=caller)): v for caller, v in by_caller.items()}
     )
 
@@ -109,8 +123,8 @@ def test_unknown_run_version_is_recorded_not_guessed() -> None:
     rows = build_comparison_rows(
         current_rows=[_accuracy_row()],
         baseline_rows=[],
-        current_versions=RunVersions(),
-        baseline_versions=RunVersions(),
+        current_versions=RunVersions(layout=LAYOUT),
+        baseline_versions=RunVersions(layout=LAYOUT),
     )
 
     assert rows[0]["caller_version"] == "unknown"
@@ -150,7 +164,7 @@ def test_versions_are_keyed_by_the_label_the_tables_use(tmp_path: Path) -> None:
     _write_bundle(tmp_path, f"coverage_5x.seed42/{label}/HG002", "62a0a715")
     rows = [_accuracy_row(), _accuracy_row(caller=label)]
 
-    versions = collect_run_versions(tmp_path, rows)
+    versions = collect_run_versions(tmp_path, rows, layout=LAYOUT)
 
     assert [versions.version_of(row) for row in rows] == ["6bc8b807", "62a0a715"]
 
@@ -165,7 +179,7 @@ def test_one_label_may_span_several_revisions_across_runs(tmp_path: Path) -> Non
     downsampled = _accuracy_row()
     full = _accuracy_row(run_id="coverage_hg002_300x_seed42", coverage="300.0")
 
-    versions = collect_run_versions(tmp_path, [downsampled, full])
+    versions = collect_run_versions(tmp_path, [downsampled, full], layout=LAYOUT)
 
     assert versions.version_of(downsampled) == "62a0a715"
     assert versions.version_of(full) == "0a89532f"
@@ -176,7 +190,7 @@ def test_a_bundle_of_another_sample_is_not_the_rows_bundle(tmp_path: Path) -> No
         tmp_path, "coverage_5x.seed42/join_per_sample/HG002", "62a0a715", sample_id="HG003"
     )
 
-    versions = collect_run_versions(tmp_path, [_accuracy_row()])
+    versions = collect_run_versions(tmp_path, [_accuracy_row()], layout=LAYOUT)
 
     assert versions.resolve(_accuracy_row()) == (
         "coverage_5x.seed42/join_per_sample/HG002",
@@ -188,7 +202,7 @@ def test_a_bundle_of_another_sample_is_not_the_rows_bundle(tmp_path: Path) -> No
 def test_a_downsampled_row_without_a_seed_is_unaddressable() -> None:
     row = _accuracy_row(run_id="coverage_hg002_5x")
 
-    assert RunVersions().resolve(row) == (None, "unknown", "run_unaddressable")
+    assert RunVersions(layout=LAYOUT).resolve(row) == (None, "unknown", "run_unaddressable")
 
 
 def test_rows_left_out_are_accounted_for_by_reason() -> None:
@@ -197,6 +211,7 @@ def test_rows_left_out_are_accounted_for_by_reason() -> None:
         baseline_rows=[_accuracy_row(caller="gatk"), _accuracy_row()],
         current_versions=_versions(gatk="4.6.2.0", join_per_sample="6bc8b807"),
         baseline_versions=RunVersions(
+            layout=LAYOUT,
             versions={bundle_of(_accuracy_row()): "6bc8b807"},
             unresolved={bundle_of(_accuracy_row(caller="gatk")): "run_metadata_missing"},
         ),
@@ -343,7 +358,17 @@ def _trio_tree(tmp_path: Path) -> dict[str, Path]:
     ]
     _write_accuracy(tmp_path / "current.tsv", rows)
     _write_accuracy(tmp_path / "baseline.tsv", rows)
+    # The current table's writer records the layout beside it; the baseline
+    # archive predates that, as the study's archives do.
+    _record_layout(tmp_path / "current.tsv", LAYOUT)
     return {"current": current, "baseline": baseline}
+
+
+def _record_layout(table: Path, layout: ResultsLayout) -> None:
+    Path(f"{table}.metadata.json").write_text(
+        json.dumps({"artifact_type": "accuracy_table", "results_layout": layout.as_record()}),
+        encoding="utf-8",
+    )
 
 
 def _run_builder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, roots: dict[str, Path]) -> None:
@@ -439,7 +464,7 @@ def test_a_full_coverage_row_of_another_experiment_keeps_its_own_bundle(tmp_path
     row = _accuracy_row(run_id="trio_common_100", coverage="300.0")
 
     assert bundle_of(row) == "trio_common_100/join_per_sample/HG002"
-    assert collect_run_versions(tmp_path, [row]).version_of(row) == "0a89532f"
+    assert collect_run_versions(tmp_path, [row], layout=LAYOUT).version_of(row) == "0a89532f"
 
 
 def test_a_selected_100_run_id_resolves_to_the_selected_100_layout() -> None:
@@ -464,7 +489,7 @@ def test_a_coverage_run_id_the_writer_would_not_mint_is_unaddressable(
 ) -> None:
     row = _accuracy_row(run_id=run_id, coverage=coverage)
 
-    assert RunVersions().resolve(row) == (None, "unknown", "run_unaddressable")
+    assert RunVersions(layout=LAYOUT).resolve(row) == (None, "unknown", "run_unaddressable")
 
 
 def test_a_bundle_recording_another_run_is_not_the_rows_bundle(tmp_path: Path) -> None:
@@ -480,7 +505,7 @@ def test_a_bundle_recording_another_run_is_not_the_rows_bundle(tmp_path: Path) -
     downsampled = _accuracy_row()
     full = _accuracy_row(run_id="coverage_hg002_300x_seed42", coverage="300.0")
 
-    versions = collect_run_versions(tmp_path, [downsampled, full])
+    versions = collect_run_versions(tmp_path, [downsampled, full], layout=LAYOUT)
 
     assert versions.resolve(downsampled)[1:] == ("unknown", "run_id_mismatch")
     assert versions.resolve(full)[1:] == ("unknown", "run_id_mismatch")
@@ -491,13 +516,13 @@ def test_a_bundle_whose_version_is_the_unknown_marker_is_unresolved(tmp_path: Pa
     would then be left out as if it had no bundle -- without being counted."""
     _write_bundle(tmp_path, "coverage_5x.seed42/join_per_sample/HG002", "unknown")
 
-    versions = collect_run_versions(tmp_path, [_accuracy_row()])
+    versions = collect_run_versions(tmp_path, [_accuracy_row()], layout=LAYOUT)
 
     assert versions.resolve(_accuracy_row())[1:] == ("unknown", "caller_version_unknown")
     accounting = account_rows(
         current_rows=[],
         baseline_rows=[_accuracy_row()],
-        current_versions=RunVersions(),
+        current_versions=RunVersions(layout=LAYOUT),
         baseline_versions=versions,
     )
     assert [e["reason"] for e in accounting["unresolved_rows"]["baseline"]] == [
@@ -529,7 +554,7 @@ def test_merged_table_holds_no_previous_series_for_an_unresolved_baseline() -> N
         current_rows=[_accuracy_row()],
         baseline_rows=[_accuracy_row()],
         current_versions=_versions(join_per_sample="6bc8b807"),
-        baseline_versions=RunVersions(),
+        baseline_versions=RunVersions(layout=LAYOUT),
     )
 
     assert [r["caller"] for r in rows] == ["join_per_sample"]
@@ -549,9 +574,11 @@ def test_a_previous_series_spanning_two_binaries_is_refused() -> None:
             current_rows=[downsampled, full],
             baseline_rows=[downsampled, full],
             current_versions=RunVersions(
+                layout=LAYOUT,
                 versions={bundle_of(downsampled): "6bc8b807", bundle_of(full): "6bc8b807"}
             ),
             baseline_versions=RunVersions(
+                layout=LAYOUT,
                 versions={bundle_of(downsampled): "62a0a715", bundle_of(full): "0a89532f"}
             ),
         )
@@ -570,9 +597,11 @@ def test_a_previous_series_of_one_binary_is_accepted() -> None:
         current_rows=[downsampled, full],
         baseline_rows=[downsampled, full],
         current_versions=RunVersions(
+            layout=LAYOUT,
             versions={bundle_of(downsampled): "6bc8b807", bundle_of(full): "6bc8b807"}
         ),
         baseline_versions=RunVersions(
+            layout=LAYOUT,
             versions={bundle_of(downsampled): "62a0a715", bundle_of(full): "62a0a715"}
         ),
     )
@@ -616,3 +645,111 @@ def test_a_caller_the_archive_never_held_is_reported_once_not_per_bundle(
             "bundles": ["coverage_5x.seed42/join_per_sample/HG004"],
         },
     ]
+
+
+# -- the layout the comparison locates bundles through -----------------------------
+#
+# The study's, as the current accuracy table's writer recorded it beside the
+# table. No layout is the toolkit's.
+
+SHARED = ResultsLayout(
+    full_coverage=100.0,
+    full_coverage_seed=7,
+    run_directory="deep_arm",
+    query_cache_directory="caches/deep_arm_query",
+)
+
+
+def test_another_layout_locates_another_study_s_bundles(tmp_path: Path) -> None:
+    """Another full coverage, a directory every sample shares, other samples."""
+    full = _accuracy_row(
+        run_id="coverage_na12878_100x_seed7", sample_id="NA12878", coverage="100.0"
+    )
+    downsampled = _accuracy_row(
+        run_id="coverage_na12878_5x_seed42", sample_id="NA12878", coverage="5.0"
+    )
+    _write_bundle(tmp_path, "deep_arm/join_per_sample/NA12878", "aaaa1111", sample_id="NA12878")
+    _write_bundle(
+        tmp_path, "coverage_5x.seed42/join_per_sample/NA12878", "bbbb2222", sample_id="NA12878"
+    )
+
+    assert bundle_of(full, SHARED) == "deep_arm/join_per_sample/NA12878"
+    versions = collect_run_versions(tmp_path, [full, downsampled], layout=SHARED)
+    assert versions.version_of(full) == "aaaa1111"
+    assert versions.version_of(downsampled) == "bbbb2222"
+    # 300x is not this study's full coverage: a coverage_ run id at 300x names
+    # a downsampled run, wherever another study keeps its full arm.
+    assert bundle_of(
+        _accuracy_row(run_id="coverage_na12878_300x_seed42", sample_id="NA12878", coverage="300.0"),
+        SHARED,
+    ) == "coverage_300x.seed42/join_per_sample/NA12878"
+
+
+def test_the_builder_takes_the_layout_from_the_current_table_and_records_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from snp_pipeline.benchmark.run_paths import recorded_results_layout
+
+    roots = _trio_tree(tmp_path)
+    _run_builder(tmp_path, monkeypatch, roots)
+
+    out = tmp_path / "out"
+    rows = _read_tsv(out / "caller_version_comparison.tsv")
+    assert {(row["version_role"], row["coverage"]) for row in rows} == {
+        ("current", "300.0"),
+        ("current", "5.0"),
+        ("baseline", "300.0"),
+        ("baseline", "5.0"),
+    }
+    # Readers of the merged table locate its rows' runs as readers of
+    # accuracy.tsv do: from the layout recorded beside it.
+    assert recorded_results_layout(out / "accuracy_with_baseline.tsv") == LAYOUT
+    assert recorded_results_layout(out / "caller_version_comparison.tsv") == LAYOUT
+
+
+def test_the_builder_refuses_a_current_table_that_records_no_layout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    import sys
+
+    roots = _trio_tree(tmp_path)
+    Path(f"{tmp_path / 'current.tsv'}.metadata.json").unlink()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "build_caller_version_comparison.py",
+            "--current-accuracy", str(tmp_path / "current.tsv"),
+            "--current-results", str(roots["current"]),
+            "--baseline-accuracy", str(tmp_path / "baseline.tsv"),
+            "--baseline-results", str(roots["baseline"]),
+            "--output", str(tmp_path / "out" / "caller_version_comparison.tsv"),
+        ],
+    )
+
+    assert _builder_main()() != 0
+    assert "RESULTS_LAYOUT_NOT_RECORDED" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_baseline_that_records_another_layout_is_refused(tmp_path: Path) -> None:
+    from snp_pipeline.errors import InputValidationError
+    from snp_pipeline.reporting.caller_version_comparison import comparison_results_layout
+
+    roots = _trio_tree(tmp_path)
+    assert roots
+    _record_layout(tmp_path / "baseline.tsv", SHARED)
+
+    with pytest.raises(InputValidationError) as raised:
+        comparison_results_layout(tmp_path / "current.tsv", tmp_path / "baseline.tsv")
+
+    assert raised.value.code == "RESULTS_LAYOUT_MISMATCH"
+
+
+def test_a_baseline_that_records_the_same_layout_is_read_with_it(tmp_path: Path) -> None:
+    from snp_pipeline.reporting.caller_version_comparison import comparison_results_layout
+
+    _trio_tree(tmp_path)
+    _record_layout(tmp_path / "baseline.tsv", LAYOUT)
+
+    assert comparison_results_layout(tmp_path / "current.tsv", tmp_path / "baseline.tsv") == LAYOUT

@@ -67,8 +67,9 @@ ORIGIN = "chr1|1058|CGTGTGTGTGT|CGTGTGTGTGTGTGTGT,C"
 
 def config_mapping(**overrides) -> dict:
     mapping = {
-        "schema_version": "ssr-benchmark-config-v1",
+        "schema_version": "ssr-benchmark-config-v2",
         "study": {"id": "fixture_ssr", "description": "fixture"},
+        "results_layout": "coverage_benchmark.yaml",
         "dataset": "giab_trio",
         "samples": [SAMPLE],
         "regions_field": "confident_bed",
@@ -88,7 +89,36 @@ def config_mapping(**overrides) -> dict:
     return mapping
 
 
-def write_config(path: Path, mapping: dict) -> Path:
+# The fixture study's results layout: its full-coverage runs sit in
+# results/<sample>_full/. Declared in the coverage benchmark config the SSR
+# config names, as a study declares it.
+FULL_DIRECTORY = "hg002_full"
+
+
+def coverage_benchmark_mapping(**full_coverage) -> dict:
+    return {
+        "schema_version": "coverage-benchmark-config-v1",
+        "dataset": "giab_trio",
+        "samples": [SAMPLE],
+        "callers": ["join_per_sample", "gatk"],
+        "region_stratum": "FIXTURE_REGIONS",
+        "downsampled": {"coverages": [5], "seeds": [42]},
+        "full_coverage": {
+            "coverage": 300,
+            "seed": 42,
+            "run_directory": "{sample_lower}_full",
+            "query_cache_directory": "analysis_cache/full_query",
+            **full_coverage,
+        },
+    }
+
+
+def write_config(path: Path, mapping: dict, *, layout: dict | None = None) -> Path:
+    """The SSR config, beside the coverage benchmark config it names."""
+    (path.parent / "coverage_benchmark.yaml").write_text(
+        yaml.safe_dump(layout or coverage_benchmark_mapping(), sort_keys=False),
+        encoding="utf-8",
+    )
     path.write_text(yaml.safe_dump(mapping, sort_keys=False), encoding="utf-8")
     return path
 
@@ -136,12 +166,50 @@ def test_an_unknown_key_or_tool_is_refused(tmp_path: Path) -> None:
 
 
 def test_the_full_coverage_must_be_the_one_the_results_layout_knows(tmp_path: Path) -> None:
-    with pytest.raises(InputValidationError):
+    with pytest.raises(InputValidationError) as error:
         load_ssr_benchmark_config(
             write_config(
                 tmp_path / "c.yaml", config_mapping(full_coverage={"coverage": 200, "seed": 42})
             )
         )
+    assert "full_coverage.coverage" in str(error.value)
+
+
+def test_a_config_that_names_no_results_layout_is_refused(tmp_path: Path) -> None:
+    mapping = config_mapping()
+    del mapping["results_layout"]
+    with pytest.raises(InputValidationError) as error:
+        load_ssr_benchmark_config(write_config(tmp_path / "c.yaml", mapping))
+    assert error.value.code == "SSR_CONFIG_INVALID"
+    assert "results_layout" in str(error.value)
+
+
+def test_another_layout_moves_the_full_coverage_runs_the_build_reads(
+    tmp_path: Path, machine
+) -> None:
+    """100x full coverage in a directory every sample shares: the runs the
+    build checks are where that layout puts them, hap.py's with a sample level."""
+    from snp_pipeline.ssr_benchmark import plan_runs
+
+    config = load_ssr_benchmark_config(
+        write_config(
+            tmp_path / "c.yaml",
+            config_mapping(full_coverage={"coverage": 100, "seed": 7}),
+            layout=coverage_benchmark_mapping(coverage=100, seed=7, run_directory="deep_arm"),
+        )
+    )
+
+    full = [run for run in plan_runs(config, machine) if run.coverage == 100.0]
+    root = machine.results_root / "deep_arm"
+    assert {run.tool: run.run_dir for run in full} == {
+        "hipstr": root / "hipstr" / SAMPLE,
+        "join_per_sample": root / "join_per_sample" / SAMPLE,
+        "gatk": root / "gatk" / SAMPLE,
+    }
+    assert {run.tool: run.happy_prefix for run in full if run.tool != "hipstr"} == {
+        "join_per_sample": root / "benchmark" / SAMPLE / "join_per_sample",
+        "gatk": root / "benchmark" / SAMPLE / "gatk",
+    }
 
 
 def test_the_example_config_loads() -> None:
@@ -401,12 +469,12 @@ class Study:
 
     def run_dir(self, tool: str, coverage: float) -> Path:
         if coverage == 300.0:
-            return self.results / "hg002_selected_100" / tool / SAMPLE
+            return self.results / FULL_DIRECTORY / tool / SAMPLE
         return self.results / "coverage_5x.seed42" / tool / SAMPLE
 
     def happy_prefix(self, tool: str, coverage: float) -> Path:
         if coverage == 300.0:
-            return self.results / "hg002_selected_100" / "benchmark" / tool
+            return self.results / FULL_DIRECTORY / "benchmark" / tool
         return self.results / "coverage_5x.seed42" / "benchmark" / SAMPLE / tool
 
     @property
@@ -499,7 +567,7 @@ def write_study(tmp_path: Path, **config_overrides) -> Study:
 
     for coverage in (300.0, 5.0):
         seed = 42
-        cell_root = results / ("hg002_selected_100" if coverage == 300.0 else "coverage_5x.seed42")
+        cell_root = results / (FULL_DIRECTORY if coverage == 300.0 else "coverage_5x.seed42")
         hipstr_run = cell_root / "hipstr" / SAMPLE
         write_gz(hipstr_run / "raw.vcf.gz", vcf_text(HIPSTR_RECORDS[(coverage, seed)]))
         write_json(hipstr_run / "exit_status.json", {"success": True, "exit_code": 0})

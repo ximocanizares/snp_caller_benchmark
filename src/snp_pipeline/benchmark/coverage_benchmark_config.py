@@ -1,0 +1,408 @@
+"""A study's coverage benchmark: what hap.py measures, and where it finds it.
+
+Two files answer two questions. The run config -- tracked in the study,
+``config/coverage_benchmark.example.yaml`` in this toolkit -- says what is
+measured: the samples, callers, downsampled coverages and seeds, the region
+stratum label the accuracy rows carry, and the study's results layout for the
+full-coverage arm (`run_paths.ResultsLayout`). It names no path to data. The
+machine configuration says where things are: the dataset's reference (and the
+vcfeval SDF built from it), and each sample's ``confident_bed`` and
+``truth_vcf`` -- the fields `run_coverage_robustness_callers.py` hands the
+callers, read here the same way, so hap.py measures the calls over the regions
+they were made in.
+
+`resolve_coverage_benchmark_plan` joins the two into the plan the runner
+executes: every path it names is the machine's or the layout's. Nothing has a
+default: a missing value is an error naming it.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+
+from snp_pipeline.benchmark.run_paths import (
+    ResultsLayout,
+    RunPaths,
+    coverage_run_id,
+    coverage_run_root,
+    truth_analysis_bcf_path,
+)
+from snp_pipeline.errors import InputValidationError, PipelineError
+from snp_pipeline.project_config import MachineConfig
+
+CONFIG_SCHEMA_VERSION = "coverage-benchmark-config-v1"
+EXAMPLE_CONFIG_NAME = "coverage_benchmark.example.yaml"
+TOP_LEVEL_KEYS = (
+    "schema_version",
+    "dataset",
+    "samples",
+    "callers",
+    "region_stratum",
+    "downsampled",
+    "full_coverage",
+)
+DOWNSAMPLED_KEYS = ("coverages", "seeds")
+# The per-sample fields of the machine's dataset this benchmark reads: the
+# regions the calls were made over and hap.py evaluates inside, and the truth.
+REGIONS_FIELD = "confident_bed"
+TRUTH_FIELD = "truth_vcf"
+# The replicate number of the full-coverage arm: one run, not drawn.
+FULL_COVERAGE_REPLICATE = 1
+
+
+@dataclass(frozen=True)
+class CoverageBenchmarkConfig:
+    """One study's coverage benchmark matrix and results layout."""
+
+    path: Path
+    dataset: str
+    samples: tuple[str, ...]
+    callers: tuple[str, ...]
+    region_stratum: str
+    downsampled_coverages: tuple[float, ...]
+    seeds: tuple[int, ...]
+    layout: ResultsLayout
+
+    @property
+    def coverages(self) -> tuple[float, ...]:
+        """Every coverage of the matrix, in the order its jobs run: the
+        downsampled ones as declared, then the full-coverage arm."""
+        return (*self.downsampled_coverages, self.layout.full_coverage)
+
+
+def _invalid(path: Path, field: str, message: str) -> InputValidationError:
+    return InputValidationError(
+        f"{path}: {field} {message}",
+        code="COVERAGE_BENCHMARK_CONFIG_INVALID",
+        context={"path": str(path), "field": field},
+    )
+
+
+def _required(mapping: Mapping, key: str, *, path: Path, prefix: str = "") -> object:
+    field = f"{prefix}.{key}" if prefix else key
+    if key not in mapping or mapping[key] is None:
+        raise _invalid(path, field, "is required and has no default.")
+    return mapping[key]
+
+
+def _refuse_unknown(mapping: Mapping, known: Sequence[str], *, path: Path, prefix: str) -> None:
+    unknown = sorted(set(map(str, mapping)) - set(known))
+    if unknown:
+        where = f"{prefix} has" if prefix else "the configuration has"
+        raise InputValidationError(
+            f"{path}: {where} unknown key(s) {', '.join(unknown)}; expected only "
+            f"{', '.join(known)}.",
+            code="COVERAGE_BENCHMARK_CONFIG_INVALID",
+            context={"path": str(path), "field": prefix, "unknown": unknown},
+        )
+
+
+def _text(mapping: Mapping, key: str, *, path: Path) -> str:
+    value = _required(mapping, key, path=path)
+    if not isinstance(value, str) or not value.strip():
+        raise _invalid(path, key, f"must be a non-empty string, not {value!r}.")
+    return value
+
+
+def _distinct(values: object, *, path: Path, field: str, check, kind: str) -> list:
+    if not isinstance(values, list) or not values or not all(check(v) for v in values):
+        raise _invalid(path, field, f"must be a non-empty list of {kind}, not {values!r}.")
+    if len(set(values)) != len(values):
+        raise _invalid(path, field, f"lists a value twice: {values!r}.")
+    return values
+
+
+def _is_name(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _is_coverage(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0
+    )
+
+
+def _is_seed(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig:
+    """Read a run config, refusing a missing value or an unknown key."""
+    if path is None:
+        raise InputValidationError(
+            "The coverage benchmark has no run config. Pass --config <file>: the "
+            "study's own, tracked in its config/, made from the toolkit's "
+            f"config/{EXAMPLE_CONFIG_NAME}. It says which samples, callers, "
+            "coverages and seeds are measured and where the study files its "
+            "full-coverage runs; there is deliberately no default, because one "
+            "study's matrix and layout are not another's.",
+            code="COVERAGE_BENCHMARK_CONFIG_MISSING",
+            context={"example": EXAMPLE_CONFIG_NAME},
+        )
+    path = Path(path)
+    if not path.is_file():
+        raise InputValidationError(
+            f"The coverage benchmark run config {path} is not a readable file. Name the "
+            f"study's own (made from the toolkit's config/{EXAMPLE_CONFIG_NAME}).",
+            code="COVERAGE_BENCHMARK_CONFIG_MISSING",
+            context={"path": str(path), "example": EXAMPLE_CONFIG_NAME},
+        )
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise InputValidationError(
+            f"Unable to read the coverage benchmark run config {path}: {exc}",
+            code="COVERAGE_BENCHMARK_CONFIG_INVALID",
+            context={"path": str(path)},
+        ) from exc
+    if not isinstance(raw, dict):
+        raise _invalid(path, "the configuration", "must be a mapping.")
+    _refuse_unknown(raw, TOP_LEVEL_KEYS, path=path, prefix="")
+    version = _required(raw, "schema_version", path=path)
+    if version != CONFIG_SCHEMA_VERSION:
+        raise _invalid(
+            path, "schema_version", f"is {version!r}; this toolkit reads {CONFIG_SCHEMA_VERSION}."
+        )
+    dataset = _text(raw, "dataset", path=path)
+    samples = _distinct(
+        _required(raw, "samples", path=path),
+        path=path,
+        field="samples",
+        check=_is_name,
+        kind="sample ids",
+    )
+    callers = _distinct(
+        _required(raw, "callers", path=path),
+        path=path,
+        field="callers",
+        check=_is_name,
+        kind="caller names",
+    )
+    region_stratum = _text(raw, "region_stratum", path=path)
+    downsampled = _required(raw, "downsampled", path=path)
+    if not isinstance(downsampled, dict):
+        raise _invalid(path, "downsampled", "must be a mapping of coverages and seeds.")
+    _refuse_unknown(downsampled, DOWNSAMPLED_KEYS, path=path, prefix="downsampled")
+    coverages = _distinct(
+        _required(downsampled, "coverages", path=path, prefix="downsampled"),
+        path=path,
+        field="downsampled.coverages",
+        check=_is_coverage,
+        kind="positive coverages",
+    )
+    if len({float(value) for value in coverages}) != len(coverages):
+        raise _invalid(path, "downsampled.coverages", f"lists a coverage twice: {coverages!r}.")
+    seeds = _distinct(
+        _required(downsampled, "seeds", path=path, prefix="downsampled"),
+        path=path,
+        field="downsampled.seeds",
+        check=_is_seed,
+        kind="integer seeds",
+    )
+    layout = ResultsLayout.from_mapping(
+        _required(raw, "full_coverage", path=path), where=str(path)
+    )
+    if any(layout.is_full_coverage(value) for value in coverages):
+        raise _invalid(
+            path,
+            "downsampled.coverages",
+            f"includes {layout.full_coverage:g}, the full coverage: the results layout "
+            "files that coverage as the full-coverage arm, not as a downsampled run.",
+        )
+    return CoverageBenchmarkConfig(
+        path=path,
+        dataset=dataset,
+        samples=tuple(samples),
+        callers=tuple(callers),
+        region_stratum=region_stratum,
+        downsampled_coverages=tuple(float(value) for value in coverages),
+        seeds=tuple(seeds),
+        layout=layout,
+    )
+
+
+@dataclass(frozen=True)
+class CoverageBenchmarkPlan:
+    """A run config resolved on one machine: every path the benchmark reads or writes."""
+
+    config: CoverageBenchmarkConfig
+    results_root: Path
+    reference_fasta: Path
+    # Where the vcfeval SDF of the reference is, or None when the machine
+    # declares none; only a hap.py run needs it.
+    vcfeval_sdf: Path | None
+    reference_name: str
+    region_beds: Mapping[str, Path]
+    truth_vcfs: Mapping[str, Path]
+
+    @property
+    def layout(self) -> ResultsLayout:
+        return self.config.layout
+
+    def region_bed(self, sample_id: str) -> Path:
+        return self.region_beds[sample_id]
+
+    def truth_vcf(self, sample_id: str) -> Path:
+        return self.truth_vcfs[sample_id]
+
+    def run_paths(self, sample_id: str, coverage: float, seed: int) -> RunPaths:
+        return RunPaths(
+            sample_id=sample_id,
+            coverage=float(coverage),
+            seed=seed,
+            layout=self.layout,
+            results_root=self.results_root,
+        )
+
+    def run_id(self, sample_id: str, coverage: float, seed: int) -> str:
+        return coverage_run_id(sample_id, coverage, seed)
+
+    def replicate(self, coverage: float, seed: int) -> int:
+        """The replicate number a run's records carry.
+
+        The full-coverage arm is one run, so replicate 1. A downsampled run is
+        numbered by its seed's place in the run config, whatever subset of the
+        seeds a sitting selects, so a replicate number means one seed across
+        sittings.
+        """
+        if self.layout.is_full_coverage(coverage):
+            return FULL_COVERAGE_REPLICATE
+        try:
+            return self.config.seeds.index(seed) + 1
+        except ValueError:
+            raise InputValidationError(
+                f"Seed {seed} is not one of the run config's seeds "
+                f"({', '.join(map(str, self.config.seeds))}), so it has no replicate number.",
+                code="COVERAGE_BENCHMARK_SEED_UNKNOWN",
+                context={"seed": seed, "config": str(self.config.path)},
+            ) from None
+
+    # -- the paths the runner names -------------------------------------
+
+    def run_root(self, coverage: float, seed: int) -> Path:
+        return coverage_run_root(coverage, seed, results_root=self.results_root)
+
+    def query_vcf(self, sample_id: str, caller: str, coverage: float, seed: int) -> Path:
+        return self.run_paths(sample_id, coverage, seed).query_vcf(caller)
+
+    def happy_prefix(self, sample_id: str, caller: str, coverage: float, seed: int) -> Path:
+        return self.run_paths(sample_id, coverage, seed).happy_prefix(caller)
+
+    def happy_summary(self, sample_id: str, caller: str, coverage: float, seed: int) -> Path:
+        return self.run_paths(sample_id, coverage, seed).happy_summary(caller)
+
+    def accuracy_fragment_path(
+        self, sample_id: str, caller: str, coverage: float, seed: int
+    ) -> Path:
+        return self.run_paths(sample_id, coverage, seed).accuracy_fragment(caller)
+
+    def quality_cache_path(self, sample_id: str, caller: str, coverage: float, seed: int) -> Path:
+        return self.run_paths(sample_id, coverage, seed).quality_cache(caller)
+
+    def analysis_bcf_path(self, sample_id: str, caller: str, coverage: float, seed: int) -> Path:
+        return self.run_paths(sample_id, coverage, seed).query_analysis_bcf(caller)
+
+    def truth_analysis_bcf_path(self, sample_id: str) -> Path:
+        return truth_analysis_bcf_path(sample_id, results_root=self.results_root)
+
+
+def resolve_coverage_benchmark_plan(
+    config: CoverageBenchmarkConfig, machine: MachineConfig
+) -> CoverageBenchmarkPlan:
+    """Join a run config to a machine, the way the robustness callers do.
+
+    The dataset's reference, and each sample's ``confident_bed`` and
+    ``truth_vcf``: an unknown dataset or sample, or a sample without one of the
+    two fields, fails here naming it rather than as a missing file mid-run.
+    """
+    dataset = machine.dataset(config.dataset)
+    reference = machine.reference(dataset.reference)
+    region_beds: dict[str, Path] = {}
+    truth_vcfs: dict[str, Path] = {}
+    for sample_id in config.samples:
+        fields = dataset.sample(sample_id)
+        for field, found in ((REGIONS_FIELD, region_beds), (TRUTH_FIELD, truth_vcfs)):
+            if field not in fields:
+                raise InputValidationError(
+                    f"Sample {sample_id} of dataset {config.dataset} in {machine.path} "
+                    f"declares no {field}, which the coverage benchmark reads. It has: "
+                    f"{', '.join(sorted(fields)) or '(none)'}.",
+                    code="MACHINE_CONFIG_SAMPLE_FIELD_MISSING",
+                    context={
+                        "dataset": config.dataset,
+                        "sample_id": sample_id,
+                        "field": field,
+                        "config": str(machine.path),
+                    },
+                )
+            found[sample_id] = fields[field]
+    return CoverageBenchmarkPlan(
+        config=config,
+        results_root=machine.results_root,
+        reference_fasta=reference.fasta,
+        vcfeval_sdf=reference.vcfeval_sdf,
+        reference_name=reference.name,
+        region_beds=region_beds,
+        truth_vcfs=truth_vcfs,
+    )
+
+
+def load_results_layout(path: Path) -> ResultsLayout:
+    """The results layout a coverage benchmark run config declares.
+
+    For the stages whose own run config names that file rather than restating
+    the layout, so that a study declares where its full-coverage arm lives once.
+    """
+    return load_coverage_benchmark_config(path).layout
+
+
+def referenced_results_layout(raw: Mapping, *, path: Path, fail) -> ResultsLayout:
+    """The layout of the coverage benchmark run config ``results_layout`` names.
+
+    The name is relative to the configuration that holds it, so a study's
+    configs refer to each other wherever the study sits. ``fail(message,
+    field)`` builds the caller's own error type.
+    """
+    value = raw.get("results_layout")
+    if not isinstance(value, str) or not value.strip():
+        raise fail(
+            "results_layout is required and has no default: name the study's coverage "
+            "benchmark run config, whose full_coverage block says where the "
+            "full-coverage runs are.",
+            "results_layout",
+        )
+    target = path.parent / value
+    try:
+        return load_results_layout(target)
+    except PipelineError as exc:
+        raise fail(f"results_layout ({target}): {exc}", "results_layout") from exc
+
+
+def check_full_coverage_cell(
+    layout: ResultsLayout, *, coverage: object, seed: object, fail
+) -> None:
+    """The full-coverage cell a stage runs must be the layout's arm, or its runs
+    would be filed where nothing reads the full-coverage arm."""
+    if not isinstance(coverage, (int, float)) or isinstance(coverage, bool) or (
+        float(coverage) != layout.full_coverage
+    ):
+        raise fail(
+            f"full_coverage.coverage is {coverage!r}, but the results layout "
+            f"(results_layout) files the full-coverage arm at {layout.full_coverage:g}x, "
+            f"under {layout.run_directory}/.",
+            "full_coverage.coverage",
+        )
+    if seed != layout.full_coverage_seed or isinstance(seed, bool):
+        raise fail(
+            f"full_coverage.seed is {seed!r}, but the results layout (results_layout) "
+            f"labels the full-coverage arm with seed {layout.full_coverage_seed}.",
+            "full_coverage.seed",
+        )

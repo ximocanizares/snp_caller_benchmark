@@ -200,3 +200,16 @@ def test_every_empty_state_note_stays_in_view(empty_page: str) -> None:
             "No input-run table.",
         ),
     )
+
+
+def test_the_page_labels_full_the_coverage_its_build_recorded_as_full(tmp_path: Path) -> None:
+    """Which coverage is the full-coverage arm is the study's layout's; the page
+    learns it from the build manifest it reads, not from a number of its own."""
+    study = write_study(tmp_path)
+    build(study)
+    page = render(study.tables.parent, tmp_path, "full_label")
+
+    assert failed_cells(page) == [], failed_cells(page)
+    text = _population_page_text(page)
+    assert "300x (full)" in text
+    assert "5x (full)" not in text
