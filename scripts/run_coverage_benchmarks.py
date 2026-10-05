@@ -2181,7 +2181,7 @@ def resolve_selection(
     )
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Run hap.py over a study's coverage benchmark and rebuild its dashboard "
@@ -2252,6 +2252,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Where the tables are written (default: <results>/trio_benchmark/tables).",
     )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
     started_at = datetime.now(timezone.utc)
     started_seconds = time.perf_counter()

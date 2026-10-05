@@ -1548,3 +1548,24 @@ def test_the_hap_py_command_mounts_data_outside_the_workspace(tmp_path: Path, ma
         prefix,
     ):
         assert any(path.parent == directory for directory in mounted), path
+
+
+# -- the rebuild commands the pages show -------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["GENOTYPE_QUALITY_TABLE_COMMAND", "RECORD_LAYOUT_COMMAND"],
+)
+def test_a_rebuild_command_a_page_shows_runs_the_runner_as_it_is(command: str) -> None:
+    """Followed as written, the command must not fail for want of a flag: it
+    names the run config, and every flag it uses is one the runner has."""
+    from snp_pipeline.benchmark import run_paths
+    from snp_pipeline.reporting import genotype_quality_tables
+
+    text = getattr(genotype_quality_tables, command, None) or getattr(run_paths, command)
+    flags = [token for token in text.split() if token.startswith("--")]
+    known = set(coverage_benchmarks.build_parser()._option_string_actions)
+
+    assert "--config" in flags
+    assert set(flags) <= known, set(flags) - known

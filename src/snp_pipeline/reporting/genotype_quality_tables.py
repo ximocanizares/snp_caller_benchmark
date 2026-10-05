@@ -72,9 +72,11 @@ GENOTYPE_QUALITY_HISTOGRAM_FIELDNAMES = (
     "genotype_count",
 )
 
+# The run config says where the tables are written; the command names it, as
+# the runner refuses to run without one.
 GENOTYPE_QUALITY_TABLE_COMMAND = (
     "uv run python ../snp_caller_benchmark/scripts/run_coverage_benchmarks.py "
-    "--skip-happy --skip-accuracy --tables-dir results/trio_benchmark/tables"
+    "--config <the study's coverage benchmark run config> --skip-happy --skip-accuracy"
 )
 
 # The GQ source a genotype with no GQ at all carries. The dashboard built a
