@@ -18,6 +18,7 @@ Nothing here needs data, podman or a study: it passes on an empty tree.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -441,28 +442,157 @@ def test_a_stage_fingerprint_ignores_the_working_directory_and_the_studys_script
 
 
 @pytest.mark.parametrize("caller", CALLERS)
-def test_a_study_that_keeps_its_symlinks_gets_the_fingerprints_it_always_got(
+def test_a_stage_records_its_wrapper_by_toolkit_path_and_content(
     caller: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
 ) -> None:
-    """Before, a stage named `./scripts/run_<caller>.sh` in its command and
-    measured `scripts/run_<caller>.sh` relative to the study, through its
-    symlink into the toolkit. The same fingerprint, so no stage rebuilds."""
+    """The entry names the wrapper `scripts/run_<caller>.sh` and holds its
+    SHA-256, and no size or mtime: those say where and when a file was
+    checked out, not what it does."""
+    monkeypatch.chdir(tmp_path)
+    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
+    _install_fake_callers(monkeypatch, MODULES[caller])
+    output_dir = tmp_path / "results" / "callers" / caller
+
+    _run(caller, config, output_dir)
+
+    sidecars = [json.loads(path.read_text()) for path in output_dir.rglob("*.fingerprint.json")]
+    entries = [
+        entry
+        for sidecar in sidecars
+        for entry in sidecar["payload"].get("inputs", [])
+        if entry["path"].startswith("scripts/")
+    ]
+    assert entries, "no stage fingerprinted its wrapper; this test is watching nothing"
+    # A new input kind is a new sidecar schema; the older ones stay readable.
+    assert {sidecar["schema_version"] for sidecar in sidecars} == {
+        "ibs-dependency-fingerprint-v3"
+    }
+    assert population.READABLE_DEPENDENCY_FINGERPRINT_SCHEMA_VERSIONS[1:] == (
+        "ibs-dependency-fingerprint-v2",
+        "ibs-dependency-fingerprint-v1",
+    )
+    expected = {
+        f"scripts/{name}": {
+            "kind": "toolkit_script",
+            "path": f"scripts/{name}",
+            "sha256": hashlib.sha256((TOOLKIT / "scripts" / name).read_bytes()).hexdigest(),
+        }
+        for name in POPULATION_WRAPPERS[caller]
+    }
+    assert {entry["path"] for entry in entries} == set(expected)
+    assert all(entry == expected[entry["path"]] for entry in entries)
+
+
+def _copied_toolkit(root: Path) -> Path:
+    """The toolkit's scripts as another checkout of the same commit holds them."""
+    (root / "scripts").mkdir(parents=True)
+    for name in ("run_freebayes.sh", "run_gatk.sh", "run_deepvariant.sh",
+                 "run_join_per_sample.sh", "run_glnexus.sh", "run_caller.sh"):
+        copy = root / "scripts" / name
+        copy.write_bytes((TOOLKIT / "scripts" / name).read_bytes())
+        copy.chmod(0o755)
+    return root
+
+
+def _edit_one_byte_keeping_size_and_mtime(path: Path) -> None:
+    """The edit a size-and-mtime fingerprint cannot see."""
+    before = path.stat()
+    content = bytearray(path.read_bytes())
+    index = content.index(b"Usage")
+    content[index] = ord("u")
+    path.write_bytes(bytes(content))
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert path.stat().st_size == before.st_size
+
+
+def test_a_wrapper_fingerprint_follows_content_not_size_or_mtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    toolkit = _copied_toolkit(tmp_path / "toolkit")
+    monkeypatch.setattr(toolkit_scripts, "toolkit_root", lambda: toolkit)
+    wrapper = toolkit / "scripts" / "run_gatk.sh"
+
+    def fingerprint() -> str:
+        return population.build_pop_dependency_fingerprint(
+            command=[str(wrapper), "HaplotypeCaller"],
+            input_paths=[caller_wrapper("gatk")],
+            project_root=tmp_path,
+        ).fingerprint
+
+    original = fingerprint()
+    os.utime(wrapper, ns=(1, 1))
+    assert fingerprint() == original
+
+    _edit_one_byte_keeping_size_and_mtime(wrapper)
+    assert fingerprint() != original
+
+
+@pytest.mark.parametrize(
+    ("caller", "wrapper"),
+    [
+        ("freebayes", "run_freebayes.sh"),
+        ("gatk", "run_gatk.sh"),
+        ("join_per_sample", "run_join_per_sample.sh"),
+    ],
+)
+def test_identical_wrappers_reuse_a_stage_and_an_edited_one_rebuilds_it(
+    caller: str,
+    wrapper: str,
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_podman: FakePodman,
+) -> None:
+    """Another checkout of the same wrapper -- touched, copied, on another
+    machine -- reuses what this one built; a one-byte edit that keeps size and
+    mtime rebuilds every stage that ran the wrapper."""
+    first = _copied_toolkit(tmp_path_factory.mktemp("checkout") / "toolkit")
+    monkeypatch.setattr(toolkit_scripts, "toolkit_root", lambda: first)
+    monkeypatch.chdir(tmp_path)
+    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
+    output_dir = tmp_path / "results" / "callers" / caller
+    executed = _install_fake_callers(monkeypatch, MODULES[caller])
+    _run(caller, config, output_dir)
+    planned = len(executed)
+    assert planned > 0
+
+    executed.clear()
+    os.utime(first / "scripts" / wrapper, ns=(10**18, 10**18))
+    _run(caller, config, output_dir)
+    assert executed == [], "a touched but identical wrapper rebuilt stages"
+
+    second = _copied_toolkit(tmp_path_factory.mktemp("copy") / "elsewhere")
+    monkeypatch.setattr(toolkit_scripts, "toolkit_root", lambda: second)
+    _run(caller, config, output_dir)
+    assert executed == [], "an identical copy of the toolkit rebuilt stages"
+
+    _edit_one_byte_keeping_size_and_mtime(second / "scripts" / wrapper)
+    _run(caller, config, output_dir)
+    assert len(executed) == planned
+
+
+@pytest.mark.parametrize("caller", CALLERS)
+def test_a_stage_fingerprinted_by_its_wrappers_size_and_mtime_is_not_reused(
+    caller: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
+) -> None:
+    """Before, a stage measured `scripts/run_<caller>.sh` by size and mtime,
+    through the study's symlink into the toolkit. That fingerprint names
+    neither the kind nor the content, so it never equals the new one: those
+    stages are made again once, and nothing old passes for new."""
     _symlinked_scripts(tmp_path)
     monkeypatch.chdir(tmp_path)
     config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
     _install_fake_callers(monkeypatch, MODULES[caller])
     calls = _captured_fingerprints(caller, monkeypatch)
     _run(caller, config, tmp_path / "results" / "callers" / caller)
-    assert calls
+    with_wrapper = [
+        call for call in calls if any(isinstance(p, ToolkitScript) for p in call["input_paths"])
+    ]
+    assert with_wrapper
 
-    for call in calls:
+    for call in with_wrapper:
         previously = {
             **call,
-            # As the builders wrote it: relative to the study root.
-            "command": [
-                part.replace(f"{TOOLKIT}/scripts/", "./scripts/") for part in call["command"]
-            ],
-            # And measured there, through the symlink.
             "input_paths": tuple(
                 Path(path.name) if isinstance(path, ToolkitScript) else path
                 for path in call["input_paths"]
@@ -470,5 +600,20 @@ def test_a_study_that_keeps_its_symlinks_gets_the_fingerprints_it_always_got(
         }
         assert (
             population.build_pop_dependency_fingerprint(**call).fingerprint
-            == population.build_pop_dependency_fingerprint(**previously).fingerprint
+            != population.build_pop_dependency_fingerprint(**previously).fingerprint
         )
+
+
+def test_a_stage_without_a_wrapper_keeps_its_fingerprint(tmp_path: Path) -> None:
+    """Data inputs are still measured by size and mtime: hashing every BAM
+    would read the cohort to decide whether to read it."""
+    data = tmp_path / "sample.bam"
+    data.write_bytes(b"reads")
+
+    fingerprint = population.build_pop_dependency_fingerprint(
+        command=["bcftools", "norm"], input_paths=[data], project_root=tmp_path
+    )
+
+    (entry,) = fingerprint.payload["inputs"]
+    assert set(entry) == {"path", "exists", "is_file", "is_dir", "size_bytes", "mtime_ns"}
+    assert entry["path"] == "sample.bam"

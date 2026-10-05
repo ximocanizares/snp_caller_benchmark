@@ -47,15 +47,25 @@ REQUIRED_SAMPLE_COLUMNS = (
 )
 OPTIONAL_SAMPLE_COLUMNS = ("sex", "source_alignment", "superpopulation", "batch")
 CONTIG_PATTERN = re.compile(r"##contig=<([^>]+)>")
-DEPENDENCY_FINGERPRINT_SCHEMA_VERSION = "ibs-dependency-fingerprint-v2"
+DEPENDENCY_FINGERPRINT_SCHEMA_VERSION = "ibs-dependency-fingerprint-v3"
 # v2 only adds the runtime of the run that produced the output. The fingerprint
 # itself means exactly what it meant in v1, so a v1 sidecar still proves its
 # output is current; it just cannot say what that output cost. Rejecting it
 # would re-run every archived stage to learn nothing.
+#
+# v3 adds an input kind: a toolkit script a stage runs -- its caller wrapper --
+# recorded as {"kind": "toolkit_script", "path": "scripts/<name>", "sha256"}
+# instead of by size and mtime. An earlier sidecar of a stage that ran a
+# wrapper measured it the old way, so its fingerprint never equals a v3 one
+# and the stage is made again once. An earlier sidecar of anything else
+# fingerprints exactly what v3 does and stays good, for the reason above.
 READABLE_DEPENDENCY_FINGERPRINT_SCHEMA_VERSIONS = (
+    "ibs-dependency-fingerprint-v3",
     "ibs-dependency-fingerprint-v2",
     "ibs-dependency-fingerprint-v1",
 )
+# How a fingerprint marks an input that is one of the toolkit's own scripts.
+TOOLKIT_SCRIPT_INPUT_KIND = "toolkit_script"
 POP_CALLER_ENGINE_LABELS = {
     "freebayes": "freebayes",
     "gatk": "gatk",
@@ -1131,19 +1141,19 @@ def build_pop_dependency_fingerprint(
     fingerprint can describe the state after the rename before it happens.
 
     A toolkit script -- the wrapper a stage runs -- is named by its place in the
-    toolkit, in the command and among the inputs, and measured where the running
-    toolkit keeps it. That is the entry a study used to get by measuring its
-    `scripts/run_<caller>.sh` symlink into the toolkit, so those fingerprints
-    still match; and it no longer depends on the working directory, on what the
-    study keeps in its own scripts/, or on where the toolkit is checked out.
+    toolkit, in the command and among the inputs, and measured by its content:
+    another checkout, a copy or another machine with the same wrapper reuses
+    the output, and an edit to it, whatever its size and mtime, does not. So it
+    does not depend on the working directory, on what the study keeps in its
+    own scripts/, or on where the toolkit is checked out. Every other input is
+    measured by size and mtime, as before: hashing a cohort's alignments would
+    read them all to decide whether to read them.
     """
     substitutes = stat_in_place_of or {}
     payload = {
         "command": recorded_command(command),
         "inputs": [
-            _path_fingerprint_metadata(
-                path.path, project_root=project_root, recorded_as=path.name
-            )
+            _toolkit_script_fingerprint_metadata(path)
             if isinstance(path, ToolkitScript)
             else _path_fingerprint_metadata(
                 path, project_root=project_root, stat_path=substitutes.get(path)
@@ -2555,25 +2565,21 @@ def _summarize_resource_samples(
     )
 
 
-def _path_fingerprint_metadata(
-    path: Path,
-    *,
-    project_root: Path,
-    stat_path: Path | None = None,
-    recorded_as: str | None = None,
-) -> dict[str, Any]:
-    """What a fingerprint records of one input: where it is, and its size and mtime.
+def _toolkit_script_fingerprint_metadata(script: ToolkitScript) -> dict[str, Any]:
+    """What a fingerprint records of a toolkit script: its name there and its content."""
+    return {
+        "kind": TOOLKIT_SCRIPT_INPUT_KIND,
+        "path": script.name,
+        "sha256": script.content_sha256(),
+    }
 
-    ``recorded_as`` names it in place of its path relative to the study, for a
-    file the study does not hold.
-    """
+
+def _path_fingerprint_metadata(
+    path: Path, *, project_root: Path, stat_path: Path | None = None
+) -> dict[str, Any]:
     runtime_path = stat_path if stat_path is not None else _runtime_path(project_root, path)
     metadata: dict[str, Any] = {
-        "path": (
-            recorded_as
-            if recorded_as is not None
-            else _relative_or_absolute(project_root, path)
-        ),
+        "path": _relative_or_absolute(project_root, path),
         "exists": runtime_path.exists(),
     }
     try:

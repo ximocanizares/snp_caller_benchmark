@@ -20,12 +20,16 @@ What a run records names a script by its place in the toolkit,
 fingerprints, command.sh, and the commands in run metadata and manifests. A
 checkout moved, or the same run recorded inside and outside the container, is
 not another run. ``./scripts/`` is also how every record written before this
-module named the wrappers, so none of those records changed with it.
+module named the wrappers, so none of those records changed with it. A
+population stage's fingerprint measures the script it runs by its content
+(``ToolkitScript.content_sha256``), never by size and mtime, which change with
+every checkout and can survive an edit.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import sys
 from collections.abc import Iterable
@@ -66,6 +70,14 @@ class ToolkitScript:
     def recorded(self) -> str:
         """How a recorded command names it."""
         return f"./{self.name}"
+
+    def content_sha256(self) -> str:
+        """What the script does, as a fingerprint measures it.
+
+        Its bytes, not its size and mtime: those change with every checkout,
+        copy or machine, and an edit can keep both.
+        """
+        return hashlib.sha256(self.path.read_bytes()).hexdigest()
 
 
 def toolkit_script(file_name: str) -> ToolkitScript:
