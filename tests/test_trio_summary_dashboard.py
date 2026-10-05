@@ -741,7 +741,17 @@ def test_a_refused_table_of_missing_points_is_named_in_its_place(tmp_path: Path)
 # it, which the summary carries; samples come from the same recorded input.
 
 
-def _runtime_page(tmp_path: Path, layout, *, samples=("HG002", "HG003", "HG004")) -> str:
+def _runtime_page(
+    tmp_path: Path,
+    layout,
+    *,
+    samples=("HG002", "HG003", "HG004"),
+    accuracy_samples: tuple[str, ...] | None = None,
+) -> str:
+    """The page over a summary whose accuracy input records ``layout``, with
+    run metadata for every sample in ``samples``. ``accuracy_samples``, when
+    given, keeps only those samples' rows in the accuracy table."""
+    import csv
     import json
 
     from snp_pipeline.benchmark.run_paths import RunPaths
@@ -749,6 +759,14 @@ def _runtime_page(tmp_path: Path, layout, *, samples=("HG002", "HG003", "HG004")
     results_root = tmp_path / "results"
     _write_summary_tables(results_root)
     accuracy = results_root / "trio_benchmark" / "tables" / "accuracy.tsv"
+    if accuracy_samples is not None:
+        with accuracy.open(encoding="utf-8", newline="") as handle:
+            reader = csv.DictReader(handle, delimiter="\t")
+            fields, rows = reader.fieldnames, list(reader)
+        with accuracy.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fields, delimiter="\t")
+            writer.writeheader()
+            writer.writerows(row for row in rows if row["sample_id"] in accuracy_samples)
     if layout is not None:
         Path(f"{accuracy}.metadata.json").write_text(
             json.dumps({"artifact_type": "accuracy_table", "results_layout": layout.as_record()}),
@@ -839,3 +857,30 @@ def test_without_a_recorded_layout_the_runtime_panel_says_what_to_rebuild(
             "run_coverage_benchmarks.py --config",
         ),
     )
+
+
+def test_the_runtime_panel_reads_the_samples_the_summary_recorded(tmp_path: Path) -> None:
+    """The samples are the accuracy input's, as the summary recorded them --
+    not a list of the page's own: runs of a sample the sweep does not hold are
+    not drawn, though their metadata is on disk."""
+    from snp_pipeline.benchmark.run_paths import ResultsLayout
+
+    layout = ResultsLayout(
+        full_coverage=300.0,
+        full_coverage_seed=42,
+        run_directory="{sample_lower}_full",
+        query_cache_directory="caches/full_query",
+    )
+
+    page = _runtime_page(tmp_path, layout, accuracy_samples=("HG003",))
+
+    runtime = [
+        row
+        for rows in _rendered_tables(page)
+        for row in rows
+        if isinstance(row, dict) and "duration_seconds" in row
+    ]
+    # HG003 is the second sample: its runs took 200 + offset seconds.
+    assert sorted(row["duration_seconds"] for row in runtime) == [
+        200.0 + offset for offset in range(len(CALLERS))
+    ]
