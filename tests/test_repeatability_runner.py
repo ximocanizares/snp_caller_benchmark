@@ -323,11 +323,14 @@ class Podman:
         running: bool = True,
         unresolved: tuple[str, ...] = (),
         forbidden: bool = False,
+        outdated: bool = False,
     ) -> None:
         self.workspace = workspace
         self.running = running
         self.unresolved = unresolved
         self.forbidden = forbidden
+        # A container whose toolkit predates snp_pipeline.toolkit_scripts.
+        self.outdated = outdated
         self.calls: list[list[str]] = []
 
     def __call__(self, command, *, what: str, timeout: float | None = 120) -> str:
@@ -353,6 +356,12 @@ class Podman:
         if command[:5] == ["podman", "exec", "--workdir", "/workspace", CONTAINER] and command[
             6:8
         ] == ["-m", "snp_pipeline.toolkit_scripts"]:
+            if self.outdated:
+                raise InputValidationError(
+                    f"Unable to {what}: {command[5]}: No module named "
+                    "snp_pipeline.toolkit_scripts",
+                    code="DEVELOPMENT_CONTAINER_UNAVAILABLE",
+                )
             if any(command[8] == f"run_{c}.sh" for c in self.unresolved):
                 raise InputValidationError(
                     "Unable to find the toolkit's script: ERROR [TOOLKIT_SCRIPT_MISSING] "
@@ -483,6 +492,26 @@ def test_a_caller_script_that_does_not_resolve_in_the_container_stops_the_run(
     assert raised.value.code == "REPEATABILITY_CALLER_SCRIPT_UNRESOLVED"
     assert "run_gatk.sh" in str(raised.value)
     assert "TOOLKIT_SCRIPT_MISSING" in str(raised.value)
+    assert launched == []
+
+
+def test_a_container_toolkit_older_than_the_wrapper_lookup_says_to_update_it(
+    study: Path, monkeypatch, launched
+) -> None:
+    """Not that the wrapper is missing, nor to recreate the container: the
+    toolkit it mounts cannot be asked, because it predates the question."""
+    _with_alignment(study)
+    _podman(monkeypatch, Podman(workspace=study, outdated=True))
+
+    with pytest.raises(InputValidationError) as raised:
+        _main("--no-prepare-alignments")
+
+    assert raised.value.code == "REPEATABILITY_TOOLKIT_OUTDATED"
+    message = str(raised.value)
+    assert "predates snp_pipeline.toolkit_scripts" in message
+    assert "Update the toolkit checkout" in message
+    assert "has no executable" not in message
+    assert "Recreate" not in message
     assert launched == []
 
 

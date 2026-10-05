@@ -46,6 +46,9 @@ BASE_MANIFEST_SUFFIXES = {
 # asks that side, before the first job, whether its toolkit has the wrapper:
 # otherwise every job dies with TOOLKIT_SCRIPT_MISSING.
 HOST_CALLERS = frozenset({"deepvariant"})
+# What Python says when the toolkit an interpreter imports is older than the
+# wrapper lookup: not a missing wrapper, but a checkout to update.
+TOOLKIT_SCRIPTS_MISSING_MODULE = "No module named snp_pipeline.toolkit_scripts"
 CONTAINER_WORKSPACE = "/workspace"
 DEFAULT_CONTAINER_PYTHON = "/opt/snp-pipeline-venv/bin/python"
 
@@ -305,6 +308,15 @@ def preflight_container(
                 command, what=f"find the toolkit's scripts/{script} in {container_name}"
             )
         except InputValidationError as exc:
+            if TOOLKIT_SCRIPTS_MISSING_MODULE in str(exc):
+                raise InputValidationError(
+                    f"The toolkit that {container_python} imports inside {container_name} "
+                    "predates snp_pipeline.toolkit_scripts, which finds the caller wrappers "
+                    "there. Update the toolkit checkout the container mounts beside "
+                    "/workspace; the container need not be recreated.",
+                    code="REPEATABILITY_TOOLKIT_OUTDATED",
+                    context={"caller": caller, "container": container_name, "script": script},
+                ) from exc
             raise InputValidationError(
                 f"The toolkit that {container_python} imports inside {container_name} has no "
                 f"executable scripts/{script}, and run_caller runs it for the caller's command "
