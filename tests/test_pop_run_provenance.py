@@ -882,7 +882,7 @@ def _outputs_of(command: tuple[str, ...], root: Path) -> list[Path]:
     if "generate-psps" in arguments:
         sample = Path(option("--alignment")).stem
         return [resolve(option("--output-dir")) / f"{sample}.psp"]
-    for name in ("--output-vcf", "--output", "-O"):
+    for name in ("--output-vcf", "--output", "-O", "--genomicsdb-workspace-path"):
         if name in arguments:
             return [resolve(option(name))]
     raise AssertionError(f"no output named in {arguments}")

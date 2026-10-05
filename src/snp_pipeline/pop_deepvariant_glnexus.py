@@ -323,7 +323,9 @@ def _build_partitions(
         partition_dir.mkdir(parents=True, exist_ok=True)
         bed_path = partition_dir / "0001_all_regions.bed"
         text = regions_bed.read_text(encoding="utf-8")
-        bed_path.write_text(text, encoding="utf-8")
+        # Left alone when unchanged: every stage fingerprints this BED by size
+        # and mtime, and rewriting it would make each of them again.
+        write_stable_text(bed_path, text)
         interval_count = 0
         bases = 0
         for line in text.splitlines():
@@ -1231,8 +1233,9 @@ def _has_option(args: Iterable[str], option: str) -> bool:
 
 
 def _write_list(path: Path, values: Iterable[str]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(f"{value}\n" for value in values), encoding="utf-8")
+    # Left alone when unchanged, as in the other runners: the gVCF list is the
+    # GLnexus stage's input, and rewriting it made that stage again every run.
+    write_stable_text(path, "".join(f"{value}\n" for value in values))
 
 
 def _write_text(path: Path, text: str) -> None:

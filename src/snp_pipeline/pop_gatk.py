@@ -311,7 +311,9 @@ def _build_partitions(
         partition_dir.mkdir(parents=True, exist_ok=True)
         bed_path = partition_dir / "0001_all_regions.bed"
         text = regions_bed.read_text(encoding="utf-8")
-        bed_path.write_text(text, encoding="utf-8")
+        # Left alone when unchanged: every stage fingerprints this BED by size
+        # and mtime, and rewriting it would make each of them again.
+        write_stable_text(bed_path, text)
         interval_count = 0
         bases = 0
         for line in text.splitlines():
@@ -1337,7 +1339,8 @@ def _write_sample_name_map(
         f"{sample.sample_id}\t{_project_path(config, gvcf)}\n"
         for sample, gvcf in zip(config.samples, gvcfs, strict=True)
     ]
-    path.write_text("".join(lines), encoding="utf-8")
+    # Left alone when unchanged: GenomicsDBImport fingerprints the map.
+    write_stable_text(path, "".join(lines))
 
 
 def _write_text(path: Path, text: str) -> None:
