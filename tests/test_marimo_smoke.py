@@ -2361,3 +2361,215 @@ def test_the_trio_summary_names_the_caller_pop_var_caller_and_exports_its_key(
                 if row[header.index("caller")] == CALLER_KEY
             }
             assert labels == {CALLER_NAME}, (filename, labels)
+
+
+# Appended to tests/test_marimo_smoke.py: every IBS table folded, the way the
+# GIAB trio page folds its own.
+
+# Each name below labels one folded table on the IBS page. The first group are
+# tables a figure draws, and each is folded in that figure's panel, after it;
+# the rest are folded where they stand, under their heading.
+IBS_TABLES_AFTER_THEIR_FIGURE = (
+    "Runtime and resources by caller",
+    "Stage counts by caller and status",
+    "Output sizes",
+    "Allele counts and rates by caller and variant type",
+    "Allele concordance by AF bin and variant type",
+    "Genotype concordance and missingness by caller and variant type",
+    "Per-sample metrics",
+    "Advanced AF summary",
+    "AF scatter points",
+    "VCF FILTER category summary",
+    "Allele counts by QUAL bin",
+    "Genotype concordance by GQ bin",
+    "Approximate QUAL/GQ/DP threshold sweeps",
+    "GQ and DP threshold sweeps, every column",
+    "Pairwise distances (distance_metrics.tsv as read)",
+)
+IBS_TABLES_IN_PLACE = (
+    "Quarantined coordinates",
+    "Benchmark scope",
+    "Global inputs",
+    "Expected callers",
+    "Active callers",
+    "Caller outputs",
+    "Slowest executed stages",
+    "All runtime stages",
+    "Stage-level CPU and memory",
+    "Failed stages",
+    "allele_concordance_summary.tsv",
+    "genotype_concordance_summary.tsv, every AF bin",
+    "sample_concordance_summary.tsv, every variant type and AF bin",
+    "allele_frequency_summary.tsv",
+    "quality_filter_summary.tsv",
+    "genotype_quality_summary.tsv",
+    "Genotype quality source",
+    "distance_matrix_correlation.tsv",
+    "Figure to source mapping",
+    "Source artifacts",
+    "Partitioned Parquet exports",
+)
+
+
+def _write_ibs_results_with_every_table(tmp_path: Path) -> Path:
+    """An IBS results root on which every table the page can draw has rows.
+
+    The summaries are the builder's own over a two-sample cohort, so the rows
+    the panels select -- the all-AF-bin rows, the QUAL, GQ and DP bins the
+    sweeps add up -- are the ones it really writes. The distance tables come
+    from the dashboard fixture; one caller run with an executed and a failed
+    stage and a bundle manifest fill the runtime, overview and audit panels,
+    and a quarantined coordinate the quarantine list.
+    """
+    import shutil  # noqa: PLC0415
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from test_pop_comparison_summary import _build_rollup_summary  # noqa: PLC0415
+    from test_pop_dashboard_tables import (  # noqa: PLC0415
+        _write_quarantine_table,
+        write_pop_dashboard_fixture,
+    )
+
+    (tmp_path / "build").mkdir()
+    root = _build_rollup_summary(tmp_path / "build").output_dir.parent
+    distances = write_pop_dashboard_fixture(tmp_path / "distances")
+    shutil.copytree(distances / "population_structure", root / "population_structure")
+    _write_quarantine_table(
+        root / "comparisons" / "freebayes" / "ploidy_quarantine.tsv",
+        [
+            {
+                "callset": "freebayes",
+                "chrom": "chr1",
+                "pos": "3",
+                "allele_row_count": "2",
+                "violating_sample_count": "1",
+            }
+        ],
+    )
+
+    caller_dir = root / "callers" / "freebayes"
+    caller_dir.mkdir(parents=True)
+    output = caller_dir / "normalized.vcf.gz"
+    output.write_bytes(b"x" * 100)
+    (caller_dir / "run_manifest.json").write_text(
+        json.dumps(
+            {
+                "caller": "freebayes",
+                "sample_count": 2,
+                "outputs": {"normalized_vcf": str(output)},
+                "resources": {"requested_memory_gb": 8, "declared_threads": 4},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (caller_dir / "runtime.tsv").write_text(
+        "caller\tstage\twall_seconds\texit_code\tpeak_rss_mb\toutput_path\n"
+        f"freebayes\tcall\t12.5\t0\t300\t{output}\n"
+        "freebayes\tnormalize\t1.5\t1\t20\t\n",
+        encoding="utf-8",
+    )
+    sample_table = tmp_path / "build" / "samples.tsv"
+    (root / "run_manifest.json").write_text(
+        json.dumps(
+            {
+                "benchmark_id": "test_ibs",
+                "scope": {"population": "IBS", "sample_count": 2},
+                "inputs": {
+                    "sample_table": {
+                        "path": str(sample_table),
+                        "exists": True,
+                        "size_bytes": sample_table.stat().st_size,
+                    }
+                },
+                "expected_callers": ["freebayes", "deepvariant_glnexus"],
+                "missing_callers": ["deepvariant_glnexus"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return root
+
+
+def _folded_table_labels(html: str) -> list[str]:
+    """The name in every "Show table: <name> (<n> rows)" control of ``html``.
+
+    An accordion's labels are HTML inside JSON inside an attribute.
+    """
+    readable = html_module.unescape(html_module.unescape(html)).replace("\\u003c", "<")
+    return re.findall(r"Show table: ([^<]+?) \(\d+ rows\)", readable)
+
+
+def _draws_a_figure(html: str) -> bool:
+    return "data:image/png;base64," in html
+
+
+def test_every_ibs_table_is_folded_behind_a_control_that_names_it(tmp_path: Path) -> None:
+    """The IBS page opens no table for its reader; she opens the ones she wants.
+
+    As on the GIAB trio page: every table sits inside an accordion labelled
+    "Show table: <name> (<n> rows)", and a table a figure draws is folded in
+    that figure's panel, after it. Banners, notes, headings, figures and
+    download buttons stay outside, seen without a click.
+
+    "Every table" is any of the forms a page can draw one in -- a
+    ``mo.ui.table``, ``mo.plain`` of a dataframe, which marimo draws as the
+    same element, and an HTML or markdown ``<table>``.
+    """
+    root = _write_ibs_results_with_every_table(tmp_path)
+    page = _population_page(root, tmp_path, "folded_tables")
+    assert failed_cells(page) == [], failed_cells(page)
+
+    tables = 0
+    labels: list[str] = []
+    for cell in session_cells(page):
+        html = _cell_html(cell)
+        tables += html.count("<marimo-table")
+        outside = _outside_accordions(html)
+        readable = html_module.unescape(html_module.unescape(outside)).replace("\\u003c", "<")
+        for element in ("<marimo-table", "<table"):
+            assert element not in readable, (element, _visible_text(outside)[:300])
+        cell_labels = _folded_table_labels(html)
+        labels.extend(cell_labels)
+        # A table folded with its figure comes after it, as on the trio page.
+        for name in set(cell_labels) & set(IBS_TABLES_AFTER_THEIR_FIGURE):
+            assert _draws_a_figure(html), name
+            readable_html = html_module.unescape(html_module.unescape(html))
+            assert readable_html.index("data:image/png;base64,") < readable_html.index(
+                f"Show table: {name} ("
+            ), name
+
+    # One control per table, and every table the page draws is here.
+    assert len(labels) == tables, labels
+    assert sorted(labels) == sorted(IBS_TABLES_AFTER_THEIR_FIGURE + IBS_TABLES_IN_PLACE), labels
+
+
+def test_the_ibs_page_keeps_its_empty_state_notes_in_view(tmp_path: Path) -> None:
+    """A note that says a panel has no rows is never folded away with its table."""
+    root = tmp_path / "empty_ibs"
+    root.mkdir()
+    page = _population_page(root, tmp_path, "empty_notes")
+    assert failed_cells(page) == [], failed_cells(page)
+
+    visible = " ".join(
+        " ".join(_visible_text(_outside_accordions(_cell_html(cell))) for cell in session_cells(page))
+        .split()
+    )
+    for note in (
+        "No global input manifest found.",
+        "No expected caller list in bundle manifest.",
+        "No executed runtime rows with positive timing.",
+        "No stage-level resource rows available.",
+        "No failed stages recorded in the loaded runtime tables.",
+        "No existing output paths found in manifests or runtime tables.",
+        "No allele_concordance_summary.tsv found under",
+        "No AF-bin concordance rows available.",
+        "No genotype_concordance_summary.tsv rows available.",
+        "No sample_concordance_summary.tsv rows available.",
+        "No allele_frequency_summary.tsv found under",
+        "No all-caller AF summary rows available.",
+        "No FILTER summary rows available.",
+        "No GQ source summary rows available.",
+        "No distance_matrix_correlation.tsv found under",
+        "Coordinates removed as impossible genotypes",
+    ):
+        assert note in visible, note

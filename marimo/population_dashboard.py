@@ -19,7 +19,7 @@ def _():
     from matplotlib import pyplot as plt
 
     from snp_pipeline.reporting.caller_labels import caller_label
-    from snp_pipeline.reporting.dashboard_views import caller_table, folded_table
+    from snp_pipeline.reporting.dashboard_views import folded_table
     from snp_pipeline.reporting.pop_dashboard_tables import (
         POP_DASHBOARD_DISTANCE_MAX_CALLERS,
         POP_DASHBOARD_DISTANCE_MAX_PAIRS,
@@ -37,7 +37,6 @@ def _():
 
     return (
         caller_label,
-        caller_table,
         csv,
         defaultdict,
         folded_table,
@@ -568,10 +567,10 @@ def _(dashboard_tables, mo, pop_dashboard_empty_reason):
 def _(
     bundle_manifest,
     caller_manifests,
-    caller_table,
     comparison_mode_label,
     comparison_tables_root,
     fmt_bytes,
+    folded_table,
     mo,
     pop_root,
     population_structure_dir,
@@ -672,18 +671,22 @@ def _(
                 justify="start",
             ),
             mo.md("### Benchmark Scope and Inputs"),
-            caller_table(_overview_rows, page_size=20),
-            caller_table(_input_rows, page_size=8) if _input_rows else mo.md("_No global input manifest found._"),
+            folded_table("Benchmark scope", _overview_rows, page_size=20),
+            folded_table("Global inputs", _input_rows, page_size=8)
+            if _input_rows
+            else mo.md("_No global input manifest found._"),
             mo.md("### Expected and Active Callers"),
-            caller_table(_expected_rows, page_size=10) if _expected_rows else mo.md("_No expected caller list in bundle manifest._"),
-            caller_table(_caller_overview_rows, page_size=12),
+            folded_table("Expected callers", _expected_rows, page_size=10)
+            if _expected_rows
+            else mo.md("_No expected caller list in bundle manifest._"),
+            folded_table("Active callers", _caller_overview_rows, page_size=12),
         ]
     )
     return
 
 
 @app.cell
-def _(caller_manifests, caller_table, mo, short_label):
+def _(caller_manifests, folded_table, mo, short_label):
     output_rows = []
     for _caller, manifest in sorted(caller_manifests.items()):
         outputs = manifest.get("outputs", {})
@@ -702,7 +705,7 @@ def _(caller_manifests, caller_table, mo, short_label):
                 "memory_limit_enforced": resources.get("memory_limit_enforced", ""),
             }
         )
-    caller_table(output_rows, page_size=10)
+    folded_table("Caller outputs", output_rows, page_size=10)
     return (output_rows,)
 
 
@@ -940,13 +943,8 @@ def _(caller_manifests, defaultdict, fmt_seconds, mean, runtime_rows, short_labe
 
 
 @app.cell
-def _(caller_table, mo, runtime_summary_rows):
-    mo.vstack(
-        [
-            mo.md("## Runtime and Resources"),
-            caller_table(runtime_summary_rows, page_size=12),
-        ]
-    )
+def _(mo):
+    mo.md("## Runtime and Resources")
     return
 
 
@@ -979,7 +977,7 @@ def _(caller_color, mo, plt, runtime_summary_rows):
 
 
 @app.cell
-def _(caller_color, mo, plt, runtime_summary_rows):
+def _(caller_color, folded_table, mo, plt, runtime_summary_rows):
     _mo_rows = runtime_summary_rows
     fig_resources, axes_resources = plt.subplots(2, 2, figsize=(14, 8.2))
     axes_resources = axes_resources.flatten()
@@ -1040,6 +1038,17 @@ def _(caller_color, mo, plt, runtime_summary_rows):
         [
             mo.md("### CPU and Memory by Caller"),
             fig_resources,
+            # What this figure and "Runtime by Caller" above both draw: one
+            # row per caller.
+            *(
+                [
+                    folded_table(
+                        "Runtime and resources by caller", runtime_summary_rows, page_size=12
+                    )
+                ]
+                if runtime_summary_rows
+                else []
+            ),
         ]
     )
     return
@@ -1104,7 +1113,6 @@ def _(folded_table, mo, plt, runtime_status_rows):
 
 @app.cell
 def _(
-    caller_table,
     empty_panel_note,
     fmt_seconds,
     folded_table,
@@ -1115,7 +1123,8 @@ def _(
     mo.vstack(
         [
             mo.md("### Slowest Executed Stages"),
-            caller_table(
+            folded_table(
+                "Slowest executed stages",
                 [
                     {
                         "caller": row["caller_key"],
@@ -1146,11 +1155,11 @@ def _(
 
 
 @app.cell
-def _(caller_table, empty_panel_note, mo, runtime_resource_rows):
+def _(empty_panel_note, folded_table, mo, runtime_resource_rows):
     mo.vstack(
         [
             mo.md("### Stage-Level CPU and Memory"),
-            caller_table(runtime_resource_rows, page_size=20)
+            folded_table("Stage-level CPU and memory", runtime_resource_rows, page_size=20)
             if runtime_resource_rows
             else empty_panel_note("No stage-level resource rows available."),
         ]
@@ -1159,11 +1168,11 @@ def _(caller_table, empty_panel_note, mo, runtime_resource_rows):
 
 
 @app.cell
-def _(caller_table, failed_stage_rows, mo):
+def _(failed_stage_rows, folded_table, mo):
     mo.vstack(
         [
             mo.md("### Failed Stages"),
-            caller_table(failed_stage_rows, page_size=20)
+            folded_table("Failed stages", failed_stage_rows, page_size=20)
             if failed_stage_rows
             # Not `empty_panel_note`: no failed stages is the good outcome, and
             # this is the one empty panel on the page that is not a warning.
@@ -1241,22 +1250,7 @@ def _(
 
 
 @app.cell
-def _(caller_table, empty_panel_note, mo, output_size_rows):
-    mo.vstack(
-        [
-            mo.md("### Output Sizes"),
-            caller_table(output_size_rows, page_size=20)
-            if output_size_rows
-            else empty_panel_note(
-                "No existing output paths found in manifests or runtime tables."
-            ),
-        ]
-    )
-    return
-
-
-@app.cell
-def _(caller_color, output_size_rows, plt):
+def _(caller_color, empty_panel_note, folded_table, mo, output_size_rows, plt):
     _rows = output_size_rows[:20]
     fig_output_sizes, ax_output_sizes = plt.subplots(figsize=(11, 6))
     if _rows:
@@ -1273,16 +1267,31 @@ def _(caller_color, output_size_rows, plt):
         ax_output_sizes.text(0.5, 0.5, "No output sizes", ha="center", va="center")
         ax_output_sizes.set_axis_off()
     fig_output_sizes.tight_layout()
-    fig_output_sizes
+    mo.vstack(
+        [
+            mo.md("### Output Sizes"),
+            fig_output_sizes,
+            # Every output the figure's twenty largest were taken from.
+            folded_table("Output sizes", output_size_rows, page_size=20)
+            if output_size_rows
+            else empty_panel_note(
+                "No existing output paths found in manifests or runtime tables."
+            ),
+        ]
+    )
     return
 
 
 @app.cell
-def _(caller_table, comparison_summary_rows, empty_panel_note, mo):
+def _(comparison_summary_rows, empty_panel_note, folded_table, mo):
     mo.vstack(
         [
             mo.md("## Allele Concordance"),
-            caller_table(comparison_summary_rows, page_size=15)
+            # The section's source table, whole: the panels below each draw a
+            # slice of it.
+            folded_table(
+                "allele_concordance_summary.tsv", comparison_summary_rows, page_size=15
+            )
             if comparison_summary_rows
             else empty_panel_note(
                 "No `allele_concordance_summary.tsv` found under `tables/` or `summaries/`.",
@@ -1485,34 +1494,6 @@ def _(allele_plot_rows, empty_figure_note, fmt_count, folded_table, mo, plt, var
 
 
 @app.cell
-def _(caller_table, concordance_detail_rows, empty_panel_note, mo):
-    mo.vstack(
-        [
-            mo.md("### Allele Concordance by AF Bin and Variant Type"),
-            caller_table(
-                [
-                    {
-                        **{
-                            key: value
-                            for key, value in row.items()
-                            if not key.startswith("_")
-                        },
-                        "caller": row["_caller_key"],
-                    }
-                    for row in concordance_detail_rows
-                ],
-                page_size=20,
-            )
-            if concordance_detail_rows
-            else empty_panel_note(
-                "No AF-bin concordance rows available.", "comparison_summary"
-            ),
-        ]
-    )
-    return
-
-
-@app.cell
 def _(
     af_bin_labels,
     af_bin_order,
@@ -1520,6 +1501,8 @@ def _(
     caller_order,
     concordance_detail_rows,
     empty_figure_note,
+    empty_panel_note,
+    folded_table,
     mo,
     plt,
     short_label,
@@ -1579,10 +1562,24 @@ def _(
     else:
         empty_figure_note(axes_afbin_recall[0], "No AF-bin concordance rows", "comparison_summary")
     fig_afbin_recall.subplots_adjust(left=0.08, right=0.98, bottom=0.28, wspace=0.18)
+    _table_rows = [
+        {
+            **{key: value for key, value in row.items() if not key.startswith("_")},
+            "caller": row["_caller_key"],
+        }
+        for row in concordance_detail_rows
+    ]
     mo.vstack(
         [
             mo.md("### Recall Across Truth AF Bins"),
             fig_afbin_recall,
+            folded_table(
+                "Allele concordance by AF bin and variant type", _table_rows, page_size=20
+            )
+            if _table_rows
+            else empty_panel_note(
+                "No AF-bin concordance rows available.", "comparison_summary"
+            ),
         ]
     )
     return
@@ -1830,46 +1827,13 @@ def _(defaultdict, genotype_summary_rows, short_label, to_float):
 
 
 @app.cell
-def _(
-    caller_table,
-    empty_panel_note,
-    fmt_count,
-    folded_table,
-    genotype_plot_rows,
-    genotype_summary_rows,
-    mo,
-):
+def _(folded_table, genotype_summary_rows, mo):
     mo.vstack(
         [
             mo.md("## Genotype Concordance and Missingness"),
-            caller_table(
-                [
-                    {
-                        "caller": row["caller_key"],
-                        "variant_type": row["variant_type"],
-                        "genotype_concordance": round(row["genotype_concordance"], 6),
-                        "compared_genotypes": fmt_count(row["genotype_compared_count"]),
-                        "discordant": fmt_count(row["genotype_discordant_count"]),
-                        "query_missing": fmt_count(row["query_missing_count"]),
-                        "truth_missing_query_called": fmt_count(
-                            row["truth_missing_query_called_count"]
-                        ),
-                        "query_allele_absent": fmt_count(row["query_allele_absent_count"]),
-                        "reference_allele_absent": fmt_count(
-                            row["reference_allele_absent_count"]
-                        ),
-                    }
-                    for row in genotype_plot_rows
-                ],
-                page_size=10,
-            )
-            if genotype_plot_rows
-            else empty_panel_note(
-                "No `genotype_concordance_summary.tsv` rows available.",
-                "genotype_summary",
-            ),
-            # The table above is the all-AF-bin rows; the per-bin rows the
-            # summary builder also writes were read and never shown.
+            # The section's source table, whole. The two figures below draw
+            # its all-AF-bin rows, folded after them; the per-bin rows the
+            # summary builder also writes are only here.
             *(
                 [
                     folded_table(
@@ -1938,7 +1902,16 @@ def _(empty_figure_note, genotype_plot_rows, mo, plt, variant_type_order):
 
 
 @app.cell
-def _(empty_figure_note, fmt_count, genotype_plot_rows, mo, plt, variant_type_order):
+def _(
+    empty_figure_note,
+    empty_panel_note,
+    fmt_count,
+    folded_table,
+    genotype_plot_rows,
+    mo,
+    plt,
+    variant_type_order,
+):
     fig_gt_burden, axes_gt_burden = plt.subplots(
         1,
         len(variant_type_order),
@@ -2001,10 +1974,35 @@ def _(empty_figure_note, fmt_count, genotype_plot_rows, mo, plt, variant_type_or
     else:
         empty_figure_note(axes_gt_burden[0], "No genotype summary", "genotype_summary")
     fig_gt_burden.subplots_adjust(left=0.19, right=0.98, bottom=0.24, wspace=0.3)
+    _table_rows = [
+        {
+            "caller": row["caller_key"],
+            "variant_type": row["variant_type"],
+            "genotype_concordance": round(row["genotype_concordance"], 6),
+            "compared_genotypes": fmt_count(row["genotype_compared_count"]),
+            "discordant": fmt_count(row["genotype_discordant_count"]),
+            "query_missing": fmt_count(row["query_missing_count"]),
+            "truth_missing_query_called": fmt_count(row["truth_missing_query_called_count"]),
+            "query_allele_absent": fmt_count(row["query_allele_absent_count"]),
+            "reference_allele_absent": fmt_count(row["reference_allele_absent_count"]),
+        }
+        for row in genotype_plot_rows
+    ]
     mo.vstack(
         [
             mo.md("### Genotype Discordance and Missingness Burden"),
             fig_gt_burden,
+            # What this figure and "Genotype Concordance" above both draw.
+            folded_table(
+                "Genotype concordance and missingness by caller and variant type",
+                _table_rows,
+                page_size=10,
+            )
+            if _table_rows
+            else empty_panel_note(
+                "No `genotype_concordance_summary.tsv` rows available.",
+                "genotype_summary",
+            ),
         ]
     )
     return
@@ -2043,47 +2041,13 @@ def _(sample_summary_rows, short_label, to_float):
 
 
 @app.cell
-def _(
-    caller_table,
-    empty_panel_note,
-    fmt_count,
-    folded_table,
-    mo,
-    sample_metric_rows,
-    sample_summary_rows,
-):
+def _(folded_table, mo, sample_summary_rows):
     mo.vstack(
         [
             mo.md("## Per-sample Metrics"),
-            caller_table(
-                [
-                    {
-                        "caller": row["caller_key"],
-                        "sample_id": row["sample_id"],
-                        "variant_type": row["variant_type"],
-                        "genotype_concordance": round(row["genotype_concordance"], 6),
-                        "discordance_rate": round(row["genotype_discordance_rate"], 6),
-                        "caller_missing_rate": round(row["caller_missing_rate"], 6),
-                        "compared_genotypes": fmt_count(row["genotype_compared_count"]),
-                        "query_missing": fmt_count(row["query_missing_count"]),
-                        "truth_missing_query_called": fmt_count(
-                            row["truth_missing_query_called_count"]
-                        ),
-                        "query_allele_absent": fmt_count(row["query_allele_absent_count"]),
-                        "reference_allele_absent": fmt_count(
-                            row["reference_allele_absent_count"]
-                        ),
-                    }
-                    for row in sample_metric_rows
-                ],
-                page_size=25,
-            )
-            if sample_metric_rows
-            else empty_panel_note(
-                "No `sample_concordance_summary.tsv` rows available.", "sample_summary"
-            ),
-            # The table above and the heatmaps below are the all-AF-bin SNP and
-            # INDEL rows; the rest of the table was read and never shown.
+            # The section's source table, whole. The heatmaps below draw its
+            # all-AF-bin SNP and INDEL rows, folded after the last of them; the
+            # rest of the table is only here.
             *(
                 [
                     folded_table(
@@ -2219,7 +2183,32 @@ def _(mo, plot_sample_metric_heatmap, sample_metric_rows, sample_order, variant_
 
 
 @app.cell
-def _(mo, plot_sample_metric_heatmap, sample_metric_rows, sample_order, variant_type_order):
+def _(
+    empty_panel_note,
+    fmt_count,
+    folded_table,
+    mo,
+    plot_sample_metric_heatmap,
+    sample_metric_rows,
+    sample_order,
+    variant_type_order,
+):
+    _table_rows = [
+        {
+            "caller": row["caller_key"],
+            "sample_id": row["sample_id"],
+            "variant_type": row["variant_type"],
+            "genotype_concordance": round(row["genotype_concordance"], 6),
+            "discordance_rate": round(row["genotype_discordance_rate"], 6),
+            "caller_missing_rate": round(row["caller_missing_rate"], 6),
+            "compared_genotypes": fmt_count(row["genotype_compared_count"]),
+            "query_missing": fmt_count(row["query_missing_count"]),
+            "truth_missing_query_called": fmt_count(row["truth_missing_query_called_count"]),
+            "query_allele_absent": fmt_count(row["query_allele_absent_count"]),
+            "reference_allele_absent": fmt_count(row["reference_allele_absent_count"]),
+        }
+        for row in sample_metric_rows
+    ]
     mo.vstack(
         [
             mo.md("### Per-sample Caller Missingness"),
@@ -2235,17 +2224,25 @@ def _(mo, plot_sample_metric_heatmap, sample_metric_rows, sample_order, variant_
                 vmin=0.0,
                 vmax=0.03,
             ),
+            # What this heatmap and the two above it draw.
+            folded_table("Per-sample metrics", _table_rows, page_size=25)
+            if _table_rows
+            else empty_panel_note(
+                "No `sample_concordance_summary.tsv` rows available.", "sample_summary"
+            ),
         ]
     )
     return
 
 
 @app.cell
-def _(af_summary_rows, caller_table, empty_panel_note, mo):
+def _(af_summary_rows, empty_panel_note, folded_table, mo):
     mo.vstack(
         [
             mo.md("## Allele Frequency"),
-            caller_table(af_summary_rows, page_size=15)
+            # The section's source table, whole: the panels below each draw a
+            # slice of it.
+            folded_table("allele_frequency_summary.tsv", af_summary_rows, page_size=15)
             if af_summary_rows
             else empty_panel_note(
                 "No `allele_frequency_summary.tsv` found under `tables/` or `summaries/`.",
@@ -2277,39 +2274,6 @@ def _(af_summary_rows, short_label, to_float):
         if row.get("variant_type") != "ALL" and row.get("truth_af_bin") == "ALL"
     ]
     return (af_overall_rows,)
-
-
-@app.cell
-def _(af_overall_rows, caller_table, empty_panel_note, fmt_count, mo):
-    mo.vstack(
-        [
-            mo.md("### Advanced AF Summary"),
-            caller_table(
-                [
-                    {
-                        "caller": row["caller_key"],
-                        "variant_type": row["variant_type"],
-                        "alleles": fmt_count(row["allele_count"]),
-                        "compared_af": fmt_count(row["compared_af_count"]),
-                        "mean_signed_error": round(row["mean_signed_af_error"], 6),
-                        "mae": round(row["mae"], 6),
-                        "rmse": round(row["rmse"], 6),
-                        "pearson": round(row["pearson_af_correlation"], 6),
-                        "spearman": round(row["spearman_af_correlation"], 6),
-                        "slope": round(row["slope"], 6),
-                        "intercept": round(row["intercept"], 6),
-                    }
-                    for row in af_overall_rows
-                ],
-                page_size=10,
-            )
-            if af_overall_rows
-            else empty_panel_note(
-                "No all-caller AF summary rows available.", "af_summary"
-            ),
-        ]
-    )
-    return
 
 
 @app.cell
@@ -2432,7 +2396,16 @@ def _(af_overall_rows, empty_figure_note, mo, plt, variant_type_order):
 
 
 @app.cell
-def _(af_overall_rows, empty_figure_note, mo, plt, variant_type_order):
+def _(
+    af_overall_rows,
+    empty_figure_note,
+    empty_panel_note,
+    fmt_count,
+    folded_table,
+    mo,
+    plt,
+    variant_type_order,
+):
     fig_af_cal, axes_af_cal = plt.subplots(
         len(variant_type_order),
         2,
@@ -2463,10 +2436,30 @@ def _(af_overall_rows, empty_figure_note, mo, plt, variant_type_order):
         empty_figure_note(axes_af_cal[0][0], "No AF summary", "af_summary")
         axes_af_cal[0][1].set_axis_off()
     fig_af_cal.subplots_adjust(left=0.08, right=0.98, bottom=0.12, hspace=0.55, wspace=0.18)
+    _table_rows = [
+        {
+            "caller": row["caller_key"],
+            "variant_type": row["variant_type"],
+            "alleles": fmt_count(row["allele_count"]),
+            "compared_af": fmt_count(row["compared_af_count"]),
+            "mean_signed_error": round(row["mean_signed_af_error"], 6),
+            "mae": round(row["mae"], 6),
+            "rmse": round(row["rmse"], 6),
+            "pearson": round(row["pearson_af_correlation"], 6),
+            "spearman": round(row["spearman_af_correlation"], 6),
+            "slope": round(row["slope"], 6),
+            "intercept": round(row["intercept"], 6),
+        }
+        for row in af_overall_rows
+    ]
     mo.vstack(
         [
             mo.md("### AF Calibration"),
             fig_af_cal,
+            # What this figure, "AF Error" and "AF Correlation" above draw.
+            folded_table("Advanced AF summary", _table_rows, page_size=10)
+            if _table_rows
+            else empty_panel_note("No all-caller AF summary rows available.", "af_summary"),
         ]
     )
     return
@@ -2761,36 +2754,12 @@ def _(quality_summary_rows, short_label, to_float):
 
 
 @app.cell
-def _(caller_table, empty_panel_note, fmt_count, mo, quality_overall_rows):
-    mo.vstack(
-        [
-            mo.md("### VCF FILTER Category Summary"),
-            caller_table(
-                [
-                    {
-                        "caller": row["caller_key"],
-                        "variant_type": row["variant_type"],
-                        "filter_category": row["filter_category"],
-                        "alleles": fmt_count(row["allele_count"]),
-                        "qual_observed": fmt_count(row["qual_observed_count"]),
-                        "mean_qual": round(row["mean_qual"], 3),
-                    }
-                    for row in quality_overall_rows
-                ],
-                page_size=20,
-            )
-            if quality_overall_rows
-            else empty_panel_note("No FILTER summary rows available.", "quality_summary"),
-        ]
-    )
-    return
-
-
-@app.cell
 def _(
     caller_order,
     empty_figure_note,
+    empty_panel_note,
     fmt_count,
+    folded_table,
     mo,
     plt,
     quality_overall_rows,
@@ -2842,10 +2811,24 @@ def _(
     else:
         empty_figure_note(axes_filter[0], "No FILTER rows", "quality_summary")
     fig_filter.subplots_adjust(left=0.19, right=0.98, bottom=0.22, wspace=0.28)
+    _table_rows = [
+        {
+            "caller": row["caller_key"],
+            "variant_type": row["variant_type"],
+            "filter_category": row["filter_category"],
+            "alleles": fmt_count(row["allele_count"]),
+            "qual_observed": fmt_count(row["qual_observed_count"]),
+            "mean_qual": round(row["mean_qual"], 3),
+        }
+        for row in quality_overall_rows
+    ]
     mo.vstack(
         [
             mo.md("### PASS vs Filtered Alleles"),
             fig_filter,
+            folded_table("VCF FILTER category summary", _table_rows, page_size=20)
+            if _table_rows
+            else empty_panel_note("No FILTER summary rows available.", "quality_summary"),
         ]
     )
     return
@@ -2961,11 +2944,12 @@ def _(genotype_quality_summary_rows, short_label, to_float):
 
 
 @app.cell
-def _(caller_table, empty_panel_note, fmt_count, genotype_gq_source_rows, mo):
+def _(empty_panel_note, fmt_count, folded_table, genotype_gq_source_rows, mo):
     mo.vstack(
         [
             mo.md("### Genotype Quality Source"),
-            caller_table(
+            folded_table(
+                "Genotype quality source",
                 [
                     {
                         "caller": row["caller_key"],
@@ -3214,44 +3198,9 @@ def _(genotype_quality_summary_rows, short_label, to_float):
 
 
 @app.cell
-def _(
-    caller_table,
-    fmt_count,
-    genotype_threshold_rows,
-    mo,
-    quality_threshold_problem,
-    quality_threshold_rows,
-):
-    def _rounded(value):
-        # A ratio with nothing under it has no value; it is not zero.
-        return None if value is None else round(value, 4)
-
-    _quality_preview = [
-        {
-            "metric": "QUAL",
-            "caller": row["caller_key"],
-            "variant_type": row["variant_type"],
-            "threshold": row["threshold"],
-            "retained_calls": fmt_count(row["retained_calls"]),
-            "retained_fraction": _rounded(row["retained_fraction"]),
-            "reference_recall": _rounded(row["reference_recall"]),
-            "query_only_fraction": _rounded(row["query_only_fraction"]),
-        }
-        for row in quality_threshold_rows
-    ]
-    _genotype_preview = [
-        {
-            "metric": row["metric"],
-            "caller": row["caller_key"],
-            "variant_type": row["variant_type"],
-            "threshold": row["threshold"],
-            "retained": fmt_count(row["retained_genotypes"]),
-            "retained_fraction": round(row["retained_fraction"], 4),
-            "genotype_concordance": round(row["genotype_concordance"], 4),
-            "discordance_rate": round(row["discordance_rate"], 4),
-        }
-        for row in genotype_threshold_rows
-    ]
+def _(mo, quality_threshold_problem):
+    # The sweep table these notes describe is drawn by both figures below, and
+    # is folded after the second of them.
     mo.vstack(
         [
             mo.md("### Approximate QUAL/GQ/DP Threshold Sweeps"),
@@ -3273,7 +3222,6 @@ def _(
                 if quality_threshold_problem
                 else []
             ),
-            caller_table([*_quality_preview, *_genotype_preview], page_size=30),
         ]
     )
     return
@@ -3360,13 +3308,46 @@ def _(
 def _(
     caller_order,
     empty_figure_note,
+    fmt_count,
     folded_table,
     genotype_threshold_rows,
     mo,
     plt,
+    quality_threshold_rows,
     short_label,
     variant_type_order,
 ):
+    def _rounded(value):
+        # A ratio with nothing under it has no value; it is not zero.
+        return None if value is None else round(value, 4)
+
+    _quality_preview = [
+        {
+            "metric": "QUAL",
+            "caller": row["caller_key"],
+            "variant_type": row["variant_type"],
+            "threshold": row["threshold"],
+            "retained_calls": fmt_count(row["retained_calls"]),
+            "retained_fraction": _rounded(row["retained_fraction"]),
+            "reference_recall": _rounded(row["reference_recall"]),
+            "query_only_fraction": _rounded(row["query_only_fraction"]),
+        }
+        for row in quality_threshold_rows
+    ]
+    _genotype_preview = [
+        {
+            "metric": row["metric"],
+            "caller": row["caller_key"],
+            "variant_type": row["variant_type"],
+            "threshold": row["threshold"],
+            "retained": fmt_count(row["retained_genotypes"]),
+            "retained_fraction": round(row["retained_fraction"], 4),
+            "genotype_concordance": round(row["genotype_concordance"], 4),
+            "discordance_rate": round(row["discordance_rate"], 4),
+        }
+        for row in genotype_threshold_rows
+    ]
+    _sweep_preview = [*_quality_preview, *_genotype_preview]
     _threshold_order_by_metric = {
         "GQ": ("any", ">=0", ">=1", ">=10", ">=20", ">=30", ">=50"),
         "DP": ("any", ">=0", ">=1", ">=5", ">=10", ">=20", ">=30", ">=50"),
@@ -3437,8 +3418,21 @@ def _(
         [
             mo.md("### GQ and DP Threshold Sweeps"),
             fig_gt_sweep,
-            # The sweep table above previews these rows; this is every column,
-            # the compared, concordant and discordant counts included.
+            # What this figure and "QUAL Threshold Sweep" above draw.
+            *(
+                [
+                    folded_table(
+                        "Approximate QUAL/GQ/DP threshold sweeps",
+                        _sweep_preview,
+                        page_size=30,
+                    )
+                ]
+                if _sweep_preview
+                else []
+            ),
+            # The table before this one previews the GQ and DP rows; this is
+            # every column, the compared, concordant and discordant counts
+            # included.
             *(
                 [
                     folded_table(
@@ -3456,7 +3450,7 @@ def _(
 
 
 @app.cell
-def _(caller_table, distance_correlation_rows, empty_panel_note, mo):
+def _(distance_correlation_rows, empty_panel_note, folded_table, mo):
     mo.vstack(
         [
             mo.md("## Distance Matrix Correlation"),
@@ -3467,7 +3461,9 @@ def _(caller_table, distance_correlation_rows, empty_panel_note, mo):
                 ),
                 kind="info",
             ),
-            caller_table(distance_correlation_rows, page_size=15)
+            folded_table(
+                "distance_matrix_correlation.tsv", distance_correlation_rows, page_size=15
+            )
             if distance_correlation_rows
             else empty_panel_note(
                 "No `distance_matrix_correlation.tsv` found under "
@@ -3735,7 +3731,6 @@ def _(
     bundle_manifest,
     caller_dirs,
     caller_manifests,
-    caller_table,
     comparison_tables_root,
     dashboard_load_limits,
     dashboard_tables,
@@ -3743,6 +3738,7 @@ def _(
     fig_distance_corr,
     figure_to_svg_bytes,
     fmt_bytes,
+    folded_table,
     metadata_to_json_bytes,
     mo,
     os,
@@ -4158,11 +4154,11 @@ def _(
                 justify="start",
             ),
             mo.md("### Figure to Source Mapping"),
-            caller_table(_figure_source_rows, page_size=12),
+            folded_table("Figure to source mapping", _figure_source_rows, page_size=12),
             mo.md("### Source Artifacts"),
-            caller_table(_source_artifact_rows, page_size=20),
+            folded_table("Source artifacts", _source_artifact_rows, page_size=20),
             mo.md("### Partitioned Parquet Exports"),
-            caller_table(_parquet_artifact_rows, page_size=20),
+            folded_table("Partitioned Parquet exports", _parquet_artifact_rows, page_size=20),
         ]
     )
     return
