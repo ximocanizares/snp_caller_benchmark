@@ -50,6 +50,7 @@ from snp_pipeline.resources import (
     resolve_memory_ceiling_gb,
     resolve_thread_ceiling,
 )
+from snp_pipeline.toolkit_scripts import caller_wrapper, recorded_command
 
 
 DEFAULT_OUTPUT_DIR = Path("results/ibs_population_benchmark/callers/freebayes")
@@ -332,7 +333,10 @@ def _run_partition(
     part_dir.mkdir(parents=True, exist_ok=True)
     output_vcf = part_dir / "raw.vcf.gz"
     output_index = Path(f"{output_vcf}.tbi")
-    command = tuple(
+    # What runs names the toolkit's wrapper where this side keeps it; every
+    # record of it -- command.sh, the metadata, the fingerprint -- names it
+    # `./scripts/run_freebayes.sh`, as every earlier run recorded it.
+    executable = tuple(
         _build_freebayes_command(
             config=config,
             partition=partition,
@@ -341,6 +345,7 @@ def _run_partition(
             caller_args=caller_args,
         )
     )
+    command = tuple(recorded_command(executable))
     fingerprint = build_pop_dependency_fingerprint(
         command=command,
         input_paths=(
@@ -350,7 +355,7 @@ def _run_partition(
             config.reference_fai,
             partition.bed,
             output_dir / "inputs" / "bams.list",
-            Path("scripts/run_freebayes.sh"),
+            caller_wrapper("freebayes"),
             *(sample.bam for sample in config.samples),
             *(sample.bam_index for sample in config.samples),
         ),
@@ -447,7 +452,7 @@ def _run_partition(
     stderr_path = part_dir / "stderr.log"
     resource_usage_path = part_dir / "resource_usage.jsonl"
     completed = run_command_with_resource_telemetry(
-        command,
+        executable,
         cwd=config.project_root,
         stdout_path=stdout_path,
         stderr_path=stderr_path,
@@ -525,7 +530,7 @@ def _build_freebayes_command(
     caller_args: list[str],
 ) -> list[str]:
     command = [
-        "./scripts/run_freebayes.sh",
+        str(caller_wrapper("freebayes").path),
         "--fasta-reference",
         _project_path(config, config.reference_fasta),
         "--targets",

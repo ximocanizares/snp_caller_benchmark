@@ -34,19 +34,17 @@ BASE_MANIFEST_SUFFIXES = {
 }
 # How each caller is started, the way the study's working launchers start them.
 # The runner runs on the host, in the workspace -- the study, not this toolkit --
-# and the study carries none of the toolkit's scripts: its `scripts/run_<caller>.sh`
-# are symlinks whose managed mode execs `./scripts/run_caller.sh`, which it does
-# not have. So the commands built here name modules, not workspace-relative
-# toolkit scripts. DeepVariant ships as its own image that run_caller starts
-# with `podman run`, so it runs on the host; the other three run inside the
-# development container, which has their binaries and no podman.
+# and the commands built here name modules, not toolkit scripts: a path to one
+# is the host's, and means nothing inside the container. DeepVariant ships as
+# its own image that run_caller starts with `podman run`, so it runs on the
+# host; the other three run inside the development container, which has their
+# binaries and no podman.
 #
-# run_caller itself still depends on `./scripts/run_<caller>.sh` relative to
-# /workspace: it builds the caller's command from it and asks it for the
-# caller's version. In a study those are symlinks into the toolkit, which
-# resolve inside the container only when the toolkit is mounted at
-# /snp_caller_benchmark -- otherwise every job dies with
-# CALLER_VERSION_UNAVAILABLE. main() checks that before the first job.
+# run_caller runs the caller's wrapper, scripts/run_<caller>.sh, from the
+# toolkit it imports, and asks it for the caller's version: inside the
+# container, the toolkit mounted beside /workspace, wherever that is. main()
+# asks that side, before the first job, whether its toolkit has the wrapper:
+# otherwise every job dies with TOOLKIT_SCRIPT_MISSING.
 HOST_CALLERS = frozenset({"deepvariant"})
 CONTAINER_WORKSPACE = "/workspace"
 DEFAULT_CONTAINER_PYTHON = "/opt/snp-pipeline-venv/bin/python"
@@ -273,12 +271,19 @@ def require_output_inside_workspace(root: Path, *, workspace: Path) -> None:
 
 
 def preflight_container(
-    container_name: str, *, workspace: Path, callers: Iterable[str]
+    container_name: str,
+    *,
+    workspace: Path,
+    callers: Iterable[str],
+    container_python: str = DEFAULT_CONTAINER_PYTHON,
 ) -> ContainerIdentity:
     """Check the container before anything is run in it.
 
-    It has to be running, mount this workspace at /workspace, and resolve
-    `./scripts/run_<caller>.sh` there for every caller about to run in it.
+    It has to be running, mount this workspace at /workspace, and -- for every
+    caller about to run in it -- find that caller's wrapper in the toolkit its
+    interpreter imports. The question is put to the container's side, through
+    the module, because the answer is a path on that side: this one's toolkit
+    path names nothing in there.
     """
     found = dev_container.inspect_development_container("podman", container_name)
     dev_container.require_workspace_mount(
@@ -289,20 +294,24 @@ def preflight_container(
         consequence="every input these runs name would be a file that does not exist",
     )
     for caller in callers:
-        script = f"./scripts/run_{caller}.sh"
+        script = f"run_{caller}.sh"
         command = dev_container.in_container(
-            ["test", "-x", script], container=container_name, workdir=CONTAINER_WORKSPACE
+            [container_python, "-m", "snp_pipeline.toolkit_scripts", script],
+            container=container_name,
+            workdir=CONTAINER_WORKSPACE,
         )
         try:
-            dev_container.run_podman(command, what=f"find {script} in {container_name}")
+            dev_container.run_podman(
+                command, what=f"find the toolkit's scripts/{script} in {container_name}"
+            )
         except InputValidationError as exc:
             raise InputValidationError(
-                f"{script} does not resolve to an executable inside {container_name}, and "
-                "run_caller needs it for the caller's command and version. In a study it is "
-                "a relative symlink into the toolkit, which has to be mounted at "
-                f"/snp_caller_benchmark. {dev_container.RECREATE_HINT}",
+                f"The toolkit that {container_python} imports inside {container_name} has no "
+                f"executable scripts/{script}, and run_caller runs it for the caller's command "
+                f"and version. {exc} The toolkit is mounted there beside /workspace by its "
+                f"scripts/container.sh. {dev_container.RECREATE_HINT}",
                 code="REPEATABILITY_CALLER_SCRIPT_UNRESOLVED",
-                context={"caller": caller, "container": container_name},
+                context={"caller": caller, "container": container_name, "script": script},
             ) from exc
     return ContainerIdentity(
         name=container_name,
@@ -493,6 +502,7 @@ def main(argv: list[str] | None = None) -> int:
             args.container_name,
             workspace=workspace,
             callers=container_callers if will_run else (),
+            container_python=args.container_python,
         )
 
     alignments = ensure_alignments(

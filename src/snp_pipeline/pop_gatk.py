@@ -51,6 +51,7 @@ from snp_pipeline.resources import (
     resolve_memory_ceiling_gb,
     resolve_thread_ceiling,
 )
+from snp_pipeline.toolkit_scripts import ToolkitScript, caller_wrapper, recorded_command
 
 
 DEFAULT_OUTPUT_DIR = Path("results/ibs_population_benchmark/callers/gatk_combinegvcfs_by_chrom")
@@ -361,7 +362,7 @@ def _run_partition(
 
     _write_text(
         part_dir / "command.sh",
-        "\n".join(_shell_join(stage.command) for stage in commands) + "\n",
+        "\n".join(_shell_join(stage.recorded) for stage in commands) + "\n",
     )
     _write_partition_metadata(
         config=config,
@@ -392,7 +393,7 @@ def _run_partition(
                     output_path=stage.output_path,
                     runtime_seconds=0.0,
                     exit_code=0,
-                command=stage.command,
+                command=stage.recorded,
                 skipped=False,
             )
             )
@@ -466,6 +467,13 @@ class _PlannedStage:
     output_path: Path
     command: tuple[str, ...]
     index_output: bool = True
+
+    @property
+    def recorded(self) -> tuple[str, ...]:
+        """The command as every record of this stage names it: the wrapper as
+        ``./scripts/...``, not where this side keeps the toolkit. ``command`` is
+        what runs."""
+        return tuple(recorded_command(self.command))
 
 
 def _build_partition_commands(
@@ -666,7 +674,7 @@ def _build_genotypegvcfs_command(
 
 def _gatk_prefix(budget: GatkExecutionBudget) -> list[str]:
     heap_gb = max(1, int(budget.memory_per_job_gb))
-    return ["./scripts/run_gatk.sh", "--java-options", f"-Xmx{heap_gb}g"]
+    return [str(caller_wrapper("gatk").path), "--java-options", f"-Xmx{heap_gb}g"]
 
 
 def _run_stage(
@@ -686,7 +694,7 @@ def _run_stage(
         else (stage.output_path,)
     )
     fingerprint = build_pop_dependency_fingerprint(
-        command=stage.command,
+        command=stage.recorded,
         input_paths=_stage_input_paths(config=config, partition=partition, stage=stage),
         parameters={
             "caller_engine": POP_CALLER_ENGINE_LABELS["gatk"],
@@ -719,7 +727,7 @@ def _run_stage(
             # Not zero: the output still cost what it cost when it was produced.
             runtime_seconds=reusable.runtime_seconds,
             exit_code=0,
-            command=stage.command,
+            command=stage.recorded,
             skipped=True,
         )
 
@@ -782,7 +790,7 @@ def _run_stage(
         output_path=stage.output_path,
         runtime_seconds=runtime_seconds,
         exit_code=0,
-        command=stage.command,
+        command=stage.recorded,
         telemetry=completed.telemetry,
         skipped=False,
     )
@@ -793,7 +801,7 @@ def _stage_input_paths(
     config: PopulationConfig,
     partition: Any,
     stage: _PlannedStage,
-) -> tuple[Path, ...]:
+) -> tuple[Path | ToolkitScript, ...]:
     common = (
         config.config_path,
         config.sample_table,
@@ -801,7 +809,7 @@ def _stage_input_paths(
         config.reference_fai,
         _reference_dict_path(config.reference_fasta),
         partition.bed,
-        Path("scripts/run_gatk.sh"),
+        caller_wrapper("gatk"),
     )
     if stage.stage == "HaplotypeCaller":
         sample = _sample_by_id(config, stage.sample_id)
@@ -1018,7 +1026,7 @@ def _write_partition_metadata(
                 "sample_id": stage.sample_id,
                 "output_path": _project_path(config, stage.output_path),
                 "index_output": stage.index_output,
-                "command": list(stage.command),
+                "command": list(stage.recorded),
             }
             for stage in commands
         ],

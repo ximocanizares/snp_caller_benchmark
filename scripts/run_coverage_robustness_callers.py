@@ -15,6 +15,7 @@ import yaml
 
 from snp_pipeline.coverage import coverage_label
 from snp_pipeline.project_config import MachineConfig, load_machine_config
+from snp_pipeline.toolkit_scripts import caller_wrapper
 
 
 SAMPLES = ("HG002", "HG003", "HG004")
@@ -35,12 +36,6 @@ CALLER_ENGINES = {
     "gatk": "gatk",
     "deepvariant": "deepvariant",
     "join_per_sample": "join_per_sample",
-}
-CALLER_SCRIPTS = {
-    "freebayes": Path("scripts/run_freebayes.sh"),
-    "gatk": Path("scripts/run_gatk.sh"),
-    "deepvariant": Path("scripts/run_deepvariant.sh"),
-    "join_per_sample": Path("scripts/run_join_per_sample.sh"),
 }
 # Every path this runner uses comes from the machine's own configuration.
 # Nothing here names a location: two machines keep their reads, references and
@@ -184,8 +179,10 @@ def write_jobs(
                             seed=seed,
                             manifest_path=manifest_path,
                             output_dir=output_dir,
+                            # The toolkit's wrapper, in managed mode, run
+                            # here on the host: a study carries none of them.
                             command=(
-                                str(CALLER_SCRIPTS[caller]),
+                                str(caller_wrapper(caller).path),
                                 "--manifest",
                                 str(manifest_path),
                                 "--output-dir",

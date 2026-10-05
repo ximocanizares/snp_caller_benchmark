@@ -11,6 +11,7 @@ import yaml
 
 from snp_pipeline.errors import InputValidationError
 from snp_pipeline.repeatability_runner import (
+    DEFAULT_CONTAINER_PYTHON,
     ContainerIdentity,
     alignment_paths,
     build_repeatability_jobs,
@@ -136,13 +137,12 @@ def test_repeatability_paths_come_from_the_machine_configuration(tmp_path) -> No
 # --- how a job is started ---------------------------------------------------
 #
 # The runner runs in the study, and the study does not carry the toolkit's
-# scripts: `scripts/run_<caller>.sh` there are symlinks into the toolkit whose
-# managed mode execs `./scripts/run_caller.sh`, which the study does not have,
-# and `/workspace/scripts/build_coverage_crams.sh` does not exist inside a
-# container that mounts the study at /workspace. So the commands the runner
-# builds name modules, not workspace-relative toolkit scripts. run_caller itself
-# still runs `./scripts/run_<caller>.sh` relative to /workspace, though -- which
-# is why main() checks, before any job, that those resolve inside the container.
+# scripts: `/workspace/scripts/build_coverage_crams.sh` does not exist inside a
+# container that mounts the study at /workspace, and a host path into the
+# toolkit names nothing in there. So the commands the runner builds name
+# modules, not toolkit scripts. run_caller runs the caller's wrapper from the
+# toolkit the container's interpreter imports -- which is why main() asks that
+# interpreter, before any job, whether it has the wrapper.
 
 
 def _job(tmp_path: Path, machine, caller: str, monkeypatch):
@@ -351,11 +351,16 @@ class Podman:
         if command[:3] == ["podman", "image", "inspect"]:
             return "sha256:feedface\n"
         if command[:5] == ["podman", "exec", "--workdir", "/workspace", CONTAINER] and command[
-            5:7
-        ] == ["test", "-x"]:
-            if any(command[7] == f"./scripts/run_{c}.sh" for c in self.unresolved):
-                raise InputValidationError("exit 1", code="DEVELOPMENT_CONTAINER_UNAVAILABLE")
-            return ""
+            6:8
+        ] == ["-m", "snp_pipeline.toolkit_scripts"]:
+            if any(command[8] == f"run_{c}.sh" for c in self.unresolved):
+                raise InputValidationError(
+                    "Unable to find the toolkit's script: ERROR [TOOLKIT_SCRIPT_MISSING] "
+                    f"The toolkit's scripts/{command[8]} does not exist: /elsewhere/scripts/"
+                    f"{command[8]}.",
+                    code="DEVELOPMENT_CONTAINER_UNAVAILABLE",
+                )
+            return f"/elsewhere/scripts/{command[8]}\n"
         raise AssertionError(f"unexpected podman call: {command}")
 
 
@@ -407,8 +412,11 @@ def test_a_run_checks_the_container_then_starts_every_replicate(
     assert _main("--no-prepare-alignments") == 0
 
     assert ["podman", "inspect", CONTAINER] in podman.calls
-    checked = [call[7] for call in podman.calls if call[5:7] == ["test", "-x"]]
-    assert checked == [f"./scripts/run_{c}.sh" for c in CONTAINER_CALLERS]
+    checked = [call[5:] for call in podman.calls if "snp_pipeline.toolkit_scripts" in call]
+    assert checked == [
+        [DEFAULT_CONTAINER_PYTHON, "-m", "snp_pipeline.toolkit_scripts", f"run_{c}.sh"]
+        for c in CONTAINER_CALLERS
+    ]
     assert len(launched) == 12
     on_host = [c for c in launched if c[0] == sys.executable]
     assert len(on_host) == 3 and all("deepvariant" in c for c in on_host)
@@ -474,8 +482,26 @@ def test_a_caller_script_that_does_not_resolve_in_the_container_stops_the_run(
 
     assert raised.value.code == "REPEATABILITY_CALLER_SCRIPT_UNRESOLVED"
     assert "run_gatk.sh" in str(raised.value)
-    assert "/snp_caller_benchmark" in str(raised.value)
+    assert "TOOLKIT_SCRIPT_MISSING" in str(raised.value)
     assert launched == []
+
+
+def test_the_container_is_asked_for_its_own_wrapper_never_the_hosts_path(
+    study: Path, monkeypatch, launched
+) -> None:
+    """The preflight is built on the host and run in the container, so it names
+    the interpreter the jobs run with and a script, and no path of this side's
+    toolkit: that path does not exist in there."""
+    from snp_pipeline.toolkit_scripts import toolkit_root
+
+    _with_alignment(study)
+    podman = _podman(monkeypatch, Podman(workspace=study))
+
+    assert _main("--no-prepare-alignments", "--container-python", "/venv/bin/python") == 0
+
+    asked = [call for call in podman.calls if "snp_pipeline.toolkit_scripts" in call]
+    assert [call[5] for call in asked] == ["/venv/bin/python"] * len(CONTAINER_CALLERS)
+    assert all(str(toolkit_root()) not in " ".join(call) for call in podman.calls)
 
 
 def test_an_output_root_outside_the_workspace_is_refused_for_container_callers(

@@ -34,6 +34,7 @@ from snp_pipeline.process_telemetry import (
     read_process_tree_usage as _read_process_tree_usage,
 )
 from snp_pipeline.resources import resolve_thread_ceiling
+from snp_pipeline.toolkit_scripts import ToolkitScript, recorded_command
 
 
 REQUIRED_SAMPLE_COLUMNS = (
@@ -1117,7 +1118,7 @@ def validate_configured_pop_caller_label(
 def build_pop_dependency_fingerprint(
     *,
     command: Iterable[str],
-    input_paths: Iterable[Path],
+    input_paths: Iterable[Path | ToolkitScript],
     output_paths: Iterable[Path] = (),
     parameters: dict[str, Any] | None = None,
     project_root: Path,
@@ -1128,12 +1129,23 @@ def build_pop_dependency_fingerprint(
     ``stat_in_place_of`` maps an input to a file that is about to become it --
     a staged output renamed into place, which keeps its size and mtime -- so a
     fingerprint can describe the state after the rename before it happens.
+
+    A toolkit script -- the wrapper a stage runs -- is named by its place in the
+    toolkit, in the command and among the inputs, and measured where the running
+    toolkit keeps it. That is the entry a study used to get by measuring its
+    `scripts/run_<caller>.sh` symlink into the toolkit, so those fingerprints
+    still match; and it no longer depends on the working directory, on what the
+    study keeps in its own scripts/, or on where the toolkit is checked out.
     """
     substitutes = stat_in_place_of or {}
     payload = {
-        "command": list(command),
+        "command": recorded_command(command),
         "inputs": [
             _path_fingerprint_metadata(
+                path.path, project_root=project_root, recorded_as=path.name
+            )
+            if isinstance(path, ToolkitScript)
+            else _path_fingerprint_metadata(
                 path, project_root=project_root, stat_path=substitutes.get(path)
             )
             for path in input_paths
@@ -2544,11 +2556,24 @@ def _summarize_resource_samples(
 
 
 def _path_fingerprint_metadata(
-    path: Path, *, project_root: Path, stat_path: Path | None = None
+    path: Path,
+    *,
+    project_root: Path,
+    stat_path: Path | None = None,
+    recorded_as: str | None = None,
 ) -> dict[str, Any]:
+    """What a fingerprint records of one input: where it is, and its size and mtime.
+
+    ``recorded_as`` names it in place of its path relative to the study, for a
+    file the study does not hold.
+    """
     runtime_path = stat_path if stat_path is not None else _runtime_path(project_root, path)
     metadata: dict[str, Any] = {
-        "path": _relative_or_absolute(project_root, path),
+        "path": (
+            recorded_as
+            if recorded_as is not None
+            else _relative_or_absolute(project_root, path)
+        ),
         "exists": runtime_path.exists(),
     }
     try:

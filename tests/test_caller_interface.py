@@ -19,6 +19,7 @@ from snp_pipeline.errors import (
     NormalizationError,
     OutputValidationError,
 )
+from snp_pipeline.toolkit_scripts import caller_wrapper
 from snp_pipeline.run_caller import (
     _wait_for_process,
     acquire_caller_execution_lock,
@@ -463,7 +464,7 @@ class CallerInterfaceTests(unittest.TestCase):
 
         command = build_caller_command(manifest, output_dir)
 
-        self.assertEqual(command[0], "./scripts/run_freebayes.sh")
+        self.assertEqual(command[0], str(caller_wrapper("freebayes").path))
         self.assertIn("run-pipeline", command)
         self.assertIn("--reference", command)
         self.assertIn("/workspace/source/reference/ref.fa", command)
@@ -502,7 +503,7 @@ class CallerInterfaceTests(unittest.TestCase):
 
         command = build_caller_command(manifest, output_dir)
 
-        self.assertEqual(command[0], "./scripts/run_gatk.sh")
+        self.assertEqual(command[0], str(caller_wrapper("gatk").path))
         self.assertIn("HaplotypeCaller", command)
         self.assertIn("-R", command)
         self.assertIn("/workspace/source/reference/ref.fa", command)
@@ -548,7 +549,7 @@ class CallerInterfaceTests(unittest.TestCase):
         manifest["params"]["model_type"] = "WGS"
         command = build_caller_command(manifest, output_dir)
 
-        self.assertEqual(command[0], "./scripts/run_deepvariant.sh")
+        self.assertEqual(command[0], str(caller_wrapper("deepvariant").path))
         self.assertEqual(command[1], ".")
         self.assertIn("results/run/deepvariant/NA12878", command)
         self.assertIn("WGS", command)
@@ -589,7 +590,7 @@ class CallerInterfaceTests(unittest.TestCase):
 
         command = build_caller_command(manifest, output_dir)
 
-        self.assertEqual(command[0], "./scripts/run_join_per_sample.sh")
+        self.assertEqual(command[0], str(caller_wrapper("join_per_sample").path))
         self.assertIn("run-pipeline", command)
         self.assertIn("--reference", command)
         self.assertIn("/workspace/source/reference/ref.fa", command)
@@ -1388,10 +1389,11 @@ class CallerInterfaceTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "CALLER_VERSION_UNAVAILABLE")
 
     def test_a_wrapper_is_asked_its_version_from_the_workspace_it_names(self) -> None:
-        """The wrappers are workspace-relative, so a stage that does not run from
-        the workspace says which one it means."""
+        """The wrapper is the toolkit's wherever it runs from, and a stage that
+        does not run from the workspace still says which one it means."""
+        wrapper = str(caller_wrapper("gatk").path)
         completed = subprocess.CompletedProcess(
-            args=["./scripts/run_gatk.sh", "--version"],
+            args=[wrapper, "--version"],
             returncode=0,
             stdout="The Genome Analysis Toolkit (GATK) v4.6.2.0\nHTSJDK Version: 4.2.0\n",
             stderr="",
@@ -1402,7 +1404,7 @@ class CallerInterfaceTests(unittest.TestCase):
             version = read_caller_version("gatk", cwd=Path("/path/to/study"))
 
         self.assertEqual(version, "The Genome Analysis Toolkit (GATK) v4.6.2.0")
-        self.assertEqual(run.call_args.args[0], ["./scripts/run_gatk.sh", "--version"])
+        self.assertEqual(run.call_args.args[0], [wrapper, "--version"])
         self.assertEqual(run.call_args.kwargs["cwd"], Path("/path/to/study"))
 
     def test_collect_deepvariant_provenance_inspects_image(self) -> None:

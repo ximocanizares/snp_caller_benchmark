@@ -226,7 +226,18 @@ is interruptible, so a completed caller is collected immediately rather than
 waiting for the interval to expire.
 
 Run metadata also records the reference build, declared resources, and executed
-command as a JSON list. Variant outputs always include their path and byte size.
+command as a JSON list.
+
+The command runs the caller's wrapper from the toolkit that is running -- the
+checkout a study installs editable, or its mount inside the development
+container -- never from the study, which carries none of them. Each side
+resolves its own copy (`snp_pipeline.toolkit_scripts`). Every record of the
+command -- `executed_command`, `command.sh` and the fingerprint below -- names
+the wrapper by its place in the toolkit, `./scripts/run_<caller>.sh`, not by
+where a machine keeps the toolkit, so a record does not change with the working
+directory, the study's own `scripts/`, or the checkout's location. That is the
+form every earlier record used. `command.sh` is therefore a record to read from
+the toolkit's root, not one to replay from the study's. Variant outputs always include their path and byte size.
 When `runtime.calculate_output_checksums` is true, the runner additionally
 calculates and records an MD5 for each VCF, gVCF, and index. It defaults to
 false because checksum calculation requires a complete additional read of each
@@ -246,7 +257,7 @@ The runner stores `execution_fingerprint` as a SHA-256 over:
 - effective configuration, excluding only `existing_output_policy`;
 - input paths, sizes, timestamps, and available checksums;
 - caller version and immutable container identity;
-- the exact command.
+- the exact command, as recorded: the wrapper named `./scripts/run_<caller>.sh`.
 
 `runtime.existing_output_policy` controls an existing non-empty output
 directory:

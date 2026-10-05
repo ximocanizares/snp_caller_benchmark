@@ -51,6 +51,7 @@ from snp_pipeline.resources import (
     resolve_memory_ceiling_gb,
     resolve_thread_ceiling,
 )
+from snp_pipeline.toolkit_scripts import ToolkitScript, caller_wrapper, recorded_command
 
 
 DEFAULT_OUTPUT_ROOT = Path("results/ibs_population_benchmark/callers")
@@ -122,6 +123,13 @@ class _PlannedStage:
     output_path: Path
     command: tuple[str, ...]
     index_output: bool = False
+
+    @property
+    def recorded(self) -> tuple[str, ...]:
+        """The command as every record of this stage names it: the wrapper as
+        ``./scripts/...``, not where this side keeps the toolkit. ``command`` is
+        what runs."""
+        return tuple(recorded_command(self.command))
 
 
 def run_join_per_sample_population(
@@ -205,7 +213,7 @@ def _run_join_per_sample_population(
         call_args=call_args,
         threads=budget.threads_per_job,
     )
-    _write_text(run_output_dir / "command.sh", "\n".join(_shell_join(stage.command) for stage in stages) + "\n")
+    _write_text(run_output_dir / "command.sh", "\n".join(_shell_join(stage.recorded) for stage in stages) + "\n")
 
     if dry_run:
         results = []
@@ -447,7 +455,7 @@ def _build_generate_psps_command(
     over cores; the caller itself offers no thread knob here.
     """
     command = [
-        "./scripts/run_join_per_sample.sh",
+        str(caller_wrapper("join_per_sample").path),
         "generate-psps",
         "--reference",
         _container_path(config, config.reference_fasta),
@@ -478,7 +486,7 @@ def _build_estimate_parameters_command(
     here and not in a single-sample run.
     """
     command = [
-        "./scripts/run_join_per_sample.sh",
+        str(caller_wrapper("join_per_sample").path),
         "estimate-parameters",
         "--reference",
         _container_path(config, config.reference_fasta),
@@ -509,7 +517,7 @@ def _build_call_from_psps_command(
     what gets called.
     """
     command = [
-        "./scripts/run_join_per_sample.sh",
+        str(caller_wrapper("join_per_sample").path),
         "call-from-psps",
         "--reference",
         _container_path(config, config.reference_fasta),
@@ -625,7 +633,7 @@ def _run_stage(
         else (stage.output_path,)
     )
     fingerprint = build_pop_dependency_fingerprint(
-        command=stage.command,
+        command=stage.recorded,
         input_paths=_stage_input_paths(config=config, stage=stage),
         parameters={
             "caller_engine": POP_CALLER_ENGINE_LABELS["join_per_sample"],
@@ -722,14 +730,14 @@ def _stage_input_paths(
     *,
     config: PopulationConfig,
     stage: _PlannedStage,
-) -> tuple[Path, ...]:
+) -> tuple[Path | ToolkitScript, ...]:
     common = (
         config.config_path,
         config.sample_table,
         config.reference_fasta,
         config.reference_fai,
         config.regions_bed,
-        Path("scripts/run_join_per_sample.sh"),
+        caller_wrapper("join_per_sample"),
     )
     if stage.stage == "generate-psps":
         sample = _sample_by_id(config, stage.sample_id)
@@ -788,7 +796,7 @@ def _stage_result(
         output_path=stage.output_path,
         runtime_seconds=runtime_seconds,
         exit_code=exit_code,
-        command=stage.command,
+        command=stage.recorded,
         telemetry=telemetry,
         skipped=skipped,
     )

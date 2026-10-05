@@ -42,12 +42,15 @@ from snp_pipeline.errors import (
     OutputValidationError,
     PipelineError,
 )
+from snp_pipeline.toolkit_scripts import caller_wrapper, recorded_command
 
 
 CALLER_INTERFACE_VERSION = "v4"
 DEVELOPMENT_CONTAINER_IMAGE = "localhost/snp-pipeline:py3.13.12"
 DEEPVARIANT_CONTAINER_IMAGE = "docker.io/google/deepvariant:1.10.0"
 DEFAULT_JOIN_REPO_DIR = "/opt/join_per_sample_vcfs"
+# The callers whose version their own wrapper reports.
+WRAPPER_VERSION_CALLERS = ("freebayes", "gatk")
 MD5_PATTERN = re.compile(r"^[0-9a-fA-F]{32}$")
 
 
@@ -328,23 +331,25 @@ def read_caller_version(caller: str, *, cwd: Path | None = None) -> str:
 
     FreeBayes and GATK answer through their wrappers, which exec into the
     development container the way a run does, so the version is that of the
-    binary the run uses. The wrappers are workspace-relative; ``cwd`` is the
-    workspace, or the current directory when it is None.
+    binary the run uses. The wrappers are the running toolkit's, wherever the
+    command runs from; ``cwd`` is the workspace, or the current directory when
+    it is None.
     """
-    version_commands = {
-        "freebayes": ["./scripts/run_freebayes.sh", "--version"],
-        "gatk": ["./scripts/run_gatk.sh", "--version"],
-        "join_per_sample": [
+    if caller == "join_per_sample":
+        command = [
             "git",
             "-C",
             os.environ.get("SNP_PIPELINE_JOIN_REPO_DIR", DEFAULT_JOIN_REPO_DIR),
             "rev-parse",
             "HEAD",
-        ],
-    }
+        ]
+    elif caller in WRAPPER_VERSION_CALLERS:
+        command = [str(caller_wrapper(caller).path), "--version"]
+    else:
+        raise ValueError(f"No version command for caller {caller!r}.")
     try:
         result = subprocess.run(
-            version_commands[caller],
+            command,
             check=True,
             capture_output=True,
             text=True,
@@ -361,13 +366,13 @@ def read_caller_version(caller: str, *, cwd: Path | None = None) -> str:
         raise InputValidationError(
             f"Unable to determine {caller} version: {exc}",
             code="CALLER_VERSION_UNAVAILABLE",
-            context={"caller": caller, "command": version_commands[caller]},
+            context={"caller": caller, "command": command},
         ) from exc
     if not version:
         raise InputValidationError(
             f"{caller} returned an empty version.",
             code="CALLER_VERSION_EMPTY",
-            context={"caller": caller, "command": version_commands[caller]},
+            context={"caller": caller, "command": command},
         )
     return version
 
@@ -403,7 +408,11 @@ def build_execution_fingerprint(
     caller_provenance: dict[str, str],
     command: list[str],
 ) -> tuple[str, dict[str, object]]:
-    """Build a stable fingerprint for all result-affecting run inputs."""
+    """Build a stable fingerprint for all result-affecting run inputs.
+
+    The command is fingerprinted as it is recorded: a wrapper by its place in
+    the toolkit, never by where this machine or container keeps the toolkit.
+    """
     effective_manifest = deepcopy(manifest)
     effective_manifest["runtime"].pop("existing_output_policy", None)
     payload: dict[str, object] = {
@@ -411,7 +420,7 @@ def build_execution_fingerprint(
         "effective_manifest": effective_manifest,
         "inputs": input_provenance,
         "caller_provenance": caller_provenance,
-        "command": command,
+        "command": recorded_command(command),
     }
     serialized = json.dumps(
         payload,
@@ -1483,7 +1492,11 @@ def _main(
             alignment_read_groups=alignment_read_groups,
         )
         caller_provenance = collect_caller_provenance(args.caller)
-        command = build_caller_command(manifest, output_dir)
+        # What runs names the toolkit's wrapper where this side keeps it; what
+        # is recorded and fingerprinted names it `./scripts/run_<caller>.sh`,
+        # as every earlier run recorded it.
+        executable = build_caller_command(manifest, output_dir)
+        command = recorded_command(executable)
         execution_fingerprint, _fingerprint_payload = build_execution_fingerprint(
             manifest=manifest,
             input_provenance=input_provenance,
@@ -1568,7 +1581,7 @@ def _main(
     ) as stderr_file, usage_path.open("w", encoding="utf-8") as usage_file:
         try:
             proc = subprocess.Popen(
-                command,
+                executable,
                 stdout=stdout_file,
                 stderr=stderr_file,
                 env=caller_environment,
@@ -1578,7 +1591,7 @@ def _main(
                 f"Unable to start caller command: {exc}",
                 code="CALLER_START_FAILED",
                 stage="caller_start",
-                context={"caller": args.caller, "command": command},
+                context={"caller": args.caller, "command": executable},
             )
             _write_error_status(output_dir, error)
             return error.exit_code

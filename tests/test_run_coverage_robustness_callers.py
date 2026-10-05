@@ -111,3 +111,28 @@ def test_no_data_path_is_written_into_the_source() -> None:
     ]
 
     assert offenders == [], f"hardcoded data paths remain: {offenders}"
+
+
+@pytest.mark.parametrize("caller", RUNNER.CALLERS)
+def test_each_job_runs_the_toolkits_wrapper_from_a_study_without_scripts(
+    machine, caller: str, tmp_path: Path, monkeypatch
+) -> None:
+    """A study carries none of the wrappers, and the jobs run from its root."""
+    study = tmp_path / "study"
+    study.mkdir()
+    monkeypatch.chdir(study)
+
+    (job,) = RUNNER.write_jobs(
+        machine=machine,
+        samples=["HG003"],
+        callers=[caller],
+        coverages=[30.0],
+        seeds=[42],
+        force=False,
+        threads=2,
+    )
+
+    toolkit = Path(__file__).resolve().parents[1]
+    assert job.command[0] == str(toolkit / "scripts" / f"run_{caller}.sh")
+    assert Path(job.command[0]).is_file()
+    assert job.command[1:3] == ("--manifest", str(job.manifest_path))

@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from snp_pipeline.errors import InputValidationError, PipelineError
+from snp_pipeline.toolkit_scripts import caller_wrapper
 
 
 SUPPORTED_CALLERS = {"freebayes", "gatk", "deepvariant", "join_per_sample"}
@@ -265,7 +266,13 @@ def write_exit_status(
 
 
 def build_caller_command(manifest: dict[str, Any], output_dir: Path) -> list[str]:
-    """Build caller command from canonical manifest fields."""
+    """Build caller command from canonical manifest fields.
+
+    The command runs where it is built, so it names the caller's wrapper where
+    the running toolkit keeps it -- not relative to the working directory, which
+    is a study's and carries no wrapper. A record of it names the wrapper
+    through toolkit_scripts.recorded_command.
+    """
     validate_manifest(manifest)
     _validate_repo_relative_path(str(output_dir), field="output_dir")
     if output_dir == Path("."):
@@ -287,7 +294,7 @@ def build_caller_command(manifest: dict[str, Any], output_dir: Path) -> list[str
     if caller == "freebayes":
         output_vcf = _workspace_path(str(output_dir / "raw.vcf.gz"))
         command = [
-            "./scripts/run_freebayes.sh",
+            str(caller_wrapper("freebayes").path),
             "run-pipeline",
             "--reference",
             ref_path,
@@ -306,7 +313,7 @@ def build_caller_command(manifest: dict[str, Any], output_dir: Path) -> list[str
     if caller == "gatk":
         output_vcf = _workspace_path(str(output_dir / "raw.vcf.gz"))
         command = [
-            "./scripts/run_gatk.sh",
+            str(caller_wrapper("gatk").path),
             "HaplotypeCaller",
             "-R",
             ref_path,
@@ -337,7 +344,7 @@ def build_caller_command(manifest: dict[str, Any], output_dir: Path) -> list[str
         # top-level directories (e.g. source/ for reference and data/ for reads).
         input_dir = "."
         command = [
-            "./scripts/run_deepvariant.sh",
+            str(caller_wrapper("deepvariant").path),
             input_dir,
             str(output_dir),
             model_type,
@@ -373,7 +380,7 @@ def build_caller_command(manifest: dict[str, Any], output_dir: Path) -> list[str
         output_vcf = _workspace_path(str(output_dir / "raw.vcf.gz"))
         psp_dir = _workspace_path(str(output_dir / "intermediate"))
         command = [
-            "./scripts/run_join_per_sample.sh",
+            str(caller_wrapper("join_per_sample").path),
             "run-pipeline",
             "--reference",
             ref_path,

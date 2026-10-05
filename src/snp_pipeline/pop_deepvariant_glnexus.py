@@ -50,6 +50,7 @@ from snp_pipeline.resources import (
     resolve_memory_ceiling_gb,
     resolve_thread_ceiling,
 )
+from snp_pipeline.toolkit_scripts import ToolkitScript, caller_wrapper, recorded_command
 
 
 DEFAULT_OUTPUT_DIR = Path("results/ibs_population_benchmark/callers/deepvariant_glnexus")
@@ -142,6 +143,13 @@ class _PlannedStage:
     output_path: Path
     command: tuple[str, ...]
     index_output: bool = True
+
+    @property
+    def recorded(self) -> tuple[str, ...]:
+        """The command as every record of this stage names it: the wrapper as
+        ``./scripts/...``, not where this side keeps the toolkit. ``command`` is
+        what runs."""
+        return tuple(recorded_command(self.command))
 
 
 def run_deepvariant_glnexus_population(
@@ -365,7 +373,7 @@ def _run_partition(
         glnexus_config=glnexus_config,
         budget=budget,
     )
-    _write_text(part_dir / "command.sh", "\n".join(_shell_join(stage.command) for stage in stages) + "\n")
+    _write_text(part_dir / "command.sh", "\n".join(_shell_join(stage.recorded) for stage in stages) + "\n")
     _write_partition_metadata(
         config=config,
         partition=partition,
@@ -528,7 +536,7 @@ def _build_deepvariant_command(
     budget: DeepVariantGlnexusBudget,
 ) -> list[str]:
     command = [
-        "./scripts/run_deepvariant.sh",
+        str(caller_wrapper("deepvariant").path),
         ".",
         _project_path(config, output_dir),
         model_type,
@@ -565,7 +573,7 @@ def _build_glnexus_command(
     budget: DeepVariantGlnexusBudget,
 ) -> list[str]:
     return [
-        "./scripts/run_glnexus.sh",
+        str(caller_wrapper("glnexus").path),
         "--config",
         glnexus_config,
         "--bed",
@@ -625,7 +633,7 @@ def _run_stage(
         else (stage.output_path,)
     )
     fingerprint = build_pop_dependency_fingerprint(
-        command=stage.command,
+        command=stage.recorded,
         input_paths=_stage_input_paths(config=config, partition=partition, stage=stage),
         parameters={
             "caller": "deepvariant_glnexus",
@@ -723,7 +731,7 @@ def _stage_input_paths(
     config: PopulationConfig,
     partition: FreeBayesPartition,
     stage: _PlannedStage,
-) -> tuple[Path, ...]:
+) -> tuple[Path | ToolkitScript, ...]:
     common = (
         config.config_path,
         config.sample_table,
@@ -733,12 +741,12 @@ def _stage_input_paths(
     )
     if stage.stage == "DeepVariant":
         sample = _sample_by_id(config, stage.sample_id)
-        return (*common, Path("scripts/run_deepvariant.sh"), sample.bam, sample.bam_index)
+        return (*common, caller_wrapper("deepvariant"), sample.bam, sample.bam_index)
     if stage.stage == GLNEXUS_STAGE:
         gvcf_list = _command_option_path(stage.command, "--list")
         gvcfs = _read_path_list(config.project_root / gvcf_list) if gvcf_list is not None else ()
-        inputs = [*common]
-        inputs.append(Path("scripts/run_glnexus.sh"))
+        inputs: list[Path | ToolkitScript] = [*common]
+        inputs.append(caller_wrapper("glnexus"))
         if gvcf_list is not None:
             inputs.append(gvcf_list)
         inputs.extend(gvcfs)
@@ -795,7 +803,7 @@ def _stage_result(
         output_path=stage.output_path,
         runtime_seconds=runtime_seconds,
         exit_code=exit_code,
-        command=stage.command,
+        command=stage.recorded,
         telemetry=telemetry,
         skipped=skipped,
     )
@@ -972,7 +980,7 @@ def _write_partition_metadata(
                 "sample_id": stage.sample_id,
                 "output_path": _project_path(config, stage.output_path),
                 "index_output": stage.index_output,
-                "command": list(stage.command),
+                "command": list(stage.recorded),
             }
             for stage in stages
         ],
