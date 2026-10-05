@@ -24,6 +24,7 @@ import os
 import re
 import shlex
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
@@ -62,6 +63,20 @@ POPULATION_WRAPPERS = {
 }
 
 
+@pytest.fixture(autouse=True)
+def toolkit_found_afresh() -> Iterator[None]:
+    """Each test resolves the toolkit itself, from wherever it has moved to.
+
+    toolkit_root() caches its first answer for the process. Left warm, a test
+    that changes directory would be checking the answer some earlier test got
+    from the repository root, and a toolkit_root() that returned the working
+    directory would pass unnoticed.
+    """
+    toolkit_root.cache_clear()
+    yield
+    toolkit_root.cache_clear()
+
+
 def _empty_study(tmp_path: Path, name: str = "study") -> Path:
     """A study root with no scripts/ of its own, as a new study starts."""
     study = tmp_path / name
@@ -93,7 +108,13 @@ def _symlinked_scripts(study: Path) -> None:
 # --- The helper ----------------------------------------------------------------
 
 
-def test_the_toolkit_is_the_checkout_that_is_running() -> None:
+def test_the_toolkit_is_the_checkout_that_is_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not the working directory, which is a study's, whatever it holds."""
+    monkeypatch.chdir(tmp_path)
+    toolkit_root.cache_clear()
+
     assert toolkit_root() == TOOLKIT
     assert (toolkit_root() / "src" / "snp_pipeline" / "toolkit_scripts.py").is_file()
 
