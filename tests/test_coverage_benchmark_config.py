@@ -395,3 +395,49 @@ def test_a_tables_directory_outside_the_results_root_is_refused(
         )
 
     assert "outputs.tables_directory" in str(raised.value)
+
+
+# -- the layout the coverage tables were built with ---------------------------------
+
+
+def _record_table_layout(table: Path, layout: ResultsLayout | None) -> None:
+    import json
+
+    table.parent.mkdir(parents=True, exist_ok=True)
+    table.write_text("schema_version\n", encoding="utf-8")
+    payload = {"artifact_type": "accuracy_table"}
+    if layout is not None:
+        payload["results_layout"] = layout.as_record()
+    Path(f"{table}.metadata.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+def test_the_config_s_layout_must_be_the_one_its_tables_were_built_with(
+    tmp_path: Path, machine
+) -> None:
+    """A stage that takes the layout from the config file reads runs the
+    tables were built from: if the file was edited since, the two disagree,
+    and the stage is refused rather than reading the wrong runs."""
+    from snp_pipeline.benchmark.coverage_benchmark_config import check_tables_layout
+
+    config = load_coverage_benchmark_config(write(tmp_path, config_mapping()))
+    tables = machine.results_root / config.tables_directory
+    other = ResultsLayout(
+        full_coverage=100.0,
+        full_coverage_seed=7,
+        run_directory="deep_arm",
+        query_cache_directory="caches/deep",
+    )
+
+    check_tables_layout(config, machine.results_root)  # no tables yet
+    _record_table_layout(tables / "accuracy.tsv", None)
+    check_tables_layout(config, machine.results_root)  # tables that record none
+    _record_table_layout(tables / "quality.tsv", config.layout)
+    check_tables_layout(config, machine.results_root)
+    _record_table_layout(tables / "accuracy.tsv", other)
+
+    with pytest.raises(InputValidationError) as raised:
+        check_tables_layout(config, machine.results_root)
+
+    assert raised.value.code == "RESULTS_LAYOUT_MISMATCH"
+    assert "accuracy.tsv" in str(raised.value)
+    assert str(config.path) in str(raised.value)

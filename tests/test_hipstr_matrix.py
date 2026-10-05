@@ -679,3 +679,35 @@ def test_another_layout_moves_the_full_coverage_cell_with_it(machine, config) ->
     assert cell.is_full_coverage
     assert cell.output_dir == root / "hipstr" / "HG003"
     assert cell.manifest_path == root / "manifests" / "HG003" / "hipstr.yaml"
+
+
+def test_main_refuses_a_layout_the_coverage_tables_were_not_built_with(
+    tmp_path, machine, capsys
+) -> None:
+    """Before anything is planned or run: the HipSTR cells of the full arm
+    would land where the tables' runs are not."""
+    from snp_pipeline.benchmark.run_paths import ResultsLayout
+
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    shutil.copy(EXAMPLE, configs / "run.yaml")
+    shutil.copy(EXAMPLE.parent / "coverage_benchmark.example.yaml", configs)
+    config = hipstr_config.load_hipstr_study_config(configs / "run.yaml")
+    table = machine.results_root / config.coverage_benchmark.tables_directory / "accuracy.tsv"
+    table.parent.mkdir(parents=True)
+    table.write_text("schema_version\n")
+    other = ResultsLayout(
+        full_coverage=100.0,
+        full_coverage_seed=7,
+        run_directory="deep_arm",
+        query_cache_directory="caches/deep",
+    )
+    Path(f"{table}.metadata.json").write_text(json.dumps({"results_layout": other.as_record()}))
+
+    code = hipstr_matrix.main(
+        ["--run-config", str(configs / "run.yaml"), "--config", str(machine.path),
+         "--engine", str(tmp_path / "no_engine")]
+    )
+
+    assert code != 0
+    assert "RESULTS_LAYOUT_MISMATCH" in capsys.readouterr().err

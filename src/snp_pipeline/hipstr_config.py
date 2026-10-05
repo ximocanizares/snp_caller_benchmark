@@ -23,8 +23,9 @@ from pathlib import Path
 import yaml
 
 from snp_pipeline.benchmark.coverage_benchmark_config import (
+    CoverageBenchmarkConfig,
     check_full_coverage_cell,
-    referenced_results_layout,
+    referenced_coverage_benchmark,
 )
 from snp_pipeline.benchmark.run_paths import ResultsLayout
 from snp_pipeline.errors import InputValidationError
@@ -114,6 +115,9 @@ class HipstrStudyConfig:
     runtime: dict[str, object]
     matrix_directory: Path
     layout: ResultsLayout
+    # The coverage benchmark run config results_layout names, whose layout
+    # this is.
+    coverage_benchmark: CoverageBenchmarkConfig
 
 
 def _fail(path: Path, message: str, field: str) -> InputValidationError:
@@ -211,7 +215,8 @@ def load_hipstr_study_config(path: Path) -> HipstrStudyConfig:
     def fail(message: str, field: str) -> InputValidationError:
         return _fail(path, message, field)
 
-    layout = referenced_results_layout(raw, path=path, fail=fail)
+    coverage_benchmark = referenced_coverage_benchmark(raw, path=path, fail=fail)
+    layout = coverage_benchmark.layout
     full = _get(raw, "full_coverage", path=path, prefix="")
     full_coverage_value = _get(full, "coverage", path=path, prefix="full_coverage")
     full_seed = _get(full, "seed", path=path, prefix="full_coverage")
@@ -310,6 +315,7 @@ def load_hipstr_study_config(path: Path) -> HipstrStudyConfig:
         resources=dict(resources),  # type: ignore[arg-type]
         runtime=dict(runtime),  # type: ignore[arg-type]
         layout=layout,
+        coverage_benchmark=coverage_benchmark,
         matrix_directory=_relative_directory(
             outputs, "matrix_directory", path=path, prefix="outputs"
         ),

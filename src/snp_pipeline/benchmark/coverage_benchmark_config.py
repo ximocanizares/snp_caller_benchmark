@@ -30,6 +30,7 @@ from snp_pipeline.benchmark.run_paths import (
     RunPaths,
     coverage_run_id,
     coverage_run_root,
+    recorded_results_layout,
     truth_analysis_bcf_path,
 )
 from snp_pipeline.errors import InputValidationError, PipelineError
@@ -394,17 +395,13 @@ def resolve_coverage_benchmark_plan(
     )
 
 
-def load_results_layout(path: Path) -> ResultsLayout:
-    """The results layout a coverage benchmark run config declares.
+def referenced_coverage_benchmark(
+    raw: Mapping, *, path: Path, fail
+) -> CoverageBenchmarkConfig:
+    """The coverage benchmark run config ``results_layout`` names, loaded.
 
-    For the stages whose own run config names that file rather than restating
-    the layout, so that a study declares where its full-coverage arm lives once.
-    """
-    return load_coverage_benchmark_config(path).layout
-
-
-def referenced_results_layout(raw: Mapping, *, path: Path, fail) -> ResultsLayout:
-    """The layout of the coverage benchmark run config ``results_layout`` names.
+    Its ``layout`` is the results layout; the config itself says where the
+    tables built with it are, which `check_tables_layout` compares against.
 
     The name is relative to the configuration that holds it, so a study's
     configs refer to each other wherever the study sits. ``fail(message,
@@ -420,7 +417,7 @@ def referenced_results_layout(raw: Mapping, *, path: Path, fail) -> ResultsLayou
         )
     target = path.parent / value
     try:
-        return load_results_layout(target)
+        return load_coverage_benchmark_config(target)
     except PipelineError as exc:
         raise fail(f"results_layout ({target}): {exc}", "results_layout") from exc
 
@@ -445,3 +442,38 @@ def check_full_coverage_cell(
             f"labels the full-coverage arm with seed {layout.full_coverage_seed}.",
             "full_coverage.seed",
         )
+
+
+# The coverage tables whose sidecars record the layout they were built with.
+LAYOUT_RECORDING_TABLES = ("accuracy.tsv", "quality.tsv")
+
+
+def check_tables_layout(config: CoverageBenchmarkConfig, results_root: Path) -> None:
+    """The run config's layout must be the one its tables were built with.
+
+    A stage that takes the layout from the config file -- HipSTR, the SSR
+    benchmark -- works on the runs those tables were built from. If the file
+    was edited since, the two disagree, and the stage would read or write
+    runs the tables do not describe: it is refused, naming both. Tables that
+    are not there, or that record no layout, have nothing to disagree with.
+    """
+    tables = Path(results_root) / config.tables_directory
+    for name in LAYOUT_RECORDING_TABLES:
+        table = tables / name
+        if not table.is_file():
+            continue
+        try:
+            recorded = recorded_results_layout(table)
+        except InputValidationError as error:
+            if error.code == "RESULTS_LAYOUT_NOT_RECORDED":
+                continue
+            raise
+        if recorded != config.layout:
+            raise InputValidationError(
+                f"{table} was built with the results layout {recorded.as_mapping()}, and "
+                f"its run config {config.path} now declares {config.layout.as_mapping()}. "
+                "Rebuild the coverage tables with the config, or restore the config, "
+                "before reading or writing runs through it.",
+                code="RESULTS_LAYOUT_MISMATCH",
+                context={"table": str(table), "run_config": str(config.path)},
+            )

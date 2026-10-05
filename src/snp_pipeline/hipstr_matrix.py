@@ -41,6 +41,7 @@ from pathlib import Path
 import yaml
 
 from snp_pipeline import hipstr
+from snp_pipeline.benchmark.coverage_benchmark_config import check_tables_layout
 from snp_pipeline.benchmark.run_paths import RunPaths
 from snp_pipeline.coverage import coverage_label
 from snp_pipeline.errors import (
@@ -642,6 +643,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         config = load_hipstr_study_config(args.run_config)
         machine = load_machine_config(args.config)
+        # The full-coverage cells land in the layout's run directory: it must
+        # be the layout the coverage tables were built with.
+        check_tables_layout(config.coverage_benchmark, machine.results_root)
         cells = select_cells(
             plan_matrix(config, machine),
             samples=args.sample,
@@ -774,6 +778,10 @@ def main(argv: list[str] | None = None) -> int:
                     "run_config": {
                         "path": str(args.run_config),
                         "sha256": sha256_of(args.run_config),
+                    },
+                    "coverage_benchmark": {
+                        "path": str(config.coverage_benchmark.path),
+                        "sha256": sha256_of(config.coverage_benchmark.path),
                     },
                     "study_id": config.study_id,
                     "selection": {

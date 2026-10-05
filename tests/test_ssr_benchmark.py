@@ -959,3 +959,54 @@ def test_the_cli_reports_a_refusal_with_its_code(tmp_path: Path, capsys) -> None
     )
     assert code == 2
     assert "SSR_INPUT_RUNS_UNAVAILABLE" in capsys.readouterr().err
+
+
+# -- the coverage benchmark config the layout comes from ----------------------------
+
+
+def _record_coverage_tables_layout(study, layout) -> None:
+    table = study.results / "fixture" / "tables" / "accuracy.tsv"
+    table.parent.mkdir(parents=True, exist_ok=True)
+    table.write_text("schema_version\n", encoding="utf-8")
+    Path(f"{table}.metadata.json").write_text(
+        json.dumps({"artifact_type": "accuracy_table", "results_layout": layout.as_record()}),
+        encoding="utf-8",
+    )
+
+
+def test_a_build_against_tables_of_another_layout_is_refused(tmp_path: Path) -> None:
+    from snp_pipeline.benchmark.run_paths import ResultsLayout
+
+    study = write_study(tmp_path)
+    _record_coverage_tables_layout(
+        study,
+        ResultsLayout(
+            full_coverage=100.0,
+            full_coverage_seed=7,
+            run_directory="deep_arm",
+            query_cache_directory="caches/deep",
+        ),
+    )
+
+    with pytest.raises(InputValidationError) as error:
+        build(study)
+
+    assert error.value.code == "RESULTS_LAYOUT_MISMATCH"
+    assert not study.tables.exists()
+
+
+def test_the_build_manifest_records_the_coverage_benchmark_config(tmp_path: Path) -> None:
+    import hashlib
+
+    study = write_study(tmp_path)
+    config = load_ssr_benchmark_config(study.config_path)
+    _record_coverage_tables_layout(study, config.layout)
+    build(study)
+
+    manifest = json.loads((study.tables / "ssr_build_manifest.json").read_text())
+    coverage_config = study.config_path.parent / "coverage_benchmark.yaml"
+    assert manifest["coverage_benchmark"] == {
+        "path": str(coverage_config),
+        "sha256": hashlib.sha256(coverage_config.read_bytes()).hexdigest(),
+    }
+    assert manifest["results_layout"] == config.layout.as_record()

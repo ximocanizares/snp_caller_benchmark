@@ -57,8 +57,10 @@ from pathlib import Path
 import yaml
 
 from snp_pipeline.benchmark.coverage_benchmark_config import (
+    CoverageBenchmarkConfig,
     check_full_coverage_cell,
-    referenced_results_layout,
+    check_tables_layout,
+    referenced_coverage_benchmark,
 )
 from snp_pipeline.benchmark.run_paths import ResultsLayout, RunPaths
 from snp_pipeline.coverage import coverage_label
@@ -218,6 +220,9 @@ class SsrBenchmarkConfig:
     pass_filters: frozenset[str]
     output_directory: Path
     layout: ResultsLayout
+    # The coverage benchmark run config results_layout names, whose layout
+    # this is.
+    coverage_benchmark: CoverageBenchmarkConfig
 
     @property
     def cells(self) -> tuple[tuple[float, int], ...]:
@@ -313,7 +318,8 @@ def load_ssr_benchmark_config(path: Path) -> SsrBenchmarkConfig:
     def fail(message: str, field_name: str) -> InputValidationError:
         return _config_error(path, message, field_name)
 
-    layout = referenced_results_layout(raw, path=path, fail=fail)
+    coverage_benchmark = referenced_coverage_benchmark(raw, path=path, fail=fail)
+    layout = coverage_benchmark.layout
     full = raw["full_coverage"]
     full_coverage = _required(full, "coverage", path=path, prefix="full_coverage")
     full_seed = _required(full, "seed", path=path, prefix="full_coverage")
@@ -392,6 +398,7 @@ def load_ssr_benchmark_config(path: Path) -> SsrBenchmarkConfig:
         pass_filters=frozenset(pass_filters),
         output_directory=_relative(raw["outputs"], "directory", path=path, prefix="outputs"),
         layout=layout,
+        coverage_benchmark=coverage_benchmark,
     )
 
 
@@ -1474,6 +1481,9 @@ def build_ssr_benchmark(
     Nothing is written until every input has been read and every check has
     passed, so a refused build leaves the previous tables as they were.
     """
+    # The runs read below are where the layout puts them: it must be the one
+    # the coverage tables were built with.
+    check_tables_layout(config.coverage_benchmark, machine.results_root)
     ledger = InputLedger()
     dataset = machine.dataset(config.dataset)
     reference = machine.reference(dataset.reference)
@@ -1626,6 +1636,11 @@ def build_ssr_benchmark(
         "generated_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "study": {"id": config.study_id, "description": config.description},
         "run_config": {"path": str(config.path), "sha256": sha256_of(config.path)},
+        "coverage_benchmark": {
+            "path": str(config.coverage_benchmark.path),
+            "sha256": sha256_of(config.coverage_benchmark.path),
+        },
+        "results_layout": config.layout.as_record(),
         "machine": {"id": machine.machine_id, "config": str(machine.path)},
         "toolkit": toolkit_revision(),
         "partial": partial,
