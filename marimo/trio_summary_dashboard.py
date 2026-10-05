@@ -11,7 +11,7 @@ def _():
 
     from snp_pipeline.errors import ReportingError
     from snp_pipeline.reporting.accuracy import CALLER_COLORS, CALLER_LABELS
-    from snp_pipeline.reporting.dashboard_views import caller_table
+    from snp_pipeline.reporting.dashboard_views import folded_table
     from snp_pipeline.reporting.export import figure_to_svg_bytes, rows_to_tsv_bytes
     from snp_pipeline.reporting.performance import load_runtime_rows
     from snp_pipeline.reporting.quality import (
@@ -45,9 +45,9 @@ def _():
         ReportingError,
         TRIO_SUMMARY_TABLE_SPECS,
         TRIO_SUMMARY_TABLES_COMMAND,
-        caller_table,
         figure_to_svg_bytes,
         fitted_axis_label,
+        folded_table,
         fraction_axis_limits,
         load_runtime_rows,
         load_trio_summary_tables,
@@ -77,8 +77,9 @@ def _(CALLER_LABELS, mo):
     DeepVariant, and {CALLER_LABELS["join_per_sample"]} without DUST or BAQ and without an
     additional QUAL filter.
 
-    Every section shows its figures first; its tables are in the tabs beside
-    them, each with its TSV download. Figure downloads sit under the figures.
+    Every section shows its figures first and folds its tables after them, as
+    the per-sample page does: each opens from its *Show table* control, and
+    its TSV download sits under it. Figure downloads sit under the figures.
 
     The page draws the precomputed `trio_summary_*.tsv` tables that
     `build_trio_summary_tables.py` writes from `accuracy.tsv`, `quality.tsv`,
@@ -193,39 +194,43 @@ def _(TRIO_SUMMARY_TABLE_SPECS, TRIO_SUMMARY_TABLES_COMMAND, load_trio_summary_t
 
 
 @app.cell
-def _(caller_table, mo, rows_to_tsv_bytes):
-    def figure_table_tabs(figure_view, tables, *, figure_tab="Figure"):
-        """The figure as the tab shown first, and each table in a tab after it.
+def _(folded_table, mo, rows_to_tsv_bytes):
+    def table_in_place(name, table_rows, problem=None):
+        """One table folded behind its control, or what stands in its place.
+
+        A refused table shows its refusal and a table with no rows says so;
+        both stay in view, never folded away.
+        """
+        if problem:
+            return mo.callout(mo.md(problem), kind="warn")
+        if not table_rows:
+            return mo.md(f"_{name}: no rows._")
+        return folded_table(name, table_rows)
+
+    def figure_with_folded_tables(figure_view, tables):
+        """The figure, then each of its tables folded after it, as on the per-sample page.
 
         ``tables`` is a list of (name, rows, TSV filename) or (name, rows, TSV
-        filename, refusal). A table tab holds its TSV download above the
-        table. A refused table shows its refusal in its tab, and a table with
-        no rows says so; the notes that say a figure has no data are never
-        passed in here, so they stay in view.
+        filename, refusal). Each table is folded behind a control that names it,
+        with its TSV download under the fold, outside it. The notes that say a
+        figure has no data are never passed in here, so they stay in view.
         """
-        tabs = {figure_tab: figure_view}
+        children = [figure_view]
         for name, table_rows, filename, *refusal in tables:
             problem = refusal[0] if refusal else None
-            tabs[f"Table: {name} ({len(table_rows)} rows)"] = (
-                mo.callout(mo.md(problem), kind="warn")
-                if problem
-                else mo.vstack(
-                    [
-                        mo.download(
-                            data=lambda rows=table_rows: rows_to_tsv_bytes(rows),
-                            filename=filename,
-                            mimetype="text/tab-separated-values",
-                            label=f"Download {name} TSV",
-                        ),
-                        caller_table(table_rows),
-                    ]
+            children.append(table_in_place(name, table_rows, problem))
+            if table_rows and not problem:
+                children.append(
+                    mo.download(
+                        data=lambda rows=table_rows: rows_to_tsv_bytes(rows),
+                        filename=filename,
+                        mimetype="text/tab-separated-values",
+                        label=f"Download {name} TSV",
+                    )
                 )
-                if table_rows
-                else mo.md(f"_{name}: no rows._")
-            )
-        return mo.ui.tabs(tabs)
+        return mo.vstack(children)
 
-    return (figure_table_tabs,)
+    return figure_with_folded_tables, table_in_place
 
 
 @app.cell
@@ -362,8 +367,8 @@ def _(
     CALLER_COLORS,
     CALLER_LABELS,
     accuracy_empty_note,
-    figure_table_tabs,
     figure_to_svg_bytes,
+    figure_with_folded_tables,
     fitted_axis_label,
     fraction_axis_limits,
     metric_trend_rows,
@@ -447,7 +452,7 @@ def _(
                     ]
                 )
             )
-        _view = figure_table_tabs(
+        _view = figure_with_folded_tables(
             mo.vstack([*stale_callouts("accuracy_trend"), *_panels]),
             [
                 (
@@ -456,7 +461,6 @@ def _(
                     "giab_trio_accuracy_by_coverage.tsv",
                 )
             ],
-            figure_tab="Figures",
         )
     else:
         _view = accuracy_empty_note("accuracy_trend")
@@ -486,7 +490,7 @@ def _(mo, variant_selector):
     drawn at it**: QUAL 0, and positive QUAL values smaller than the floor,
     which FreeBayes writes. A panel that moved values says how many, and its
     boxes, whiskers and table rows are statistics of the values as drawn; the
-    table tab says so in `statistics_of` and counts the moved values of each
+    table says so in `statistics_of` and counts the moved values of each
     box in `values_at_log_floor`. The linear scale's rows are of QUAL as called.
 
     With the y range at **Cap at each caller's 99th percentile**, a caller's y
@@ -529,8 +533,8 @@ def _(mo):
 @app.cell
 def _(
     ReportingError,
-    figure_table_tabs,
     figure_to_svg_bytes,
+    figure_with_folded_tables,
     fp_qual_show_outliers,
     fp_qual_y_range,
     fp_qual_y_scale,
@@ -575,7 +579,7 @@ def _(
             show_fliers=bool(fp_qual_show_outliers.value),
             capped=fp_qual_y_range.value == "Cap at each caller's 99th percentile",
         )
-        _view = figure_table_tabs(
+        _view = figure_with_folded_tables(
             mo.vstack(
                 [
                     *stale_callouts("qual_boxplot"),
@@ -647,8 +651,8 @@ def _(select_rows, summary, variant_selector):
 def _(
     CALLER_COLORS,
     CALLER_LABELS,
-    figure_table_tabs,
     figure_to_svg_bytes,
+    figure_with_folded_tables,
     genotype_quality_trend_rows,
     input_path,
     mo,
@@ -699,7 +703,7 @@ def _(
         _axes[1].legend(frameon=False, fontsize=8)
         _figure.suptitle(f"{variant_selector.value} precomputed GQ/DP summaries")
         _figure.tight_layout()
-        _view = figure_table_tabs(
+        _view = figure_with_folded_tables(
             mo.vstack(
                 [
                     *stale_callouts("gq_dp_trend"),
@@ -774,7 +778,7 @@ def _(
     coverage only, so the figure has **at most one point per caller, at
     300x** -- it is not a coverage curve. Every accuracy coverage point without
     a Mendelian row of the same calls and regions, the coverage sweep's
-    included, is listed in its own tab, with the reason, instead of being
+    included, is listed in its own table, with the reason, instead of being
     imputed.
 
     Both axes are fitted to the points drawn, from 0 unless the points are far
@@ -797,9 +801,8 @@ def _(
     CALLER_COLORS,
     CALLER_LABELS,
     MENDELIAN_RATE_AXIS_MIN_SPAN,
-    caller_table,
-    figure_table_tabs,
     figure_to_svg_bytes,
+    figure_with_folded_tables,
     fitted_axis_label,
     fraction_axis_limits,
     input_path,
@@ -815,6 +818,7 @@ def _(
     report_callers,
     stale_callouts,
     summary,
+    table_in_place,
 ):
     _missing_problem = summary.problem("pareto_missing")
     _tables = [
@@ -894,7 +898,7 @@ def _(
         )
         _figure.tight_layout()
         pareto_figure = _figure
-        _view = figure_table_tabs(
+        _view = figure_with_folded_tables(
             mo.vstack(
                 [
                     *stale_callouts("pareto"),
@@ -909,10 +913,10 @@ def _(
                         f"Drawn: {_statement}. Regions: {_regions}. "
                         + (
                             "The table of the coverage points without a Mendelian row "
-                            "cannot be read; its tab says why."
+                            "cannot be read; the note in its place says why."
                             if _missing_problem
                             else f"{len(missing_pareto_rows)} accuracy coverage point(s) "
-                            "have no Mendelian row; the tab *coverage points without a "
+                            "have no Mendelian row; the table *coverage points without a "
                             "Mendelian row* says why for each."
                         )
                     ),
@@ -957,15 +961,9 @@ def _(
                     ),
                     kind="warn",
                 ),
-                mo.ui.tabs(
-                    {
-                        f"Table: {name} ({len(rows)} rows)": (
-                            mo.callout(mo.md(problem), kind="warn")
-                            if problem
-                            else caller_table(rows)
-                        )
-                        for name, rows, filename, problem in _tables[1:]
-                    }
+                *(
+                    table_in_place(name, rows, problem)
+                    for name, rows, filename, problem in _tables[1:]
                 ),
             ]
         )
@@ -997,8 +995,8 @@ def _(
     CALLER_LABELS,
     accuracy_empty_note,
     caller_output_trend_rows,
-    figure_table_tabs,
     figure_to_svg_bytes,
+    figure_with_folded_tables,
     mo,
     plt,
     report_callers,
@@ -1088,7 +1086,7 @@ def _(
                     ]
                 )
             )
-        _view = figure_table_tabs(
+        _view = figure_with_folded_tables(
             mo.vstack([*stale_callouts("caller_output_trend"), *_panels]),
             [
                 (
@@ -1097,7 +1095,6 @@ def _(
                     "giab_trio_caller_output_vs_truth_by_coverage.tsv",
                 )
             ],
-            figure_tab="Figures",
         )
     else:
         _view = accuracy_empty_note("caller_output_trend")
@@ -1130,11 +1127,11 @@ def _(load_runtime_rows, report_callers, sample_ids):
 
 
 @app.cell
-def _(caller_table, mo, runtime_rows):
+def _(folded_table, mo, runtime_rows):
     mo.vstack(
         [
             mo.md("## Runtime and memory across the trio"),
-            caller_table(runtime_rows)
+            folded_table("Runtime and memory across the trio", runtime_rows)
             if runtime_rows
             else mo.md("_Runtime data are not available yet._"),
         ]

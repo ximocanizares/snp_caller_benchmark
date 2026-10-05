@@ -1,4 +1,4 @@
-"""The GIAB trio summary page, rendered: figures first, tables in tabs beside them.
+"""The GIAB trio summary page, rendered: figures first, each table folded after its figure.
 
 Rendered through a real ``marimo export`` over tables written by the module's
 own writers, because what these tests guard is the page's layout -- which
@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import ast
 import html as html_module
-import json
 import re
 import sys
 from pathlib import Path
@@ -23,8 +22,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_marimo_smoke import (  # noqa: E402
     _cell_html,
     _export_notebook,
+    _folded_table_labels,
+    _outside_accordions,
     _rendered_tables,
     _write_quality_and_false_negative_tables,
+    assert_empty_states_in_view,
+    assert_every_table_is_folded,
     cell_images,
     failed_cells,
     session_cells,
@@ -70,13 +73,50 @@ def _trio_run_fn(index: int) -> int:
     return 11 + index
 
 
+def _write_genotype_quality_summary(tables: Path) -> None:
+    """``genotype_quality_summary.tsv`` totals per caller, coverage and variant type.
+
+    Only the rows that total every status, zygosity, GQ source and bin, which
+    are the ones the GQ/DP trend reads.
+    """
+    lines = ["\t".join(GENOTYPE_QUALITY_SUMMARY_COLUMNS)]
+    for index, caller in enumerate(CALLERS):
+        for coverage in ("10.0", "300.0"):
+            for variant_type in ("SNP", "INDEL"):
+                values = {
+                    "schema_version": "giab-genotype-quality-summary-v1",
+                    "run_id": f"coverage_hg002_{float(coverage):g}x",
+                    "sample_id": "HG002",
+                    "coverage": coverage,
+                    "caller": caller,
+                    "variant_type": variant_type,
+                    "genotype_status": "ALL",
+                    "zygosity": "ALL",
+                    "gq_source": "ALL",
+                    "gq_bin": "ALL",
+                    "dp_bin": "ALL",
+                    "genotype_count": "100",
+                    "gq_observed_count": "100",
+                    "dp_observed_count": "100",
+                    "gq_native_count": "100",
+                    "gq_estimated_from_gl_count": "0",
+                    "gq_estimated_from_pl_count": "0",
+                    "gq_missing_count": "0",
+                    "mean_gq": str(40 + index),
+                    "mean_dp": str(float(coverage) / 2 + index),
+                }
+                lines.append("\t".join(values[column] for column in GENOTYPE_QUALITY_SUMMARY_COLUMNS))
+    (tables / "genotype_quality_summary.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def _write_summary_tables(results_root: Path) -> None:
     """Accuracy at 10x and 300x, QUAL values, and Mendelian rows at 300x only.
 
     The Mendelian table carries one coverage, as the study's does: its rows
     come from the trio called over one shared BED, which was done at full
     coverage only, so the 10x points are the ones the page has to account for.
-    That run's own accuracy, over the same BED, is the Pareto's.
+    That run's own accuracy, over the same BED, is the Pareto's. The
+    genotype-quality summary gives the GQ/DP section rows to draw.
     """
     from snp_pipeline.benchmark.accuracy import AccuracyRecord, write_accuracy_tsv
     from snp_pipeline.benchmark.mendelian import MendelianRecord, write_mendelian_tsv
@@ -134,6 +174,7 @@ def _write_summary_tables(results_root: Path) -> None:
         for filter_mode in ("PASS", "ALL")
     ]
     write_mendelian_tsv(mendelian, tables / "mendelian.tsv")
+    _write_genotype_quality_summary(tables)
     write_accuracy_tsv(
         [
             AccuracyRecord(
@@ -197,34 +238,6 @@ def _readable(html: str) -> str:
     )
 
 
-def _outside_tabs(html: str) -> str:
-    """``html`` with every ``<marimo-tabs>`` element, and all it holds, cut out."""
-    kept = []
-    depth = 0
-    position = 0
-    for match in re.finditer(r"<(/?)marimo-tabs\b[^>]*>", html):
-        if not match.group(1):
-            if depth == 0:
-                kept.append(html[position : match.start()])
-            depth += 1
-        else:
-            depth -= 1
-            if depth == 0:
-                position = match.end()
-    if depth == 0:
-        kept.append(html[position:])
-    return "".join(kept)
-
-
-def _tab_labels(html: str) -> list[list[str]]:
-    """Per ``<marimo-tabs>`` element, its tab labels as plain text, in order."""
-    labels = []
-    for match in re.finditer(r"<marimo-tabs\b[^>]*data-tabs='([^']*)'", html):
-        raw = json.loads(html_module.unescape(match.group(1)))
-        labels.append([re.sub(r"<[^>]+>", "", label).strip() for label in raw])
-    return labels
-
-
 def _section(page: str, heading: str) -> tuple[int, str]:
     """The index and HTML of the first cell after the one headed ``heading`` that draws."""
     cells = session_cells(page)
@@ -233,34 +246,52 @@ def _section(page: str, heading: str) -> tuple[int, str]:
         index for index, cell in enumerate(cells) if f">{heading}</h2>" in _cell_html(cell)
     ]
     for index in range(start + 1, len(cells)):
-        if images[index] or "<marimo-tabs" in _cell_html(cells[index]):
+        if images[index] or "<marimo-accordion" in _cell_html(cells[index]):
             return index, _cell_html(cells[index])
     raise AssertionError(f"no drawing cell after {heading}")
 
 
-def test_every_table_is_in_a_tab_beside_the_figure_it_belongs_to(summary_page: str) -> None:
-    """A table is a tab of its section; the figure is the tab shown first.
+# Every table the page draws on `summary_page`, each folded after the figure
+# that draws it. The runtime table at the foot of the page is folded too; this
+# fixture writes no run metadata, so there it is its note that is checked.
+SUMMARY_TABLES_AFTER_THEIR_FIGURE = (
+    "Accuracy by coverage",
+    "TP/FP QUAL summary",
+    "GQ/DP by coverage",
+    "Pareto points",
+    "coverage points without a Mendelian row",
+    "Caller output vs truth by coverage",
+)
+
+
+def test_every_table_is_folded_after_the_figure_it_belongs_to(summary_page: str) -> None:
+    """A table is folded in its section, after the figure; nothing is in a tab.
 
     The page used to end on one cell of four tables under their own headings,
     after every figure -- so "Caller output vs truth trend table" and the
     Pareto's unmatched points read as sections that had lost their figures.
+    Then each sat in a "Table:" tab beside its figure. Now each is folded
+    after it, behind the control the per-sample page folds its tables behind.
     """
-    images = cell_images(summary_page)
-    tables = 0
-    for index, cell in enumerate(session_cells(summary_page)):
-        html = _cell_html(cell)
-        count = html.count("<marimo-table")
-        if not count:
-            continue
-        tables += count
-        assert "<marimo-table" not in _outside_tabs(html), index
-        assert images[index], f"cell {index} holds a table without its figure"
-        for labels in _tab_labels(html):
-            assert labels[0] in {"Figure", "Figures"}, labels
-            assert all(label.startswith("Table: ") for label in labels[1:]), labels
-    # Accuracy trends, TP/FP QUAL summary, the Pareto points, the coverage
-    # points without a Mendelian row, and the caller output trend.
-    assert tables >= 5, tables
+    assert_every_table_is_folded(summary_page, after_figure=SUMMARY_TABLES_AFTER_THEIR_FIGURE)
+    assert "<marimo-tabs" not in "".join(
+        _cell_html(cell) for cell in session_cells(summary_page)
+    )
+
+
+def test_each_folded_table_keeps_its_tsv_download_in_view(summary_page: str) -> None:
+    visible = " ".join(
+        _readable(_outside_accordions(_cell_html(cell))) for cell in session_cells(summary_page)
+    )
+    for name in SUMMARY_TABLES_AFTER_THEIR_FIGURE:
+        assert f"Download {name} TSV" in visible, name
+
+
+def test_the_summary_page_keeps_its_empty_state_notes_in_view(
+    summary_page: str, empty_summary_page: str
+) -> None:
+    assert_empty_states_in_view(summary_page, ("Runtime data are not available yet.",))
+    assert_empty_states_in_view(empty_summary_page, ("Runtime data are not available yet.",))
 
 
 def test_the_pareto_is_drawn_and_says_it_is_one_point_per_caller(summary_page: str) -> None:
@@ -270,7 +301,7 @@ def test_the_pareto_is_drawn_and_says_it_is_one_point_per_caller(summary_page: s
     readable = _readable(html)
     assert "one point per caller" in readable
     assert "300x" in readable
-    labels = [label for group in _tab_labels(html) for label in group]
+    labels = _folded_table_labels(html)
     assert any("without a Mendelian row" in label for label in labels), labels
 
 
@@ -278,7 +309,7 @@ def test_the_pareto_says_which_regions_both_axes_cover(summary_page: str) -> Non
     """Under the figure, from the strata its rows carry, not from the page's dropdown."""
     index, html = _section(summary_page, "Pareto: GIAB error vs Mendelian violation rate")
 
-    drawn = _readable(_outside_tabs(html)) + _readable(
+    drawn = _readable(_outside_accordions(html)) + _readable(
         html[html.index("Drawn:") :] if "Drawn:" in html else ""
     )
     assert f"both axes over {TRIO_STRATUM}" in drawn
@@ -344,11 +375,13 @@ def test_caller_output_vs_truth_draws_its_five_panels(summary_page: str) -> None
     index, html = _section(summary_page, "Caller output vs GIAB truth")
 
     assert len(cell_images(summary_page)[index]) == 5
-    assert "<marimo-tabs" in html
+    assert "Caller output vs truth by coverage" in _folded_table_labels(html)
 
 
 def _visible(page: str) -> str:
-    return _readable("".join(_outside_tabs(_cell_html(cell)) for cell in session_cells(page)))
+    return _readable(
+        "".join(_outside_accordions(_cell_html(cell)) for cell in session_cells(page))
+    )
 
 
 def _names(visible: str, name: str) -> bool:
@@ -648,7 +681,7 @@ def test_the_qual_controls_select_the_figure_drawn(qual_control_pages) -> None:
         assert drawn == expected[controls], controls
 
 
-def test_the_qual_tab_holds_the_rows_of_the_selected_y_scale(qual_control_pages) -> None:
+def test_the_qual_table_holds_the_rows_of_the_selected_y_scale(qual_control_pages) -> None:
     _results_root, pages = qual_control_pages
     for (y_scale, _capped, _fliers), page in pages.items():
         [rows] = [
@@ -683,7 +716,7 @@ def test_an_empty_page_says_the_inputs_are_not_available(empty_summary_page: str
     assert "0 rows" not in visible
 
 
-def test_a_refused_table_of_missing_points_is_named_in_its_tab(tmp_path: Path) -> None:
+def test_a_refused_table_of_missing_points_is_named_in_its_place(tmp_path: Path) -> None:
     results_root = tmp_path / "results"
     _write_summary_tables(results_root)
     missing = results_root / "trio_benchmark" / "tables" / "trio_summary_pareto_missing.tsv"
@@ -694,6 +727,8 @@ def test_a_refused_table_of_missing_points_is_named_in_its_tab(tmp_path: Path) -
     assert failed_cells(page) == []
     index, html = _section(page, "Pareto: GIAB error vs Mendelian violation rate")
     assert cell_images(page)[index]
-    readable = _readable(html)
+    # In view, where the table would be folded: a refusal is never folded away.
+    readable = _readable(_outside_accordions(html))
     assert "trio_summary_pareto_missing.tsv" in readable
     assert "checksum" in readable
+    assert "coverage points without a Mendelian row" not in _folded_table_labels(html)
