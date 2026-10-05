@@ -645,6 +645,11 @@ def is_ready_sdf(sdf_dir: Path) -> bool:
     )
 
 
+# Container paths a mounted directory may neither cover nor lie inside: the
+# workspace, and hap.py's own installation, which a mount at /opt would hide.
+RESERVED_CONTAINER_PATHS = (WORKSPACE_MOUNT, "/opt/hap.py")
+
+
 def _inside_workspace(path: Path, workspace: Path) -> bool:
     """Whether hap.py's container sees this path as given: relative, and not
     climbing out of the workspace it mounts at /workspace."""
@@ -654,17 +659,63 @@ def _inside_workspace(path: Path, workspace: Path) -> bool:
     return not parts or parts[0] != ".."
 
 
+def _lexically_within(path: str, directory: str) -> bool:
+    relative = Path(os.path.relpath(path, directory))
+    return not relative.parts or relative.parts[0] != os.pardir
+
+
 def container_argument(path: Path, *, workspace: Path) -> str:
     """The spelling of a path inside hap.py's container.
 
     A relative path inside the workspace is passed as written, since the
-    container works in /workspace. Anything else -- a data disk a machine
-    configuration names by absolute path, a relative path that climbs out --
-    is passed absolute, at the place `container_volumes` mounts it.
+    container works in /workspace, and so is an absolute one inside it,
+    made relative. Anything else -- a data disk a machine configuration
+    names by absolute path, a relative path that climbs out -- is passed
+    absolute, at the place `container_volumes` mounts it.
     """
     if _inside_workspace(path, workspace):
         return str(path)
-    return os.path.normpath(Path(workspace) / path)
+    absolute = os.path.normpath(Path(workspace) / path)
+    if _lexically_within(absolute, os.path.normpath(workspace)):
+        return Path(os.path.relpath(absolute, workspace)).as_posix()
+    return absolute
+
+
+def _directories_to_mount(path: Path, workspace: Path) -> list[str]:
+    """The host directories hap.py's container needs to read or write ``path``.
+
+    Its own directory, when it lies outside the workspace; and, when links
+    lead outside the workspace, the directory of what it resolves to -- as
+    project_config resolves the mounts it declares -- since a link to a disk
+    the container does not see is a missing file inside it.
+    """
+    root = os.path.normpath(workspace)
+    lexical = os.path.normpath(Path(workspace) / path)
+    directories = []
+    if not _lexically_within(lexical, root):
+        directories.append(os.path.dirname(lexical))
+    real = os.path.realpath(lexical)
+    if real != lexical and not _lexically_within(real, os.path.realpath(root)):
+        directories.append(os.path.dirname(real))
+    return directories
+
+
+def _refuse_unmountable(directory: str, path: Path) -> None:
+    def refused(why: str) -> InputValidationError:
+        return InputValidationError(
+            f"hap.py's container cannot mount {directory}, the directory of {path}: {why}. "
+            "Move the file, or name it through a directory the container can mount.",
+            code="CONTAINER_MOUNT_REFUSED",
+            context={"directory": directory, "path": str(path)},
+        )
+
+    if ":" in directory:
+        raise refused("podman --volume cannot pass a path containing ':'")
+    if directory == os.sep:
+        raise refused("the file lies directly under '/', which is never mounted")
+    for reserved in RESERVED_CONTAINER_PATHS:
+        if _lexically_within(directory, reserved) or _lexically_within(reserved, directory):
+            raise refused(f"it would cover or lie inside {reserved}, which the container needs")
 
 
 def container_volumes(
@@ -675,18 +726,26 @@ def container_volumes(
 ) -> list[str]:
     """The `-v` arguments hap.py's container needs to see every path it is given.
 
-    The workspace at /workspace, as always; and the directory holding each
-    path outside it, at its own host path -- read-only for an input, writable
-    for an output -- so that index files beside an input are found too.
+    The workspace at /workspace, as always; and each directory a path needs
+    outside it (`_directories_to_mount`), at its own host path -- read-only
+    for an input, writable for an output -- so that index files beside an
+    input are found too. A directory podman cannot pass, '/', or one that
+    would cover the workspace or hap.py's installation is refused.
     """
+    if ":" in str(workspace):
+        raise InputValidationError(
+            f"hap.py's container cannot mount the workspace {workspace}: podman --volume "
+            "cannot pass a path containing ':'.",
+            code="CONTAINER_MOUNT_REFUSED",
+            context={"workspace": str(workspace)},
+        )
     modes: dict[str, str] = {}
     for paths, mode in ((inputs, "ro"), (outputs, "rw")):
         for path in paths:
-            if _inside_workspace(path, workspace):
-                continue
-            directory = os.path.dirname(container_argument(path, workspace=workspace))
-            if modes.get(directory) != "rw":
-                modes[directory] = mode
+            for directory in _directories_to_mount(path, workspace):
+                _refuse_unmountable(directory, path)
+                if modes.get(directory) != "rw":
+                    modes[directory] = mode
     volumes = ["-v", f"{workspace}:{WORKSPACE_MOUNT}"]
     for directory, mode in sorted(modes.items()):
         volumes.extend(["-v", f"{directory}:{directory}:{mode}"])
@@ -853,6 +912,16 @@ def run_happy_jobs(
         pending_jobs.append(job)
     if not pending_jobs:
         return
+    # Every job's container is checked before the first runs, so a path no
+    # container can mount stops the sitting before it starts, not halfway.
+    for job in pending_jobs:
+        build_happy_command(
+            plan=plan,
+            job=job,
+            happy_image=happy_image,
+            sdf_dir=sdf_dir,
+            threads=budget.threads_per_job,
+        )
     print(f"Resource budget: {describe_resource_budget(budget)}", flush=True)
     if budget.jobs == 1:
         for job in pending_jobs:
@@ -2364,24 +2433,28 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "vcfeval_sdf (the runner builds it there on its first run), or pass "
                 "--sdf-dir."
             )
-        if not args.skip_sdf:
-            prepare_vcfeval_template(
+        try:
+            if not args.skip_sdf:
+                prepare_vcfeval_template(
+                    happy_image=args.happy_image,
+                    sdf_dir=sdf_dir,
+                    reference_fasta=plan.reference_fasta,
+                    force=args.force_sdf,
+                )
+            run_happy_jobs(
+                plan=plan,
+                samples=samples,
+                callers=callers,
+                coverages=coverages,
+                seeds=seeds,
                 happy_image=args.happy_image,
                 sdf_dir=sdf_dir,
-                reference_fasta=plan.reference_fasta,
-                force=args.force_sdf,
+                budget=resource_budget,
+                force=args.force,
             )
-        run_happy_jobs(
-            plan=plan,
-            samples=samples,
-            callers=callers,
-            coverages=coverages,
-            seeds=seeds,
-            happy_image=args.happy_image,
-            sdf_dir=sdf_dir,
-            budget=resource_budget,
-            force=args.force,
-        )
+        except PipelineError as error:
+            print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)
+            return error.exit_code
 
     entries = matrix_entries(
         plan=plan,

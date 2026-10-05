@@ -1794,3 +1794,142 @@ def test_tables_that_record_no_run_config_are_adopted(tmp_path: Path, machine, m
     )
 
     assert _skip_happy_run(config, machine) == 0
+
+
+# -- what hap.py's container mounts, at the edges ---------------------------------
+
+
+def _volumes(command: list[str]) -> list[str]:
+    return [command[index + 1] for index, token in enumerate(command) if token == "-v"]
+
+
+def test_a_relative_path_that_climbs_out_of_the_workspace_is_mounted(tmp_path: Path) -> None:
+    """`../disk/x` is not under /workspace in the container: it is named
+    absolutely and its directory mounted at its own path."""
+    workspace = tmp_path / "study"
+    workspace.mkdir()
+    climbing = Path("../disk/truth.vcf.gz")
+
+    assert coverage_benchmarks.container_argument(climbing, workspace=workspace) == str(
+        tmp_path / "disk" / "truth.vcf.gz"
+    )
+    assert coverage_benchmarks.container_volumes(
+        inputs=(climbing,), outputs=(), workspace=workspace
+    ) == ["-v", f"{workspace}:/workspace", "-v", f"{tmp_path / 'disk'}:{tmp_path / 'disk'}:ro"]
+
+
+def test_an_absolute_path_inside_the_workspace_is_not_mounted_again(tmp_path: Path) -> None:
+    workspace = tmp_path / "study"
+    workspace.mkdir()
+    inside = workspace / "results" / "x.vcf.gz"
+
+    assert coverage_benchmarks.container_argument(inside, workspace=workspace) == (
+        "results/x.vcf.gz"
+    )
+    assert coverage_benchmarks.container_volumes(
+        inputs=(inside,), outputs=(), workspace=workspace
+    ) == ["-v", f"{workspace}:/workspace"]
+
+
+def test_a_symlink_out_of_the_workspace_has_its_target_mounted(tmp_path: Path) -> None:
+    """Followed inside the container, a link to a disk the container does not
+    see is a missing file. Its target's directory is mounted, as
+    project_config resolves the mounts it declares."""
+    workspace = tmp_path / "study"
+    disk = tmp_path / "disk"
+    (disk / "genomes").mkdir(parents=True)
+    (disk / "genomes" / "ref.fa").write_text(">chr1\nA\n")
+    workspace.mkdir()
+    (workspace / "source").symlink_to(disk)
+
+    reference = Path("source/genomes/ref.fa")
+    assert coverage_benchmarks.container_argument(reference, workspace=workspace) == str(reference)
+    assert f"{disk / 'genomes'}:{disk / 'genomes'}:ro" in coverage_benchmarks.container_volumes(
+        inputs=(reference,), outputs=(), workspace=workspace
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "words"),
+    [
+        ("/scratch/a:b/truth.vcf.gz", "':'"),
+        ("/truth.vcf.gz", "'/'"),
+        ("/opt/ref.fa", "/opt/hap.py"),
+    ],
+)
+def test_a_directory_hap_py_s_container_cannot_mount_is_refused(
+    tmp_path: Path, path: str, words: str
+) -> None:
+    from snp_pipeline.errors import InputValidationError
+
+    workspace = tmp_path / "study"
+    workspace.mkdir()
+
+    with pytest.raises(InputValidationError) as raised:
+        coverage_benchmarks.container_volumes(
+            inputs=(Path(path),), outputs=(), workspace=workspace
+        )
+
+    assert raised.value.code == "CONTAINER_MOUNT_REFUSED"
+    assert words in str(raised.value)
+    assert path in str(raised.value)
+
+
+def test_the_sdf_template_is_built_with_the_reference_s_disk_mounted(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """rtg format reads the reference and writes the SDF: a reference on a
+    disk outside the workspace is mounted read-only, the SDF's directory
+    writable, and both are named where they are mounted."""
+    workspace = tmp_path / "study"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+    reference = tmp_path / "references" / "ref.fa"
+    reference.parent.mkdir()
+    reference.write_text(">chr1\nA\n")
+    sdf = tmp_path / "derived" / "ref.sdf"
+    commands: list[list[str]] = []
+
+    def fake_run(command, check):
+        commands.append(list(command))
+        sdf.mkdir(parents=True)
+        (sdf / "done").write_text("")
+        (sdf / "mainIndex").write_text("")
+
+    monkeypatch.setattr(coverage_benchmarks.subprocess, "run", fake_run)
+
+    coverage_benchmarks.prepare_vcfeval_template(
+        happy_image="image", sdf_dir=sdf, reference_fasta=reference, force=False
+    )
+
+    [command] = commands
+    volumes = _volumes(command)
+    assert volumes[0] == f"{workspace}:/workspace"
+    assert f"{reference.parent}:{reference.parent}:ro" in volumes
+    assert f"{sdf.parent}:{sdf.parent}:rw" in volumes
+    assert command[-3:] == ["-o", str(sdf), str(reference)]
+
+
+def test_the_runner_reports_an_unmountable_input_by_its_code(
+    tmp_path: Path, machine, monkeypatch, capsys
+) -> None:
+    """A refusal on the way to hap.py ends the run with its code, before podman."""
+    import yaml
+
+    monkeypatch.chdir(tmp_path)
+    machine_path = Path(machine.path)
+    raw = yaml.safe_load(machine_path.read_text(encoding="utf-8"))
+    raw["references"]["grch38_giab"]["vcfeval_sdf"] = "/ref.sdf"
+    machine_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    monkeypatch.setattr(
+        coverage_benchmarks.subprocess,
+        "run",
+        lambda *args, **kwargs: pytest.fail("podman was run"),
+    )
+
+    code = coverage_benchmarks.main(
+        ["--config", str(_write_run_config(tmp_path)), "--machine-config", str(machine_path)]
+    )
+
+    assert code != 0
+    assert "ERROR [CONTAINER_MOUNT_REFUSED]" in capsys.readouterr().err
