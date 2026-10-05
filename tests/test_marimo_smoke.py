@@ -1847,38 +1847,37 @@ def test_the_snp_qual_filter_shows_caller_labels_not_caller_keys(
     assert "marimo-number" in section
 
 
+# Every table the trio page draws on `trio_page_with_tables`. The first are
+# folded in the panel of the figure that draws them, after it; the rest under
+# their heading. The best-GQ-threshold tables fold the same way as the QUAL
+# ones, and need a genotype-quality histogram table this fixture does not write.
+TRIO_TABLES_AFTER_THEIR_FIGURE = (
+    "Caller runtime and memory",
+    "SNP caller overlap",
+    "INDEL caller overlap",
+    "SNP best QUAL thresholds",
+    "INDEL best QUAL thresholds",
+)
+TRIO_TABLES_IN_PLACE = (
+    "Raw accuracy counts",
+    "False-negative SNPs",
+)
+
+
 def test_every_trio_table_is_folded_behind_a_control_that_names_it(
     trio_page_with_tables: str,
 ) -> None:
     """A reader opens a table; the page does not open every one of them for her.
 
-    Every `mo.ui.table` on the page sits inside an accordion whose label says
-    which table it holds. The figures, the download buttons and the notes that
-    say a panel has no data stay outside, where they are seen without a click.
+    Every table on the page sits inside an accordion whose label says which
+    table it holds. The figures, the download buttons and the notes that say a
+    panel has no data stay outside, where they are seen without a click.
     """
-    import html as html_module  # noqa: PLC0415
-
-    tables = 0
-    labels: list[str] = []
-    for cell in session_cells(trio_page_with_tables):
-        html = _cell_html(cell)
-        tables += html.count("<marimo-table")
-        assert "<marimo-table" not in _outside_accordions(html)
-        # An accordion's labels are HTML inside JSON inside an attribute.
-        readable = html_module.unescape(html_module.unescape(html)).replace("\\u003c", "<")
-        labels.extend(re.findall(r"Show table: ([^<]+?) \(\d+ rows\)", readable))
-    # Runtime, raw accuracy counts, two caller overlaps, two QUAL sweep best
-    # thresholds and the false-negative inspection.
-    assert tables >= 7, tables
-    assert len(labels) == tables, labels
-    for name in (
-        "Caller runtime and memory",
-        "Raw accuracy counts",
-        "SNP caller overlap",
-        "False-negative SNPs",
-        "SNP best QUAL thresholds",
-    ):
-        assert name in labels, (name, labels)
+    assert_every_table_is_folded(
+        trio_page_with_tables,
+        after_figure=TRIO_TABLES_AFTER_THEIR_FIGURE,
+        in_place=TRIO_TABLES_IN_PLACE,
+    )
 
 
 def test_the_trio_page_keeps_its_empty_state_notes_in_view(tmp_path: Path) -> None:
@@ -1890,18 +1889,18 @@ def test_the_trio_page_keeps_its_empty_state_notes_in_view(tmp_path: Path) -> No
         label="empty",
     )
 
-    assert failed_cells(page) == []
-    visible = "".join(_outside_accordions(_cell_html(cell)) for cell in session_cells(page))
-    for note in (
-        "No accuracy data.",
-        "No accuracy rows for this selection.",
-        "No SNP QUAL values for this selection, so there is nothing to filter.",
-        "No run metadata found for this selection.",
-        "No false-negative SNP list for this selection.",
-        "No QUAL sweep data.",
-        "No GQ sweep data.",
-    ):
-        assert note in visible, note
+    assert_empty_states_in_view(
+        page,
+        (
+            "No accuracy data.",
+            "No accuracy rows for this selection.",
+            "No SNP QUAL values for this selection, so there is nothing to filter.",
+            "No run metadata found for this selection.",
+            "No false-negative SNP list for this selection.",
+            "No QUAL sweep data.",
+            "No GQ sweep data.",
+        ),
+    )
 
 
 def test_the_trio_page_caps_its_axes_through_the_tested_helpers() -> None:
