@@ -31,8 +31,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import re
 import sys
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -117,16 +118,71 @@ def caller_wrapper(caller: str) -> ToolkitScript:
 def recorded_command(command: Iterable[str]) -> list[str]:
     """``command`` as a record names it: toolkit scripts by their place in the toolkit.
 
-    Every argument that spells this toolkit's scripts directory -- on its own,
-    or inside a shell string as FreeBayes' pipeline is -- spells ``./scripts/``
-    instead. Nothing else changes, a command that names no toolkit script comes
-    back as it was, and a recorded command records as itself.
+    A script is rewritten to ``./scripts/<name>`` where it stands alone: as a
+    whole argument, or as a whole token of a shell string such as FreeBayes'
+    pipeline, bare or quoted the way the shell quotes it. The toolkit's path
+    anywhere else -- inside another path, after an option's ``=``, naming a
+    file that is not one of its scripts -- is data and stays as it is. A command
+    that names no toolkit script comes back as it was, and a recorded command
+    records as itself.
     """
-    prefix = f"{toolkit_root() / SCRIPTS_DIRECTORY}/"
+    scripts = toolkit_root() / SCRIPTS_DIRECTORY
     return [
-        part.replace(prefix, RECORDED_PREFIX) if isinstance(part, str) else part
+        _recorded_argument(part, scripts) if isinstance(part, str) else part
         for part in command
     ]
+
+
+def _recorded_argument(argument: str, scripts: Path) -> str:
+    name = _script_name(argument, scripts)
+    if name is not None:
+        return f"{RECORDED_PREFIX}{name}"
+    for pattern, render in _token_patterns(scripts):
+        argument = pattern.sub(
+            lambda match: (
+                render(match.group("name"))
+                if _script_name(f"{scripts}/{match.group('name')}", scripts) is not None
+                else match.group(0)
+            ),
+            argument,
+        )
+    return argument
+
+
+@cache
+def _token_patterns(scripts: Path) -> tuple[tuple[re.Pattern[str], Callable[[str], str]], ...]:
+    """A script's path as one whole token of a shell string: bare, or quoted."""
+    name = r"(?P<name>[^/\s']+)"
+    whole = (r"(?<!\S)", r"(?!\S)")
+    # The opening quote and the directory, as _shell_quoted spells them.
+    quoted_directory = _shell_quoted(f"{scripts}/")[:-1]
+    return (
+        (
+            re.compile(whole[0] + re.escape(quoted_directory) + name + "'" + whole[1]),
+            lambda script: f"'{RECORDED_PREFIX}{script}'",
+        ),
+        (
+            re.compile(whole[0] + re.escape(f"{scripts}/") + name + whole[1]),
+            lambda script: f"{RECORDED_PREFIX}{script}",
+        ),
+    )
+
+
+def _shell_quoted(value: str) -> str:
+    """``value`` single-quoted, as the population runners quote a pipeline's words."""
+    return "'" + value.replace("'", "'\"'\"'") + "'"
+
+
+def _script_name(argument: str, scripts: Path) -> str | None:
+    """The file name, when ``argument`` is exactly the path of one of the scripts."""
+    prefix = f"{scripts}/"
+    if not argument.startswith(prefix):
+        return None
+    name = argument[len(prefix) :]
+    path = scripts / name
+    if not name or "/" in name or not path.is_file() or not os.access(path, os.X_OK):
+        return None
+    return name
 
 
 def main(argv: list[str] | None = None) -> int:

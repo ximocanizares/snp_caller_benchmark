@@ -178,6 +178,69 @@ def test_a_recorded_command_names_the_wrapper_by_its_place_in_the_toolkit() -> N
     assert recorded_command(["bcftools", "norm"]) == ["bcftools", "norm"]
 
 
+def test_a_recorded_command_rewrites_only_a_wrapper_path_standing_alone() -> None:
+    """The toolkit's path inside another path, after an option's `=`, or naming
+    a file that is not one of its scripts is data, and stays as it is."""
+    wrapper = caller_wrapper("gatk")
+    scripts = f"{TOOLKIT}/scripts"
+    untouched = [
+        f"/backup{wrapper.path}",
+        f"--intervals={wrapper.path}",
+        f"{scripts}/regions.bed",
+        f"{wrapper.path}.bak",
+        f"{scripts}/",
+        f"cat '/backup{wrapper.path}' {scripts}/regions.bed --x={wrapper.path}",
+        f"cat {wrapper.path}x '{wrapper.path}x'",
+    ]
+
+    assert recorded_command(untouched) == untouched
+
+
+def test_a_wrapper_token_in_a_shell_string_is_rewritten_bare_or_quoted() -> None:
+    wrapper = caller_wrapper("freebayes")
+
+    recorded = recorded_command(
+        [
+            f"{wrapper.path} --version",
+            f"set -o pipefail; '{wrapper.path}' '--targets' 'a.bed'\t| bgzip",
+        ]
+    )
+
+    assert recorded == [
+        "./scripts/run_freebayes.sh --version",
+        "set -o pipefail; './scripts/run_freebayes.sh' '--targets' 'a.bed'\t| bgzip",
+    ]
+
+
+def test_a_toolkit_path_with_a_quote_is_still_recorded_by_its_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FreeBayes' pipeline quotes the wrapper the shell's way, so a quote in the
+    toolkit's path is escaped inside it; that spelling is still the wrapper."""
+    from snp_pipeline import pop_freebayes
+
+    toolkit = tmp_path / "it's a toolkit"
+    (toolkit / "scripts").mkdir(parents=True)
+    script = toolkit / "scripts" / "run_freebayes.sh"
+    script.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+    script.chmod(0o755)
+    monkeypatch.setattr(toolkit_scripts, "toolkit_root", lambda: toolkit)
+    pipeline = (
+        pop_freebayes._shell_join([str(script), "--targets", "a.bed"])
+        + " | bgzip -c > 'raw.vcf.gz'"
+    )
+    assert "'\"'\"'" in pipeline
+
+    recorded = recorded_command(["bash", "-c", pipeline, str(script)])
+
+    assert recorded == [
+        "bash",
+        "-c",
+        "'./scripts/run_freebayes.sh' '--targets' 'a.bed' | bgzip -c > 'raw.vcf.gz'",
+        "./scripts/run_freebayes.sh",
+    ]
+
+
 def test_the_command_line_prints_where_this_side_keeps_each_script(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
