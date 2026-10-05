@@ -14,7 +14,7 @@ def _():
     from snp_pipeline.errors import ComparisonError
     from snp_pipeline.reporting.accuracy import CALLER_COLORS, CALLER_LABELS
     from snp_pipeline.reporting.caller_labels import caller_label
-    from snp_pipeline.reporting.dashboard_views import caller_table
+    from snp_pipeline.reporting.dashboard_views import folded_table
     from snp_pipeline.reporting.export import figure_to_svg_bytes, rows_to_tsv_bytes
     from snp_pipeline.reporting.mendelian_tables import (
         MENDELIAN_TABLE_COMMAND,
@@ -43,9 +43,9 @@ def _():
         ComparisonError,
         MENDELIAN_TABLE_COMMAND,
         caller_label,
-        caller_table,
         denovo_rows_at,
         figure_to_svg_bytes,
+        folded_table,
         genotype_pattern_rows_at,
         genotype_quality_rows,
         gq_rows_at,
@@ -665,7 +665,7 @@ def _(
 
 
 @app.cell
-def _(caller_table, mo, quality_filter_rows):
+def _(folded_table, mo, quality_filter_rows):
     mo.vstack(
         [
             mo.md("## QUAL filter effect"),
@@ -676,7 +676,7 @@ def _(caller_table, mo, quality_filter_rows):
                 "trio member passes. `sites_removed_by_qual = 0` means the "
                 "selected threshold did not remove any trio allele sites."
             ),
-            caller_table(quality_filter_rows)
+            folded_table("QUAL filter effect", quality_filter_rows)
             if quality_filter_rows
             else mo.md("_No sweep rows for the current selection._"),
         ]
@@ -685,7 +685,7 @@ def _(caller_table, mo, quality_filter_rows):
 
 
 @app.cell
-def _(caller_table, mo, summary_table_rows):
+def _(mo):
     mo.vstack(
         [
             mo.md("## Violation statistics"),
@@ -694,9 +694,6 @@ def _(caller_table, mo, summary_table_rows):
                 "members have a genotype under the standard reading: a member "
                 "with no VCF row at the position is `0/0`."
             ),
-            caller_table(summary_table_rows)
-            if summary_table_rows
-            else mo.md("_No summary rows for the current selection._"),
         ]
     )
     return
@@ -770,7 +767,7 @@ def _(CALLER_LABELS, all_records, mo, plt):
 
 
 @app.cell
-def _(CALLER_LABELS, all_records, mo, plt):
+def _(CALLER_LABELS, all_records, folded_table, mo, plt, summary_table_rows):
     _records = [_record for _record in all_records if _record.variant_type == "ALL"]
     # Same reason as above: truth alone is not a comparison.
     if not any(_record.caller != "truth" for _record in _records):
@@ -810,15 +807,26 @@ def _(CALLER_LABELS, all_records, mo, plt):
         _axis.legend()
         _figure.tight_layout()
         _category_figure = _figure
-    _category_figure if _category_figure is not None else mo.md(
-        "_No violation-category figure: the precomputed tables for this "
-        "selection were not read._"
+    mo.vstack(
+        [
+            _category_figure
+            if _category_figure is not None
+            else mo.md(
+                "_No violation-category figure: the precomputed tables for this "
+                "selection were not read._"
+            ),
+            # What this figure and the violation-rate figure above both draw:
+            # one row per caller and variant type.
+            folded_table("Violation statistics", summary_table_rows)
+            if summary_table_rows
+            else mo.md("_No summary rows for the current selection._"),
+        ]
     )
     return
 
 
 @app.cell
-def _(caller_table, denovo_review_rows, mo):
+def _(denovo_review_rows, folded_table, mo):
     _rows = sorted(
         denovo_review_rows,
         key=lambda _row: (
@@ -846,7 +854,7 @@ def _(caller_table, denovo_review_rows, mo):
                 "likely missed parental allele by the caller; "
                 "`child_truth_lacks_allele` is a likely child false positive."
             ),
-            caller_table(_rows)
+            folded_table("De novo candidates", _rows)
             if _rows
             else mo.md("_No de novo candidates for the current selection._"),
         ]
@@ -855,7 +863,7 @@ def _(caller_table, denovo_review_rows, mo):
 
 
 @app.cell
-def _(caller_table, mo, testability_rows):
+def _(folded_table, mo, testability_rows):
     _rows = sorted(
         testability_rows,
         key=lambda _row: (
@@ -874,7 +882,7 @@ def _(caller_table, mo, testability_rows):
                 "are equal, all non-retained truth-testable sites are absent from "
                 "the caller rather than present with unusable trio genotypes."
             ),
-            caller_table(_rows)
+            folded_table("Testability against truth", _rows)
             if _rows
             else mo.md("_No testability rows for the current selection._"),
         ]
@@ -883,7 +891,7 @@ def _(caller_table, mo, testability_rows):
 
 
 @app.cell
-def _(caller_table, genotype_quality_table_rows, mo):
+def _(folded_table, genotype_quality_table_rows, mo):
     _rows = sorted(
         genotype_quality_table_rows,
         key=lambda _row: (
@@ -910,7 +918,7 @@ def _(caller_table, genotype_quality_table_rows, mo):
                 "becomes the complaint, this is the family to precompute "
                 "next."
             ),
-            caller_table(_rows)
+            folded_table("Genotype quality statistics", _rows)
             if _rows
             else mo.md("_No per-variant quality table read._"),
         ]
@@ -919,7 +927,7 @@ def _(caller_table, genotype_quality_table_rows, mo):
 
 
 @app.cell
-def _(CALLER_LABELS, caller_table, gq_rows, mo, plt):
+def _(CALLER_LABELS, folded_table, gq_rows, mo, plt):
     _rows = [
         _row
         for _row in gq_rows
@@ -952,13 +960,15 @@ def _(CALLER_LABELS, caller_table, gq_rows, mo, plt):
         _axis.set_ylim(bottom=0)
         _axis.legend()
         _figure.tight_layout()
-        _gq_body = mo.vstack([_figure, caller_table(_rows)])
+        _gq_body = mo.vstack(
+            [_figure, folded_table("Violation rate by minimum trio GQ", _rows)]
+        )
     mo.vstack([mo.md("## Violation rate by minimum trio GQ"), _gq_body])
     return
 
 
 @app.cell
-def _(caller_table, genotype_pattern_rows, mo):
+def _(folded_table, genotype_pattern_rows, mo):
     _rows = sorted(
         [_row for _row in genotype_pattern_rows if _row["is_testable"]],
         key=lambda _row: (
@@ -976,7 +986,7 @@ def _(caller_table, genotype_pattern_rows, mo):
                 "means the caller genotypes are Mendelian-compatible within the "
                 "trio; it does not mean they match the GIAB truth genotypes."
             ),
-            caller_table(_rows)
+            folded_table("Genotype-pattern matrix", _rows)
             if _rows
             else mo.md("_No genotype-pattern rows for the current selection._"),
         ]
@@ -985,7 +995,7 @@ def _(caller_table, genotype_pattern_rows, mo):
 
 
 @app.cell
-def _(caller_table, load_violation_sites, mo, panel_callers, parts_root):
+def _(folded_table, load_violation_sites, mo, panel_callers, parts_root):
     violation_rows = []
     _violation_problems = []
     for _caller in panel_callers:
@@ -998,7 +1008,7 @@ def _(caller_table, load_violation_sites, mo, panel_callers, parts_root):
         "add `--violations-output` to the run that writes them._"
     )
     if violation_rows:
-        _violation_body = caller_table(violation_rows)
+        _violation_body = folded_table("Violation sites", violation_rows)
     mo.vstack(
         [
             mo.md("## Violation sites"),

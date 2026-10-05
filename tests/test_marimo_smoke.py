@@ -2631,3 +2631,62 @@ def test_the_ibs_page_keeps_its_empty_state_notes_in_view(tmp_path: Path) -> Non
     )
 
 
+# Appended to tests/test_marimo_smoke.py: every other dashboard folds its tables
+# the way the GIAB trio page does, on the fixtures its own tests render it on.
+
+MENDELIAN_TABLES_AFTER_THEIR_FIGURE = (
+    # Under the violation-category figure; it and the violation-rate figure
+    # above it draw these rows.
+    "Violation statistics",
+    "Violation rate by minimum trio GQ",
+)
+MENDELIAN_TABLES_IN_PLACE = (
+    "QUAL filter effect",
+    "De novo candidates",
+    "Testability against truth",
+    "Genotype quality statistics",
+    "Genotype-pattern matrix",
+    "Violation sites",
+)
+
+
+def test_every_mendelian_table_is_folded_behind_a_control_that_names_it(
+    tmp_path: Path,
+) -> None:
+    page = _export_notebook(
+        Path(__file__).resolve().parents[1] / "marimo" / "mendelian_dashboard.py",
+        _build_two_caller_results(tmp_path),
+        tmp_path,
+        label="folded_tables",
+    )
+
+    assert_every_table_is_folded(
+        page,
+        after_figure=MENDELIAN_TABLES_AFTER_THEIR_FIGURE,
+        in_place=MENDELIAN_TABLES_IN_PLACE,
+    )
+
+
+def test_the_mendelian_page_keeps_its_empty_state_notes_in_view(tmp_path: Path) -> None:
+    empty = tmp_path / "empty_results"
+    empty.mkdir()
+    page = _export_notebook(
+        Path(__file__).resolve().parents[1] / "marimo" / "mendelian_dashboard.py",
+        empty,
+        tmp_path,
+        label="empty_notes",
+    )
+
+    assert_empty_states_in_view(
+        page,
+        (
+            "No sweep rows for the current selection.",
+            "No summary rows for the current selection.",
+            "No de novo candidates for the current selection.",
+            "No testability rows for the current selection.",
+            "No per-variant quality table read.",
+            "No complete trio GQ data available for the selected calls.",
+            "No genotype-pattern rows for the current selection.",
+            "beside the swept tables; add --violations-output to the run that writes them.",
+        ),
+    )
