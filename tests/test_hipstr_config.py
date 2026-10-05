@@ -90,6 +90,7 @@ def coverage_benchmark_mapping(**full_coverage) -> dict:
             "query_cache_directory": "analysis_cache/full_query",
             **full_coverage,
         },
+        "outputs": {"tables_directory": "fixture/tables", "matrix": "fixture.matrix.local.yaml"},
     }
 
 

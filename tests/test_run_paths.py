@@ -465,6 +465,8 @@ def _plan(machine, layout: ResultsLayout, samples=("HG002", "HG003", "HG004")):
         downsampled_coverages=(5.0, 10.0, 15.0, 20.0, 30.0, 50.0),
         seeds=(42, 43, 44),
         layout=layout,
+        tables_directory=Path("fixture/tables"),
+        matrix_output=Path("fixture.matrix.local.yaml"),
     )
     return resolve_coverage_benchmark_plan(config, machine)
 

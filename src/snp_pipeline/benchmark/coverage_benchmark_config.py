@@ -21,7 +21,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import yaml
 
@@ -45,8 +45,10 @@ TOP_LEVEL_KEYS = (
     "region_stratum",
     "downsampled",
     "full_coverage",
+    "outputs",
 )
 DOWNSAMPLED_KEYS = ("coverages", "seeds")
+OUTPUT_KEYS = ("tables_directory", "matrix")
 # The per-sample fields of the machine's dataset this benchmark reads: the
 # regions the calls were made over and hap.py evaluates inside, and the truth.
 REGIONS_FIELD = "confident_bed"
@@ -67,6 +69,11 @@ class CoverageBenchmarkConfig:
     downsampled_coverages: tuple[float, ...]
     seeds: tuple[int, ...]
     layout: ResultsLayout
+    # Where this matrix's tables go, relative to the machine's results root;
+    # no other run config may write there.
+    tables_directory: Path
+    # The benchmark matrix it writes, resolved against this file's directory.
+    matrix_output: Path
 
     @property
     def coverages(self) -> tuple[float, ...]:
@@ -210,6 +217,31 @@ def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig
     layout = ResultsLayout.from_mapping(
         _required(raw, "full_coverage", path=path), where=str(path)
     )
+    outputs = _required(raw, "outputs", path=path)
+    if not isinstance(outputs, dict):
+        raise _invalid(path, "outputs", "must be a mapping of tables_directory and matrix.")
+    _refuse_unknown(outputs, OUTPUT_KEYS, path=path, prefix="outputs")
+    tables_directory = _required(outputs, "tables_directory", path=path, prefix="outputs")
+    tables_path = PurePosixPath(str(tables_directory))
+    if (
+        not isinstance(tables_directory, str)
+        or not tables_directory.strip()
+        or tables_path.is_absolute()
+        or ".." in tables_path.parts
+    ):
+        raise _invalid(
+            path,
+            "outputs.tables_directory",
+            f"is {tables_directory!r}; it must be a directory relative to the machine's "
+            "results root, without '..'.",
+        )
+    matrix = _required(outputs, "matrix", path=path, prefix="outputs")
+    if not isinstance(matrix, str) or not matrix.strip() or Path(matrix).is_absolute():
+        raise _invalid(
+            path,
+            "outputs.matrix",
+            f"is {matrix!r}; it must be a file name relative to this run config's directory.",
+        )
     if any(layout.is_full_coverage(value) for value in coverages):
         raise _invalid(
             path,
@@ -226,6 +258,8 @@ def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig
         downsampled_coverages=tuple(float(value) for value in coverages),
         seeds=tuple(seeds),
         layout=layout,
+        tables_directory=Path(tables_path),
+        matrix_output=path.parent / matrix,
     )
 
 
@@ -246,6 +280,11 @@ class CoverageBenchmarkPlan:
     @property
     def layout(self) -> ResultsLayout:
         return self.config.layout
+
+    @property
+    def tables_dir(self) -> Path:
+        """Where the run config's tables go on this machine."""
+        return self.results_root / self.config.tables_directory
 
     def region_bed(self, sample_id: str) -> Path:
         return self.region_beds[sample_id]

@@ -73,6 +73,8 @@ def fixture_plan(
             downsampled_coverages=(5.0, 10.0, 15.0, 20.0, 30.0, 50.0),
             seeds=(42, 43, 44),
             layout=layout,
+            tables_directory=Path("fixture/tables"),
+            matrix_output=Path("fixture.matrix.local.yaml"),
         ),
         results_root=Path("results"),
         reference_fasta=Path("source/reference.fa"),
@@ -1229,15 +1231,16 @@ def _run_config_mapping(**overrides) -> dict:
             "run_directory": "{sample_lower}_full",
             "query_cache_directory": "analysis_cache/full_query",
         },
+        "outputs": {"tables_directory": "fixture/tables", "matrix": "fixture.matrix.local.yaml"},
     }
     mapping.update(overrides)
     return mapping
 
 
-def _write_run_config(tmp_path: Path, **overrides) -> Path:
+def _write_run_config(tmp_path: Path, name: str = "coverage_benchmark.yaml", **overrides) -> Path:
     import yaml
 
-    path = tmp_path / "coverage_benchmark.yaml"
+    path = tmp_path / name
     path.write_text(yaml.safe_dump(_run_config_mapping(**overrides)), encoding="utf-8")
     return path
 
@@ -1335,7 +1338,7 @@ def test_a_skip_happy_run_builds_the_tables_of_the_run_config_s_matrix(
     assert not (tmp_path / "results").exists()
     assert recorded_results_layout(tables / "accuracy.tsv") == plan.layout
     summary = json.loads((tables / "coverage_benchmark_run_summary.json").read_text())
-    assert summary["run_config"]["path"] == str(config_path)
+    assert summary["run_config"]["path"] == coverage_benchmarks.cache_key(config_path)
     assert summary["results_layout"] == plan.layout.as_record()
     import yaml
 
@@ -1516,6 +1519,8 @@ def test_the_hap_py_command_mounts_data_outside_the_workspace(tmp_path: Path, ma
         downsampled_coverages=(10.0,),
         seeds=(42,),
         layout=SHARED_LAYOUT,
+        tables_directory=Path("fixture/tables"),
+        matrix_output=Path("fixture.matrix.local.yaml"),
     )
     plan = resolve_coverage_benchmark_plan(config, machine)
     job = coverage_benchmarks.BenchmarkJob(sample_id="HG002", caller="gatk", coverage=10.0, seed=42)
@@ -1686,3 +1691,106 @@ def test_a_cache_key_is_the_workspace_relative_path_inside_it_and_absolute_outsi
     assert key(Path("results/../results/./x.tsv")) == "results/x.tsv"
     assert key(Path("../disk/x.vcf.gz")) == f"{tmp_path}/disk/x.vcf.gz"
     assert key(tmp_path / "disk" / "x.vcf.gz") == f"{tmp_path}/disk/x.vcf.gz"
+
+
+# -- the run config owns its outputs, and no other config writes into them ----------
+
+
+def _skip_happy_run(config: Path, machine, *extra: str) -> int:
+    return coverage_benchmarks.main(
+        [
+            "--config",
+            str(config),
+            "--machine-config",
+            str(machine.path),
+            "--skip-happy",
+            "--skip-quality",
+            *extra,
+        ]
+    )
+
+
+def _ready_summaries(config_path: Path, machine) -> CoverageBenchmarkPlan:
+    from snp_pipeline.benchmark.coverage_benchmark_config import (
+        load_coverage_benchmark_config,
+        resolve_coverage_benchmark_plan,
+    )
+
+    plan = resolve_coverage_benchmark_plan(load_coverage_benchmark_config(config_path), machine)
+    _write_summaries(plan, ("HG002", "HG003"), ("freebayes", "gatk"), (5.0, 10.0, 300.0), (42, 43))
+    return plan
+
+
+def test_a_run_writes_its_tables_and_matrix_where_its_run_config_says(
+    tmp_path: Path, machine, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    config = _write_run_config(tmp_path)
+    _ready_summaries(config, machine)
+
+    assert _skip_happy_run(config, machine) == 0
+
+    tables = machine.results_root / "fixture" / "tables"
+    assert (tables / "accuracy.tsv").is_file()
+    assert (tmp_path / "fixture.matrix.local.yaml").is_file()
+    summary = json.loads((tables / "coverage_benchmark_run_summary.json").read_text())
+    assert summary["run_config"]["path"] == "coverage_benchmark.yaml"
+    assert not (machine.results_root / "trio_benchmark").exists()
+
+
+def test_another_run_config_cannot_write_into_a_config_s_tables(
+    tmp_path: Path, machine, monkeypatch, capsys
+) -> None:
+    """A second matrix aimed at the sweep's tables would rebuild them from its
+    own cells alone; it is refused before any work, and the tables are left."""
+    monkeypatch.chdir(tmp_path)
+    sweep = _write_run_config(tmp_path)
+    _ready_summaries(sweep, machine)
+    assert _skip_happy_run(sweep, machine) == 0
+    accuracy = machine.results_root / "fixture" / "tables" / "accuracy.tsv"
+    before = (accuracy.read_bytes(), accuracy.stat().st_mtime_ns)
+    other = _write_run_config(tmp_path, "cohort.yaml", region_stratum="COHORT_REGIONS")
+    capsys.readouterr()
+
+    code = _skip_happy_run(other, machine)
+
+    error = capsys.readouterr().err
+    assert code != 0
+    assert "TABLES_DIRECTORY_OWNED_BY_ANOTHER_RUN_CONFIG" in error
+    assert "coverage_benchmark.yaml" in error and "cohort.yaml" in error
+    assert (accuracy.read_bytes(), accuracy.stat().st_mtime_ns) == before
+    # The owner may write there again.
+    assert _skip_happy_run(sweep, machine) == 0
+
+
+def test_a_tables_override_is_held_to_the_same_owner(tmp_path: Path, machine, monkeypatch, capsys) -> None:
+    monkeypatch.chdir(tmp_path)
+    sweep = _write_run_config(tmp_path)
+    _ready_summaries(sweep, machine)
+    assert _skip_happy_run(sweep, machine) == 0
+    other = _write_run_config(
+        tmp_path, "cohort.yaml", outputs={"tables_directory": "cohort", "matrix": "c.local.yaml"}
+    )
+    capsys.readouterr()
+
+    code = _skip_happy_run(
+        other, machine, "--tables-dir", str(machine.results_root / "fixture" / "tables")
+    )
+
+    assert code != 0
+    assert "TABLES_DIRECTORY_OWNED_BY_ANOTHER_RUN_CONFIG" in capsys.readouterr().err
+
+
+def test_tables_that_record_no_run_config_are_adopted(tmp_path: Path, machine, monkeypatch) -> None:
+    """Tables written before the runner recorded its run config are the ones
+    a study's own config rebuilds; nothing says they are another's."""
+    monkeypatch.chdir(tmp_path)
+    config = _write_run_config(tmp_path)
+    _ready_summaries(config, machine)
+    tables = machine.results_root / "fixture" / "tables"
+    tables.mkdir(parents=True)
+    (tables / "coverage_benchmark_run_summary.json").write_text(
+        json.dumps({"schema_version": "giab-coverage-benchmark-run-summary-v1"})
+    )
+
+    assert _skip_happy_run(config, machine) == 0

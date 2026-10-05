@@ -45,6 +45,7 @@ def config_mapping() -> dict:
             "run_directory": "{sample_lower}_full",
             "query_cache_directory": "analysis_cache/full_query",
         },
+        "outputs": {"tables_directory": "fixture/tables", "matrix": "fixture.matrix.local.yaml"},
     }
 
 
@@ -92,6 +93,8 @@ def test_a_config_is_read_whole(tmp_path: Path) -> None:
             run_directory="{sample_lower}_full",
             query_cache_directory="analysis_cache/full_query",
         ),
+        tables_directory=Path("fixture/tables"),
+        matrix_output=tmp_path / "fixture.matrix.local.yaml",
     )
 
 
@@ -124,6 +127,7 @@ def test_a_config_that_is_not_there_is_named(tmp_path: Path) -> None:
         "region_stratum",
         "downsampled",
         "full_coverage",
+        "outputs",
         "downsampled.coverages",
         "downsampled.seeds",
         "full_coverage.run_directory",
@@ -343,3 +347,51 @@ def test_a_dataset_or_sample_the_machine_does_not_declare_is_refused(
             load_coverage_benchmark_config(write(tmp_path, mapping)), machine
         )
     assert raised.value.code == "MACHINE_CONFIG_SAMPLE_UNKNOWN"
+
+
+# -- the run config owns its outputs -------------------------------------------------
+
+
+def _with_outputs(**outputs) -> dict:
+    mapping = config_mapping()
+    mapping["outputs"] = outputs
+    return mapping
+
+
+def test_the_run_config_names_its_tables_and_matrix(tmp_path: Path, machine) -> None:
+    """Under the machine's results root, and beside the config, respectively."""
+    config = load_coverage_benchmark_config(
+        write(
+            tmp_path,
+            _with_outputs(tables_directory="sweep/tables", matrix="sweep.matrix.local.yaml"),
+        )
+    )
+
+    assert config.tables_directory == Path("sweep/tables")
+    assert config.matrix_output == tmp_path / "sweep.matrix.local.yaml"
+    plan = resolve_coverage_benchmark_plan(config, machine)
+    assert plan.tables_dir == machine.results_root / "sweep" / "tables"
+
+
+@pytest.mark.parametrize("missing", ["tables_directory", "matrix"])
+def test_an_output_the_run_config_does_not_name_is_refused(tmp_path: Path, missing: str) -> None:
+    outputs = {"tables_directory": "sweep/tables", "matrix": "sweep.matrix.local.yaml"}
+    del outputs[missing]
+
+    with pytest.raises(InputValidationError) as raised:
+        load_coverage_benchmark_config(write(tmp_path, _with_outputs(**outputs)))
+
+    assert raised.value.code == "COVERAGE_BENCHMARK_CONFIG_INVALID"
+    assert f"outputs.{missing}" in str(raised.value)
+
+
+@pytest.mark.parametrize("value", ["/abs/tables", "../tables", "a/../../tables", ""])
+def test_a_tables_directory_outside_the_results_root_is_refused(
+    tmp_path: Path, value: str
+) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        load_coverage_benchmark_config(
+            write(tmp_path, _with_outputs(tables_directory=value, matrix="m.local.yaml"))
+        )
+
+    assert "outputs.tables_directory" in str(raised.value)

@@ -71,7 +71,7 @@ from snp_pipeline.benchmark.run_paths import (
     seed_from_run_id,
 )
 from snp_pipeline.coverage import coverage_label
-from snp_pipeline.errors import ComparisonError, PipelineError
+from snp_pipeline.errors import ComparisonError, InputValidationError, PipelineError
 from snp_pipeline.project_config import load_machine_config
 from snp_pipeline.reporting.accuracy import summarize_caller_overlap
 
@@ -418,17 +418,51 @@ def write_run_summary(
     }
     if run_config is not None:
         summary["run_config"] = {
-            "path": str(run_config),
+            # The key ownership is checked by, one spelling per file.
+            "path": cache_key(run_config),
             "sha256": hashlib.sha256(Path(run_config).read_bytes()).hexdigest(),
         }
     if results_layout is not None:
         summary[RESULTS_LAYOUT_KEY] = results_layout.as_record()
     tables_dir.mkdir(parents=True, exist_ok=True)
-    (tables_dir / "coverage_benchmark_run_summary.json").write_text(
+    (tables_dir / RUN_SUMMARY_NAME).write_text(
         json.dumps(summary, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
     append_run_history(row, history_path)
+
+
+RUN_SUMMARY_NAME = "coverage_benchmark_run_summary.json"
+
+
+def refuse_tables_of_another_run_config(tables_dir: Path, run_config: Path) -> None:
+    """A tables directory belongs to the run config that wrote it.
+
+    Each run rebuilds its tables from its own matrix alone, so a second run
+    config aimed at another's tables would silently replace them with its
+    cells. The run summary records which config wrote a directory; another
+    one is refused here, before any work. A directory whose summary records
+    no run config -- written before the runner recorded one -- is adopted by
+    the first config that writes it.
+    """
+    summary_path = Path(tables_dir) / RUN_SUMMARY_NAME
+    if not summary_path.is_file():
+        return
+    try:
+        recorded = json.loads(summary_path.read_text(encoding="utf-8")).get("run_config")
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+        recorded = None
+    owner = (recorded or {}).get("path") if isinstance(recorded, dict) else None
+    if not owner or owner == cache_key(run_config):
+        return
+    raise InputValidationError(
+        f"{tables_dir} holds the tables of run config {owner}; this run is of "
+        f"{cache_key(run_config)}, and would rebuild them from its own matrix alone. "
+        "Name another outputs.tables_directory in its run config, or remove "
+        f"{summary_path} if that config's tables are meant to be replaced.",
+        code="TABLES_DIRECTORY_OWNED_BY_ANOTHER_RUN_CONFIG",
+        context={"tables_dir": str(tables_dir), "owner": owner, "run_config": str(run_config)},
+    )
 
 
 def dependency_manifest_is_fresh(
@@ -2263,13 +2297,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--matrix-output",
         type=Path,
-        default=Path("config/benchmark_matrix.coverage_runs.local.yaml"),
+        default=None,
+        help="Where the benchmark matrix is written (default: the run config's outputs.matrix).",
     )
     parser.add_argument(
         "--tables-dir",
         type=Path,
         default=None,
-        help="Where the tables are written (default: <results>/trio_benchmark/tables).",
+        help=(
+            "Where the tables are written (default: the run config's "
+            "outputs.tables_directory, under the machine's results root). A tables "
+            "directory another run config wrote is refused either way."
+        ),
     )
     return parser
 
@@ -2298,11 +2337,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         coverages=args.coverage,
         seeds=args.seed,
     )
-    tables_dir = (
-        args.tables_dir
-        if args.tables_dir is not None
-        else machine.results("trio_benchmark", "tables")
+    tables_dir = args.tables_dir if args.tables_dir is not None else plan.tables_dir
+    matrix_output = (
+        args.matrix_output if args.matrix_output is not None else config.matrix_output
     )
+    try:
+        refuse_tables_of_another_run_config(tables_dir, config.path)
+    except PipelineError as error:
+        print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)
+        return error.exit_code
     resource_budget = resolve_resource_budget(
         jobs=args.jobs,
         threads=args.threads,
@@ -2347,7 +2390,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         coverages=coverages,
         seeds=seeds,
     )
-    write_matrix(entries, args.matrix_output)
+    write_matrix(entries, matrix_output)
     if not args.skip_accuracy:
         build_accuracy_table(
             plan=plan,

@@ -48,3 +48,12 @@ full_coverage:
   # Where the full-coverage query BCFs are normalized for analysis, under the
   # results root.
   query_cache_directory: analysis_cache/full_coverage_query
+
+outputs:
+  # Where this run config's tables go, under the machine's results root. A
+  # tables directory belongs to the run config that wrote it: another run
+  # config aimed at it is refused, since each run rebuilds its tables from its
+  # own matrix alone.
+  tables_directory: coverage_benchmark/tables
+  # The benchmark matrix it writes, relative to this file's directory.
+  matrix: coverage_benchmark.matrix.local.yaml
