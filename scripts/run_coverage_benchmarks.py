@@ -517,11 +517,24 @@ def first_tool_version_line(tool: str) -> str | None:
     return None
 
 
-def validate_selection[T](values: Iterable[T], allowed: tuple[T, ...], label: str) -> tuple[T, ...]:
+def _listed(values: Iterable[object]) -> str:
+    return ", ".join(f"{value:g}" if isinstance(value, float) else str(value) for value in values)
+
+
+def validate_selection[T](
+    values: Iterable[T], allowed: tuple[T, ...], label: str, *, source: str
+) -> tuple[T, ...]:
+    """The selected values, refusing any that ``source`` does not list.
+
+    ``source`` says where ``allowed`` comes from -- the run config, or this
+    runner -- so a refusal says where to look, not only what was wrong.
+    """
     selected = tuple(dict.fromkeys(values))
     unknown = sorted(set(selected) - set(allowed))
     if unknown:
-        raise SystemExit(f"Unsupported {label}: {', '.join(map(str, unknown))}")
+        raise SystemExit(
+            f"Unsupported {label}: {_listed(unknown)}. {source} lists: {_listed(allowed)}."
+        )
     return selected
 
 
@@ -2282,24 +2295,32 @@ def resolve_selection(
     the accuracy table accepts.
     """
     config = plan.config
-    validate_selection(config.callers, CALLERS, "caller in the run config")
+    named = f"The run config {config.path}"
+    validate_selection(
+        config.callers,
+        CALLERS,
+        f"caller in the run config {config.path}",
+        source="This runner",
+    )
     roles_missing = [sample for sample in config.samples if sample not in SAMPLE_ROLES]
     if roles_missing:
         raise SystemExit(
-            f"Unsupported sample in the run config: {', '.join(roles_missing)}. The "
+            f"Unsupported sample in the run config {config.path}: "
+            f"{', '.join(roles_missing)}. The "
             "accuracy table records a GIAB trio family role per sample "
             f"(benchmark.accuracy.SAMPLE_ROLES: {', '.join(sorted(SAMPLE_ROLES))}) and "
             "accepts no other sample yet."
         )
     return (
-        validate_selection(samples or config.samples, config.samples, "sample"),
-        validate_selection(callers or config.callers, config.callers, "caller"),
+        validate_selection(samples or config.samples, config.samples, "sample", source=named),
+        validate_selection(callers or config.callers, config.callers, "caller", source=named),
         validate_selection(
             [float(value) for value in coverages] if coverages else config.coverages,
             config.coverages,
             "coverage",
+            source=named,
         ),
-        validate_selection(seeds or config.seeds, config.seeds, "seed"),
+        validate_selection(seeds or config.seeds, config.seeds, "seed", source=named),
     )
 
 

@@ -1933,3 +1933,47 @@ def test_the_runner_reports_an_unmountable_input_by_its_code(
 
     assert code != 0
     assert "ERROR [CONTAINER_MOUNT_REFUSED]" in capsys.readouterr().err
+
+
+# -- selection errors say where the allowed values come from ------------------------
+
+
+@pytest.mark.parametrize(
+    ("flag", "value", "allowed"),
+    [
+        ("--sample", "HG005", "HG002, HG003"),
+        ("--caller", "deepvariant", "freebayes, gatk"),
+        ("--coverage", "20", "5, 10, 300"),
+        ("--seed", "44", "42, 43"),
+    ],
+)
+def test_a_selection_outside_the_run_config_names_it_and_what_it_lists(
+    tmp_path: Path, machine, flag: str, value: str, allowed: str
+) -> None:
+    config = _write_run_config(tmp_path)
+
+    with pytest.raises(SystemExit) as raised:
+        coverage_benchmarks.main(
+            ["--config", str(config), "--machine-config", str(machine.path), "--skip-happy",
+             flag, value]
+        )
+
+    message = str(raised.value)
+    assert value in message
+    assert str(config) in message
+    assert allowed in message
+
+
+def test_a_run_config_caller_the_runner_does_not_know_is_named_with_those_it_does(
+    tmp_path: Path, machine
+) -> None:
+    config = _write_run_config(tmp_path, callers=["freebayes", "strelka"])
+
+    with pytest.raises(SystemExit) as raised:
+        coverage_benchmarks.main(
+            ["--config", str(config), "--machine-config", str(machine.path), "--skip-happy"]
+        )
+
+    message = str(raised.value)
+    assert "strelka" in message and str(config) in message
+    assert ", ".join(coverage_benchmarks.CALLERS) in message
