@@ -455,16 +455,25 @@ def test_unresolved_rows_are_counted_with_a_reason_not_dropped_silently(
 # -- Review of 2dee065 ---------------------------------------------------------
 
 
-def test_a_full_coverage_row_of_another_experiment_keeps_its_own_bundle(tmp_path: Path) -> None:
+def test_a_full_coverage_row_of_another_layout_is_unaddressable(tmp_path: Path) -> None:
     """`trio_common_100/tables/accuracy.tsv` has the trio accuracy schema at
-    coverage 300 but run id `trio_common_100`. Only the run ids the coverage
-    writer mints go through its layout; this one names its own experiment."""
+    coverage 300 but run id `trio_common_100`, which the per-sample layout
+    neither mints nor files. Read through that layout it names no bundle --
+    as `RunPaths` refuses it -- rather than one the layout does not describe;
+    the table records its own layout, through which it resolves."""
     _write_bundle(tmp_path, "hg002_selected_100/join_per_sample/HG002", "62a0a715")
     _write_bundle(tmp_path, "trio_common_100/join_per_sample/HG002", "0a89532f")
     row = _accuracy_row(run_id="trio_common_100", coverage="300.0")
 
-    assert bundle_of(row) == "trio_common_100/join_per_sample/HG002"
-    assert collect_run_versions(tmp_path, [row], layout=LAYOUT).version_of(row) == "0a89532f"
+    assert RunVersions(layout=LAYOUT).resolve(row) == (None, "unknown", "run_unaddressable")
+    cohort = ResultsLayout(
+        full_coverage=300.0,
+        full_coverage_seed=42,
+        run_directory="trio_common_100",
+        query_cache_directory="q",
+        run_id_style="directory",
+    )
+    assert collect_run_versions(tmp_path, [row], layout=cohort).version_of(row) == "0a89532f"
 
 
 def test_a_selected_100_run_id_resolves_to_the_selected_100_layout() -> None:
@@ -804,3 +813,27 @@ def test_a_directory_named_row_at_another_coverage_is_unaddressable() -> None:
     row = _accuracy_row(run_id="cohort_run", coverage="30.0")
 
     assert RunVersions(layout=COHORT).resolve(row) == (None, "unknown", "run_unaddressable")
+
+
+def test_a_coverage_labelled_full_row_through_a_directory_layout_is_unaddressable() -> None:
+    row = _accuracy_row(run_id="coverage_hg002_300x_seed42", coverage="300.0")
+
+    assert RunVersions(layout=COHORT).resolve(row) == (None, "unknown", "run_unaddressable")
+
+
+def test_both_resolvers_agree_on_which_full_coverage_rows_they_refuse() -> None:
+    """locate_bundle and RunPaths answer the same question; on a row neither
+    layout mints they must both refuse it."""
+    from snp_pipeline.benchmark.run_paths import RunPaths
+    from snp_pipeline.errors import InputValidationError
+
+    for layout, run_id in ((LAYOUT, "cohort_run"), (COHORT, "coverage_hg002_300x_seed42")):
+        row = _accuracy_row(run_id=run_id, coverage="300.0")
+        with pytest.raises(InputValidationError) as by_paths:
+            RunPaths.for_run_id(
+                run_id=run_id, sample_id="HG002", coverage=300.0, layout=layout,
+                caller="join_per_sample",
+            )
+        with pytest.raises(InputValidationError) as by_bundle:
+            bundle_of(row, layout)
+        assert by_paths.value.code == by_bundle.value.code == "RUN_ID_NOT_OF_LAYOUT"

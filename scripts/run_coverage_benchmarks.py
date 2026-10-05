@@ -72,7 +72,12 @@ from snp_pipeline.benchmark.run_paths import (
 )
 from snp_pipeline.coverage import coverage_label
 from snp_pipeline.errors import ComparisonError, InputValidationError, PipelineError
-from snp_pipeline.project_config import load_machine_config
+from snp_pipeline.project_config import (
+    INTERVALS_MANIFEST_PATH,
+    MachineConfig,
+    load_machine_config,
+    verify_region_files,
+)
 from snp_pipeline.reporting.accuracy import summarize_caller_overlap
 
 # The genotype histogram's schema version and columns are imported from the
@@ -295,12 +300,15 @@ def write_dependency_manifest(
     command: list[str],
     tool_versions: dict[str, str | None] | None = None,
     results_layout: ResultsLayout | None = None,
+    run_config: Path | None = None,
 ) -> None:
     """Record what an artifact was built from.
 
     ``results_layout`` is recorded on the tables whose rows name runs, so that
     a reader can locate those runs without the run config (see
-    `run_paths.recorded_results_layout`).
+    `run_paths.recorded_results_layout`). ``run_config`` is recorded on the
+    same tables, so that the directory they are in says which run config owns
+    it even without its run summary (`refuse_tables_of_another_run_config`).
     """
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     manifest = {
@@ -314,6 +322,8 @@ def write_dependency_manifest(
     }
     if results_layout is not None:
         manifest[RESULTS_LAYOUT_KEY] = results_layout.as_record()
+    if run_config is not None:
+        manifest[RUN_CONFIG_KEY] = {"path": cache_key(run_config)}
     manifest_path.write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -417,7 +427,7 @@ def write_run_summary(
         },
     }
     if run_config is not None:
-        summary["run_config"] = {
+        summary[RUN_CONFIG_KEY] = {
             # The key ownership is checked by, one spelling per file.
             "path": cache_key(run_config),
             "sha256": hashlib.sha256(Path(run_config).read_bytes()).hexdigest(),
@@ -433,6 +443,23 @@ def write_run_summary(
 
 
 RUN_SUMMARY_NAME = "coverage_benchmark_run_summary.json"
+# The key the run summary and the table sidecars record their run config under.
+RUN_CONFIG_KEY = "run_config"
+# What records the owner of a tables directory: its run summary, and the
+# sidecars of the tables whose rows name runs.
+OWNER_RECORDS = (RUN_SUMMARY_NAME, "accuracy.tsv.metadata.json", "quality.tsv.metadata.json")
+# Beside the full-coverage query caches, which run config fills them.
+QUERY_CACHE_OWNER_NAME = ".run_config.json"
+
+
+def _recorded_run_config(path: Path) -> str | None:
+    """The run config a record names, or None when it names none or is unreadable."""
+    try:
+        recorded = json.loads(path.read_text(encoding="utf-8")).get(RUN_CONFIG_KEY)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+        return None
+    owner = recorded.get("path") if isinstance(recorded, dict) else None
+    return owner if isinstance(owner, str) and owner else None
 
 
 def refuse_tables_of_another_run_config(tables_dir: Path, run_config: Path) -> None:
@@ -440,29 +467,63 @@ def refuse_tables_of_another_run_config(tables_dir: Path, run_config: Path) -> N
 
     Each run rebuilds its tables from its own matrix alone, so a second run
     config aimed at another's tables would silently replace them with its
-    cells. The run summary records which config wrote a directory; another
-    one is refused here, before any work. A directory whose summary records
-    no run config -- written before the runner recorded one -- is adopted by
-    the first config that writes it.
+    cells. The run summary and the accuracy and quality sidecars record which
+    config wrote a directory -- so ownership survives any one of them going
+    missing -- and another config is refused here, before any work. A
+    directory none of whose records names a run config -- written before the
+    runner recorded one -- is adopted by the first config that writes it.
     """
-    summary_path = Path(tables_dir) / RUN_SUMMARY_NAME
-    if not summary_path.is_file():
-        return
-    try:
-        recorded = json.loads(summary_path.read_text(encoding="utf-8")).get("run_config")
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, AttributeError):
-        recorded = None
-    owner = (recorded or {}).get("path") if isinstance(recorded, dict) else None
-    if not owner or owner == cache_key(run_config):
-        return
-    raise InputValidationError(
-        f"{tables_dir} holds the tables of run config {owner}; this run is of "
-        f"{cache_key(run_config)}, and would rebuild them from its own matrix alone. "
-        "Name another outputs.tables_directory in its run config, or remove "
-        f"{summary_path} if that config's tables are meant to be replaced.",
-        code="TABLES_DIRECTORY_OWNED_BY_ANOTHER_RUN_CONFIG",
-        context={"tables_dir": str(tables_dir), "owner": owner, "run_config": str(run_config)},
-    )
+    mine = cache_key(run_config)
+    for name in OWNER_RECORDS:
+        record = Path(tables_dir) / name
+        if not record.is_file():
+            continue
+        owner = _recorded_run_config(record)
+        if not owner or owner == mine:
+            continue
+        raise InputValidationError(
+            f"{tables_dir} holds the tables of run config {owner} (as {record} records); "
+            f"this run is of {mine}, and would rebuild them from its own matrix alone. "
+            "Name another outputs.tables_directory in its run config, or remove that "
+            "config's tables if they are meant to be replaced.",
+            code="TABLES_DIRECTORY_OWNED_BY_ANOTHER_RUN_CONFIG",
+            context={
+                "tables_dir": str(tables_dir),
+                "owner": owner,
+                "record": str(record),
+                "run_config": str(run_config),
+            },
+        )
+
+
+def claim_query_cache_directory(plan: CoverageBenchmarkPlan) -> None:
+    """The full-coverage query caches belong to one run config.
+
+    Two run configs naming one ``query_cache_directory`` would rebuild each
+    other's analysis BCFs, each over its own regions, on every sitting. The
+    first run config to use the directory records itself beside the caches;
+    another is refused before any work. (The downsampled arm's caches are
+    filed by coverage and seed under the results root, and are not claimed.)
+    """
+    directory = plan.results_root / plan.layout.query_cache_directory
+    marker = directory / QUERY_CACHE_OWNER_NAME
+    mine = cache_key(plan.config.path)
+    owner = _recorded_run_config(marker) if marker.is_file() else None
+    if owner is not None and owner != mine:
+        raise InputValidationError(
+            f"{directory} holds the full-coverage query caches of run config {owner} "
+            f"(as {marker} records); this run is of {mine}, whose full_coverage."
+            "query_cache_directory names the same directory. Give each run config a "
+            "query_cache_directory of its own.",
+            code="QUERY_CACHE_DIRECTORY_OWNED_BY_ANOTHER_RUN_CONFIG",
+            context={"directory": str(directory), "owner": owner, "run_config": mine},
+        )
+    if owner is None:
+        directory.mkdir(parents=True, exist_ok=True)
+        marker.write_text(
+            json.dumps({RUN_CONFIG_KEY: {"path": mine}}, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
 
 
 def dependency_manifest_is_fresh(
@@ -1144,6 +1205,7 @@ def build_accuracy_table(
         },
         command=["aggregate_accuracy_fragments", cache_key(output_path)],
         results_layout=plan.layout,
+        run_config=plan.config.path,
     )
 
 
@@ -1687,6 +1749,7 @@ def classify_genotypes(
             coverage=coverage,
             layout=plan.layout,
             results_root=plan.results_root,
+            caller=caller,
         )
         seed = paths.seed
         if seed is None:
@@ -2276,6 +2339,7 @@ def build_quality_table(
         },
         command=["aggregate_quality_fragments", cache_key(output_path)],
         results_layout=plan.layout,
+        run_config=plan.config.path,
     )
     write_dashboard_materialized_quality_tables(
         plan=plan,
@@ -2328,6 +2392,38 @@ def resolve_selection(
         ),
         validate_selection(seeds or config.seeds, config.seeds, "seed", source=named),
     )
+
+
+def check_pinned_regions(
+    plan: CoverageBenchmarkPlan, samples: Iterable[str], machine: MachineConfig
+) -> None:
+    """The regions hap.py evaluates inside must be the ones the study pinned.
+
+    Each selected sample's confident BED is checked against the study's
+    interval manifest (config/intervals.manifest.yaml, beside the working
+    directory) when an interval of the machine configuration names that file:
+    a changed BED is refused before any work, since numbers over it would not
+    be about the regions the calls were made in. A BED nothing pins is named,
+    and read as it is.
+    """
+    beds: dict[Path, list[str]] = defaultdict(list)
+    for sample_id in samples:
+        beds[plan.region_bed(sample_id)].append(sample_id)
+    pinned = verify_region_files(beds, intervals=machine.intervals)
+    for bed, name in pinned.items():
+        owners = ", ".join(beds[bed])
+        if name is None:
+            print(
+                f"NOTE confident BED of {owners} {bed} is not pinned: no interval of "
+                f"{machine.path} that {INTERVALS_MANIFEST_PATH} pins names it",
+                flush=True,
+            )
+        else:
+            print(
+                f"PINNED confident BED of {owners} {bed} is {name}, as "
+                f"{INTERVALS_MANIFEST_PATH} pins it",
+                flush=True,
+            )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2433,12 +2529,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         coverages=args.coverage,
         seeds=args.seed,
     )
+    try:
+        check_pinned_regions(plan, samples, machine)
+    except PipelineError as error:
+        print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)
+        return error.exit_code
     tables_dir = args.tables_dir if args.tables_dir is not None else plan.tables_dir
     matrix_output = (
         args.matrix_output if args.matrix_output is not None else config.matrix_output
     )
     try:
         refuse_tables_of_another_run_config(tables_dir, config.path)
+        claim_query_cache_directory(plan)
     except PipelineError as error:
         print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)
         return error.exit_code

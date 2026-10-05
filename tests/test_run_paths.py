@@ -802,3 +802,63 @@ def test_the_writer_mints_directory_run_ids_that_resolve_back_to_its_paths(machi
         assert paths.truth_analysis_bcf() == plan.truth_analysis_bcf_path("HG002")
     # The downsampled arm keeps the coverage label whatever the full arm's style.
     assert plan.run_id("HG002", "gatk", 10.0, 43) == "coverage_hg002_10x_seed43"
+
+
+# -- a full-coverage run id the layout does not mint is refused, not re-pointed ------
+
+
+@pytest.mark.parametrize(
+    ("run_id", "layout"),
+    [
+        # A cohort row read through a per-sample layout would have resolved to
+        # hg002_selected_100/, another run over other regions.
+        ("cohort_run", PER_SAMPLE),
+        # ... and a per-sample row through the cohort's layout to cohort_run/.
+        ("coverage_hg002_300x_seed42", DIRECTORY),
+        ("hg002_selected_100", DIRECTORY),
+        # A seed the full arm is not labelled with.
+        ("coverage_hg002_300x_seed43", PER_SAMPLE),
+    ],
+)
+def test_a_full_coverage_run_id_of_another_layout_is_refused(
+    run_id: str, layout: ResultsLayout
+) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        RunPaths.for_record(Row(run_id=run_id, sample_id="HG002", coverage=300.0), layout=layout)
+
+    assert raised.value.code == "RUN_ID_NOT_OF_LAYOUT"
+    assert run_id in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("run_id", "layout", "caller"),
+    [
+        ("coverage_hg002_300x_seed42", PER_SAMPLE, "gatk"),
+        ("hg002_selected_100", PER_SAMPLE, "gatk"),
+        ("hg002_selected_100_no_dust_no_baq", PER_SAMPLE, "join_per_sample_no_dust_no_baq"),
+        ("cohort_run", DIRECTORY, "gatk"),
+        ("cohort_run_no_dust_no_baq", DIRECTORY, "join_per_sample_no_dust_no_baq"),
+    ],
+)
+def test_the_run_ids_a_layout_mints_or_its_bundles_record_resolve(
+    run_id: str, layout: ResultsLayout, caller: str
+) -> None:
+    paths = RunPaths.for_run_id(
+        run_id=run_id, sample_id="HG002", coverage=300.0, layout=layout, caller=caller
+    )
+
+    assert paths.is_full_coverage
+    assert paths.seed == 42
+
+
+def test_a_variant_spelling_belongs_to_its_own_caller_only() -> None:
+    with pytest.raises(InputValidationError) as raised:
+        RunPaths.for_run_id(
+            run_id="hg002_selected_100_no_dust_no_baq",
+            sample_id="HG002",
+            coverage=300.0,
+            layout=PER_SAMPLE,
+            caller="gatk",
+        )
+
+    assert raised.value.code == "RUN_ID_NOT_OF_LAYOUT"

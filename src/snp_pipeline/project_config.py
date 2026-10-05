@@ -22,7 +22,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass, field
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 
 import yaml
@@ -537,6 +537,88 @@ def _dataset(name: str, body: object, expand) -> Dataset:
 INTERVALS_MANIFEST_PATH = Path("config/intervals.manifest.yaml")
 
 
+# The extent a manifest entry records beside its checksum.
+EXTENT_FIELDS = ("intervals", "contigs", "bases")
+
+
+def region_extent(path: Path) -> dict[str, int]:
+    """How many intervals, contigs and bases a BED covers, as the manifest counts
+    them: every line but blank, ``#``, ``track`` and ``browser`` lines."""
+    intervals = bases = 0
+    contigs: set[str] = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.startswith(("#", "track", "browser")):
+            continue
+        fields = line.split("\t")
+        intervals += 1
+        contigs.add(fields[0])
+        bases += int(fields[2]) - int(fields[1])
+    return {"intervals": intervals, "contigs": len(contigs), "bases": bases}
+
+
+def _read_interval_manifest(path: Path) -> dict[str, dict]:
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError) as exc:
+        raise InputValidationError(
+            f"Unable to read interval manifest {path}: {exc}",
+            code="INTERVAL_MANIFEST_INVALID",
+            context={"path": str(path)},
+        ) from exc
+    return raw.get("intervals") or {}
+
+
+def _check_pinned(
+    pinned: Mapping[str, Mapping], named: Iterable[tuple[str, Path]], *, manifest: Path
+) -> None:
+    """Refuse a pinned name whose file changed, or whose pin disagrees with it.
+
+    The checksum first: a file that changed is a different experiment. Then
+    the extent the manifest records beside it, which a matching checksum can
+    only contradict if the entry itself was written wrong -- and then nothing
+    says which regions a run over it measured.
+    """
+    import hashlib
+
+    checksums: list[str] = []
+    extents: list[str] = []
+    for name, location in named:
+        declared = pinned[name]
+        digest = hashlib.sha256(location.read_bytes()).hexdigest()
+        expected = str(declared.get("sha256", ""))
+        if digest != expected:
+            checksums.append(
+                f"  {name}: {location}\n    expected {expected}\n    found    {digest}"
+            )
+            continue
+        extent = region_extent(location)
+        wrong = [
+            f"{field} {declared[field]} pinned, {extent[field]} found"
+            for field in EXTENT_FIELDS
+            if field in declared and declared[field] != extent[field]
+        ]
+        if wrong:
+            extents.append(f"  {name}: {location}: {'; '.join(wrong)}")
+    if checksums:
+        listing = "\n".join(checksums)
+        raise InputValidationError(
+            "Region files no longer match what this project pinned:\n"
+            f"{listing}\n"
+            "A changed region file is a different experiment. Update "
+            f"{manifest} in the same commit as whatever regenerated it.",
+            code="INTERVAL_CHECKSUM_MISMATCH",
+            context={"manifest": str(manifest), "count": len(checksums)},
+        )
+    if extents:
+        listing = "\n".join(extents)
+        raise InputValidationError(
+            f"Region files match their pinned checksums but not the extent {manifest} "
+            f"records for them:\n{listing}\nCorrect the manifest entry.",
+            code="INTERVAL_EXTENT_MISMATCH",
+            context={"manifest": str(manifest), "count": len(extents)},
+        )
+
+
 def verify_intervals(
     intervals: dict[str, Path], *, manifest_path: Path | None = None
 ) -> None:
@@ -546,43 +628,57 @@ def verify_intervals(
     region files this project has not pinned, and that is not an error. What is
     an error is a pinned name whose content has changed, because then a run
     over it is not comparable to the runs that came before, and nothing else
-    would say so.
+    would say so; or whose extent is not the one the manifest records.
     """
-    import hashlib
-
     path = manifest_path or INTERVALS_MANIFEST_PATH
+    pinned = _read_interval_manifest(path)
+    named = [
+        (name, intervals[name])
+        for name in sorted(pinned)
+        if name in intervals and intervals[name].is_file()
+    ]
+    _check_pinned(pinned, named, manifest=path)
+
+
+def _same_file(left: Path, right: Path) -> bool:
     try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except (OSError, yaml.YAMLError) as exc:
-        raise InputValidationError(
-            f"Unable to read interval manifest {path}: {exc}",
-            code="INTERVAL_MANIFEST_INVALID",
-            context={"path": str(path)},
-        ) from exc
+        return os.path.samefile(left, right)
+    except OSError:
+        return os.path.abspath(left) == os.path.abspath(right)
 
-    pinned = raw.get("intervals") or {}
-    mismatches: list[str] = []
-    for name, declared in sorted(pinned.items()):
-        location = intervals.get(name)
-        if location is None or not location.is_file():
-            continue
-        digest = hashlib.sha256(location.read_bytes()).hexdigest()
-        expected = str(declared.get("sha256", ""))
-        if digest != expected:
-            mismatches.append(
-                f"  {name}: {location}\n    expected {expected}\n    found    {digest}"
-            )
 
-    if mismatches:
-        listing = "\n".join(mismatches)
-        raise InputValidationError(
-            "Region files no longer match what this project pinned:\n"
-            f"{listing}\n"
-            "A changed region file is a different experiment. Update "
-            f"{path} in the same commit as whatever regenerated it.",
-            code="INTERVAL_CHECKSUM_MISMATCH",
-            context={"manifest": str(path), "count": len(mismatches)},
-        )
+def verify_region_files(
+    paths: Iterable[Path],
+    *,
+    intervals: Mapping[str, Path],
+    manifest_path: Path | None = None,
+) -> dict[Path, str | None]:
+    """Check the region files a stage is about to read against their pins.
+
+    The manifest pins names, and the machine configuration's ``intervals``
+    says which file each name is; so a file is pinned when an interval of the
+    machine names it -- the same file, however its path is spelled -- and the
+    manifest pins that name. Each such file is checked as ``--check`` checks
+    it, and refused on a mismatch. Returns the pinned name of every path, or
+    None for one nothing pins. Without a manifest, nothing is pinned.
+    """
+    path = manifest_path or INTERVALS_MANIFEST_PATH
+    paths = list(dict.fromkeys(Path(item) for item in paths))
+    if not path.is_file():
+        return dict.fromkeys(paths)
+    pinned = _read_interval_manifest(path)
+    found: dict[Path, str | None] = {}
+    named: list[tuple[str, Path]] = []
+    for item in paths:
+        names = [
+            name
+            for name in sorted(pinned)
+            if name in intervals and item.is_file() and _same_file(item, intervals[name])
+        ]
+        found[item] = names[0] if names else None
+        named.extend((name, item) for name in names)
+    _check_pinned(pinned, named, manifest=path)
+    return found
 
 
 def main(argv: list[str] | None = None) -> int:

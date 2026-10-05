@@ -620,3 +620,101 @@ def test_a_reference_may_declare_where_its_vcfeval_sdf_is(tmp_path: Path) -> Non
 
 def test_a_reference_without_a_vcfeval_sdf_declares_none(tmp_path: Path) -> None:
     assert load_machine_config(_write(tmp_path)).reference("grch38").vcfeval_sdf is None
+
+
+# -- region files a stage is about to read, checked against the manifest ----------
+
+_BED = "chr1\t0\t100\nchr1\t200\t250\nchr2\t10\t20\n"
+
+
+def _sha256(text: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _pin(manifest: Path, name: str, *, sha256: str, intervals=3, bases=160, contigs=2) -> Path:
+    manifest.write_text(
+        f"intervals:\n  {name}:\n    sha256: {sha256}\n    intervals: {intervals}\n"
+        f"    bases: {bases}\n    contigs: {contigs}\n"
+    )
+    return manifest
+
+
+def test_a_region_file_a_machine_interval_names_is_checked_against_its_pin(
+    tmp_path: Path,
+) -> None:
+    """The manifest pins names; the machine configuration says which file a name
+    is. A file a stage reads is pinned when an interval of the machine names it."""
+    from snp_pipeline.project_config import verify_region_files
+
+    bed = tmp_path / "regions.bed"
+    bed.write_text(_BED)
+    manifest = _pin(tmp_path / "intervals.manifest.yaml", "shared", sha256=_sha256(_BED))
+    # Reached through another spelling of the same file.
+    link = tmp_path / "link.bed"
+    link.symlink_to(bed)
+
+    pinned = verify_region_files(
+        [link, tmp_path / "unpinned.bed"], intervals={"shared": bed}, manifest_path=manifest
+    )
+
+    assert pinned == {link: "shared", tmp_path / "unpinned.bed": None}
+
+
+def test_a_pinned_region_file_whose_checksum_changed_is_refused(tmp_path: Path) -> None:
+    from snp_pipeline.project_config import verify_region_files
+
+    bed = tmp_path / "regions.bed"
+    bed.write_text(_BED + "chr3\t0\t5\n")
+    manifest = _pin(tmp_path / "intervals.manifest.yaml", "shared", sha256=_sha256(_BED))
+
+    with pytest.raises(InputValidationError) as raised:
+        verify_region_files([bed], intervals={"shared": bed}, manifest_path=manifest)
+
+    assert raised.value.code == "INTERVAL_CHECKSUM_MISMATCH"
+    assert "shared" in str(raised.value) and str(bed) in str(raised.value)
+
+
+def test_a_pin_whose_extent_disagrees_with_its_file_is_refused(tmp_path: Path) -> None:
+    """The checksum matches but the manifest's extent does not: the pin itself
+    is wrong, and a run cannot say which regions it measured."""
+    from snp_pipeline.project_config import verify_region_files
+
+    bed = tmp_path / "regions.bed"
+    bed.write_text(_BED)
+    manifest = _pin(
+        tmp_path / "intervals.manifest.yaml", "shared", sha256=_sha256(_BED), bases=999
+    )
+
+    with pytest.raises(InputValidationError) as raised:
+        verify_region_files([bed], intervals={"shared": bed}, manifest_path=manifest)
+
+    assert raised.value.code == "INTERVAL_EXTENT_MISMATCH"
+    assert "bases" in str(raised.value)
+
+
+def test_without_a_manifest_nothing_is_pinned(tmp_path: Path) -> None:
+    from snp_pipeline.project_config import verify_region_files
+
+    bed = tmp_path / "regions.bed"
+    bed.write_text(_BED)
+
+    assert verify_region_files(
+        [bed], intervals={"shared": bed}, manifest_path=tmp_path / "absent.yaml"
+    ) == {bed: None}
+
+
+def test_the_machine_check_compares_the_extent_too(tmp_path: Path) -> None:
+    from snp_pipeline.project_config import verify_intervals
+
+    bed = tmp_path / "regions.bed"
+    bed.write_text(_BED)
+    manifest = _pin(
+        tmp_path / "intervals.manifest.yaml", "shared", sha256=_sha256(_BED), intervals=4
+    )
+
+    with pytest.raises(InputValidationError) as raised:
+        verify_intervals({"shared": bed}, manifest_path=manifest)
+
+    assert raised.value.code == "INTERVAL_EXTENT_MISMATCH"

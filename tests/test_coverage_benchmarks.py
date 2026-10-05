@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import dataclasses
 import gzip
 import importlib.util
 import itertools
@@ -611,6 +612,7 @@ def test_quality_table_uses_analysis_bcf_caches(
         )
     )
     assert table_metadata["artifact_type"] == "quality_table"
+    assert table_metadata["run_config"] == {"path": "coverage_benchmark.yaml"}
     assert coverage_benchmarks.cache_key(quality_cache_path) in table_metadata["inputs"]
 
     histogram_path = output_path.parent / "qual_histograms.tsv"
@@ -2154,3 +2156,149 @@ def test_a_directory_named_run_s_quality_and_genotypes_use_its_own_caches(
     genotype_rows = read_tsv_rows(output_path.parent / "genotype_quality_summary.tsv")
     assert genotype_rows, "the genotype tables dropped the run whose id spells no seed"
     assert {row["run_id"] for row in genotype_rows} == {"cohort_run"}
+
+
+# -- the regions hap.py evaluates inside are the ones the study pinned ---------------
+
+_PINNED_BED = "chr1\t0\t100\nchr2\t10\t20\n"
+
+
+def _machine_pinning(machine, tmp_path: Path, *, sha256: str):
+    """The fixture machine, with HG002's confident BED named as an interval the
+    study's manifest (config/intervals.manifest.yaml, in the working directory)
+    pins."""
+    import hashlib
+
+    from snp_pipeline.project_config import load_machine_config
+
+    bed = machine.dataset("giab_trio").sample("HG002")["confident_bed"]
+    bed.write_text(_PINNED_BED, encoding="utf-8")
+    config = tmp_path / "machine.pinning.yaml"
+    config.write_text(
+        machine.path.read_text(encoding="utf-8") + f"  hg002_regions: {bed}\n", encoding="utf-8"
+    )
+    (tmp_path / "config").mkdir(exist_ok=True)
+    (tmp_path / "config" / "intervals.manifest.yaml").write_text(
+        "intervals:\n  hg002_regions:\n"
+        f"    sha256: {sha256 or hashlib.sha256(_PINNED_BED.encode()).hexdigest()}\n"
+        "    intervals: 2\n    contigs: 2\n    bases: 110\n",
+        encoding="utf-8",
+    )
+    return load_machine_config(config)
+
+
+def test_a_pinned_confident_bed_that_changed_is_refused_before_any_work(
+    tmp_path: Path, machine, monkeypatch, capsys
+) -> None:
+    """Whatever run config is used: the runner reads the BED the machine names,
+    and if the study pinned that file, it must still be the pinned one."""
+    monkeypatch.chdir(tmp_path)
+    config = _write_run_config(tmp_path)
+    _ready_summaries(config, machine)
+    pinning = _machine_pinning(machine, tmp_path, sha256="0" * 64)
+
+    code = _skip_happy_run(config, pinning)
+
+    assert code != 0
+    error = capsys.readouterr().err
+    assert "INTERVAL_CHECKSUM_MISMATCH" in error
+    assert "hg002_regions" in error
+    assert not (pinning.results_root / "fixture" / "tables" / "accuracy.tsv").exists()
+
+
+def test_a_pinned_confident_bed_that_matches_is_named_and_the_run_goes_on(
+    tmp_path: Path, machine, monkeypatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    config = _write_run_config(tmp_path)
+    _ready_summaries(config, machine)
+    pinning = _machine_pinning(machine, tmp_path, sha256="")
+
+    assert _skip_happy_run(config, pinning) == 0
+
+    out = capsys.readouterr().out
+    assert "PINNED confident BED of HG002" in out and "hg002_regions" in out
+    assert "NOTE confident BED of HG003" in out  # which no interval names
+
+
+def test_samples_sharing_one_pinned_bed_are_named_together(
+    tmp_path: Path, machine, monkeypatch, capsys
+) -> None:
+    """A cohort over one shared BED: the file is checked once, for all of them."""
+    monkeypatch.chdir(tmp_path)
+    pinning = _machine_pinning(machine, tmp_path, sha256="")
+    bed = pinning.dataset("giab_trio").sample("HG002")["confident_bed"]
+    plan = dataclasses.replace(
+        fixture_plan(), region_beds={sample: bed for sample in _PLAN_SAMPLES}
+    )
+
+    coverage_benchmarks.check_pinned_regions(plan, _PLAN_SAMPLES, pinning)
+
+    assert capsys.readouterr().out.count("PINNED confident BED of HG002, HG003, HG004") == 1
+
+
+# -- a tables directory's owner is recorded beside its tables, not only in its summary --
+
+
+def test_a_run_records_its_run_config_beside_its_tables(
+    tmp_path: Path, machine, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    config = _write_run_config(tmp_path)
+    _ready_summaries(config, machine)
+
+    assert _skip_happy_run(config, machine) == 0
+
+    tables = machine.results_root / "fixture" / "tables"
+    sidecar = json.loads((tables / "accuracy.tsv.metadata.json").read_text())
+    assert sidecar["run_config"] == {"path": coverage_benchmarks.cache_key(config)}
+
+
+def test_tables_whose_summary_is_gone_still_name_their_owner(
+    tmp_path: Path, machine, monkeypatch, capsys
+) -> None:
+    """Ownership must not hang on one file: with the run summary removed, the
+    accuracy table's sidecar still says which run config wrote the directory."""
+    monkeypatch.chdir(tmp_path)
+    sweep = _write_run_config(tmp_path)
+    _ready_summaries(sweep, machine)
+    assert _skip_happy_run(sweep, machine) == 0
+    tables = machine.results_root / "fixture" / "tables"
+    (tables / "coverage_benchmark_run_summary.json").unlink()
+    accuracy = tables / "accuracy.tsv"
+    before = accuracy.read_bytes()
+    other = _write_run_config(tmp_path, "cohort.yaml", region_stratum="COHORT_REGIONS")
+    capsys.readouterr()
+
+    code = _skip_happy_run(other, machine)
+
+    error = capsys.readouterr().err
+    assert code != 0
+    assert "TABLES_DIRECTORY_OWNED_BY_ANOTHER_RUN_CONFIG" in error
+    assert "accuracy.tsv" in error
+    assert accuracy.read_bytes() == before
+
+
+def test_a_query_cache_directory_belongs_to_one_run_config(
+    tmp_path: Path, machine, monkeypatch, capsys
+) -> None:
+    """Two run configs naming one query_cache_directory would rebuild each
+    other's full-coverage query BCFs over their own regions; the second is
+    refused before any work."""
+    monkeypatch.chdir(tmp_path)
+    sweep = _write_run_config(tmp_path)
+    _ready_summaries(sweep, machine)
+    assert _skip_happy_run(sweep, machine) == 0
+    other = _write_run_config(
+        tmp_path,
+        "cohort.yaml",
+        outputs={"tables_directory": "cohort", "matrix": "c.local.yaml"},
+    )
+    capsys.readouterr()
+
+    code = _skip_happy_run(other, machine)
+
+    assert code != 0
+    assert "QUERY_CACHE_DIRECTORY_OWNED_BY_ANOTHER_RUN_CONFIG" in capsys.readouterr().err
+    # Its owner keeps using it.
+    assert _skip_happy_run(sweep, machine) == 0

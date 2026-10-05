@@ -11,6 +11,11 @@
 #
 #   python <toolkit>/scripts/run_coverage_benchmarks.py --config <this file>
 #
+# Before any work, each sample's confident_bed is checked against the study's
+# config/intervals.manifest.yaml when an interval of the machine configuration
+# names that same file: a pinned BED whose checksum or extent changed is
+# refused. A BED no interval names is read as it is, and the run says so.
+#
 # The full_coverage block is the study's results layout, and its one
 # declaration. The runner records it in the sidecar of every table it writes;
 # the dashboards, the caller-version comparison and the false-negative builders
@@ -32,7 +37,9 @@ region_stratum: GIAB_CONFIDENT
 downsampled:
   # Run under results/coverage_<label>.seed<seed>/ for every seed. A run
   # benchmarked only as it was called -- one cohort run, say -- has none: leave
-  # this block out, or give both lists empty.
+  # this block out, or give both lists empty. These runs' caches are filed by
+  # coverage and seed alone, and are not scoped per run config: two configs
+  # with a downsampled arm at the same coverage and seed share them.
   coverages: [5, 10, 15, 20, 30, 50]
   seeds: [42, 43, 44]
 
@@ -49,7 +56,9 @@ full_coverage:
   # either, every sample shares it and hap.py outputs get a <SAMPLE>/ level.
   run_directory: "{sample_lower}_full_coverage"
   # Where the full-coverage query BCFs are normalized for analysis, under the
-  # results root.
+  # results root. One run config's own: two configs must not share it, since
+  # each would rebuild the other's caches over its own regions. The runner
+  # records the first config to use it there and refuses any other.
   query_cache_directory: analysis_cache/full_coverage_query
   # Optional. The run id the full-coverage records carry: `coverage` (the
   # default), the coverage matrix's label above; or `directory`, the run

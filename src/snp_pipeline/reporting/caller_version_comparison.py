@@ -183,15 +183,17 @@ def locate_bundle(row: Mapping[str, str], layout: ResultsLayout) -> BundleAddres
     bundle records the directory's name as its own run id, so matching run ids
     lost every full-coverage row. A run id that is that name names the layout
     directly -- the run id a layout with ``run_id: directory`` gives its
-    full-coverage rows, such as a study's cohort run over a shared BED. Any
-    other run id names its own experiment directory,
-    `<run_id>/<caller>/<SAMPLE>/`, at the full coverage too, which is why the
-    coverage alone cannot pick the layout.
+    full-coverage rows, such as a study's cohort run over a shared BED. At full
+    coverage any other run id is another layout's and is refused
+    (`RUN_ID_NOT_OF_LAYOUT`), as `RunPaths` refuses it; below it, a run id
+    that is neither names its own experiment directory,
+    `<run_id>/<caller>/<SAMPLE>/`.
 
     Raises `InputValidationError` for a row that names no bundle: a coverage
     that is not a number, a `coverage_` run id the writer would not have
-    minted for this row's sample and coverage, or a run id, caller or sample
-    that is not a single path component.
+    minted for this row's sample and coverage, a full-coverage run id the
+    layout does not name that run by (`RUN_ID_NOT_OF_LAYOUT`), or a run id,
+    caller or sample that is not a single path component.
     """
     run_id = str(row.get("run_id", ""))
     caller = str(row.get("caller", ""))
@@ -216,6 +218,17 @@ def locate_bundle(row: Mapping[str, str], layout: ResultsLayout) -> BundleAddres
             )
 
     full_coverage_run_id = layout.full_coverage_run_id(sample_id, caller)
+    if layout.is_full_coverage(coverage):
+        # At full coverage the bundle is the layout's run directory whatever
+        # the run id says, so the run id must be one the layout names it by --
+        # as `RunPaths.for_run_id` requires -- or the row names no bundle.
+        layout.check_full_coverage_run_id(run_id, sample_id, caller)
+        paths = RunPaths(
+            sample_id=sample_id, coverage=coverage, layout=layout, results_root=Path()
+        )
+        return BundleAddress(
+            paths.caller_run_dir(caller).as_posix(), frozenset({full_coverage_run_id})
+        )
     if run_id.startswith("coverage_"):
         seed = seed_from_run_id(run_id)
         if seed is None or coverage_run_id(sample_id, coverage, seed) != run_id:
@@ -229,21 +242,14 @@ def locate_bundle(row: Mapping[str, str], layout: ResultsLayout) -> BundleAddres
             sample_id=sample_id, coverage=coverage, seed=seed, layout=layout, results_root=Path()
         )
         path = paths.caller_run_dir(caller).as_posix()
-        if paths.is_full_coverage:
-            return BundleAddress(path, frozenset({full_coverage_run_id}))
         return BundleAddress(path, frozenset({run_id, f"{run_id}_{caller}"}))
     if run_id == full_coverage_run_id:
-        if not layout.is_full_coverage(coverage):
-            raise InputValidationError(
-                f"Run id {run_id} names the full-coverage layout, but the row is at "
-                f"{coverage:g}x.",
-                code="RUN_UNADDRESSABLE",
-                context=context,
-            )
-        paths = RunPaths(
-            sample_id=sample_id, coverage=coverage, layout=layout, results_root=Path()
+        raise InputValidationError(
+            f"Run id {run_id} names the full-coverage layout, but the row is at "
+            f"{coverage:g}x.",
+            code="RUN_UNADDRESSABLE",
+            context=context,
         )
-        return BundleAddress(paths.caller_run_dir(caller).as_posix(), frozenset({run_id}))
     return BundleAddress(
         f"{run_id}/{caller}/{sample_id}", frozenset({run_id, f"{run_id}_{caller}"})
     )

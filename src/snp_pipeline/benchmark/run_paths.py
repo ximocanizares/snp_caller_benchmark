@@ -338,6 +338,52 @@ class ResultsLayout:
             return self.full_coverage_run_id(sample_id, caller)
         return coverage_run_id(sample_id, self.full_coverage, self.full_coverage_seed)
 
+    def full_coverage_run_ids(self, sample_id: str, caller: str | None = None) -> frozenset[str]:
+        """The run ids that name a sample's full-coverage run under this layout.
+
+        The one its records carry (`record_run_id`) and the one its bundle
+        records (`full_coverage_run_id`, the directory's name) -- the same id
+        for a directory-named layout. Without a caller, either caller spelling
+        of the directory is one.
+        """
+        callers = (caller,) if caller is not None else ("", _VARIANT_CALLER)
+        return frozenset(
+            run_id
+            for name in callers
+            for run_id in (
+                self.record_run_id(sample_id, name),
+                self.full_coverage_run_id(sample_id, name),
+            )
+        )
+
+    def check_full_coverage_run_id(
+        self, run_id: str, sample_id: str, caller: str | None = None
+    ) -> None:
+        """Refuse a full-coverage run id this layout neither mints nor files.
+
+        A row is resolved through the layout its table records. One whose run id
+        is another layout's -- a cohort run's rows read through a per-sample
+        layout, or the reverse -- would otherwise be pointed at this layout's
+        directory, another run over other regions, because at full coverage the
+        path does not depend on the run id.
+        """
+        accepted = self.full_coverage_run_ids(sample_id, caller)
+        if run_id not in accepted:
+            raise InputValidationError(
+                f"Run id {run_id!r} at {self.full_coverage:g}x is not a full-coverage run "
+                f"id of the results layout it is read with (run_directory "
+                f"{self.run_directory!r}, run_id {self.run_id_style}), which names "
+                f"{sample_id}'s run {', '.join(sorted(accepted))}. Read the row through "
+                "the layout its table records.",
+                code="RUN_ID_NOT_OF_LAYOUT",
+                context={
+                    "run_id": run_id,
+                    "sample_id": sample_id,
+                    "caller": caller,
+                    "accepted": sorted(accepted),
+                },
+            )
+
     def truth_analysis_bcf(
         self, sample_id: str, *, results_root: Path = DEFAULT_RESULTS_ROOT
     ) -> Path:
@@ -466,12 +512,14 @@ class RunPaths:
         Takes the coverage from the row and the seed from its run id, because
         that is the only place the seed survives into the table.
         """
+        caller = getattr(record, "caller", None)
         return cls.for_run_id(
             run_id=str(getattr(record, "run_id")),
             sample_id=str(getattr(record, "sample_id")),
             coverage=float(getattr(record, "coverage")),
             layout=layout,
             results_root=results_root,
+            caller=None if caller is None else str(caller),
         )
 
     @classmethod
@@ -483,11 +531,18 @@ class RunPaths:
         coverage: float,
         layout: ResultsLayout,
         results_root: Path = DEFAULT_RESULTS_ROOT,
+        caller: str | None = None,
     ) -> "RunPaths":
+        """Resolve a run by its run id, sample and coverage.
+
+        At full coverage the path does not depend on the run id, so the run id
+        must be one the layout names that run by (`check_full_coverage_run_id`;
+        ``caller`` narrows it to that caller's spelling) or it is refused; and
+        the seed is the layout's, whether or not the run id spells one.
+        """
         seed = seed_from_run_id(run_id)
-        if seed is None and layout.is_full_coverage(coverage):
-            # The full-coverage arm is labelled with the layout's seed, whether
-            # or not its run id spells one: a directory-named run id does not.
+        if layout.is_full_coverage(coverage):
+            layout.check_full_coverage_run_id(run_id, sample_id, caller)
             seed = layout.full_coverage_seed
         return cls(
             sample_id=sample_id,
