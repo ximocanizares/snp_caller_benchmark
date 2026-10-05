@@ -27,6 +27,7 @@ from snp_pipeline.benchmark.quality import (
     GenotypeQualityRecord,
     QualityRecord,
 )
+from snp_pipeline.benchmark.run_paths import RunPaths
 from snp_pipeline.errors import ComparisonError
 from snp_pipeline.reporting.genotype_quality_tables import (
     DEPTH_AXIS_FRACTION,
@@ -213,9 +214,13 @@ def legacy_genotype_quality_records(
     )
     records: list[GenotypeQualityRecord] = []
     for run_id_value, caller, sample_id, coverage in run_keys:
-        seed = coverage_benchmarks._seed_from_run_id(run_id_value)
-        assert seed is not None
-        vcf_path = FIXTURE_PLAN.query_vcf(sample_id, caller, coverage, seed)
+        vcf_path = RunPaths.for_run_id(
+            run_id=run_id_value,
+            sample_id=sample_id,
+            coverage=coverage,
+            layout=FIXTURE_PLAN.layout,
+            results_root=FIXTURE_PLAN.results_root,
+        ).query_vcf(caller)
         for variant in load_vcf_qualities(vcf_path, sample_id=sample_id):
             if filter_mode != "ALL" and variant.filter_value not in {"PASS", "."}:
                 continue
@@ -430,7 +435,7 @@ def test_the_selection_the_page_makes_reaches_one_arm(
     assert {row.sample_id for row in rows} == {"HG003"}
     assert {row.coverage for row in rows} == {300.0}
     assert {row.run_id for row in rows} == {
-        FIXTURE_PLAN.run_id("HG003", 300.0, FIXTURE_LAYOUT.full_coverage_seed)
+        FIXTURE_PLAN.run_id("HG003", "gatk", 300.0, FIXTURE_LAYOUT.full_coverage_seed)
     }
 
     one_caller = select_histogram_rows(table_rows, callers={"gatk"})

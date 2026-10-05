@@ -1178,3 +1178,53 @@ def test_the_inputs_can_be_named_one_by_one(tmp_path: Path) -> None:
     state = load_trio_summary_tables(tables_dir, inputs=inputs).input_state("mendelian")
     assert state["present"] is False
     assert state["path"].endswith("absent_mendelian.tsv")
+
+
+def test_a_cohort_run_benchmarked_by_its_directory_is_where_the_pareto_looks(
+    tmp_path: Path,
+) -> None:
+    """The coverage runner, given a run config whose full arm is the cohort run
+    named by its directory and whose tables are that run's, writes rows keyed
+    as the Mendelian rows are and the table the Pareto reads by default."""
+    from snp_pipeline.benchmark.coverage_benchmark_config import (
+        CoverageBenchmarkConfig,
+        CoverageBenchmarkPlan,
+    )
+    from snp_pipeline.benchmark.run_paths import ResultsLayout
+
+    tables_dir = _tables(tmp_path)
+    _write_inputs(tables_dir)
+    layout = ResultsLayout(
+        full_coverage=300.0,
+        full_coverage_seed=42,
+        run_directory=TRIO_RUN,
+        query_cache_directory=f"analysis_cache/{TRIO_RUN}_query",
+        run_id_style="directory",
+    )
+    plan = CoverageBenchmarkPlan(
+        config=CoverageBenchmarkConfig(
+            path=tmp_path / "cohort.yaml",
+            dataset="trio_cohort",
+            samples=tuple(sample for sample, _ in SAMPLES),
+            callers=CALLERS,
+            region_stratum=TRIO_STRATUM,
+            downsampled_coverages=(),
+            seeds=(),
+            layout=layout,
+            tables_directory=Path(TRIO_RUN) / "tables",
+            matrix_output=tmp_path / "cohort.matrix.yaml",
+        ),
+        results_root=tmp_path / "results",
+        reference_fasta=tmp_path / "ref.fa",
+        vcfeval_sdf=None,
+        reference_name="ref",
+        region_beds={},
+        truth_vcfs={},
+    )
+
+    assert default_trio_summary_inputs(tables_dir).pareto_accuracy == (
+        plan.tables_dir / "accuracy.tsv"
+    )
+    assert {
+        plan.run_id(sample, caller, 300.0, 42) for sample, _ in SAMPLES for caller in CALLERS
+    } == {TRIO_RUN}

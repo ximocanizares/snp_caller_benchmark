@@ -522,7 +522,7 @@ def test_the_run_id_the_writer_mints_resolves_back_to_the_writer_s_paths(
     plan = _plan(machine, layout)
     for coverage in plan.config.coverages:
         seed = layout.full_coverage_seed if layout.is_full_coverage(coverage) else 44
-        run_id = plan.run_id("HG002", coverage, seed)
+        run_id = plan.run_id("HG002", "gatk", coverage, seed)
         paths = RunPaths.for_record(
             Row(run_id=run_id, sample_id="HG002", coverage=coverage),
             layout=layout,
@@ -543,6 +543,262 @@ def test_the_writer_mints_its_run_ids_through_run_paths(machine) -> None:
     `coverage_run_id`; the writer must spell it the same way."""
     plan = _plan(machine, PER_SAMPLE)
 
-    assert plan.run_id("HG002", 300.0, 42) == coverage_run_id("HG002", 300.0, 42)
+    assert plan.run_id("HG002", "gatk", 300.0, 42) == coverage_run_id("HG002", 300.0, 42)
     assert coverage_run_id("HG002", 7.5, 43) == "coverage_hg002_7p5x_seed43"
     assert coverage_benchmarks.CALLERS == CALLERS
+
+
+# -- a full-coverage arm that is its own run: run ids named by the directory ------
+
+# A cohort run over one shared BED: its full-coverage records carry the run
+# directory's name as their run id, as its bundles do, rather than the coverage
+# matrix's label -- the run is not a cell of a coverage sweep.
+DIRECTORY = ResultsLayout(
+    full_coverage=300.0,
+    full_coverage_seed=42,
+    run_directory="cohort_run",
+    query_cache_directory="analysis_cache/cohort_run_query",
+    run_id_style="directory",
+)
+
+
+def test_a_layout_without_a_run_id_style_keeps_the_coverage_label() -> None:
+    """The opt-in is opt-in: a block that does not name it reads as before."""
+    layout = ResultsLayout.from_mapping(
+        {
+            "coverage": 300,
+            "seed": 42,
+            "run_directory": "{sample_lower}_full",
+            "query_cache_directory": "analysis_cache/full_query",
+        },
+        where="study.yaml: full_coverage",
+    )
+
+    assert layout.run_id_style == "coverage"
+    assert layout.record_run_id("HG002", "gatk") == "coverage_hg002_300x_seed42"
+    assert PER_SAMPLE.record_run_id("HG003", "freebayes") == coverage_run_id("HG003", 300.0, 42)
+
+
+def test_a_layout_may_name_its_full_coverage_records_by_the_run_directory() -> None:
+    layout = ResultsLayout.from_mapping(
+        {
+            "coverage": 300,
+            "seed": 42,
+            "run_directory": "cohort_run",
+            "query_cache_directory": "analysis_cache/cohort_run_query",
+            "run_id": "directory",
+        },
+        where="study.yaml: full_coverage",
+    )
+
+    assert layout == DIRECTORY
+    assert layout.record_run_id("HG002", "gatk") == "cohort_run"
+    assert layout.record_run_id("HG004", "freebayes") == "cohort_run"
+    # The bundle records the same name, variant arm included, so the row and
+    # its bundle agree.
+    assert layout.record_run_id("HG002", "join_per_sample_no_dust_no_baq") == (
+        layout.full_coverage_run_id("HG002", "join_per_sample_no_dust_no_baq")
+    )
+    per_sample = ResultsLayout(
+        full_coverage=300.0,
+        full_coverage_seed=42,
+        run_directory="{sample_lower}_cohort",
+        query_cache_directory="q",
+        run_id_style="directory",
+    )
+    assert per_sample.record_run_id("HG003", "gatk") == "hg003_cohort"
+
+
+@pytest.mark.parametrize("value", ["dir", "", None, 1, "Directory"])
+def test_a_run_id_style_that_is_not_one_of_the_two_is_refused(value: object) -> None:
+    block = {
+        "coverage": 300,
+        "seed": 42,
+        "run_directory": "cohort_run",
+        "query_cache_directory": "q",
+        "run_id": value,
+    }
+
+    with pytest.raises(InputValidationError) as raised:
+        ResultsLayout.from_mapping(block, where="study.yaml: full_coverage")
+
+    assert raised.value.code == "RESULTS_LAYOUT_INVALID"
+    assert "full_coverage.run_id" in str(raised.value)
+    assert "coverage" in str(raised.value) and "directory" in str(raised.value)
+
+
+@pytest.mark.parametrize("layout", [PER_SAMPLE, SHARED, DIRECTORY])
+def test_the_record_carries_the_run_id_style(layout: ResultsLayout) -> None:
+    record = json.loads(json.dumps(layout.as_record()))
+
+    assert record["schema_version"] == "results-layout-v2"
+    assert record["full_coverage"]["run_id"] == layout.run_id_style
+    assert ResultsLayout.from_record(record, where="sidecar") == layout
+
+
+def test_a_v1_record_still_reads_as_the_coverage_label() -> None:
+    """Tables written before the style existed record v1; their rows carry the
+    coverage label, which is what v1 meant."""
+    record = {
+        "schema_version": "results-layout-v1",
+        "full_coverage": {
+            "coverage": 300.0,
+            "seed": 42,
+            "run_directory": "{sample_lower}_selected_100",
+            "query_cache_directory": "analysis_cache/selected_100_query",
+        },
+    }
+
+    assert ResultsLayout.from_record(record, where="sidecar") == PER_SAMPLE
+
+
+def test_a_v1_record_that_names_a_run_id_style_is_refused() -> None:
+    """v1 had no such key: a record claiming both is neither."""
+    record = {
+        "schema_version": "results-layout-v1",
+        "full_coverage": {**PER_SAMPLE.as_mapping(), "run_id": "directory"},
+    }
+
+    with pytest.raises(InputValidationError) as raised:
+        ResultsLayout.from_record(record, where="sidecar")
+
+    assert raised.value.code == "RESULTS_LAYOUT_INVALID"
+    assert "run_id" in str(raised.value)
+
+
+def test_a_v2_record_must_say_which_run_ids_its_rows_carry() -> None:
+    mapping = DIRECTORY.as_mapping()
+    del mapping["run_id"]
+
+    with pytest.raises(InputValidationError) as raised:
+        ResultsLayout.from_record(
+            {"schema_version": "results-layout-v2", "full_coverage": mapping}, where="sidecar"
+        )
+
+    assert raised.value.code == "RESULTS_LAYOUT_INVALID"
+    assert "full_coverage.run_id" in str(raised.value)
+
+
+def test_a_directory_named_row_resolves_to_its_run_and_its_own_caches() -> None:
+    """The run's paths, and caches that no coverage-labelled arm shares.
+
+    A coverage-labelled full arm at 300x seed 42 keeps its fragments under
+    coverage_300x.seed42/ and its truth under analysis_cache/truth/; a run
+    named by its directory over other regions and another truth would rebuild
+    them on every sitting of either. So its caches are its own.
+    """
+    paths = RunPaths.for_record(
+        Row(run_id="cohort_run", sample_id="HG002", coverage=300.0), layout=DIRECTORY
+    )
+
+    assert paths.is_full_coverage
+    assert paths.query_vcf("gatk") == Path("results/cohort_run/gatk/HG002/normalized.vcf.gz")
+    assert paths.happy_summary("gatk") == Path(
+        "results/cohort_run/benchmark/HG002/gatk.summary.csv"
+    )
+    assert paths.accuracy_fragment("gatk") == Path("results/cohort_run/accuracy/HG002/gatk.tsv")
+    assert paths.quality_cache("gatk") == Path("results/cohort_run/quality/HG002/gatk.tsv")
+    assert paths.query_analysis_bcf("gatk") == Path(
+        "results/analysis_cache/cohort_run_query/HG002/gatk.analysis_norm.bcf"
+    )
+    assert paths.truth_analysis_bcf() == Path(
+        "results/analysis_cache/truth/cohort_run/HG002.analysis_norm.bcf"
+    )
+    for path in (
+        paths.accuracy_fragment("gatk"),
+        paths.quality_cache("gatk"),
+        paths.truth_analysis_bcf(),
+    ):
+        assert path not in (
+            RunPaths(sample_id="HG002", coverage=300.0, seed=42, layout=PER_SAMPLE).accuracy_fragment(
+                "gatk"
+            ),
+            RunPaths(sample_id="HG002", coverage=300.0, seed=42, layout=PER_SAMPLE).quality_cache(
+                "gatk"
+            ),
+            RunPaths(sample_id="HG002", coverage=300.0, seed=42, layout=PER_SAMPLE).truth_analysis_bcf(),
+        )
+
+
+def test_a_per_sample_directory_scopes_the_truth_cache_by_its_sample_s_directory() -> None:
+    layout = ResultsLayout(
+        full_coverage=300.0,
+        full_coverage_seed=42,
+        run_directory="{sample_lower}_cohort",
+        query_cache_directory="q",
+        run_id_style="directory",
+    )
+    paths = RunPaths.for_record(
+        Row(run_id="hg003_cohort", sample_id="HG003", coverage=300.0), layout=layout
+    )
+
+    assert paths.accuracy_fragment("gatk") == Path("results/hg003_cohort/accuracy/HG003/gatk.tsv")
+    assert paths.truth_analysis_bcf() == Path(
+        "results/analysis_cache/truth/hg003_cohort/HG003.analysis_norm.bcf"
+    )
+
+
+def test_the_downsampled_arm_of_a_directory_named_layout_shares_its_truth() -> None:
+    """Truth does not vary with the run: one cache per sample per layout, which
+    the downsampled runs of the same run config read too."""
+    full = RunPaths.for_record(
+        Row(run_id="cohort_run", sample_id="HG002", coverage=300.0), layout=DIRECTORY
+    )
+    downsampled = RunPaths.for_record(
+        Row(run_id="coverage_hg002_10x_seed43", sample_id="HG002", coverage=10.0),
+        layout=DIRECTORY,
+    )
+
+    assert downsampled.truth_analysis_bcf() == full.truth_analysis_bcf()
+    # A downsampled run's own fragments stay in its run root.
+    assert downsampled.accuracy_fragment("gatk") == Path(
+        "results/coverage_10x.seed43/accuracy/HG002/gatk.tsv"
+    )
+
+
+def test_a_coverage_labelled_layout_keeps_every_cache_where_it_was() -> None:
+    """The default moves nothing: a study's existing caches stay reusable."""
+    paths = RunPaths(sample_id="HG002", coverage=300.0, seed=42, layout=PER_SAMPLE)
+
+    assert paths.accuracy_fragment("gatk") == Path(
+        "results/coverage_300x.seed42/accuracy/HG002/gatk.tsv"
+    )
+    assert paths.quality_cache("gatk") == Path(
+        "results/coverage_300x.seed42/quality/HG002/gatk.tsv"
+    )
+    assert paths.truth_analysis_bcf() == Path(
+        "results/analysis_cache/truth/HG002.analysis_norm.bcf"
+    )
+
+
+def test_a_full_coverage_row_without_a_seed_takes_the_layout_s() -> None:
+    """The full-coverage arm is labelled with the layout's seed; a run id that
+    carries none still reaches the caches keyed by it."""
+    paths = RunPaths.for_record(
+        Row(run_id="hg002_selected_100", sample_id="HG002", coverage=300.0), layout=PER_SAMPLE
+    )
+
+    assert paths.seed == 42
+    assert paths.accuracy_fragment("gatk") == Path(
+        "results/coverage_300x.seed42/accuracy/HG002/gatk.tsv"
+    )
+
+
+def test_the_writer_mints_directory_run_ids_that_resolve_back_to_its_paths(machine) -> None:
+    plan = _plan(machine, DIRECTORY)
+    for caller in CALLERS:
+        run_id = plan.run_id("HG002", caller, 300.0, 42)
+        assert run_id == "cohort_run"
+        paths = RunPaths.for_record(
+            Row(run_id=run_id, sample_id="HG002", coverage=300.0),
+            layout=DIRECTORY,
+            results_root=machine.results_root,
+        )
+        assert paths.query_vcf(caller) == plan.query_vcf("HG002", caller, 300.0, 42)
+        assert paths.accuracy_fragment(caller) == plan.accuracy_fragment_path(
+            "HG002", caller, 300.0, 42
+        )
+        assert paths.quality_cache(caller) == plan.quality_cache_path("HG002", caller, 300.0, 42)
+        assert paths.truth_analysis_bcf() == plan.truth_analysis_bcf_path("HG002")
+    # The downsampled arm keeps the coverage label whatever the full arm's style.
+    assert plan.run_id("HG002", "gatk", 10.0, 43) == "coverage_hg002_10x_seed43"

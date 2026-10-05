@@ -125,7 +125,6 @@ def test_a_config_that_is_not_there_is_named(tmp_path: Path) -> None:
         "samples",
         "callers",
         "region_stratum",
-        "downsampled",
         "full_coverage",
         "outputs",
         "downsampled.coverages",
@@ -296,7 +295,7 @@ def test_another_study_s_samples_layout_and_machine_flow_through_the_plan(
     assert plan.query_vcf("NA12878", "gatk", 30.0, 2) == (
         results / "coverage_30x.seed2" / "gatk" / "NA12878" / "normalized.vcf.gz"
     )
-    assert plan.run_id("NA12878", 100.0, 9) == "coverage_na12878_100x_seed9"
+    assert plan.run_id("NA12878", "gatk", 100.0, 9) == "coverage_na12878_100x_seed9"
 
 
 def test_the_full_coverage_arm_is_one_replicate_and_the_seeds_number_the_rest(
@@ -441,3 +440,81 @@ def test_the_config_s_layout_must_be_the_one_its_tables_were_built_with(
     assert raised.value.code == "RESULTS_LAYOUT_MISMATCH"
     assert "accuracy.tsv" in str(raised.value)
     assert str(config.path) in str(raised.value)
+
+
+# -- a run config with only its full-coverage arm ----------------------------------
+
+
+@pytest.mark.parametrize(
+    "downsampled",
+    ["absent", {"coverages": [], "seeds": []}],
+    ids=["absent", "empty"],
+)
+def test_a_run_config_may_have_no_downsampled_arm(tmp_path: Path, downsampled) -> None:
+    """A run benchmarked only as it was called -- one cohort run, say -- has no
+    downsampled coverages, and its matrix is the full-coverage arm alone."""
+    mapping = config_mapping()
+    if downsampled == "absent":
+        del mapping["downsampled"]
+    else:
+        mapping["downsampled"] = downsampled
+
+    config = load_coverage_benchmark_config(write(tmp_path, mapping))
+
+    assert config.downsampled_coverages == ()
+    assert config.seeds == ()
+    assert config.coverages == (300.0,)
+
+
+@pytest.mark.parametrize(
+    ("downsampled", "field"),
+    [
+        ({"coverages": [5], "seeds": []}, "downsampled.seeds"),
+        ({"coverages": [], "seeds": [42]}, "downsampled.seeds"),
+        ({"seeds": []}, "downsampled.coverages"),
+        (None, "downsampled"),
+    ],
+)
+def test_a_half_declared_downsampled_arm_is_refused(
+    tmp_path: Path, downsampled, field: str
+) -> None:
+    """Coverages without seeds draw nothing, and seeds without coverages are
+    seeds of nothing: either is a config that does not say what it means."""
+    mapping = config_mapping()
+    mapping["downsampled"] = downsampled
+
+    with pytest.raises(InputValidationError) as raised:
+        load_coverage_benchmark_config(write(tmp_path, mapping))
+
+    assert raised.value.code == "COVERAGE_BENCHMARK_CONFIG_INVALID"
+    assert field in str(raised.value)
+
+
+def test_the_full_coverage_run_id_style_is_read_from_the_run_config(
+    tmp_path: Path, machine
+) -> None:
+    mapping = config_mapping()
+    del mapping["downsampled"]
+    mapping["full_coverage"] = {
+        "coverage": 300,
+        "seed": 42,
+        "run_directory": "cohort_run",
+        "query_cache_directory": "analysis_cache/cohort_run_query",
+        "run_id": "directory",
+    }
+    mapping["outputs"]["tables_directory"] = "cohort_run/tables"
+
+    plan = resolve_coverage_benchmark_plan(
+        load_coverage_benchmark_config(write(tmp_path, mapping)), machine
+    )
+
+    assert plan.layout.run_id_style == "directory"
+    assert plan.run_id("HG002", "freebayes", 300.0, 42) == "cohort_run"
+    assert plan.run_id("HG003", "gatk", 300.0, 42) == "cohort_run"
+    assert plan.replicate(300.0, 42) == 1
+    assert plan.accuracy_fragment_path("HG002", "gatk", 300.0, 42) == (
+        machine.results_root / "cohort_run" / "accuracy" / "HG002" / "gatk.tsv"
+    )
+    assert plan.truth_analysis_bcf_path("HG002") == (
+        machine.results_root / "analysis_cache" / "truth" / "cohort_run" / "HG002.analysis_norm.bcf"
+    )

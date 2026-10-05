@@ -68,7 +68,7 @@ from snp_pipeline.benchmark.quality import (
 from snp_pipeline.benchmark.run_paths import (
     RESULTS_LAYOUT_KEY,
     ResultsLayout,
-    seed_from_run_id,
+    RunPaths,
 )
 from snp_pipeline.coverage import coverage_label
 from snp_pipeline.errors import ComparisonError, InputValidationError, PipelineError
@@ -991,7 +991,7 @@ def matrix_entries(
                     plan.happy_summary(job.sample_id, job.caller, job.coverage, job.seed)
                 ),
                 "caller": job.caller,
-                "run_id": plan.run_id(job.sample_id, job.coverage, job.seed),
+                "run_id": plan.run_id(job.sample_id, job.caller, job.coverage, job.seed),
                 "sample_id": job.sample_id,
                 "family_role": SAMPLE_ROLES[job.sample_id],
                 "region_stratum": plan.config.region_stratum,
@@ -1021,7 +1021,7 @@ def accuracy_fragment_parameters(
         "filters": ["ALL", "PASS"],
         "region_stratum": plan.config.region_stratum,
         "replicate": plan.replicate(job.coverage, job.seed),
-        "run_id": plan.run_id(job.sample_id, job.coverage, job.seed),
+        "run_id": plan.run_id(job.sample_id, job.caller, job.coverage, job.seed),
         "sample_id": job.sample_id,
         "seed": job.seed,
     }
@@ -1060,7 +1060,7 @@ def build_accuracy_fragment(
     records = load_happy_summary(
         summary_path,
         caller=job.caller,
-        run_id=plan.run_id(job.sample_id, job.coverage, job.seed),
+        run_id=plan.run_id(job.sample_id, job.caller, job.coverage, job.seed),
         sample_id=job.sample_id,
         family_role=SAMPLE_ROLES[job.sample_id],
         region_stratum=plan.config.region_stratum,
@@ -1301,7 +1301,7 @@ def quality_cache_parameters(
     return {
         "caller": job.caller,
         "coverage": job.coverage,
-        "run_id": plan.run_id(job.sample_id, job.coverage, job.seed),
+        "run_id": plan.run_id(job.sample_id, job.caller, job.coverage, job.seed),
         "sample_id": job.sample_id,
         "seed": job.seed,
     }
@@ -1464,10 +1464,6 @@ def build_caller_overlap_rows(records: Iterable[QualityRecord]) -> list[dict[str
                 }
             )
     return rows
-
-
-def _seed_from_run_id(run_id_value: str) -> int | None:
-    return seed_from_run_id(run_id_value)
 
 
 def _normalized_gt(genotype: str) -> tuple[int, int] | None:
@@ -1682,11 +1678,21 @@ def classify_genotypes(
     genotypes: list[ClassifiedGenotype] = []
 
     for run_id_value, caller, sample_id, coverage in run_keys:
-        seed = _seed_from_run_id(run_id_value)
+        # Resolved as every reader resolves a row, so a full-coverage run id
+        # that spells no seed -- one named by its run directory -- still finds
+        # its run; a downsampled one without a seed names no run.
+        paths = RunPaths.for_run_id(
+            run_id=run_id_value,
+            sample_id=sample_id,
+            coverage=coverage,
+            layout=plan.layout,
+            results_root=plan.results_root,
+        )
+        seed = paths.seed
         if seed is None:
             continue
         truth_path = plan.truth_vcf(sample_id)
-        query_path = plan.query_vcf(sample_id, caller, coverage, seed)
+        query_path = paths.query_vcf(caller)
         if not truth_path.exists() or not query_path.exists():
             continue
         input_paths.update((truth_path, query_path))
@@ -2149,7 +2155,7 @@ def load_or_build_quality_cache(
         truth_variants=truth_variants,
         query_variants=load_normalized_bcf(query_bcf, bcftools=bcftools),
         caller=job.caller,
-        run_id=plan.run_id(job.sample_id, job.coverage, job.seed),
+        run_id=plan.run_id(job.sample_id, job.caller, job.coverage, job.seed),
         sample_id=job.sample_id,
         coverage=job.coverage,
     )

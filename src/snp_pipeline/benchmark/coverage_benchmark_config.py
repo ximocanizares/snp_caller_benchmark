@@ -2,9 +2,11 @@
 
 Two files answer two questions. The run config -- tracked in the study,
 ``config/coverage_benchmark.example.yaml`` in this toolkit -- says what is
-measured: the samples, callers, downsampled coverages and seeds, the region
-stratum label the accuracy rows carry, and the study's results layout for the
-full-coverage arm (`run_paths.ResultsLayout`). It names no path to data. The
+measured: the samples, callers, downsampled coverages and seeds (none, for a
+run benchmarked only as it was called), the region stratum label the accuracy
+rows carry, and the study's results layout for the full-coverage arm
+(`run_paths.ResultsLayout`), including which run id its records carry. It
+names no path to data. The
 machine configuration says where things are: the dataset's reference (and the
 vcfeval SDF built from it), and each sample's ``confident_bed`` and
 ``truth_vcf`` -- the fields `run_coverage_robustness_callers.py` hands the
@@ -31,7 +33,6 @@ from snp_pipeline.benchmark.run_paths import (
     coverage_run_id,
     coverage_run_root,
     recorded_results_layout,
-    truth_analysis_bcf_path,
 )
 from snp_pipeline.errors import InputValidationError, PipelineError
 from snp_pipeline.project_config import MachineConfig
@@ -142,6 +143,57 @@ def _is_seed(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _downsampled_arm(raw: Mapping, *, path: Path) -> tuple[list, list]:
+    """The downsampled coverages and seeds; none when the run config has no
+    ``downsampled`` block, or one whose two lists are both empty.
+
+    A run benchmarked only as it was called -- one cohort run over a shared
+    BED, say -- has no downsampled arm. Half of one is refused: coverages
+    without seeds draw nothing, and seeds without coverages are seeds of
+    nothing. A ``downsampled:`` left empty is refused too, rather than read as
+    either.
+    """
+    if "downsampled" not in raw:
+        return [], []
+    downsampled = raw["downsampled"]
+    if not isinstance(downsampled, dict):
+        raise _invalid(
+            path,
+            "downsampled",
+            "must be a mapping of coverages and seeds (both may be empty lists), or "
+            "left out for a run config without a downsampled arm.",
+        )
+    _refuse_unknown(downsampled, DOWNSAMPLED_KEYS, path=path, prefix="downsampled")
+    coverages = _required(downsampled, "coverages", path=path, prefix="downsampled")
+    seeds = _required(downsampled, "seeds", path=path, prefix="downsampled")
+    if coverages == [] and seeds == []:
+        return [], []
+    if coverages == [] or seeds == []:
+        raise _invalid(
+            path,
+            "downsampled.seeds",
+            f"is {seeds!r} with downsampled.coverages {coverages!r}: both are needed to "
+            "draw a downsampled run, and both are empty when there is none.",
+        )
+    coverages = _distinct(
+        coverages,
+        path=path,
+        field="downsampled.coverages",
+        check=_is_coverage,
+        kind="positive coverages",
+    )
+    if len({float(value) for value in coverages}) != len(coverages):
+        raise _invalid(path, "downsampled.coverages", f"lists a coverage twice: {coverages!r}.")
+    seeds = _distinct(
+        seeds,
+        path=path,
+        field="downsampled.seeds",
+        check=_is_seed,
+        kind="integer seeds",
+    )
+    return coverages, seeds
+
+
 def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig:
     """Read a run config, refusing a missing value or an unknown key."""
     if path is None:
@@ -195,26 +247,7 @@ def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig
         kind="caller names",
     )
     region_stratum = _text(raw, "region_stratum", path=path)
-    downsampled = _required(raw, "downsampled", path=path)
-    if not isinstance(downsampled, dict):
-        raise _invalid(path, "downsampled", "must be a mapping of coverages and seeds.")
-    _refuse_unknown(downsampled, DOWNSAMPLED_KEYS, path=path, prefix="downsampled")
-    coverages = _distinct(
-        _required(downsampled, "coverages", path=path, prefix="downsampled"),
-        path=path,
-        field="downsampled.coverages",
-        check=_is_coverage,
-        kind="positive coverages",
-    )
-    if len({float(value) for value in coverages}) != len(coverages):
-        raise _invalid(path, "downsampled.coverages", f"lists a coverage twice: {coverages!r}.")
-    seeds = _distinct(
-        _required(downsampled, "seeds", path=path, prefix="downsampled"),
-        path=path,
-        field="downsampled.seeds",
-        check=_is_seed,
-        kind="integer seeds",
-    )
+    coverages, seeds = _downsampled_arm(raw, path=path)
     layout = ResultsLayout.from_mapping(
         _required(raw, "full_coverage", path=path), where=str(path)
     )
@@ -302,7 +335,11 @@ class CoverageBenchmarkPlan:
             results_root=self.results_root,
         )
 
-    def run_id(self, sample_id: str, coverage: float, seed: int) -> str:
+    def run_id(self, sample_id: str, caller: str, coverage: float, seed: int) -> str:
+        """The run id a run's records carry: the coverage matrix's label, or at
+        full coverage whatever the layout says (`ResultsLayout.record_run_id`)."""
+        if self.layout.is_full_coverage(coverage):
+            return self.layout.record_run_id(sample_id, caller)
         return coverage_run_id(sample_id, coverage, seed)
 
     def replicate(self, coverage: float, seed: int) -> int:
@@ -351,7 +388,7 @@ class CoverageBenchmarkPlan:
         return self.run_paths(sample_id, coverage, seed).query_analysis_bcf(caller)
 
     def truth_analysis_bcf_path(self, sample_id: str) -> Path:
-        return truth_analysis_bcf_path(sample_id, results_root=self.results_root)
+        return self.layout.truth_analysis_bcf(sample_id, results_root=self.results_root)
 
 
 def resolve_coverage_benchmark_plan(

@@ -20,6 +20,13 @@ layout of the toolkit's example run config (``config/coverage_benchmark.example.
                          results/coverage_10x.seed42/benchmark/HG002/freebayes.*
                          results/coverage_10x.seed42/cache/HG002/
 
+A study whose full-coverage arm is a run of its own -- a cohort called over one
+shared BED, say, which is not a cell of any coverage sweep -- may say so with
+``full_coverage.run_id: directory``. Its full-coverage records then carry the
+run directory's name as their run id, the name its bundles record, and its
+fragment and truth caches are its own (see `RunPaths`): a coverage-labelled arm
+at the same coverage and seed keeps its caches where they were.
+
 Readers that branched on `run_id.startswith("coverage_")` therefore sent every
 full-coverage lookup into the downsampled layout, where only the fragment
 caches exist, and rendered an empty state for artifacts that were on disk all
@@ -57,7 +64,10 @@ from snp_pipeline.errors import InputValidationError
 
 DEFAULT_RESULTS_ROOT = Path("results")
 
-RESULTS_LAYOUT_SCHEMA_VERSION = "results-layout-v1"
+# v2 records which run id the full-coverage records carry (`run_id`); a v1
+# record, written before the choice existed, reads as the coverage label.
+RESULTS_LAYOUT_SCHEMA_VERSION = "results-layout-v2"
+RESULTS_LAYOUT_SCHEMA_VERSION_V1 = "results-layout-v1"
 # The sidecar key a published table records its layout under.
 RESULTS_LAYOUT_KEY = "results_layout"
 # The command a reader names when a table records no layout.
@@ -70,6 +80,16 @@ RECORD_LAYOUT_COMMAND = (
 # the run config spells it, or in lower case.
 _SAMPLE_FIELDS = frozenset({"sample", "sample_lower"})
 _LAYOUT_KEYS = ("coverage", "seed", "run_directory", "query_cache_directory")
+# The optional key that says which run id the full-coverage records carry.
+_RUN_ID_KEY = "run_id"
+# `coverage_<sample>_<coverage>x_seed<seed>`, the label of a coverage matrix
+# cell: the default, and all a v1 record knows.
+RUN_ID_COVERAGE = "coverage"
+# The run directory's name, which is what the run's bundles record.
+RUN_ID_DIRECTORY = "directory"
+RUN_ID_STYLES = (RUN_ID_COVERAGE, RUN_ID_DIRECTORY)
+# Where the truth caches go, under the results root.
+TRUTH_CACHE_DIRECTORY = Path("analysis_cache") / "truth"
 
 # The one caller arm whose results directory spells the variant on the
 # experiment and not on the caller: `<run directory>_no_dust_no_baq/
@@ -108,6 +128,7 @@ def _check_layout_values(
     seed: object,
     run_directory: object,
     query_cache_directory: object,
+    run_id_style: object = RUN_ID_COVERAGE,
 ) -> None:
     """Refuse a layout value that cannot name the arm or its directories."""
     number = float(coverage) if _is_number(coverage) else math.nan  # type: ignore[arg-type]
@@ -144,6 +165,14 @@ def _check_layout_values(
             f"is {query_cache_directory!r}; it must be relative to the results root, "
             "without '..'.",
         )
+    if run_id_style not in RUN_ID_STYLES:
+        raise _layout_error(
+            where,
+            _RUN_ID_KEY,
+            f"is {run_id_style!r}; it must be {RUN_ID_COVERAGE} (records carry "
+            f"coverage_<sample>_<coverage>x_seed<seed>) or {RUN_ID_DIRECTORY} (records "
+            "carry the run directory's name, as its bundles do).",
+        )
 
 
 @dataclass(frozen=True)
@@ -160,12 +189,19 @@ class ResultsLayout:
     in a downsampled run root. ``query_cache_directory`` is where the
     analysis-normalized query BCFs of the full-coverage arm go, under the
     results root.
+
+    ``run_id_style`` (the run config's ``full_coverage.run_id``) is the run id
+    the full-coverage records carry: ``coverage``, the coverage matrix's label,
+    by default; or ``directory``, the run directory's name, for an arm that is
+    a run of its own rather than a cell of a coverage sweep. A ``directory``
+    arm also keeps its own fragment and truth caches (see `RunPaths`).
     """
 
     full_coverage: float
     full_coverage_seed: int
     run_directory: str
     query_cache_directory: str
+    run_id_style: str = RUN_ID_COVERAGE
 
     def __post_init__(self) -> None:
         _check_layout_values(
@@ -174,6 +210,7 @@ class ResultsLayout:
             seed=self.full_coverage_seed,
             run_directory=self.run_directory,
             query_cache_directory=self.query_cache_directory,
+            run_id_style=self.run_id_style,
         )
         # One spelling of the number, whether it was declared 300 or 300.0.
         object.__setattr__(self, "full_coverage", float(self.full_coverage))
@@ -181,41 +218,54 @@ class ResultsLayout:
     # -- reading and recording -------------------------------------------
 
     @classmethod
-    def from_mapping(cls, mapping: object, *, where: str) -> ResultsLayout:
-        """The ``full_coverage`` block of a run config, every key required."""
+    def from_mapping(
+        cls, mapping: object, *, where: str, run_id_key: str = "optional"
+    ) -> ResultsLayout:
+        """The ``full_coverage`` block of a run config, every key required but
+        ``run_id``, which defaults to the coverage label.
+
+        ``run_id_key`` says how the record being read treats that key: "optional"
+        (a run config), "required" (a v2 record, which always writes it) or
+        "absent" (a v1 record, which predates it).
+        """
+        known = _LAYOUT_KEYS if run_id_key == "absent" else (*_LAYOUT_KEYS, _RUN_ID_KEY)
         if not isinstance(mapping, Mapping):
             raise InputValidationError(
-                f"{where}: full_coverage must be a mapping of {', '.join(_LAYOUT_KEYS)}.",
+                f"{where}: full_coverage must be a mapping of {', '.join(known)}.",
                 code="RESULTS_LAYOUT_INVALID",
                 context={"where": where, "field": "full_coverage"},
             )
-        unknown = sorted(set(map(str, mapping)) - set(_LAYOUT_KEYS))
+        unknown = sorted(set(map(str, mapping)) - set(known))
         if unknown:
             raise InputValidationError(
                 f"{where}: full_coverage has unknown key(s) {', '.join(unknown)}; it takes "
-                f"{', '.join(_LAYOUT_KEYS)}.",
+                f"{', '.join(known)}.",
                 code="RESULTS_LAYOUT_INVALID",
                 context={"where": where, "field": "full_coverage", "unknown": unknown},
             )
-        for key in _LAYOUT_KEYS:
+        required = (*_LAYOUT_KEYS, _RUN_ID_KEY) if run_id_key == "required" else _LAYOUT_KEYS
+        for key in required:
             if mapping.get(key) is None:
                 raise _layout_error(where, key, "is required and has no default.")
         values = {key: mapping[key] for key in _LAYOUT_KEYS}
-        _check_layout_values(where=where, **values)
+        style = mapping[_RUN_ID_KEY] if _RUN_ID_KEY in mapping else RUN_ID_COVERAGE
+        _check_layout_values(where=where, **values, run_id_style=style)
         return cls(
             full_coverage=float(values["coverage"]),
             full_coverage_seed=values["seed"],
             run_directory=values["run_directory"],
             query_cache_directory=values["query_cache_directory"],
+            run_id_style=style,
         )
 
     def as_mapping(self) -> dict[str, object]:
-        """The ``full_coverage`` block this layout was read from."""
+        """The ``full_coverage`` block this layout was read from, run id style included."""
         return {
             "coverage": self.full_coverage,
             "seed": self.full_coverage_seed,
             "run_directory": self.run_directory,
             "query_cache_directory": self.query_cache_directory,
+            _RUN_ID_KEY: self.run_id_style,
         }
 
     def as_record(self) -> dict[str, object]:
@@ -234,15 +284,20 @@ class ResultsLayout:
                 context={"where": where},
             )
         version = record.get("schema_version")
-        if version != RESULTS_LAYOUT_SCHEMA_VERSION:
+        if version == RESULTS_LAYOUT_SCHEMA_VERSION:
+            run_id_key = "required"
+        elif version == RESULTS_LAYOUT_SCHEMA_VERSION_V1:
+            run_id_key = "absent"
+        else:
             raise InputValidationError(
                 f"{where}: {RESULTS_LAYOUT_KEY} is of schema {version!r}; this reader "
-                f"accepts {RESULTS_LAYOUT_SCHEMA_VERSION}. Rebuild the table with "
+                f"accepts {RESULTS_LAYOUT_SCHEMA_VERSION} and "
+                f"{RESULTS_LAYOUT_SCHEMA_VERSION_V1}. Rebuild the table with "
                 f"{RECORD_LAYOUT_COMMAND}.",
                 code="RESULTS_LAYOUT_INVALID",
                 context={"where": where, "schema_version": version},
             )
-        return cls.from_mapping(record.get("full_coverage"), where=where)
+        return cls.from_mapping(record.get("full_coverage"), where=where, run_id_key=run_id_key)
 
     # -- resolving -------------------------------------------------------
 
@@ -255,13 +310,53 @@ class ResultsLayout:
         """Whether each sample's full-coverage runs have a directory of their own."""
         return bool(_template_fields(self.run_directory))
 
+    @property
+    def run_ids_are_directories(self) -> bool:
+        """Whether the full-coverage records carry the run directory's name."""
+        return self.run_id_style == RUN_ID_DIRECTORY
+
+    def run_directory_name(self, sample_id: str) -> str:
+        """The run directory of a sample's full-coverage runs, before any caller
+        variant suffix."""
+        return self.run_directory.format(sample=sample_id, sample_lower=sample_id.lower())
+
     def full_coverage_run_id(self, sample_id: str, caller: str) -> str:
         """The directory a full-coverage run sits in, which its bundle records as
         its run id."""
-        name = self.run_directory.format(sample=sample_id, sample_lower=sample_id.lower())
+        name = self.run_directory_name(sample_id)
         if caller == _VARIANT_CALLER:
             return f"{name}{_VARIANT_SUFFIX}"
         return name
+
+    def record_run_id(self, sample_id: str, caller: str) -> str:
+        """The run id the full-coverage records of one run carry.
+
+        The coverage matrix's label by default; the run directory's name -- the
+        one its bundle records -- when the layout says ``run_id: directory``.
+        """
+        if self.run_ids_are_directories:
+            return self.full_coverage_run_id(sample_id, caller)
+        return coverage_run_id(sample_id, self.full_coverage, self.full_coverage_seed)
+
+    def truth_analysis_bcf(
+        self, sample_id: str, *, results_root: Path = DEFAULT_RESULTS_ROOT
+    ) -> Path:
+        """The truth cache of a sample, for every run resolved through this layout.
+
+        Truth does not vary with the query run, so the path does not depend on
+        the coverage. It depends on the layout: a coverage-labelled layout keeps
+        the one cache per sample it always had, and a directory-named one --
+        a run over its own regions and truth -- keeps its own beside it, under
+        its run directory's name, so neither rebuilds the other's.
+        """
+        if self.run_ids_are_directories:
+            return (
+                Path(results_root)
+                / TRUTH_CACHE_DIRECTORY
+                / self.run_directory_name(sample_id)
+                / f"{sample_id}.analysis_norm.bcf"
+            )
+        return truth_analysis_bcf_path(sample_id, results_root=results_root)
 
     def full_coverage_root(
         self,
@@ -311,8 +406,10 @@ def coverage_run_id(sample_id: str, coverage: float, seed: int) -> str:
     """The run id `run_coverage_benchmarks.py` gives every record of one run.
 
     Full-coverage records included, although their bundle lives under the
-    layout's run directory and records that name as its own run id. Readers
-    that map a run id back to a bundle check it against this spelling.
+    layout's run directory and records that name as its own run id -- unless
+    the layout says ``run_id: directory``, when they carry that name instead
+    (`ResultsLayout.record_run_id`). Readers that map a run id back to a bundle
+    check it against this spelling.
     """
     return f"coverage_{sample_id.lower()}_{coverage_label(float(coverage))}_seed{seed}"
 
@@ -387,10 +484,15 @@ class RunPaths:
         layout: ResultsLayout,
         results_root: Path = DEFAULT_RESULTS_ROOT,
     ) -> "RunPaths":
+        seed = seed_from_run_id(run_id)
+        if seed is None and layout.is_full_coverage(coverage):
+            # The full-coverage arm is labelled with the layout's seed, whether
+            # or not its run id spells one: a directory-named run id does not.
+            seed = layout.full_coverage_seed
         return cls(
             sample_id=sample_id,
             coverage=float(coverage),
-            seed=seed_from_run_id(run_id),
+            seed=seed,
             layout=layout,
             results_root=Path(results_root),
         )
@@ -464,11 +566,24 @@ class RunPaths:
 
     # -- caches ---------------------------------------------------------
 
+    def fragment_cache_root(self, caller: str) -> Path:
+        """Where this run's accuracy and quality fragment caches go.
+
+        A downsampled run's own root. At full coverage, the coverage directory
+        of the layout's label (`coverage_run_root`) for a coverage-labelled
+        layout, which is where they always were; and the run's own directory
+        for a directory-named one, whose run is not that coverage cell and must
+        not share its caches.
+        """
+        if self.is_full_coverage and self.layout.run_ids_are_directories:
+            return self.full_coverage_root(caller)
+        return self.coverage_run_root()
+
     def accuracy_fragment(self, caller: str) -> Path:
-        return self.coverage_run_root() / "accuracy" / self.sample_id / f"{caller}.tsv"
+        return self.fragment_cache_root(caller) / "accuracy" / self.sample_id / f"{caller}.tsv"
 
     def quality_cache(self, caller: str) -> Path:
-        return self.coverage_run_root() / "quality" / self.sample_id / f"{caller}.tsv"
+        return self.fragment_cache_root(caller) / "quality" / self.sample_id / f"{caller}.tsv"
 
     def query_analysis_bcf(self, caller: str) -> Path:
         if self.is_full_coverage:
@@ -489,9 +604,10 @@ class RunPaths:
         """The truth cache, which is one file per sample for every coverage.
 
         Truth does not vary with the query run, so there is deliberately no
-        branch here: a reader that had one was wrong on one side of it.
+        branch on the run here: a reader that had one was wrong on one side of
+        it. Only the layout places it (`ResultsLayout.truth_analysis_bcf`).
         """
-        return truth_analysis_bcf_path(self.sample_id, results_root=self.results_root)
+        return self.layout.truth_analysis_bcf(self.sample_id, results_root=self.results_root)
 
 
 def coverage_run_root(
@@ -510,7 +626,8 @@ def truth_analysis_bcf_path(
     *,
     results_root: Path = DEFAULT_RESULTS_ROOT,
 ) -> Path:
-    return Path(results_root) / "analysis_cache" / "truth" / f"{sample_id}.analysis_norm.bcf"
+    """The truth cache of a coverage-labelled layout: one per sample."""
+    return Path(results_root) / TRUTH_CACHE_DIRECTORY / f"{sample_id}.analysis_norm.bcf"
 
 
 def run_paths(

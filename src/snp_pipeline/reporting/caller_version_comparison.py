@@ -182,10 +182,11 @@ def locate_bundle(row: Mapping[str, str], layout: ResultsLayout) -> BundleAddres
     the query VCF. At full coverage that is the layout's run directory, whose
     bundle records the directory's name as its own run id, so matching run ids
     lost every full-coverage row. A run id that is that name names the layout
-    directly. Any other run id names its own experiment directory,
-    `<run_id>/<caller>/<SAMPLE>/` -- a study's cohort run over a shared BED is
-    one, at the full coverage too, which is why the coverage alone cannot pick
-    the layout.
+    directly -- the run id a layout with ``run_id: directory`` gives its
+    full-coverage rows, such as a study's cohort run over a shared BED. Any
+    other run id names its own experiment directory,
+    `<run_id>/<caller>/<SAMPLE>/`, at the full coverage too, which is why the
+    coverage alone cannot pick the layout.
 
     Raises `InputValidationError` for a row that names no bundle: a coverage
     that is not a number, a `coverage_` run id the writer would not have

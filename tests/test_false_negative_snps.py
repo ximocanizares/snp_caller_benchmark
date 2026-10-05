@@ -395,3 +395,53 @@ def test_the_cli_refuses_a_table_without_a_layout_by_its_code(tmp_path: Path, ca
     error = capsys.readouterr().err
     assert error.startswith("ERROR [RESULTS_LAYOUT_NOT_RECORDED]")
     assert not (tmp_path / "out").exists()
+
+
+def test_a_directory_named_run_is_read_through_its_own_truth_cache(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """A cohort run whose rows carry its directory's name: its truth over its
+    own regions is cached apart from the per-sample arm's, and its query BCFs
+    where its layout says. The builder reads both from there."""
+    cohort = ResultsLayout(
+        full_coverage=300.0,
+        full_coverage_seed=42,
+        run_directory="cohort_run",
+        query_cache_directory="analysis_cache/cohort_run_query",
+        run_id_style="directory",
+    )
+    accuracy_path = tmp_path / "accuracy.tsv"
+    _full_coverage_accuracy(accuracy_path, coverage=300.0, run_id="cohort_run")
+    record_layout(accuracy_path, cohort)
+    results = tmp_path / "results"
+    truth_bcf = results / "analysis_cache" / "truth" / "cohort_run" / "HG002.analysis_norm.bcf"
+    query_bcf = (
+        results / "analysis_cache" / "cohort_run_query" / "HG002" / "freebayes.analysis_norm.bcf"
+    )
+    # The per-sample arm's truth cache is there too, and must not be read.
+    other_truth = results / "analysis_cache" / "truth" / "HG002.analysis_norm.bcf"
+    for path in (truth_bcf, query_bcf, other_truth):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("bcf\n", encoding="utf-8")
+
+    def fake_load_normalized_bcf(path: Path, *, bcftools: str):
+        if path == truth_bcf:
+            return [
+                NormalizedVariant("chr1", 10, "A", "C", 60),
+                NormalizedVariant("chr1", 20, "G", "T", 50),
+            ]
+        if path == query_bcf:
+            return [NormalizedVariant("chr1", 10, "A", "C", 40)]
+        raise AssertionError(path)
+
+    monkeypatch.setattr(builder, "load_normalized_bcf", fake_load_normalized_bcf)
+
+    records = builder.build_false_negative_snp_records(
+        accuracy_path=accuracy_path,
+        project_root=tmp_path,
+        filter_mode="PASS",
+        bcftools="bcftools",
+    )
+
+    assert [(record.run_id, record.pos) for record in records] == [("cohort_run", 20)]

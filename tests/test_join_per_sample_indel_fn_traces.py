@@ -31,11 +31,13 @@ LAYOUT = ResultsLayout(
 )
 
 
-def _accuracy(path: Path, *, layout: ResultsLayout | None) -> None:
+def _accuracy(
+    path: Path, *, layout: ResultsLayout | None, run_id: str = "coverage_hg002_100x_seed7"
+) -> None:
     write_accuracy_tsv(
         [
             AccuracyRecord(
-                run_id="coverage_hg002_100x_seed7",
+                run_id=run_id,
                 caller="join_per_sample",
                 sample_id="HG002",
                 family_role="child",
@@ -106,3 +108,43 @@ def test_an_accuracy_table_without_a_layout_is_refused_by_its_code(
     assert error.startswith("ERROR [RESULTS_LAYOUT_NOT_RECORDED]")
     assert "Traceback" not in error
     assert not (tmp_path / "out").exists()
+
+
+def test_the_traces_read_a_directory_named_run_through_its_own_truth_cache(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Rows named by their run directory, whose truth is cached apart from a
+    coverage-labelled arm's."""
+    cohort = ResultsLayout(
+        full_coverage=100.0,
+        full_coverage_seed=7,
+        run_directory="cohort_run",
+        query_cache_directory="caches/cohort_query",
+        run_id_style="directory",
+    )
+    accuracy = tmp_path / "accuracy.tsv"
+    _accuracy(accuracy, layout=cohort, run_id="cohort_run")
+    read: list[Path] = []
+
+    def fake_load_normalized_bcf(path: Path, *args, **kwargs):
+        read.append(Path(path))
+        return []
+
+    monkeypatch.setattr(traces, "load_normalized_bcf", fake_load_normalized_bcf)
+
+    traces.build_tables(
+        project_root=tmp_path,
+        accuracy_path=accuracy,
+        output_prefix=tmp_path / "out" / "fn",
+        psp_to_pileup_bin="pop_var_caller",
+        psp_command_mode="direct",
+        workspace_root=Path("/workspace"),
+        variant_type="INDEL",
+        coverage_max=None,
+    )
+
+    results = tmp_path / "results"
+    assert read == [
+        results / "analysis_cache" / "truth" / "cohort_run" / "HG002.analysis_norm.bcf",
+        results / "caches" / "cohort_query" / "HG002" / "join_per_sample.analysis_norm.bcf",
+    ]

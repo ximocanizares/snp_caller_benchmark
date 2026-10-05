@@ -753,3 +753,54 @@ def test_a_baseline_that_records_the_same_layout_is_read_with_it(tmp_path: Path)
     _record_layout(tmp_path / "baseline.tsv", LAYOUT)
 
     assert comparison_results_layout(tmp_path / "current.tsv", tmp_path / "baseline.tsv") == LAYOUT
+
+
+def test_a_baseline_recording_the_same_layout_as_v1_is_read_with_it(tmp_path: Path) -> None:
+    """An archive written before the run id style was recorded says v1, which
+    means the coverage label: the same layout as a current v2 record of it."""
+    from snp_pipeline.reporting.caller_version_comparison import comparison_results_layout
+
+    _trio_tree(tmp_path)
+    v1 = {
+        "schema_version": "results-layout-v1",
+        "full_coverage": {
+            key: value for key, value in LAYOUT.as_mapping().items() if key != "run_id"
+        },
+    }
+    Path(f"{tmp_path / 'baseline.tsv'}.metadata.json").write_text(
+        json.dumps({"artifact_type": "accuracy_table", "results_layout": v1}), encoding="utf-8"
+    )
+
+    assert comparison_results_layout(tmp_path / "current.tsv", tmp_path / "baseline.tsv") == LAYOUT
+
+
+# -- a full-coverage arm whose records carry its run directory's name -------------
+
+COHORT = ResultsLayout(
+    full_coverage=300.0,
+    full_coverage_seed=42,
+    run_directory="cohort_run",
+    query_cache_directory="analysis_cache/cohort_run_query",
+    run_id_style="directory",
+)
+
+
+def test_a_directory_named_row_resolves_to_its_run_s_bundle(tmp_path: Path) -> None:
+    """The run id the writer gave the rows is the name the bundle records, so
+    the row and its bundle agree without a coverage label to translate."""
+    _write_bundle(tmp_path, "cohort_run/join_per_sample/HG002", "0a89532f")
+    _write_bundle(tmp_path, "cohort_run/gatk/HG003", "4.6.2.0", sample_id="HG003")
+    row = _accuracy_row(run_id="cohort_run", coverage="300.0")
+    other = _accuracy_row(run_id="cohort_run", coverage="300.0", caller="gatk", sample_id="HG003")
+
+    assert bundle_of(row, COHORT) == "cohort_run/join_per_sample/HG002"
+    assert bundle_of(other, COHORT) == "cohort_run/gatk/HG003"
+    versions = collect_run_versions(tmp_path, [row, other], layout=COHORT)
+    assert versions.version_of(row) == "0a89532f"
+    assert versions.version_of(other) == "4.6.2.0"
+
+
+def test_a_directory_named_row_at_another_coverage_is_unaddressable() -> None:
+    row = _accuracy_row(run_id="cohort_run", coverage="30.0")
+
+    assert RunVersions(layout=COHORT).resolve(row) == (None, "unknown", "run_unaddressable")

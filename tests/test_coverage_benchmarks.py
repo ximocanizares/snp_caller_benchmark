@@ -784,7 +784,7 @@ def write_genotype_quality_fixture(
                     )
                     records.append(
                         QualityRecord(
-                            run_id=FIXTURE_PLAN.run_id(sample_id, coverage, seed),
+                            run_id=FIXTURE_PLAN.run_id(sample_id, caller, coverage, seed),
                             caller=caller,
                             sample_id=sample_id,
                             coverage=coverage,
@@ -992,7 +992,7 @@ def test_genotype_quality_histogram_keeps_gq_and_dp_apart(
     )
     records = [
         QualityRecord(
-            run_id=FIXTURE_PLAN.run_id(sample_id, coverage, seed),
+            run_id=FIXTURE_PLAN.run_id(sample_id, "gatk", coverage, seed),
             caller="gatk",
             sample_id=sample_id,
             coverage=coverage,
@@ -1049,7 +1049,7 @@ def test_genotype_quality_histogram_overflows_above_the_cap(
     )
     records = [
         QualityRecord(
-            run_id=FIXTURE_PLAN.run_id(sample_id, coverage, seed),
+            run_id=FIXTURE_PLAN.run_id(sample_id, "gatk", coverage, seed),
             caller="gatk",
             sample_id=sample_id,
             coverage=coverage,
@@ -1977,3 +1977,180 @@ def test_a_run_config_caller_the_runner_does_not_know_is_named_with_those_it_doe
     message = str(raised.value)
     assert "strelka" in message and str(config) in message
     assert ", ".join(coverage_benchmarks.CALLERS) in message
+
+
+# -- a full-coverage arm that is a run of its own ------------------------------------
+
+# One run every sample shares, its records named by its directory: a cohort
+# called over one shared BED. Neutral names; the study's are its own.
+DIRECTORY_LAYOUT = ResultsLayout(
+    full_coverage=300.0,
+    full_coverage_seed=42,
+    run_directory="cohort_run",
+    query_cache_directory="analysis_cache/cohort_run_query",
+    run_id_style="directory",
+)
+
+
+def _directory_run_config(tmp_path: Path, name: str = "cohort.yaml") -> Path:
+    import yaml
+
+    mapping = _run_config_mapping(
+        full_coverage={
+            "coverage": 300,
+            "seed": 42,
+            "run_directory": "cohort_run",
+            "query_cache_directory": "analysis_cache/cohort_run_query",
+            "run_id": "directory",
+        },
+        outputs={"tables_directory": "cohort_run/tables", "matrix": "cohort.matrix.local.yaml"},
+        region_stratum="COHORT_REGIONS",
+    )
+    del mapping["downsampled"]
+    path = tmp_path / name
+    path.write_text(yaml.safe_dump(mapping), encoding="utf-8")
+    return path
+
+
+def test_a_run_config_without_a_downsampled_arm_benchmarks_its_run_by_its_name(
+    tmp_path: Path, machine, monkeypatch
+) -> None:
+    """A cohort run through main(): its rows carry its directory's name, which
+    is what a Mendelian table of the same run is keyed by, its tables go where
+    its run config says, and nothing of a coverage sweep is touched."""
+    monkeypatch.chdir(tmp_path)
+    from snp_pipeline.benchmark.coverage_benchmark_config import (
+        load_coverage_benchmark_config,
+        resolve_coverage_benchmark_plan,
+    )
+
+    config_path = _directory_run_config(tmp_path)
+    plan = resolve_coverage_benchmark_plan(load_coverage_benchmark_config(config_path), machine)
+    _write_summaries(plan, ("HG002", "HG003"), ("freebayes", "gatk"), (300.0,), ())
+
+    assert _skip_happy_run(config_path, machine) == 0
+
+    tables = machine.results_root / "cohort_run" / "tables"
+    records = load_accuracy_tsv(tables / "accuracy.tsv")
+    # 2 samples x 2 callers x the full arm x 2 filters
+    assert len(records) == 2 * 2 * 2
+    assert {record.run_id for record in records} == {"cohort_run"}
+    assert {record.region_stratum for record in records} == {"COHORT_REGIONS"}
+    assert {(record.coverage, record.replicate) for record in records} == {(300.0, 1)}
+    # The summaries are read where a shared run directory puts them.
+    assert (machine.results_root / "cohort_run" / "benchmark" / "HG003" / "gatk.summary.csv").is_file()
+    # Its fragments are its own, not the 300x seed-42 cell's of a sweep.
+    assert (machine.results_root / "cohort_run" / "accuracy" / "HG002" / "gatk.tsv").is_file()
+    assert not (machine.results_root / "coverage_300x.seed42").exists()
+    assert recorded_results_layout(tables / "accuracy.tsv") == plan.layout
+    assert plan.layout.run_id_style == "directory"
+    import yaml
+
+    entries = yaml.safe_load((tmp_path / "cohort.matrix.local.yaml").read_text())["entries"]
+    assert {entry["run_id"] for entry in entries} == {"cohort_run"}
+    history = read_tsv_rows(tables / "coverage_benchmark_run_history.tsv")
+    assert history[-1]["coverages"] == "300.0"
+    assert history[-1]["seeds"] == ""
+
+
+def test_a_seed_has_nothing_to_select_without_a_downsampled_arm(
+    tmp_path: Path, machine, monkeypatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    config_path = _directory_run_config(tmp_path)
+
+    with pytest.raises(SystemExit) as raised:
+        _skip_happy_run(config_path, machine, "--seed", "42")
+
+    assert "Unsupported seed: 42" in str(raised.value)
+
+
+def test_the_cohort_and_the_sweep_keep_their_own_fragment_caches(
+    tmp_path: Path, machine, monkeypatch
+) -> None:
+    """Both arms at 300x seed 42 over other regions: run one after the other,
+    each reuses its own fragments rather than rebuilding the other's."""
+    monkeypatch.chdir(tmp_path)
+    sweep_config = _write_run_config(tmp_path)
+    _ready_summaries(sweep_config, machine)
+    cohort_config = _directory_run_config(tmp_path)
+    from snp_pipeline.benchmark.coverage_benchmark_config import (
+        load_coverage_benchmark_config,
+        resolve_coverage_benchmark_plan,
+    )
+
+    cohort = resolve_coverage_benchmark_plan(load_coverage_benchmark_config(cohort_config), machine)
+    _write_summaries(cohort, ("HG002", "HG003"), ("freebayes", "gatk"), (300.0,), ())
+
+    assert _skip_happy_run(sweep_config, machine) == 0
+    assert _skip_happy_run(cohort_config, machine) == 0
+    fragments = sorted(machine.results_root.rglob("accuracy/*/*.tsv"))
+    stamps = {path: path.stat().st_mtime_ns for path in fragments}
+    assert _skip_happy_run(sweep_config, machine) == 0
+    assert _skip_happy_run(cohort_config, machine) == 0
+
+    assert {path: path.stat().st_mtime_ns for path in fragments} == stamps
+    sweep_rows = load_accuracy_tsv(machine.results_root / "fixture" / "tables" / "accuracy.tsv")
+    assert {r.run_id for r in sweep_rows if r.coverage == 300.0} == {
+        "coverage_hg002_300x_seed42",
+        "coverage_hg003_300x_seed42",
+    }
+
+
+def test_a_directory_named_run_s_quality_and_genotypes_use_its_own_caches(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The quality table reads the run's truth through its own cache, and the
+    genotype tables -- which resolve each record's run from its run id -- keep
+    a run id that spells no seed."""
+    monkeypatch.chdir(tmp_path)
+    plan = fixture_plan(DIRECTORY_LAYOUT)
+    sample_id, caller = "HG002", "gatk"
+    query_vcf = plan.query_vcf(sample_id, caller, 300.0, 42)
+    assert query_vcf == Path("results/cohort_run/gatk/HG002/normalized.vcf.gz")
+    write_text_file(
+        query_vcf,
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG002\n"
+        "chr1\t10\t.\tA\tC\t30\tPASS\t.\tGT:GQ:DP\t0/1:61:22\n",
+    )
+    write_text_file(
+        plan.truth_vcf(sample_id),
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG002\n"
+        "chr1\t10\t.\tA\tC\t50\tPASS\t.\tGT:GQ:DP\t0/1:99:30\n",
+    )
+    for path in (plan.reference_fasta, plan.region_bed(sample_id)):
+        write_text_file(path)
+    builds: list[tuple[Path, Path]] = []
+    monkeypatch.setattr(
+        coverage_benchmarks, "write_normalized_bcf", fake_write_normalized_bcf_factory(builds)
+    )
+    monkeypatch.setattr(
+        coverage_benchmarks,
+        "load_normalized_bcf",
+        lambda path, *, bcftools="bcftools": [NormalizedVariant("chr1", 10, "A", "C", 30.0)],
+    )
+    output_path = tmp_path / "tables" / "quality.tsv"
+
+    coverage_benchmarks.build_quality_table(
+        plan=plan,
+        samples=(sample_id,),
+        callers=(caller,),
+        coverages=(300.0,),
+        seeds=(),
+        output_path=output_path,
+        bcftools="bcftools",
+        force_quality=False,
+        force_analysis_cache=False,
+    )
+
+    assert {output for _, output in builds} == {
+        Path("results/analysis_cache/truth/cohort_run/HG002.analysis_norm.bcf"),
+        Path("results/analysis_cache/cohort_run_query/HG002/gatk.analysis_norm.bcf"),
+    }
+    assert Path("results/cohort_run/quality/HG002/gatk.tsv").is_file()
+    assert {record.run_id for record in load_quality_tsv(output_path)} == {"cohort_run"}
+    genotype_rows = read_tsv_rows(output_path.parent / "genotype_quality_summary.tsv")
+    assert genotype_rows, "the genotype tables dropped the run whose id spells no seed"
+    assert {row["run_id"] for row in genotype_rows} == {"cohort_run"}
