@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from snp_pipeline.benchmark.accuracy import load_accuracy_tsv
 from snp_pipeline.benchmark.quality import load_normalized_bcf
 from snp_pipeline.benchmark.run_paths import ResultsLayout, RunPaths, recorded_results_layout
+from snp_pipeline.errors import PipelineError
 
 
 MODES = ("join_per_sample", "join_per_sample_no_dust_no_baq")
@@ -608,7 +609,7 @@ def build_tables(
     return fn_records, trace_records, summary_rows, trace_summary_rows
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Build join_per_sample INDEL false-negative PSP/trace tables."
     )
@@ -652,19 +653,23 @@ def main() -> int:
         default=Path("/workspace"),
         help="Path to the project root as seen by the PSP reader command.",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     project_root = args.project_root.resolve()
-    fn_records, trace_records, summary_rows, trace_summary_rows = build_tables(
-        project_root=project_root,
-        accuracy_path=args.accuracy,
-        output_prefix=args.output_prefix,
-        psp_to_pileup_bin=args.psp_to_pileup_bin,
-        psp_command_mode=args.psp_command_mode,
-        workspace_root=args.workspace_root,
-        variant_type=args.variant_type,
-        coverage_max=args.coverage_max,
-    )
+    try:
+        fn_records, trace_records, summary_rows, trace_summary_rows = build_tables(
+            project_root=project_root,
+            accuracy_path=args.accuracy,
+            output_prefix=args.output_prefix,
+            psp_to_pileup_bin=args.psp_to_pileup_bin,
+            psp_command_mode=args.psp_command_mode,
+            workspace_root=args.workspace_root,
+            variant_type=args.variant_type,
+            coverage_max=args.coverage_max,
+        )
+    except PipelineError as error:
+        print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)
+        return error.exit_code
     fn_fields, psp_fields, trace_fields, summary_fields, trace_summary_fields = build_fieldnames(
         args.variant_type
     )

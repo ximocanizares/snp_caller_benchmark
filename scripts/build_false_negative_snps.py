@@ -16,6 +16,7 @@ from snp_pipeline.benchmark.false_negatives import (
 from snp_pipeline.benchmark.quality import load_normalized_bcf
 from snp_pipeline.benchmark.quality import NormalizedVariant
 from snp_pipeline.benchmark.run_paths import ResultsLayout, RunPaths, recorded_results_layout
+from snp_pipeline.errors import PipelineError
 
 
 def _run_paths(record: object, *, project_root: Path, layout: ResultsLayout) -> RunPaths:
@@ -82,7 +83,7 @@ def build_false_negative_snp_records(
     return records
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Build an optional table with GIAB truth SNPs missed by each caller. "
@@ -114,14 +115,18 @@ def main() -> int:
         help="Accuracy filter mode to list.",
     )
     parser.add_argument("--bcftools", default="bcftools")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    records = build_false_negative_snp_records(
-        accuracy_path=args.accuracy,
-        project_root=args.project_root,
-        filter_mode=args.filter_mode,
-        bcftools=args.bcftools,
-    )
+    try:
+        records = build_false_negative_snp_records(
+            accuracy_path=args.accuracy,
+            project_root=args.project_root,
+            filter_mode=args.filter_mode,
+            bcftools=args.bcftools,
+        )
+    except PipelineError as error:
+        print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)
+        return error.exit_code
     write_false_negative_snps_tsv(records, args.output)
     print(f"Wrote {len(records)} false-negative SNP rows to {args.output}", flush=True)
     return 0

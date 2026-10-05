@@ -380,3 +380,18 @@ def test_an_accuracy_table_that_records_no_layout_is_refused(tmp_path: Path) -> 
         )
 
     assert raised.value.code == "RESULTS_LAYOUT_NOT_RECORDED"
+
+
+def test_the_cli_refuses_a_table_without_a_layout_by_its_code(tmp_path: Path, capsys) -> None:
+    accuracy_path = tmp_path / "accuracy.tsv"
+    _full_coverage_accuracy(accuracy_path, coverage=300.0, run_id="coverage_hg002_300x_seed42")
+
+    code = builder.main(
+        ["--accuracy", str(accuracy_path), "--project-root", str(tmp_path),
+         "--output", str(tmp_path / "out" / "fn.tsv")]
+    )
+
+    assert code != 0
+    error = capsys.readouterr().err
+    assert error.startswith("ERROR [RESULTS_LAYOUT_NOT_RECORDED]")
+    assert not (tmp_path / "out").exists()
