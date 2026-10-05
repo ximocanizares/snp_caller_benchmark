@@ -2,6 +2,9 @@
 set -euo pipefail
 
 CONTAINER_NAME="${SNP_PIPELINE_CONTAINER_NAME:-snp-pipeline-dev}"
+# Siblings are found beside this script, through any symlink to it, never in the
+# working directory: that is a study's root, which has no run_caller.sh.
+script_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 
 print_usage() {
   echo "Usage (managed, with telemetry): $0 --manifest <manifest.yaml> --output-dir <dir> [--caller-arg <arg> ...]"
@@ -45,7 +48,7 @@ if [[ "$1" == "--manifest" ]]; then
     exit 2
   fi
 
-  cmd=("./scripts/run_caller.sh" "--caller" "gatk" "--manifest" "$manifest" "--output-dir" "$output_dir")
+  cmd=("${script_dir}/run_caller.sh" "--caller" "gatk" "--manifest" "$manifest" "--output-dir" "$output_dir")
   for arg in "${caller_args[@]}"; do
     cmd+=("--caller-arg" "$arg")
   done
