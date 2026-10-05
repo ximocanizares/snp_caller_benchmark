@@ -9,7 +9,7 @@ def _():
 
     from snp_pipeline.project_config import results_root
     from snp_pipeline.reporting.caller_labels import caller_label
-    from snp_pipeline.reporting.dashboard_views import caller_table
+    from snp_pipeline.reporting.dashboard_views import folded_table
 
     import csv
     from collections import defaultdict
@@ -20,7 +20,7 @@ def _():
     from matplotlib import pyplot as plt
 
     TABLE = results_root("trio_benchmark", "tables", "caller_version_comparison.tsv")
-    return TABLE, caller_label, caller_table, csv, defaultdict, mean, mo, plt
+    return TABLE, caller_label, csv, defaultdict, folded_table, mean, mo, plt
 
 
 @app.cell
@@ -135,7 +135,7 @@ def _(caller_label, curves, metric, mo, plt, variant_type, versions):
 
 
 @app.cell
-def _(caller_table, curves, mo, versions):
+def _(curves, folded_table, mo, versions):
     def delta_table():
         """Current minus baseline, per caller and coverage."""
         out = []
@@ -164,7 +164,9 @@ def _(caller_table, curves, mo, versions):
         [
             mo.md("## Current minus baseline"),
             mo.md("_Only callers with both versions present appear here._"),
-            caller_table(table, selection=None) if table else mo.md("No paired series."),
+            folded_table("Current minus baseline", table, selection=None)
+            if table
+            else mo.md("No paired series."),
         ]
     )
     return

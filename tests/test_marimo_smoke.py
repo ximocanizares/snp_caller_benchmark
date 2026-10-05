@@ -2717,3 +2717,71 @@ def test_the_repeatability_page_keeps_its_empty_state_notes_in_view(tmp_path: Pa
             "No unstable alleles under the current filters.",
         ),
     )
+
+
+def _write_caller_version_comparison(results_root: Path) -> None:
+    """A comparison table with one caller in two versions and one in its current only.
+
+    Written by hand, with the columns the page reads: the page reads the file
+    as plain TSV, and the rows it pairs are what matter here.
+    """
+    path = results_root / "trio_benchmark" / "tables" / "caller_version_comparison.tsv"
+    path.parent.mkdir(parents=True)
+    header = (
+        "caller",
+        "version_role",
+        "caller_version",
+        "sample_id",
+        "variant_type",
+        "filter_mode",
+        "coverage",
+        "precision",
+        "recall",
+        "f1",
+        "genotype_concordance",
+    )
+    lines = ["\t".join(header)]
+    for caller, role, version, f1 in (
+        (CALLER_KEY, "current", "5d2abae4c0ffee", 0.95),
+        (CALLER_KEY, "baseline", "6bc8b807c0ffee", 0.91),
+        ("freebayes", "current", "1.3.6", 0.93),
+    ):
+        for coverage in ("10.0", "30.0"):
+            lines.append(
+                "\t".join(
+                    (caller, role, version, "HG002", "SNP", "PASS", coverage)
+                    + (str(f1),) * 4
+                )
+            )
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def test_the_caller_version_table_is_folded_behind_a_control_that_names_it(
+    tmp_path: Path,
+) -> None:
+    results_root = tmp_path / "results"
+    _write_caller_version_comparison(results_root)
+    page = _export_notebook(
+        Path(__file__).resolve().parents[1] / "marimo" / "caller_version_dashboard.py",
+        results_root,
+        tmp_path,
+        label="folded_tables",
+    )
+
+    # The figure draws each version's curve; the table, the difference between
+    # them, under its own heading.
+    assert_every_table_is_folded(page, in_place=("Current minus baseline",))
+    [deltas] = [rows for rows in _rendered_tables(page) if rows and "delta" in rows[0]]
+    assert [row["coverage"] for row in deltas] == [10.0, 30.0]
+    assert {row["caller"] for row in deltas} == {CALLER_NAME}
+
+
+def test_the_caller_version_page_keeps_its_empty_state_note_in_view(tmp_path: Path) -> None:
+    page = _export_notebook(
+        Path(__file__).resolve().parents[1] / "marimo" / "caller_version_dashboard.py",
+        tmp_path / "empty_results",
+        tmp_path,
+        label="empty_notes",
+    )
+
+    assert_empty_states_in_view(page, ("No paired series.",))
