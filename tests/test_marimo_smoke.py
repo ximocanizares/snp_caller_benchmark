@@ -2690,3 +2690,30 @@ def test_the_mendelian_page_keeps_its_empty_state_notes_in_view(tmp_path: Path) 
             "beside the swept tables; add --violations-output to the run that writes them.",
         ),
     )
+
+
+def test_every_repeatability_table_is_folded_behind_a_control_that_names_it(
+    tmp_path: Path,
+) -> None:
+    root = _repeatability_experiment(tmp_path, "folded")
+    page = _repeatability_page(root, tmp_path, "folded_tables")
+
+    assert_every_table_is_folded(
+        page,
+        # Under the replicate-presence figure and the pairwise heatmaps.
+        after_figure=("Repeatability summary", "Pairwise metrics"),
+        in_place=("Unstable alleles or genotypes",),
+    )
+
+
+def test_the_repeatability_page_keeps_its_empty_state_notes_in_view(tmp_path: Path) -> None:
+    page = _repeatability_page(tmp_path / "no_experiment", tmp_path, "empty_notes")
+
+    assert_empty_states_in_view(
+        page,
+        (
+            "No results yet.",
+            "No pairwise results.",
+            "No unstable alleles under the current filters.",
+        ),
+    )

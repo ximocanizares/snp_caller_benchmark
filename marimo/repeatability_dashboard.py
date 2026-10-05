@@ -28,7 +28,7 @@ def _():
     )
     from snp_pipeline.errors import ComparisonError
     from snp_pipeline.reporting.accuracy import CALLER_COLORS, CALLER_LABELS
-    from snp_pipeline.reporting.dashboard_views import caller_table
+    from snp_pipeline.reporting.dashboard_views import folded_table
     from snp_pipeline.reporting.export import figure_to_svg_bytes, rows_to_tsv_bytes
 
     return (
@@ -38,9 +38,9 @@ def _():
         Path,
         REPEATABILITY_CALLERS,
         REPLICATES,
-        caller_table,
         dashboard_tables_command,
         figure_to_svg_bytes,
+        folded_table,
         json,
         load_repeatability_dashboard_tables,
         load_repeatability_variant_detail,
@@ -459,18 +459,13 @@ def _(
 
 
 @app.cell
-def _(caller_table, mo, summary_rows):
-    mo.vstack(
-        [
-            mo.md("## Repeatability summary"),
-            caller_table(summary_rows) if summary_rows else mo.md("_No results yet._"),
-        ]
-    )
+def _(mo):
+    mo.md("## Repeatability summary")
     return
 
 
 @app.cell
-def _(CALLER_LABELS, mo, plt, summaries):
+def _(CALLER_LABELS, folded_table, mo, plt, summaries, summary_rows):
     _records = [_record for _record in summaries if _record.variant_type != "ALL"]
     if not _records:
         _presence_view = mo.md("_No replicate presence to plot._")
@@ -502,12 +497,20 @@ def _(CALLER_LABELS, mo, plt, summaries):
             _axis.legend(title="Replicate presence")
         _figure.tight_layout()
         _presence_view = _figure
-    _presence_view
+    mo.vstack(
+        [
+            _presence_view,
+            # The rows this figure draws, with the ALL rows beside them.
+            folded_table("Repeatability summary", summary_rows)
+            if summary_rows
+            else mo.md("_No results yet._"),
+        ]
+    )
     return
 
 
 @app.cell
-def _(CALLER_LABELS, REPLICATES, experiment_callers, mo, pairs, plt):
+def _(CALLER_LABELS, REPLICATES, experiment_callers, folded_table, mo, pair_rows, pairs, plt):
     _figures = []
     for _caller in experiment_callers:
         _caller_pairs = [_pair for _pair in pairs if _pair.caller == _caller]
@@ -550,22 +553,29 @@ def _(CALLER_LABELS, REPLICATES, experiment_callers, mo, pairs, plt):
         _figure.suptitle(CALLER_LABELS.get(_caller, _caller), fontweight="bold")
         _figure.tight_layout()
         _figures.append(_figure)
-    mo.vstack(_figures) if _figures else mo.md("_No pairwise results yet._")
+    mo.vstack(
+        [
+            mo.md("## Pairwise metrics"),
+            *(_figures or [mo.md("_No pairwise results yet._")]),
+            # The pairs these heatmaps draw, one row per replicate pair.
+            folded_table("Pairwise metrics", pair_rows)
+            if pair_rows
+            else mo.md("_No pairwise results._"),
+        ]
+    )
     return
 
 
 @app.cell
-def _(caller_table, mo, pair_rows, unstable_rows, variant_detail_error):
+def _(folded_table, mo, unstable_rows, variant_detail_error):
     if variant_detail_error:
         _unstable_view = mo.callout(mo.md(variant_detail_error), kind="danger")
     elif unstable_rows:
-        _unstable_view = caller_table(unstable_rows)
+        _unstable_view = folded_table("Unstable alleles or genotypes", unstable_rows)
     else:
         _unstable_view = mo.md("_No unstable alleles under the current filters._")
     mo.vstack(
         [
-            mo.md("## Pairwise metrics"),
-            caller_table(pair_rows) if pair_rows else mo.md("_No pairwise results._"),
             mo.md("## Unstable alleles or genotypes"),
             _unstable_view,
         ]
