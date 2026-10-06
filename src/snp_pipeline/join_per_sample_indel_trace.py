@@ -27,8 +27,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import shlex
+import struct
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -53,6 +55,7 @@ from snp_pipeline.dev_container import (
     require_workspace_mount,
 )
 from snp_pipeline.errors import CallerExecutionError, InputValidationError, PipelineError
+from snp_pipeline.hipstr_loci import toolkit_revision
 from snp_pipeline.project_config import JOIN_REPO_CONTAINER_PATH, load_machine_config
 from snp_pipeline.ssr_benchmark import (
     FastaReference,
@@ -326,13 +329,19 @@ def check_typed_regions_are_the_walks(
 # -- VCFs ---------------------------------------------------------------------------------
 
 
+VCF_COMPARISON_RULE = (
+    "every field of every record: CHROM, POS, ID, REF, ALT and FILTER as text; QUAL and "
+    "every INFO and FORMAT value that is a number as htslib writes it back (float32, "
+    "then %.6g); other values, flags and GT as text"
+)
+
+
 @dataclass(frozen=True)
 class VcfComparison:
     records: int
-    identical_lines: bool
 
     def as_record(self) -> dict[str, object]:
-        return {"records": self.records, "identical_record_lines": self.identical_lines}
+        return {"records": self.records, "compared": VCF_COMPARISON_RULE}
 
 
 def _vcf_records(text: str) -> tuple[list[str], list[str]]:
@@ -346,24 +355,54 @@ def _vcf_records(text: str) -> tuple[list[str], list[str]]:
     return samples, records
 
 
-def _record_key(line: str) -> tuple[object, ...]:
+def htslib_number(text: str) -> str:
+    """A VCF value as htslib writes a number back: float32, then %.6g.
+
+    A value that is not a number is returned as it is.
+    """
+    try:
+        value = float(text)
+    except ValueError:
+        return text
+    if not math.isfinite(value):
+        return text
+    single = struct.unpack("f", struct.pack("f", value))[0]
+    return f"{single:.6g}"
+
+
+def _values(text: str) -> tuple[str, ...]:
+    return tuple(htslib_number(value) for value in text.split(","))
+
+
+def record_fields(line: str, samples: Sequence[str]) -> dict[str, object]:
+    """One record as named fields, numbers normalised the way htslib rounds them."""
     fields = line.split("\t")
+    named: dict[str, object] = {
+        "CHROM": fields[0],
+        "POS": fields[1],
+        "ID": fields[2],
+        "REF": fields[3],
+        "ALT": fields[4],
+        "QUAL": htslib_number(fields[5]),
+        "FILTER": fields[6],
+    }
+    if fields[7] not in ("", "."):
+        for item in fields[7].split(";"):
+            key, separator, value = item.partition("=")
+            named[f"INFO/{key}"] = _values(value) if separator else True
     keys = fields[8].split(":") if len(fields) > 8 else []
-    gt_index = keys.index("GT") if "GT" in keys else None
-    genotypes = tuple(
-        (sample.split(":")[gt_index] if gt_index is not None else ".") for sample in fields[9:]
-    )
-    quality = None if fields[5] == "." else float(fields[5])
-    return (fields[0], fields[1], fields[3], fields[4], quality, fields[6], genotypes)
+    for sample, column in zip(samples, fields[9:], strict=False):
+        for key, value in zip(keys, column.split(":"), strict=False):
+            named[f"FORMAT/{key}[{sample}]"] = value if key == "GT" else _values(value)
+    return named
 
 
 def compare_vcfs(original: str, rerun: str, *, source: str) -> VcfComparison:
-    """Refuse unless the re-run wrote the run's records, record by record and GT by GT.
+    """Refuse unless the re-run wrote the run's records, field by field.
 
-    A record is its CHROM, POS, REF, ALT, QUAL (as a number), FILTER and every
-    sample's GT. The rest of the line is compared too, but only reported: a VCF
-    written back through htslib spells the same INFO numbers differently
-    (``AF=1`` for ``AF=1.000000``), and that is not another call.
+    See ``VCF_COMPARISON_RULE``: a VCF written back through htslib spells the
+    same numbers differently (``AF=1`` for ``AF=1.000000``), and that is not
+    another call; any other difference is.
     """
     original_samples, original_records = _vcf_records(original)
     rerun_samples, rerun_records = _vcf_records(rerun)
@@ -374,14 +413,26 @@ def compare_vcfs(original: str, rerun: str, *, source: str) -> VcfComparison:
             path=source,
         )
     for index, (left, right) in enumerate(zip(original_records, rerun_records, strict=False)):
-        if _record_key(left) != _record_key(right):
+        expected = record_fields(left, original_samples)
+        found = record_fields(right, rerun_samples)
+        differing = {
+            name: (expected.get(name), found.get(name))
+            for name in sorted(set(expected) | set(found))
+            if expected.get(name) != found.get(name)
+        }
+        if differing:
+            shown = "; ".join(
+                f"{name}: {run!r} in the run, {again!r} in the re-run"
+                for name, (run, again) in differing.items()
+            )
             raise _invalid(
-                f"The re-run VCF differs from {source} at record {index + 1}: "
-                f"{left.split(chr(9))[:5]} against {right.split(chr(9))[:5]}. The explanation "
-                "would be of another run than the one hap.py scored.",
+                f"The re-run VCF differs from {source} at record {index + 1} "
+                f"({expected['CHROM']}:{expected['POS']}): {shown}. The explanation would be "
+                "of another run than the one hap.py scored.",
                 "TRACE_RERUN_DIFFERS",
                 path=source,
                 record=index + 1,
+                fields=sorted(differing),
             )
     if len(original_records) != len(rerun_records):
         raise _invalid(
@@ -390,9 +441,7 @@ def compare_vcfs(original: str, rerun: str, *, source: str) -> VcfComparison:
             "TRACE_RERUN_DIFFERS",
             path=source,
         )
-    return VcfComparison(
-        records=len(original_records), identical_lines=original_records == rerun_records
-    )
+    return VcfComparison(records=len(original_records))
 
 
 # -- the caller --------------------------------------------------------------------------------
@@ -594,6 +643,15 @@ def _read_json(path: Path) -> dict:
         raise _invalid(f"{path} is unreadable: {exc}", "TRACE_RUN_INCOMPLETE", path=str(path))
 
 
+def toolkit_state() -> dict[str, object]:
+    """The toolkit commit that traced, and whether its tracked files differed from it."""
+    return toolkit_revision() or {
+        "commit": None,
+        "tracked_files_clean": None,
+        "why": "the toolkit is not a git checkout",
+    }
+
+
 def _require_file(path: Path, what: str) -> Path:
     if not path.is_file():
         raise _invalid(
@@ -626,6 +684,8 @@ def trace_run(
         load_accuracy_tsv(accuracy), selection, layout=layout, results_root=results_root
     )
     ledger = InputLedger()
+    ledger.record(accuracy, "accuracy_table")
+    ledger.record(Path(f"{accuracy}.metadata.json"), "accuracy_table_sidecar")
     placers: dict[Path, EventPlacer] = {}
     cells = {cell_label(record, paths) for record, paths in selected}
     if len(cells) != 1:
@@ -672,6 +732,7 @@ def trace_run(
                 )
             executed = metadata.get("executed_command") or []
             command_sh = _require_file(run_dir / "command.sh", "command.sh")
+            ledger.record(command_sh, f"{sample}.command_sh")
             check_command_script(
                 command_sh.read_text(encoding="utf-8"), executed, source=str(command_sh)
             )
@@ -695,6 +756,7 @@ def trace_run(
             errors = trace.happy_indel_errors(lines)
             trace.check_error_counts(errors, fn=record.fn, fp=record.fp, source=str(happy_vcf))
             summary_path = _require_file(paths.happy_summary(CALLER), "hap.py summary")
+            ledger.record(summary_path, f"{sample}.happy_summary")
             for row in load_happy_summary(
                 summary_path, caller=CALLER, run_id=record.run_id, sample_id=sample,
                 family_role=record.family_role, region_stratum=record.region_stratum,
@@ -708,6 +770,20 @@ def trace_run(
             intervals = workspace / str((inputs.get("intervals_bed") or {}).get("path", ""))
             _require_file(reference, "reference FASTA")
             _require_file(intervals, "intervals BED")
+            # The whole FASTA is hashed (about 40 s for GRCh38, once per run):
+            # its .fai, size and mtime would not tell an edited base apart.
+            ledger.record(reference, "reference_fasta")
+            ledger.record(
+                _require_file(container_to_host(arguments.catalog, workspace), "repeat catalog"),
+                "repeat_catalog",
+            )
+            if arguments.parameters is not None:
+                ledger.record(
+                    _require_file(
+                        container_to_host(arguments.parameters, workspace), "parameters file"
+                    ),
+                    f"{sample}.parameters",
+                )
             if reference not in placers:
                 placers[reference] = EventPlacer(FastaReference(reference))
             placer = placers[reference]
@@ -802,7 +878,7 @@ def trace_run(
                     "report_agrees_with": str(stdout_path),
                 },
                 "run_mean_depth": mean_depth,
-                "explain_loci_columns_version": "1",
+                "explain_loci_columns_version": explained.columns_version,
                 "inspect_psp_columns_version": inspected.columns_version,
                 "psp_format_version": inspected.psp_format_version,
                 "typed_regions": loci.provenance,
@@ -823,6 +899,7 @@ def trace_run(
             "run_id": selection.run_id,
         },
         "accuracy_table": str(accuracy),
+        "toolkit": toolkit_state(),
         "caller": {"commit": caller.commit, **dict(caller.provenance)},
         "samples": samples_provenance,
         "thresholds": {

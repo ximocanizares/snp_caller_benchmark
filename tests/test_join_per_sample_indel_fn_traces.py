@@ -48,9 +48,13 @@ HOMALT = fx.deletion(21, 2)
 BUNDLE_INSERTION = fx.insertion(165, "A")
 
 
-def _vcf(genotype: str = "0/1") -> str:
+def _vcf(
+    genotype: str = "0/1", *, info: str = "AF=0.5;DP=90;STR", ad: str = "9,81", qual: str = "500"
+) -> str:
     pos, ref, alt = HOMALT
-    return VCF_HEADER + f"chr1\t{pos}\t.\t{ref}\t{alt}\t500\tPASS\t.\tGT:GQ\t{genotype}:40\n"
+    return VCF_HEADER + (
+        f"chr1\t{pos}\t.\t{ref}\t{alt}\t{qual}\tPASS\t{info}\tGT:GQ:AD\t{genotype}:40:{ad}\n"
+    )
 
 
 def _sha256(path: Path) -> str:
@@ -96,10 +100,16 @@ class Study:
         return f"/workspace/{path.relative_to(self.root).as_posix()}"
 
 
-def write_study(tmp_path: Path, **overrides) -> Study:
+def write_study(tmp_path: Path, *, parameters: bool = False, **overrides) -> Study:
     study = Study(tmp_path / "study", **overrides)
     root = study.root
     _fasta(root / "source" / "ref.fa")
+    (root / "data").mkdir(parents=True)
+    (root / "data" / "ref.repeats.parquet").write_bytes(b"catalog")
+    model = ["--defaults"]
+    if parameters:
+        (root / "data" / "fit.toml").write_text("format_version = 1\n", encoding="utf-8")
+        model = ["--parameters", "/workspace/data/fit.toml"]
     bed = root / "source" / "HG002.bed"
     bed.write_text("chr1\t0\t420\n", encoding="utf-8")
 
@@ -131,7 +141,7 @@ def write_study(tmp_path: Path, **overrides) -> Study:
         "--psp-dir", study.container(psp_dir),
         "--output-vcf", study.container(run_dir / "raw.vcf.gz"),
         "--catalog", "/workspace/data/ref.repeats.parquet",
-        "--threads", "8", "--defaults",
+        "--threads", "8", *model,
         "--regions", "/workspace/source/HG002.bed",
     ]
     (run_dir / "command.sh").write_text(
@@ -214,8 +224,11 @@ class StubRunner:
     """The container, as files in memory and a caller that writes fixture outputs."""
 
     def __init__(
-        self, *, vcf: str | None = None, inspect_version: str = "1", report: str = REPORT
+        self, *, vcf: str | None = None, inspect_version: str = "1", report: str = REPORT,
+        psp_sample: str = SAMPLE, explain_version: str = "1",
     ) -> None:
+        self.psp_sample = psp_sample
+        self.explain_version = explain_version
         self.files: dict[str, str] = {}
         self.calls: list[list[str]] = []
         self.vcf = vcf if vcf is not None else _vcf()
@@ -241,11 +254,11 @@ class StubRunner:
         if argv[1] == "call-from-psps":
             assert argv[-3] == "--explain-loci" and argv[-2] in self.files
             self.files[argv[argv.index("--output") + 1]] = self.vcf
-            self.files[argv[-1]] = fx.explain_text(_explain_rows())
+            self.files[argv[-1]] = fx.explain_text(_explain_rows(), version=self.explain_version)
             return self.report
         if argv[1] == "inspect-psp":
             self.files[argv[argv.index("--output") + 1]] = fx.inspect_text(
-                fx.psp_everywhere(), version=self.inspect_version
+                fx.psp_everywhere(), version=self.inspect_version, sample=self.psp_sample
             )
             return ""
         raise AssertionError(argv)
@@ -306,19 +319,34 @@ def test_a_command_script_that_runs_something_else_is_refused() -> None:
 
 
 def test_a_rerun_vcf_with_another_genotype_is_refused() -> None:
-    assert jt.compare_vcfs(_vcf(), _vcf(), source="raw").identical_lines
+    assert jt.compare_vcfs(_vcf(), _vcf(), source="raw").records == 1
     with pytest.raises(InputValidationError) as caught:
         jt.compare_vcfs(_vcf("0/1"), _vcf("1/1"), source="raw")
     assert caught.value.code == "TRACE_RERUN_DIFFERS"
+    assert "FORMAT/GT" in str(caught.value)
 
 
-def test_a_rerun_vcf_with_another_qual_is_refused_and_one_written_otherwise_is_not() -> None:
-    reformatted = _vcf().replace("\t500\t", "\t500.0\t")
-    comparison = jt.compare_vcfs(_vcf(), reformatted, source="raw")
-    assert (comparison.records, comparison.identical_lines) == (1, False)
+def test_numbers_are_compared_as_htslib_writes_them_back() -> None:
+    """float32, then %.6g: AF=1 is AF=1.000000, and 0.1234567 is 0.123457."""
+    written = _vcf(info="AF=1;DP=90;MQ=0.1234567;STR", qual="500")
+    rewritten = _vcf(info="AF=1.000000;DP=90;MQ=0.123457;STR", qual="500.0")
+    assert jt.compare_vcfs(written, rewritten, source="raw").records == 1
+
+
+@pytest.mark.parametrize(
+    ("changed", "field"),
+    [
+        ({"qual": "501"}, "QUAL"),
+        ({"info": "AF=0.5;DP=91;STR"}, "INFO/DP"),
+        ({"info": "AF=0.5;DP=90"}, "INFO/STR"),
+        ({"ad": "10,80"}, "FORMAT/AD"),
+    ],
+)
+def test_a_rerun_vcf_differing_in_any_field_is_refused_naming_it(changed, field) -> None:
     with pytest.raises(InputValidationError) as caught:
-        jt.compare_vcfs(_vcf(), _vcf().replace("\t500\t", "\t501\t"), source="raw")
+        jt.compare_vcfs(_vcf(), _vcf(**changed), source="raw")
     assert caught.value.code == "TRACE_RERUN_DIFFERS"
+    assert field in str(caught.value)
 
 
 def test_a_rerun_vcf_with_a_record_more_is_refused() -> None:
@@ -384,7 +412,7 @@ def test_a_run_is_traced_from_its_own_psps_and_arguments(tmp_path: Path) -> None
         ("ssr_bundle", "not_called"): ("1", "1", "0"),
     }
     vcf_check = result.provenance["samples"][SAMPLE]["rerun"]["vcf_comparison"]
-    assert vcf_check == {"records": 1, "identical_record_lines": True}
+    assert vcf_check["records"] == 1
 
 
 def test_the_tables_are_written_with_versioned_schemas_and_sidecars(tmp_path: Path) -> None:
@@ -522,3 +550,59 @@ def test_the_builder_has_no_psp_to_pileup_path_left() -> None:
     for source in sources:
         text = source.read_text(encoding="utf-8")
         assert "psp-to-pileup" not in text and "psp_to_pileup" not in text
+
+
+
+def test_a_caller_checkout_with_uncommitted_changes_is_refused(tmp_path: Path) -> None:
+    study = write_study(tmp_path)
+    dirty = jt.CallerCheckout(commit=COMMIT, tracked_files_clean=False, binary="/opt/pvc")
+    runner = StubRunner()
+    with pytest.raises(InputValidationError) as caught:
+        _trace(study, runner, caller=dirty)
+    assert caught.value.code == "TRACE_CALLER_CHECKOUT_DIRTY"
+    assert runner.calls == []
+
+
+def test_a_psp_that_is_another_samples_is_refused(tmp_path: Path) -> None:
+    study = write_study(tmp_path)
+    with pytest.raises(InputValidationError) as caught:
+        _trace(study, StubRunner(psp_sample="HG003"))
+    assert caught.value.code == "TRACE_RUN_INCONSISTENT"
+    assert "HG003" in str(caught.value)
+
+
+def test_the_sidecars_record_the_toolkit_and_hash_every_input_the_trace_rests_on(
+    tmp_path: Path,
+) -> None:
+    study = write_study(tmp_path, parameters=True)
+    runner = StubRunner()
+    result = _trace(study, runner)
+    call = runner.calls[0]
+    assert call[call.index("--parameters") + 1] == "/workspace/data/fit.toml"
+    roles = {entry["role"]: path for path, entry in result.provenance["input_files"].items()}
+    for role, path in {
+        "accuracy_table": study.accuracy,
+        f"{SAMPLE}.command_sh": study.run_dir / "command.sh",
+        f"{SAMPLE}.happy_summary": Path(f"{study.happy_prefix}.summary.csv"),
+        "reference_fasta": study.root / "source" / "ref.fa",
+        "repeat_catalog": study.root / "data" / "ref.repeats.parquet",
+        f"{SAMPLE}.parameters": study.root / "data" / "fit.toml",
+    }.items():
+        assert roles.get(role) == str(path), role
+        assert result.provenance["input_files"][str(path)]["sha256"] == _sha256(path)
+    toolkit = result.provenance["toolkit"]
+    assert set(toolkit) >= {"commit", "tracked_files_clean"}
+    written = jt.write_tables(result, tmp_path / "out", command=["build"])
+    sidecar = json.loads(Path(f"{written['summary']}.metadata.json").read_text(encoding="utf-8"))
+    assert sidecar["toolkit"] == toolkit
+
+
+def test_the_explain_loci_version_recorded_is_the_files(tmp_path: Path, monkeypatch) -> None:
+    from snp_pipeline.benchmark import indel_error_trace as trace
+
+    monkeypatch.setitem(
+        trace.READABLE_EXPLAIN_LOCI_COLUMNS, "7", trace.EXPLAIN_LOCI_COLUMNS_V1
+    )
+    study = write_study(tmp_path)
+    result = _trace(study, StubRunner(explain_version="7"))
+    assert result.provenance["samples"][SAMPLE]["explain_loci_columns_version"] == "7"
