@@ -15,7 +15,7 @@ from pathlib import Path
 from statistics import mean
 from typing import ClassVar, Iterable, Mapping, Sequence
 
-from snp_pipeline.benchmark.accuracy import FILTER_MODES, SAMPLE_ROLES
+from snp_pipeline.benchmark.accuracy import FILTER_MODES
 
 # The rank-based grid rule, not a second copy of it. Nothing in it is about a
 # trio or about replicates: a grid taken at evenly spaced ranks of the distinct
@@ -31,10 +31,12 @@ from snp_pipeline.errors import ComparisonError, InputValidationError
 
 
 REPEATABILITY_SCHEMA_VERSION = "giab-repeatability-v1"
-# This tuple drives both the runs that get launched and the tables built from
-# them, so it names the configuration the caller is measured in today. The
-# no-DUST/no-BAQ ablation it used to name was retired on 2026-09-15: the
-# rewritten caller exposes no flag to disable either filter.
+# The callers the toolkit's example experiment runs, and the repeatability
+# dashboard's fallback for an experiment directory with no experiment.json. It
+# bounds nothing: a run config names its callers, any the caller interface
+# runs, and the tables tabulate the samples and callers experiment.json
+# records. The no-DUST/no-BAQ ablation it used to name was retired on
+# 2026-09-15: the rewritten caller exposes no flag to disable either filter.
 REPEATABILITY_CALLERS = (
     "freebayes",
     "gatk",
@@ -59,10 +61,10 @@ class RepeatabilityCall:
     genotype: str
 
     def __post_init__(self) -> None:
-        if self.caller not in REPEATABILITY_CALLERS:
-            raise ComparisonError(f"Unsupported repeatability caller: {self.caller}")
-        if self.sample_id not in SAMPLE_ROLES:
-            raise ComparisonError(f"Unsupported GIAB trio sample: {self.sample_id}")
+        if not self.caller.strip():
+            raise ComparisonError("A repeatability call needs a caller.")
+        if not self.sample_id.strip():
+            raise ComparisonError("A repeatability call needs a sample.")
         if self.replicate not in REPLICATES:
             raise ComparisonError(f"Unsupported repeatability replicate: {self.replicate}")
         if self.pos < 1 or not self.ref or not self.alt:
@@ -551,8 +553,8 @@ def repeatability_vcf_path(
 def load_repeatability_runs(
     runs_dir: Path,
     *,
-    samples: Iterable[str] = SAMPLE_ROLES,
-    callers: Iterable[str] = REPEATABILITY_CALLERS,
+    samples: Iterable[str],
+    callers: Iterable[str],
 ) -> tuple[
     dict[tuple[str, str], dict[int, list[RepeatabilityCall]]],
     list[Path],
@@ -1895,8 +1897,10 @@ def unstable_variant_rows(rows: Iterable[Mapping[str, object]]) -> list[dict[str
 
 
 def parse_min_qual(value: str) -> tuple[str, float]:
+    # Whether the experiment ran the caller is checked against its
+    # experiment.json, which the parser has not read yet.
     caller, separator, threshold = value.partition("=")
-    if not separator or caller not in REPEATABILITY_CALLERS:
+    if not separator or not caller.strip():
         raise argparse.ArgumentTypeError("min QUAL must use CALLER=VALUE format")
     try:
         parsed = float(threshold)
@@ -1912,8 +1916,37 @@ def parse_min_qual(value: str) -> tuple[str, float]:
 EXPERIMENT_METADATA_NAME = "experiment.json"
 
 
+def _experiment_names(payload: dict, field: str, path: Path) -> tuple[str, ...]:
+    """The samples or callers an experiment.json records: distinct, named, some."""
+    value = payload.get(field)
+    if (
+        not isinstance(value, list)
+        or not value
+        or not all(isinstance(item, str) and item.strip() for item in value)
+        or len(set(value)) != len(value)
+    ):
+        raise InputValidationError(
+            f"{path} records no valid {field} ({field}={value!r}): the runner writes the "
+            f"distinct {field} it ran, and the tables tabulate exactly those.",
+            code="REPEATABILITY_EXPERIMENT_METADATA_INVALID",
+            context={"path": str(path), "field": field},
+        )
+    return tuple(value)
+
+
+def experiment_samples_and_callers(
+    experiment: Mapping[str, object], path: Path
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The samples and callers a checked experiment.json records, in its order."""
+    return (
+        _experiment_names(dict(experiment), "samples", path),
+        _experiment_names(dict(experiment), "callers", path),
+    )
+
+
 def read_experiment_metadata(experiment_dir: Path) -> dict[str, object]:
-    """The experiment.json of an experiment, with its coverage and seed checked."""
+    """The experiment.json of an experiment, with its coverage, seed, samples and
+    callers checked."""
     path = experiment_dir / EXPERIMENT_METADATA_NAME
     if not path.is_file():
         raise InputValidationError(
@@ -1946,12 +1979,13 @@ def read_experiment_metadata(experiment_dir: Path) -> dict[str, object]:
             code="REPEATABILITY_EXPERIMENT_METADATA_INVALID",
             context={"path": str(path)},
         )
+    experiment_samples_and_callers(payload, path)
     return payload
 
 
 def _runs_dir_from_run_config(config_path: Path, machine_config: Path | None) -> Path:
     """<results>/repeatability/<coverage>x.seed<seed>/runs, as the runner writes it."""
-    # Imported here: repeatability_config imports this module's caller list.
+    # Imported here: only --config needs the run config and the machine's.
     from snp_pipeline.project_config import load_machine_config
     from snp_pipeline.repeatability_config import experiment_directory, load_repeatability_config
 
@@ -2054,15 +2088,29 @@ def main(argv: list[str] | None = None) -> int:
             code="REPEATABILITY_COVERAGE_MISMATCH",
             context={"requested": args.coverage, "recorded": coverage},
         )
+    # Exactly what the experiment ran: a run narrowed with the runner's
+    # --sample or --caller records only what it ran, and nothing else is read.
+    samples, callers = experiment_samples_and_callers(
+        experiment, runs_dir.parent / EXPERIMENT_METADATA_NAME
+    )
+    unknown = sorted({caller for caller, _threshold in args.min_qual} - set(callers))
+    if unknown:
+        raise InputValidationError(
+            f"--min-qual names {', '.join(unknown)}, which "
+            f"{runs_dir.parent / EXPERIMENT_METADATA_NAME} does not record among the "
+            f"experiment's callers ({', '.join(callers)}).",
+            code="REPEATABILITY_MIN_QUAL_CALLER_UNKNOWN",
+            context={"unknown": unknown, "callers": list(callers)},
+        )
     output_dir = args.output_dir or runs_dir.parent / "tables"
 
-    calls_by_group, missing = load_repeatability_runs(runs_dir)
+    calls_by_group, missing = load_repeatability_runs(runs_dir, samples=samples, callers=callers)
     if missing:
         raise ComparisonError(
             f"Missing {len(missing)} repeatability VCFs; first missing path: {missing[0]}"
         )
     require_repeatability_calls(calls_by_group)
-    thresholds = {caller: 0.0 for caller in REPEATABILITY_CALLERS}
+    thresholds = {caller: 0.0 for caller in callers}
     thresholds.update(dict(args.min_qual))
     summaries: list[RepeatabilitySummary] = []
     pairs: list[RepeatabilityPair] = []

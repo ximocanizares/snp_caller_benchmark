@@ -6,9 +6,9 @@ from pathlib import Path
 from matplotlib import pyplot as plt
 from matplotlib.figure import Figure
 
-from snp_pipeline.benchmark.accuracy import CALLER_ORDER
+from snp_pipeline.benchmark.accuracy import ordered_callers
 from snp_pipeline.errors import ReportingError
-from snp_pipeline.reporting.accuracy import CALLER_COLORS, CALLER_LABELS
+from snp_pipeline.reporting.accuracy import caller_color, caller_label
 
 
 TITV_COLUMNS = {
@@ -24,7 +24,7 @@ def load_titv_rows(
     filter_mode: str = "PASS",
 ) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
-    for caller in CALLER_ORDER:
+    for caller in ordered_callers(extended_paths):
         path = extended_paths.get(caller)
         if path is None or not path.exists():
             continue
@@ -41,7 +41,7 @@ def load_titv_rows(
                     rows.append(
                         {
                             "caller": caller,
-                            "caller_label": CALLER_LABELS[caller],
+                            "caller_label": caller_label(caller),
                             "truth_total_titv": float(
                                 source_row["TRUTH.TOTAL.TiTv_ratio"]
                             ),
@@ -96,7 +96,7 @@ def plot_titv(rows: list[dict[str, object]], *, title: str) -> Figure:
                 offsets,
                 values,
                 width=bar_width,
-                color=CALLER_COLORS[str(row["caller"])],
+                color=caller_color(str(row["caller"])),
                 label=str(row["caller_label"]),
             )
             for bar, category in zip(bars, categories, strict=True):

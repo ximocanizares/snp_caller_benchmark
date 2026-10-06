@@ -10,7 +10,13 @@ from typing import Any, Iterable
 
 import yaml
 
-from snp_pipeline.benchmark.accuracy import CALLER_ORDER, SAMPLE_ROLES
+from snp_pipeline.benchmark.accuracy import caller_sort_key
+from snp_pipeline.benchmark.trio import (
+    DEFAULT_TRIO,
+    Trio,
+    add_trio_arguments,
+    trio_from_arguments,
+)
 from snp_pipeline.errors import ComparisonError, PipelineError
 
 
@@ -57,14 +63,19 @@ def build_run_manifest(
     *,
     created_at: str | None = None,
     results_dir: Path | None = None,
+    trio: Trio = DEFAULT_TRIO,
 ) -> dict[str, Any]:
-    """Build a consolidated manifest from per-run caller output bundles."""
+    """Build a consolidated manifest from per-run caller output bundles.
+
+    ``trio`` gives the family roles: its three samples are the manifest's
+    ``samples``, and a run of a sample outside it has no ``family_role``.
+    """
     root = project_root.resolve()
     resolved_results_dir = (
         (root / "results") if results_dir is None else _resolve_under_root(root, results_dir)
     )
     run_dirs = discover_run_dirs(root, results_dir=resolved_results_dir)
-    runs = [summarize_run_dir(root, run_dir) for run_dir in run_dirs]
+    runs = [summarize_run_dir(root, run_dir, trio=trio) for run_dir in run_dirs]
     experiments = _group_runs_by_experiment(runs)
     canonical_tables = collect_canonical_tables(root)
 
@@ -79,7 +90,7 @@ def build_run_manifest(
         "project": PROJECT_NAME,
         "samples": {
             sample_id: {"family_role": family_role}
-            for sample_id, family_role in sorted(SAMPLE_ROLES.items())
+            for sample_id, family_role in sorted(trio.roles.items())
         },
         "summary": {
             "experiment_count": len(experiments),
@@ -107,7 +118,9 @@ def discover_run_dirs(project_root: Path, *, results_dir: Path | None = None) ->
     return run_dirs
 
 
-def summarize_run_dir(project_root: Path, run_dir: Path) -> dict[str, Any]:
+def summarize_run_dir(
+    project_root: Path, run_dir: Path, *, trio: Trio = DEFAULT_TRIO
+) -> dict[str, Any]:
     """Summarize one managed caller output directory."""
     root = project_root.resolve()
     resolved_run_dir = _resolve_under_root(root, run_dir)
@@ -137,7 +150,7 @@ def summarize_run_dir(project_root: Path, run_dir: Path) -> dict[str, Any]:
         "caller_args": caller_args,
         "non_default_options": summarize_non_default_options(effective_config),
         "sample_id": sample_id,
-        "family_role": SAMPLE_ROLES.get(sample_id),
+        "family_role": trio.roles.get(sample_id),
         "coverage": infer_coverage(metadata, effective_config, resolved_run_dir),
         "replicate": infer_replicate(metadata, effective_config, resolved_run_dir),
         "seed": infer_seed(metadata, effective_config, resolved_run_dir),
@@ -331,11 +344,14 @@ def main(argv: Iterable[str] | None = None) -> int:
         "--created-at",
         help="Override the manifest creation timestamp, mainly for tests.",
     )
+    add_trio_arguments(parser)
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     try:
         project_root = args.project_root.resolve()
-        manifest = build_run_manifest(project_root, created_at=args.created_at)
+        manifest = build_run_manifest(
+            project_root, created_at=args.created_at, trio=trio_from_arguments(args)
+        )
         output = args.output
         if not output.is_absolute():
             output = project_root / output
@@ -399,9 +415,7 @@ def _string_list(value: Any) -> list[str]:
 
 
 def _caller_sort_key(caller: Any) -> tuple[int, str]:
-    if isinstance(caller, str) and caller in CALLER_ORDER:
-        return CALLER_ORDER.index(caller), caller
-    return len(CALLER_ORDER), str(caller or "")
+    return caller_sort_key(caller if isinstance(caller, str) else str(caller or ""))
 
 
 def _summarize_inputs(metadata: dict[str, Any]) -> dict[str, dict[str, Any]]:

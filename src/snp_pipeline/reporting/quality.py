@@ -11,7 +11,7 @@ from typing import Iterable
 from matplotlib import pyplot as plt
 from matplotlib.figure import Figure
 
-from snp_pipeline.benchmark.accuracy import CALLER_ORDER
+from snp_pipeline.benchmark.accuracy import ordered_callers
 from snp_pipeline.benchmark.quality import (
     DEFAULT_QUAL_SWEEP_POINTS,
     GenotypeQualityRecord,
@@ -19,7 +19,7 @@ from snp_pipeline.benchmark.quality import (
     qual_sweep_thresholds,
 )
 from snp_pipeline.errors import ReportingError
-from snp_pipeline.reporting.accuracy import CALLER_COLORS, CALLER_LABELS
+from snp_pipeline.reporting.accuracy import caller_color, caller_label
 
 # How a sweep curve is drawn when the panel carries one run per caller, which
 # is matplotlib's own default weight: a 300x arm has a single seed and its four
@@ -334,7 +334,7 @@ def quality_sweep(
         grouped[record.caller].append(record)
 
     sweep_rows: list[dict[str, object]] = []
-    for caller in CALLER_ORDER:
+    for caller in ordered_callers(grouped):
         caller_records = grouped.get(caller, [])
         if not caller_records:
             continue
@@ -358,7 +358,7 @@ def quality_sweep(
             sweep_rows.append(
                 {
                     "caller": caller,
-                    "caller_label": CALLER_LABELS[caller],
+                    "caller_label": caller_label(caller),
                     "threshold": threshold,
                     "tp": tp,
                     "fp": fp,
@@ -594,7 +594,7 @@ def genotype_quality_sweep(
         grouped[record.caller].append(record)
 
     sweep_rows: list[dict[str, object]] = []
-    for caller in CALLER_ORDER:
+    for caller in ordered_callers(grouped):
         caller_records = grouped.get(caller, [])
         if not caller_records:
             continue
@@ -630,7 +630,7 @@ def genotype_quality_sweep(
             sweep_rows.append(
                 {
                     "caller": caller,
-                    "caller_label": CALLER_LABELS[caller],
+                    "caller_label": caller_label(caller),
                     "threshold": threshold,
                     "concordant": concordant,
                     "discordant": discordant,
@@ -660,7 +660,7 @@ def best_genotype_quality_thresholds(
                 -float(row["threshold"]),
             ),
         )
-        for caller in CALLER_ORDER
+        for caller in ordered_callers(grouped)
         if grouped.get(caller)
     ]
 
@@ -688,7 +688,7 @@ def best_quality_thresholds(sweep_rows: Iterable[dict[str, object]]) -> list[dic
             grouped[(caller, run_id)],
             key=lambda row: (float(row["f1"]), -float(row["threshold"])),
         )
-        for caller in CALLER_ORDER
+        for caller in ordered_callers(caller for caller, _run_id in grouped)
         for run_id in run_ids
         if grouped.get((caller, run_id))
     ]
@@ -822,7 +822,7 @@ def summarize_quality_by_coverage_status(
             grouped[(record.caller, record.coverage, record.status)].append(record.qual)
 
     rows: list[dict[str, object]] = []
-    for caller in CALLER_ORDER:
+    for caller in ordered_callers(caller for caller, _coverage, _status in grouped):
         caller_coverages = sorted(
             {
                 coverage
@@ -838,7 +838,7 @@ def summarize_quality_by_coverage_status(
                 rows.append(
                     {
                         "caller": caller,
-                        "caller_label": CALLER_LABELS[caller],
+                        "caller_label": caller_label(caller),
                         "coverage": coverage,
                         "status": status,
                         "allele_count": len(values),
@@ -966,7 +966,7 @@ def plot_quality_by_coverage_status_boxplot(
         for record in records
         if record.variant_type == variant_type and record.status in statuses
     ]
-    callers = [caller for caller in CALLER_ORDER if any(r.caller == caller for r in selected)]
+    callers = list(ordered_callers(record.caller for record in selected))
     if not callers:
         raise ReportingError(f"No quality rows for variant type {variant_type}.")
 
@@ -1051,7 +1051,7 @@ def plot_quality_by_coverage_status_boxplot(
             if log_y and floor_note:
                 _draw_log_floor_note(axis, floor_note)
             axis.set_ylabel(
-                f"{CALLER_LABELS[caller]}\nQUAL"
+                f"{caller_label(caller)}\nQUAL"
                 + (
                     f"\n({AXIS_NOT_FROM_ZERO_NOTE})"
                     if not log_y and y_axis.lower > 0
@@ -1182,7 +1182,7 @@ def summarize_quality_boxplot(
         for record in records
         if record.variant_type == variant_type and record.status in statuses
     ]
-    callers = [caller for caller in CALLER_ORDER if any(r.caller == caller for r in selected)]
+    callers = list(ordered_callers(record.caller for record in selected))
     if not callers:
         raise ReportingError(f"No quality rows for variant type {variant_type}.")
     coverages = tuple(sorted({record.coverage for record in selected}))
@@ -1336,7 +1336,7 @@ def plot_quality_boxplot_summary(
             if log_y and floor_note:
                 _draw_log_floor_note(axis, floor_note)
             axis.set_ylabel(
-                f"{CALLER_LABELS[caller]}\nQUAL"
+                f"{caller_label(caller)}\nQUAL"
                 + (
                     f"\n({AXIS_NOT_FROM_ZERO_NOTE})"
                     if not log_y and y_axis.lower > 0
@@ -1406,7 +1406,7 @@ def plot_quality_distributions(
     between callers that made different numbers of calls.
     """
     selected = [record for record in records if record.variant_type == variant_type]
-    callers = [caller for caller in CALLER_ORDER if any(r.caller == caller for r in selected)]
+    callers = list(ordered_callers(record.caller for record in selected))
     if not callers:
         raise ReportingError(f"No quality rows for variant type {variant_type}.")
     if bins < 1:
@@ -1477,7 +1477,7 @@ def plot_quality_distributions(
                 )
             if log_y:
                 axis.set_yscale("log")
-            axis.set_title(CALLER_LABELS[caller], color=CALLER_COLORS[caller])
+            axis.set_title(caller_label(caller), color=caller_color(caller))
             _draw_qual_axis(axis, linthresh=band, upper=qual_max, label="QUAL")
             if capped:
                 _label_capped_axis_end(axis, qual_max)
@@ -1510,7 +1510,7 @@ def plot_genotype_quality_distributions(
     and the title and the last tick say so.
     """
     selected = [record for record in records if record.variant_type == variant_type]
-    callers = [caller for caller in CALLER_ORDER if any(r.caller == caller for r in selected)]
+    callers = list(ordered_callers(record.caller for record in selected))
     if not callers:
         raise ReportingError(f"No genotype-quality rows for variant type {variant_type}.")
     if bins < 1:
@@ -1592,8 +1592,8 @@ def plot_genotype_quality_distributions(
                 axis.set_yscale("log")
                 axis.set_ylim(bottom=0.8)
             axis.set_title(
-                f"{CALLER_LABELS[caller]}{source_label}",
-                color=CALLER_COLORS[caller],
+                f"{caller_label(caller)}{source_label}",
+                color=caller_color(caller),
             )
             axis.set_xlabel(GQ_AXIS_LABEL)
             if cap_suffix:
@@ -1623,7 +1623,7 @@ def plot_genotype_quality_zygosity_distributions(
 ) -> Figure:
     """GQ by caller zygosity and genotype concordance, capped like the GQ panel."""
     selected = [record for record in records if record.variant_type == variant_type]
-    callers = [caller for caller in CALLER_ORDER if any(r.caller == caller for r in selected)]
+    callers = list(ordered_callers(record.caller for record in selected))
     zygosities = [
         zygosity
         for zygosity in ("heterozygous", "homozygous", "unknown")
@@ -1718,9 +1718,9 @@ def plot_genotype_quality_zygosity_distributions(
                     axis.set_title(zygosity_labels[zygosity])
                 if column_index == 0:
                     axis.set_ylabel(
-                        f"{CALLER_LABELS[caller]}{source_label}\n"
+                        f"{caller_label(caller)}{source_label}\n"
                         f"{'Density' if density else 'Count'}",
-                        color=CALLER_COLORS[caller],
+                        color=caller_color(caller),
                     )
                 # The columns share their x axis, so only the bottom row names it.
                 if row_index == len(callers) - 1:
@@ -1764,7 +1764,7 @@ def plot_genotype_depth_zygosity_distributions(
         and record.depth is not None
         and record.status in {"concordant", "discordant"}
     ]
-    callers = [caller for caller in CALLER_ORDER if any(r.caller == caller for r in selected)]
+    callers = list(ordered_callers(record.caller for record in selected))
     zygosities = [
         zygosity
         for zygosity in ("heterozygous", "homozygous")
@@ -1859,9 +1859,9 @@ def plot_genotype_depth_zygosity_distributions(
                     axis.set_title(zygosity_labels[zygosity])
                 if column_index == 0:
                     axis.set_ylabel(
-                        f"{CALLER_LABELS[caller]}\n"
+                        f"{caller_label(caller)}\n"
                         f"{'Density' if density else 'Count'}",
-                        color=CALLER_COLORS[caller],
+                        color=caller_color(caller),
                     )
                 # The columns share their x axis, so only the bottom row names it.
                 if row_index == len(callers) - 1:
@@ -2068,10 +2068,8 @@ def plot_quality_sweep(
         )
         best_markers = []
         plateau_markers = []
-        for caller in CALLER_ORDER:
-            if not any(row["caller"] == caller for row in sweep_rows):
-                continue
-            color = CALLER_COLORS[caller]
+        for caller in ordered_callers(str(row["caller"]) for row in sweep_rows):
+            color = caller_color(caller)
             drawn = False
             for run_id in run_ids:
                 caller_rows = [
@@ -2084,7 +2082,7 @@ def plot_quality_sweep(
                 series = f"{caller}|{run_id}"
                 # One legend entry per caller, not one per run: the three
                 # replicates of a caller are one series measured three times.
-                label = CALLER_LABELS[caller] if not drawn else "_nolegend_"
+                label = caller_label(caller) if not drawn else "_nolegend_"
                 drawn = True
                 precision_recall_axis.plot(
                     [float(row["recall"]) for row in caller_rows],
@@ -2166,7 +2164,7 @@ def plot_quality_sweep(
                 caller: [
                     float(row["threshold"]) for row in sweep_rows if row["caller"] == caller
                 ]
-                for caller in CALLER_ORDER
+                for caller in ordered_callers(str(row["caller"]) for row in sweep_rows)
             }
         )
         upper = max(
@@ -2179,7 +2177,7 @@ def plot_quality_sweep(
                         if row["caller"] == caller
                         and str(row.get("run_id", "")) == run_id
                     ]
-                    for caller in CALLER_ORDER
+                    for caller in ordered_callers(str(row["caller"]) for row in sweep_rows)
                     for run_id in run_ids
                 }
             ),
@@ -2252,22 +2250,22 @@ def plot_genotype_quality_sweep(
         # the fitted axis back to 0-1. The sweep table keeps those rows.
         compared_rows = [row for row in sweep_rows if int(row["compared"]) > 0]
         best_markers = []
-        for caller in CALLER_ORDER:
+        for caller in ordered_callers(str(row["caller"]) for row in compared_rows):
             caller_rows = [row for row in compared_rows if row["caller"] == caller]
             if not caller_rows:
                 continue
-            color = CALLER_COLORS[caller]
+            color = caller_color(caller)
             retention_axis.plot(
                 [int(row["compared"]) for row in caller_rows],
                 [float(row["genotype_concordance"]) for row in caller_rows],
                 color=color,
-                label=CALLER_LABELS[caller],
+                label=caller_label(caller),
             )
             threshold_axis.plot(
                 [float(row["threshold"]) for row in caller_rows],
                 [float(row["genotype_concordance"]) for row in caller_rows],
                 color=color,
-                label=CALLER_LABELS[caller],
+                label=caller_label(caller),
             )
             best = next(row for row in best_rows if row["caller"] == caller)
             best_markers.append(
@@ -2314,7 +2312,7 @@ def plot_genotype_quality_sweep(
                         for row in sweep_rows
                         if row["caller"] == caller
                     ]
-                    for caller in CALLER_ORDER
+                    for caller in ordered_callers(str(row["caller"]) for row in sweep_rows)
                 }
             ),
         )

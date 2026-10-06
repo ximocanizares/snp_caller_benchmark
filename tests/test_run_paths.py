@@ -545,7 +545,6 @@ def test_the_writer_mints_its_run_ids_through_run_paths(machine) -> None:
 
     assert plan.run_id("HG002", "gatk", 300.0, 42) == coverage_run_id("HG002", 300.0, 42)
     assert coverage_run_id("HG002", 7.5, 43) == "coverage_hg002_7p5x_seed43"
-    assert coverage_benchmarks.CALLERS == CALLERS
 
 
 # -- a full-coverage arm that is its own run: run ids named by the directory ------

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from collections import defaultdict
 from math import isfinite, nan
 from statistics import mean, stdev
@@ -8,14 +9,16 @@ from typing import Iterable
 from matplotlib import pyplot as plt
 from matplotlib.figure import Figure
 
-from snp_pipeline.benchmark.accuracy import CALLER_ORDER, AccuracyRecord
+from snp_pipeline.benchmark.accuracy import AccuracyRecord, ordered_callers
 from snp_pipeline.benchmark.quality import QualityRecord
 from snp_pipeline.errors import ReportingError
 
 # Re-exported: the figures here, the table builders and every dashboard name a
-# caller through this one mapping. It lives with the rest of the display-name
-# rules, and is the same object, not a copy.
-from snp_pipeline.reporting.caller_labels import CALLER_LABELS
+# caller through this one mapping, or through caller_label for a caller the
+# mapping does not list. They live with the rest of the display-name rules, and
+# are the same objects, not copies.
+from snp_pipeline.reporting.caller_labels import CALLER_LABELS as CALLER_LABELS
+from snp_pipeline.reporting.caller_labels import caller_label
 
 
 CALLER_COLORS = {
@@ -40,11 +43,42 @@ CALLER_COLORS = {
 # measures OKLab delta-E 33.6 unsimulated and 24.7 under the worst of simulated
 # protanopia/deuteranopia, and 4.42:1 / 3.20:1 contrast on the white figure
 # surface.
+# A caller CALLER_COLORS does not list -- one a study runs that this toolkit
+# has never drawn -- takes one of these, chosen by its name so that it keeps
+# its colour from page to page. Okabe-Ito's reddish purple, then Tol's wine,
+# teal and indigo, then a neutral: none is one of the listed callers'.
+UNLISTED_CALLER_COLORS = ("#CC79A7", "#882255", "#44AA99", "#332288", "#4D4D4D")
+# The columns of a caller-overlap row that are not a caller's own: the rest
+# hold, per caller, whether the intersection includes it.
+CALLER_OVERLAP_SUMMARY_COLUMNS = frozenset(
+    {
+        "schema_version",
+        "run_id",
+        "sample_id",
+        "coverage",
+        "variant_type",
+        "intersection_id",
+        "intersection_label",
+        "caller_count",
+        "allele_count",
+        "tp_count",
+        "fp_count",
+        "tp_fraction",
+    }
+)
 ERROR_TYPE_COLORS = {
     "fn": "#2A78D6",
     "fp": "#EB6834",
 }
 METRICS = ("precision", "recall", "f1")
+
+
+def caller_color(caller: str) -> str:
+    """The colour ``caller`` is drawn in, listed or not."""
+    if caller in CALLER_COLORS:
+        return CALLER_COLORS[caller]
+    digest = hashlib.sha256(caller.encode("utf-8")).digest()
+    return UNLISTED_CALLER_COLORS[digest[0] % len(UNLISTED_CALLER_COLORS)]
 
 
 def quality_filtered_accuracy_records(
@@ -141,9 +175,7 @@ def summarize_caller_overlap(
     if not selected:
         return []
 
-    present_callers = [
-        caller for caller in CALLER_ORDER if any(record.caller == caller for record in selected)
-    ]
+    present_callers = list(ordered_callers(record.caller for record in selected))
     allele_payloads: dict[tuple[str, int, str, str], dict[str, object]] = {}
     for record in selected:
         key = (record.chrom, record.pos, record.ref, record.alt)
@@ -185,7 +217,7 @@ def summarize_caller_overlap(
         row: dict[str, object] = {
             "variant_type": variant_type_label,
             "intersection_id": "|".join(callers),
-            "intersection_label": " + ".join(CALLER_LABELS[caller] for caller in callers),
+            "intersection_label": " + ".join(caller_label(caller) for caller in callers),
             "caller_count": len(callers),
             "allele_count": allele_count,
             "tp_count": counts["tp_count"],
@@ -212,13 +244,13 @@ def summarize_accuracy(records: Iterable[AccuracyRecord]) -> list[dict[str, obje
         grouped[record.caller].append(record)
 
     rows: list[dict[str, object]] = []
-    for caller in CALLER_ORDER:
+    for caller in ordered_callers(grouped):
         caller_records = grouped.get(caller, [])
         if not caller_records:
             continue
         row: dict[str, object] = {
             "caller": caller,
-            "caller_label": CALLER_LABELS[caller],
+            "caller_label": caller_label(caller),
             "n_replicates": len(caller_records),
         }
         for metric in METRICS:
@@ -246,14 +278,14 @@ def summarize_confusion_counts(records: Iterable[AccuracyRecord]) -> list[dict[s
         grouped[record.caller].append(record)
 
     rows: list[dict[str, object]] = []
-    for caller in CALLER_ORDER:
+    for caller in ordered_callers(grouped):
         caller_records = grouped.get(caller, [])
         if not caller_records:
             continue
         rows.append(
             {
                 "caller": caller,
-                "caller_label": CALLER_LABELS[caller],
+                "caller_label": caller_label(caller),
                 "n_replicates": len(caller_records),
                 "query_tp_mean": mean(record.query_tp for record in caller_records),
                 "fp_mean": mean(record.fp for record in caller_records),
@@ -282,7 +314,7 @@ def summarize_coverage_accuracy(
             grouped[(record.caller, record.coverage)].append(float(value))
 
     rows: list[dict[str, object]] = []
-    for caller in CALLER_ORDER:
+    for caller in ordered_callers(caller for caller, _coverage in grouped):
         for coverage in sorted(
             coverage
             for grouped_caller, coverage in grouped
@@ -292,7 +324,7 @@ def summarize_coverage_accuracy(
             rows.append(
                 {
                     "caller": caller,
-                    "caller_label": CALLER_LABELS[caller],
+                    "caller_label": caller_label(caller),
                     "coverage": coverage,
                     "metric": metric,
                     "value_mean": mean(values),
@@ -321,7 +353,7 @@ def summarize_stratified_accuracy(
             grouped[(record.caller, record.region_stratum)].append(float(value))
 
     rows: list[dict[str, object]] = []
-    for caller in CALLER_ORDER:
+    for caller in ordered_callers(caller for caller, _stratum in grouped):
         for stratum in sorted(
             stratum
             for grouped_caller, stratum in grouped
@@ -331,7 +363,7 @@ def summarize_stratified_accuracy(
             rows.append(
                 {
                     "caller": caller,
-                    "caller_label": CALLER_LABELS[caller],
+                    "caller_label": caller_label(caller),
                     "region_stratum": stratum,
                     "metric": metric,
                     "value_mean": mean(values),
@@ -368,7 +400,7 @@ def plot_coverage_accuracy(
         }
     ):
         fig, axis = plt.subplots(figsize=(7.5, 4.5))
-        for caller in CALLER_ORDER:
+        for caller in ordered_callers(str(row["caller"]) for row in summary_rows):
             caller_rows = [row for row in summary_rows if row["caller"] == caller]
             if not caller_rows:
                 continue
@@ -381,8 +413,8 @@ def plot_coverage_accuracy(
                 yerr=errors,
                 marker="o",
                 capsize=3,
-                color=CALLER_COLORS[caller],
-                label=CALLER_LABELS[caller],
+                color=caller_color(caller),
+                label=caller_label(caller),
             )
         axis.set_xlabel("Mean coverage (x)")
         axis.set_ylabel(str(summary_rows[0]["metric"]).replace("_", " ").title())
@@ -409,11 +441,7 @@ def plot_stratification_heatmap(
 ) -> Figure:
     if not summary_rows:
         raise ReportingError("At least one stratification summary row is required.")
-    callers = [
-        caller
-        for caller in CALLER_ORDER
-        if any(row["caller"] == caller for row in summary_rows)
-    ]
+    callers = list(ordered_callers(str(row["caller"]) for row in summary_rows))
     strata = sorted({str(row["region_stratum"]) for row in summary_rows})
     values_by_key = {
         (str(row["caller"]), str(row["region_stratum"])): float(row["value_mean"])
@@ -437,7 +465,7 @@ def plot_stratification_heatmap(
         )
         image = axis.imshow(matrix, vmin=0, vmax=1, cmap="viridis", aspect="auto")
         axis.set_xticks(range(len(strata)), strata, rotation=35, ha="right")
-        axis.set_yticks(range(len(callers)), [CALLER_LABELS[caller] for caller in callers])
+        axis.set_yticks(range(len(callers)), [caller_label(caller) for caller in callers])
         for row_index, caller in enumerate(callers):
             for column_index, stratum in enumerate(strata):
                 value = values_by_key.get((caller, stratum))
@@ -488,7 +516,7 @@ def plot_accuracy_metrics(
         for axis, metric in zip(axes, METRICS, strict=True):
             values = [float(row[f"{metric}_mean"]) for row in summary_rows]
             errors = [float(row[f"{metric}_sd"]) for row in summary_rows]
-            colors = [CALLER_COLORS[str(row["caller"])] for row in summary_rows]
+            colors = [caller_color(str(row["caller"])) for row in summary_rows]
             for x_position, value, error, color in zip(
                 x_positions, values, errors, colors, strict=True
             ):
@@ -547,8 +575,8 @@ def plot_precision_recall(
                 xerr=float(row["recall_sd"]),
                 yerr=float(row["precision_sd"]),
                 fmt="o",
-                color=CALLER_COLORS[caller],
-                ecolor=CALLER_COLORS[caller],
+                color=caller_color(caller),
+                ecolor=caller_color(caller),
                 capsize=3,
                 markersize=8,
                 markeredgecolor="white",
@@ -607,9 +635,14 @@ def plot_caller_overlap_upset(
     if not overlap_rows:
         raise ReportingError("At least one caller-overlap row is required.")
 
-    callers = [
-        caller for caller in CALLER_ORDER if any(caller in row for row in overlap_rows)
-    ]
+    callers = list(
+        ordered_callers(
+            column
+            for row in overlap_rows
+            for column in row
+            if column not in CALLER_OVERLAP_SUMMARY_COLUMNS
+        )
+    )
     if not callers:
         raise ReportingError("At least one caller column is required.")
 
@@ -650,7 +683,7 @@ def plot_caller_overlap_upset(
         bar_axis.legend(frameon=False, loc="upper right")
 
         y_positions = list(range(len(callers)))
-        matrix_axis.set_yticks(y_positions, [CALLER_LABELS[caller] for caller in callers])
+        matrix_axis.set_yticks(y_positions, [caller_label(caller) for caller in callers])
         matrix_axis.set_ylim(-0.7, len(callers) - 0.3)
         matrix_axis.invert_yaxis()
         matrix_axis.set_xlabel("Caller intersection")

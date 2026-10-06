@@ -73,6 +73,37 @@ def test_summarize_accuracy_aggregates_replicates_in_caller_order() -> None:
     assert rows[1]["precision_sd"] == 0.0
 
 
+def test_a_caller_the_toolkit_does_not_list_is_summarized_and_drawn_after_the_known_ones() -> None:
+    """A study's own caller reaches every summary and figure: after the known
+    callers, under its own name, in a colour of its own."""
+    from snp_pipeline.reporting.accuracy import CALLER_COLORS, caller_color
+
+    records = [
+        make_record("octopus", 1, 93, 7, 5),
+        make_record("gatk", 1, 95, 5, 5),
+        make_record("clair3", 1, 91, 9, 6),
+    ]
+
+    rows = summarize_accuracy(records)
+    assert [row["caller"] for row in rows] == ["gatk", "clair3", "octopus"]
+    assert [row["caller_label"] for row in rows] == ["GATK", "clair3", "octopus"]
+    assert [row["caller"] for row in summarize_confusion_counts(records)] == [
+        "gatk",
+        "clair3",
+        "octopus",
+    ]
+    coverage_rows = summarize_coverage_accuracy(records)
+    assert [row["caller"] for row in coverage_rows] == ["gatk", "clair3", "octopus"]
+    plot_precision_recall(rows, title="t")
+    plot_accuracy_metrics(rows, title="t", y_min=0.5)
+    plot_coverage_accuracy(coverage_rows, title="t")
+    plot_stratification_heatmap(summarize_stratified_accuracy(records), title="t")
+    # Listed callers keep theirs; another always gets the same one, not a listed one's.
+    assert caller_color("gatk") == CALLER_COLORS["gatk"]
+    assert caller_color("octopus") == caller_color("octopus")
+    assert caller_color("octopus") not in CALLER_COLORS.values()
+
+
 def test_confusion_counts_preserve_happy_truth_and_query_tp() -> None:
     first = make_record("freebayes", 1, 90, 10, 5)
     second = AccuracyRecord(

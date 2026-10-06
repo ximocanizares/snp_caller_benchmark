@@ -676,6 +676,90 @@ def test_main_writes_the_per_variant_quality_table(tmp_path: Path) -> None:
     assert all(caller == "freebayes" for caller, _, _ in loaded)
 
 
+def test_main_labels_another_trio_and_takes_any_caller(tmp_path: Path) -> None:
+    """The Han Chinese trio, called by a caller the toolkit does not list: the
+    trio's roles say which VCF is whose, and the caller is the one named."""
+    from snp_pipeline.benchmark.mendelian import load_mendelian_tsv, load_variant_quality_parquet
+
+    regions = tmp_path / "regions.bed"
+    regions.write_text("chr1\t0\t100\n", encoding="ascii")
+    # Sample columns that say nothing: the VCFs are read by role, not by name.
+    for name, row in (
+        ("child", "chr1\t10\t.\tA\tC\t50\tPASS\t.\tGT:GQ:DP\t0/1:30:25\n"),
+        ("father", "chr1\t11\t.\tA\tC\t50\tPASS\t.\tGT:GQ:DP\t0/1:30:25\n"),
+        ("mother", "chr1\t12\t.\tA\tC\t50\tPASS\t.\tGT:GQ:DP\t0/1:30:25\n"),
+    ):
+        _write_single_sample_vcf(tmp_path / f"{name}.vcf.gz", row, "SAMPLE")
+
+    exit_code = main(
+        [
+            "--child-vcf", str(tmp_path / "child.vcf.gz"),
+            "--father-vcf", str(tmp_path / "father.vcf.gz"),
+            "--mother-vcf", str(tmp_path / "mother.vcf.gz"),
+            "--child-sample-id", "HG005",
+            "--father-sample-id", "HG006",
+            "--mother-sample-id", "HG007",
+            "--regions-bed", str(regions),
+            "--output", str(tmp_path / "mendelian.tsv"),
+            "--variant-quality-output", str(tmp_path / "variant_quality.parquet"),
+            "--caller", "octopus",
+            "--run-id", "run1",
+            "--coverage", "30",
+            "--bcftools", "true",
+        ]
+    )
+
+    assert exit_code == 0
+    loaded = load_variant_quality_parquet(tmp_path / "variant_quality.parquet")
+    assert {(record.sample_id, record.pos) for _, _, record in loaded} == {
+        ("HG005", 10),
+        ("HG006", 11),
+        ("HG007", 12),
+    }
+    assert {caller for caller, _, _ in loaded} == {"octopus"}
+    assert {record.caller for record in load_mendelian_tsv(tmp_path / "mendelian.tsv")} <= {
+        "octopus"
+    }
+
+
+def test_mendelian_rows_put_an_unlisted_caller_after_the_known_ones_and_truth_last(
+    tmp_path: Path,
+) -> None:
+    from snp_pipeline.benchmark.mendelian import MendelianRecord, load_mendelian_tsv
+
+    def record(caller: str) -> MendelianRecord:
+        return MendelianRecord(
+            run_id="run1",
+            caller=caller,
+            region_stratum="TRIO",
+            filter_mode="ALL",
+            coverage=30.0,
+            replicate=1,
+            variant_type="ALL",
+            total_sites=1,
+            testable_sites=1,
+            skipped_missing_gt=0,
+            skipped_non_diploid_gt=0,
+            mendelian_ok=1,
+            mendelian_violation=0,
+            apparent_denovo=0,
+            hom_alt_missing_parental_transmission=0,
+            inherited_allele_combination_invalid=0,
+        )
+
+    path = tmp_path / "mendelian.tsv"
+    write_mendelian_tsv(
+        [record("truth"), record("octopus"), record("gatk"), record("clair3")], path
+    )
+
+    assert [row.caller for row in load_mendelian_tsv(path)] == [
+        "gatk",
+        "clair3",
+        "octopus",
+        "truth",
+    ]
+
+
 def test_qual_sweep_thresholds_follow_the_variants_not_the_distinct_values() -> None:
     """The grid must be dense where the variants are, not where the values are.
 

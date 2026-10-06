@@ -138,3 +138,80 @@ def test_the_experiment_metadata_is_read_as_written(tmp_path: Path) -> None:
 
     assert (tmp_path / "e" / "experiment.json").read_bytes() == before
     assert json.loads(before)["coverage"] == 30.0
+
+
+def _groups(table: Path) -> set[tuple[str, str]]:
+    with table.open(encoding="utf-8", newline="") as handle:
+        return {(row["sample_id"], row["caller"]) for row in csv.DictReader(handle, delimiter="\t")}
+
+
+def test_an_experiment_narrowed_by_the_runner_is_tabulated_as_recorded(tmp_path: Path) -> None:
+    """The runner's --sample and --caller narrow what experiment.json records;
+    the tables read exactly that, rather than every sample of a trio."""
+    runs = write_repeatability_fixture(tmp_path / "e", samples=("HG003",), callers=("gatk",))
+
+    assert main(["--runs-dir", str(runs), "--qual-sweep-points", "4"]) == 0
+
+    tables = tmp_path / "e" / "tables"
+    assert _groups(tables / "repeatability.tsv") == {("HG003", "gatk")}
+    run = load_repeatability_table_metadata(tables / SUMMARY_SWEEP_TABLE)["run"]
+    assert (run["samples"], run["callers"]) == (["HG003"], ["gatk"])
+
+
+def test_any_sample_and_caller_the_experiment_records_is_tabulated(tmp_path: Path) -> None:
+    """HG005 is not of the Ashkenazi trio, and octopus is no caller this toolkit
+    lists; an experiment that ran them is tabulated all the same."""
+    runs = write_repeatability_fixture(
+        tmp_path / "e", samples=("HG005", "HG001"), callers=("octopus", "gatk")
+    )
+
+    assert (
+        main(["--runs-dir", str(runs), "--no-dashboard-tables", "--min-qual", "octopus=5"])
+        == 0
+    )
+
+    assert _groups(tmp_path / "e" / "tables" / "repeatability.tsv") == {
+        ("HG005", "octopus"),
+        ("HG005", "gatk"),
+        ("HG001", "octopus"),
+        ("HG001", "gatk"),
+    }
+
+
+def test_a_min_qual_for_a_caller_the_experiment_did_not_run_is_refused(tmp_path: Path) -> None:
+    runs = write_repeatability_fixture(tmp_path / "e", callers=("gatk",))
+
+    with pytest.raises(InputValidationError) as raised:
+        main(["--runs-dir", str(runs), "--no-dashboard-tables", "--min-qual", "freebayes=5"])
+
+    assert raised.value.code == "REPEATABILITY_MIN_QUAL_CALLER_UNKNOWN"
+    assert not (tmp_path / "e" / "tables").exists()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("samples", None), ("callers", []), ("samples", ["HG002", "HG002"]), ("callers", [7])],
+)
+def test_an_experiment_must_record_its_samples_and_callers(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    runs = write_repeatability_fixture(tmp_path / "e")
+    path = tmp_path / "e" / "experiment.json"
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if value is None:
+        del payload[field]
+    else:
+        payload[field] = value
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(InputValidationError) as raised:
+        main(["--runs-dir", str(runs), "--no-dashboard-tables"])
+
+    assert raised.value.code == "REPEATABILITY_EXPERIMENT_METADATA_INVALID"
+    assert field in str(raised.value)
+    # Whoever reads it, the run config's path to the runs included.
+    from snp_pipeline.benchmark.repeatability import read_experiment_metadata
+
+    with pytest.raises(InputValidationError) as raised:
+        read_experiment_metadata(tmp_path / "e")
+    assert raised.value.code == "REPEATABILITY_EXPERIMENT_METADATA_INVALID"

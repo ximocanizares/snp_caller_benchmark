@@ -112,7 +112,7 @@ def test_a_coverage_or_seed_that_cannot_be_drawn_is_refused(
     assert field in str(raised.value)
 
 
-def test_a_caller_the_repeatability_tables_do_not_know_is_refused(tmp_path: Path) -> None:
+def test_a_caller_the_caller_interface_cannot_run_is_refused(tmp_path: Path) -> None:
     raw = _raw()
     raw["callers"].append("octopus")
     raw["caller_settings"]["octopus"] = {"params": {}, "caller_args": []}
@@ -121,6 +121,22 @@ def test_a_caller_the_repeatability_tables_do_not_know_is_refused(tmp_path: Path
         load_repeatability_config(_write(tmp_path, raw))
 
     assert "octopus" in str(raised.value)
+    assert "caller interface" in str(raised.value)
+
+
+def test_any_caller_the_caller_interface_runs_is_accepted(tmp_path: Path, monkeypatch) -> None:
+    """The bound is what can run, not a list the tables keep: the tables
+    tabulate whatever experiment.json records."""
+    from snp_pipeline import caller_interface
+
+    monkeypatch.setattr(
+        caller_interface, "SUPPORTED_CALLERS", {*caller_interface.SUPPORTED_CALLERS, "octopus"}
+    )
+    raw = _raw()
+    raw["callers"].append("octopus")
+    raw["caller_settings"]["octopus"] = {"params": {}, "caller_args": []}
+
+    assert "octopus" in load_repeatability_config(_write(tmp_path, raw)).callers
 
 
 def test_every_caller_needs_its_settings_and_no_setting_names_another(tmp_path: Path) -> None:

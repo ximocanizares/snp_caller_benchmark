@@ -9,7 +9,9 @@ What is run is the study's run config, made from the toolkit's
 [`config/repeatability.example.yaml`](../config/repeatability.example.yaml)
 (`repeatability-config-v1`): the machine-configuration dataset, its samples,
 the callers, the one coverage and seed, `reference_build`, `resources`, and
-each caller's manifest `params` and `caller_args`. Nothing has a default.
+each caller's manifest `params` and `caller_args`. Nothing has a default. The
+samples are any the dataset declares, and the callers any the common caller
+interface runs (a caller it does not run is refused).
 
 Where the inputs are comes from the machine configuration:
 
@@ -43,9 +45,8 @@ launcher takes the toolkit as the workspace, and would read its configuration
 and write its results there.
 
 - `--sample` and `--caller` narrow the run config; they cannot add to it.
-  The tables below, however, need every caller of HG002, HG003 and HG004 with
-  all three replicates, so a narrowed experiment cannot be tabulated until the
-  rest has run.
+  `experiment.json` then records the narrowed samples and callers, and the
+  tables below tabulate exactly those.
 - `--manifests-only` runs no caller, but writes the manifests,
   `experiment.json` and its provenance, and still draws any missing shared
   alignment; with `--no-prepare-alignments` as well, a missing alignment is
@@ -79,9 +80,13 @@ machine), and `--output-dir` defaults to `tables/` beside the runs. Every row
 carries the coverage of the runner's `experiment.json` beside the runs (the
 rows have no seed column; the seed is recorded in the dashboard tables'
 sidecars); a `--coverage` that contradicts it is refused. The builder reads
-every caller (freebayes, gatk, deepvariant, join_per_sample) of HG002, HG003
-and HG004, three replicates each, and refuses with the count of missing VCFs
-if any is absent.
+the samples and callers `experiment.json` records -- whichever they are, of a
+GIAB trio or not, callers this toolkit lists or not -- three replicates each,
+and refuses with the count of missing VCFs if any is absent. An
+`experiment.json` without a non-empty list of distinct `samples` and
+`callers` is refused (`REPEATABILITY_EXPERIMENT_METADATA_INVALID`), and so is
+a `--min-qual CALLER=VALUE` naming a caller it does not record
+(`REPEATABILITY_MIN_QUAL_CALLER_UNKNOWN`).
 
 It writes `repeatability.tsv`, `repeatability_pairs.tsv` and
 `repeatability_variants.tsv` at the requested thresholds (`--filter-mode`,

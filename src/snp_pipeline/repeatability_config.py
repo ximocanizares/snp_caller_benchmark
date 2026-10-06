@@ -26,7 +26,7 @@ from typing import Any
 
 import yaml
 
-from snp_pipeline.benchmark.repeatability import REPEATABILITY_CALLERS
+from snp_pipeline import caller_interface
 from snp_pipeline.coverage import coverage_label
 from snp_pipeline.errors import InputValidationError
 from snp_pipeline.project_config import MachineConfig
@@ -185,13 +185,16 @@ def load_repeatability_config(path: Path | None) -> RepeatabilityConfig:
         raise _invalid(path, "dataset", f"must be a non-empty string, not {dataset!r}.")
     samples = _names(raw["samples"], path=path, field="samples")
     callers = _names(raw["callers"], path=path, field="callers")
-    unknown_callers = [caller for caller in callers if caller not in REPEATABILITY_CALLERS]
+    # The bound is what the caller interface runs: the tables tabulate any
+    # caller experiment.json records.
+    runnable = caller_interface.SUPPORTED_CALLERS
+    unknown_callers = [caller for caller in callers if caller not in runnable]
     if unknown_callers:
         raise _invalid(
             path,
             "callers",
-            f"names {', '.join(unknown_callers)}; the repeatability runner and tables know "
-            f"only {', '.join(REPEATABILITY_CALLERS)}.",
+            f"names {', '.join(unknown_callers)}; the caller interface runs only "
+            f"{', '.join(sorted(runnable))}.",
         )
     coverage = float(_positive_number(raw["coverage"], path=path, field="coverage"))
     seed = raw["seed"]
