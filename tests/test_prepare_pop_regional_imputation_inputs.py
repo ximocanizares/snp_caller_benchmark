@@ -22,7 +22,9 @@ from snp_pipeline.prepare_pop_regional_imputation_inputs import (
     main,
     output_lock,
     prepare_output,
+    read_bed,
     sample_argument,
+    truth_paths,
     unit_paths,
     validate_beds,
     vcf_path,
@@ -65,8 +67,15 @@ def base_config(tmp_path: Path) -> dict[str, object]:
             "vcf_pattern": "cohort_{chrom}.vcf.gz",
             "expected_sample_count": 2,
         },
-        "regions": {"core_bed": "core.bed", "processing_bed": "processing.bed"},
+        "regions": {
+            "core_bed": "core.bed",
+            "processing_bed": "processing.bed",
+            "expected_region_count": 6,
+            "processing_length_bp": 4_000_000,
+            "core_length_bp": 2_000_000,
+        },
         "output_root": "output",
+        "output_prefix": "COHORT.2",
         "sampling": {"coverages_x": [0.5, 1, 2], "seeds": [42, 43]},
         "runtime": {
             "jobs": 2,
@@ -289,7 +298,7 @@ def test_validate_beds_accepts_two_mb_cores_and_one_mb_buffers(tmp_path: Path) -
         Region("chr2", 1_000_000, 5_000_000, "R2"),
     )
 
-    validate_beds(cores, processing, fai)
+    validate_beds(cores, processing, fai, 4_000_000, 2_000_000)
 
 
 def test_validate_beds_rejects_asymmetric_buffer(tmp_path: Path) -> None:
@@ -299,7 +308,7 @@ def test_validate_beds_rejects_asymmetric_buffer(tmp_path: Path) -> None:
     processing = (Region("chr1", 500_000, 4_500_000, "R1"),)
 
     with pytest.raises(InputValidationError, match="geometry"):
-        validate_beds(core, processing, fai)
+        validate_beds(core, processing, fai, 4_000_000, 2_000_000)
 
 
 def test_expected_count_and_output_paths(tmp_path: Path) -> None:
@@ -409,11 +418,13 @@ def test_create_cram_rebuilds_partial_published_output(
 
 def test_the_example_machine_configuration_declares_the_vcf_directory(tmp_path: Path) -> None:
     example = Path(__file__).resolve().parents[1] / "config" / "machine.example.yaml"
+    raw = base_config(tmp_path)
+    raw["inputs"]["vcf_dir"]["dataset"] = "thousand_genomes"  # type: ignore[index]
 
-    config = write_config(tmp_path, base_config(tmp_path), load_machine_config(example))
+    config = write_config(tmp_path, raw, load_machine_config(example))
 
     assert config.vcf_dir.is_absolute()
-    assert config.vcf_dir_key == "datasets.thousand_genomes_ibs.templates.chromosome_vcf_dir"
+    assert config.vcf_dir_key == "datasets.thousand_genomes.templates.chromosome_vcf_dir"
 
 
 def test_the_effective_configuration_records_where_the_vcf_directory_came_from(
@@ -437,3 +448,123 @@ def test_the_effective_configuration_records_where_the_vcf_directory_came_from(
         "from": "datasets.thousand_genomes_ibs.templates.chromosome_vcf_dir",
         "path": str(tmp_path / "src" / "1000g" / "vcfs_original"),
     }
+
+
+def test_a_v2_run_configuration_is_refused_saying_what_it_meant(tmp_path: Path) -> None:
+    """v2 fixed one study's region count, lengths and output names in the
+    toolkit; v3 makes the run config say them."""
+    raw = base_config(tmp_path)
+    raw["schema_version"] = "ibs-regional-imputation-inputs-config-v2"
+
+    with pytest.raises(InputValidationError) as raised:
+        write_config(tmp_path, raw)
+
+    message = str(raised.value)
+    assert CONFIG_SCHEMA in message
+    for fixed in (
+        "regions.expected_region_count: 6",
+        "regions.processing_length_bp: 4000000",
+        "regions.core_length_bp: 2000000",
+        "output_prefix: IBS.157",
+    ):
+        assert fixed in message
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["expected_region_count", "processing_length_bp", "core_length_bp"],
+)
+def test_the_region_shape_has_no_default(tmp_path: Path, key: str) -> None:
+    raw = base_config(tmp_path)
+    del raw["regions"][key]  # type: ignore[attr-defined]
+
+    with pytest.raises(InputValidationError, match=key):
+        write_config(tmp_path, raw)
+
+
+@pytest.mark.parametrize(
+    ("processing", "core"), [(2_000_000, 2_000_000), (2_000_000, 3_000_000), (2_000_001, 1_000_000)]
+)
+def test_a_core_must_fit_its_processing_region_with_even_flanks(
+    tmp_path: Path, processing: int, core: int
+) -> None:
+    raw = base_config(tmp_path)
+    regions: dict[str, object] = raw["regions"]  # type: ignore[assignment]
+    regions.update(processing_length_bp=processing, core_length_bp=core)
+
+    with pytest.raises(InputValidationError, match="core_length_bp"):
+        write_config(tmp_path, raw)
+
+
+def test_the_region_count_is_the_run_config_s(tmp_path: Path) -> None:
+    bed = tmp_path / "core.bed"
+    bed.write_text("chr1\t0\t10\tR1\nchr1\t20\t30\tR2\n", encoding="utf-8")
+
+    assert [region.region_id for region in read_bed(bed, 2)] == ["R1", "R2"]
+    with pytest.raises(InputValidationError, match="must hold 6"):
+        read_bed(bed, 6)
+
+
+def test_the_region_lengths_are_the_run_config_s(tmp_path: Path) -> None:
+    fai = tmp_path / "reference.fa.fai"
+    fai.write_text("chr1\t10000000\t0\t0\t0\n", encoding="utf-8")
+    core = (Region("chr1", 2_250_000, 2_750_000, "R1"),)
+    processing = (Region("chr1", 2_000_000, 3_000_000, "R1"),)
+
+    validate_beds(core, processing, fai, 1_000_000, 500_000)
+    with pytest.raises(InputValidationError, match="geometry"):
+        validate_beds(core, processing, fai, 4_000_000, 2_000_000)
+
+
+def test_the_bundle_s_cohort_files_carry_the_run_config_s_prefix(tmp_path: Path) -> None:
+    config = write_config(tmp_path, base_config(tmp_path))
+    config.core_bed.write_text("chr1\t0\t10\tR1\n", encoding="utf-8")
+    config.processing_bed.write_text("chr1\t0\t20\tR1\n", encoding="utf-8")
+    sample = Sample("HG001", tmp_path / "HG001.final.cram", tmp_path / "x.crai", 30.0)
+    snapshot = Snapshot(config, (), (), (sample,), (), {"samtools": "samtools test"})
+
+    prepare_output(snapshot, force=False)
+
+    assert (config.output / "samples" / "COHORT.2.samples.tsv").is_file()
+    paths = truth_paths(config)
+    assert {key: path.name for key, path in paths.items()} == {
+        "all": "COHORT.2.regions.biallelic_snps.vcf.gz",
+        "all_index": "COHORT.2.regions.biallelic_snps.vcf.gz.csi",
+        "variable": "COHORT.2.regions.variable_biallelic_snps.vcf.gz",
+        "variable_index": "COHORT.2.regions.variable_biallelic_snps.vcf.gz.csi",
+        "sites": "COHORT.2.regions.variable_biallelic_snps.sites.tsv.gz",
+        "sites_index": "COHORT.2.regions.variable_biallelic_snps.sites.tsv.gz.tbi",
+        "samples": "COHORT.2.vcf_samples.txt",
+        "fingerprint": "snps.fingerprint.json",
+        "manifest": "snps.json",
+    }
+
+
+@pytest.mark.parametrize("prefix", [None, "", "a/b", ".hidden", 157])
+def test_an_output_prefix_that_cannot_name_a_file_is_refused(
+    tmp_path: Path, prefix: object
+) -> None:
+    raw = base_config(tmp_path)
+    if prefix is None:
+        del raw["output_prefix"]
+    else:
+        raw["output_prefix"] = prefix
+
+    with pytest.raises(InputValidationError, match="output_prefix"):
+        write_config(tmp_path, raw)
+
+
+def test_the_example_run_configuration_loads(tmp_path: Path) -> None:
+    toolkit = Path(__file__).resolve().parents[1]
+    example = toolkit / "config" / "regional_imputation_inputs.example.yaml"
+    machine = load_machine_config(toolkit / "config" / "machine.example.yaml")
+
+    config = load_config(example, tmp_path, machine)
+
+    assert (config.region_count, config.processing_length, config.core_length) == (
+        6,
+        4_000_000,
+        2_000_000,
+    )
+    assert config.output_prefix == "COHORT.100"
+    assert config.vcf_dir.is_absolute()

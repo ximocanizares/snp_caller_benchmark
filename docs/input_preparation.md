@@ -278,23 +278,27 @@ directory a `source/` symlink points into has to be mounted
 `build_1000g_ibs_variable_vcf.sh` subsets the 1000 Genomes SV/CNV callset to
 one population's samples and keeps the sites still polymorphic among them --
 the input of the population CNV context ([population.md](population.md)).
-Inputs and outputs default to the workspace's (`SNP_PIPELINE_WORKSPACE_ROOT`,
-else the working directory) `source/` and `data/`, and every one can be named:
+The callset, the population table and the population are required; the
+outputs default to the workspace's (`SNP_PIPELINE_WORKSPACE_ROOT`, else the
+working directory) `data/1000_genomes_snv`:
 
 ```bash
-SOURCE_VCF=<ALL.wgs.mergedSV.v8.20130502.svs.genotypes.GRCh38.vcf.gz> \
-POPULATION_TABLE=<20130606_g1k_3202_samples_ped_population.txt> \
-OUT_DIR=data/1000_genomes_snv \
-POPULATION=IBS THREADS=4 \
-  ../snp_caller_benchmark/scripts/build_1000g_ibs_variable_vcf.sh
+../snp_caller_benchmark/scripts/build_1000g_ibs_variable_vcf.sh \
+  --source-vcf <ALL.wgs.mergedSV.v8.20130502.svs.genotypes.GRCh38.vcf.gz> \
+  --population-table <20130606_g1k_3202_samples_ped_population.txt> \
+  --population <population> \
+  --out-dir data/1000_genomes_snv --threads 4
 ```
 
 It needs bcftools (run it in the container, or on a host that has it) and
-writes `<POPULATION>.wgs.mergedSV.v8.20130502.svs.genotypes.GRCh38.variable.vcf.gz`
-with its index, the sample lists (`<POPULATION>.samples.txt`, those missing
-from the VCF) and a `README.md` describing the build. `OUTPUT_VCF` overrides
-the VCF's path. Without `SOURCE_VCF` and `POPULATION_TABLE` it reads them from
-`source/1000_genemes/...` (sic), one study's layout.
+writes `<population>.<callset name without ALL. and .vcf.gz>.variable.vcf.gz`
+(for the callset above,
+`<population>.wgs.mergedSV.v8.20130502.svs.genotypes.GRCh38.variable.vcf.gz`)
+with its index, the sample lists (`<population>.samples.txt`, those missing
+from the VCF) and a `README.md` describing the build. `--output-vcf` names
+the VCF's path. `SOURCE_VCF`, `POPULATION_TABLE`, `POPULATION`, `OUT_DIR`,
+`OUTPUT_VCF` and `THREADS` stand in for an option not given; none has a
+default but the output directory and the threads (4).
 
 ### SSR loci CRAMs
 
@@ -307,13 +311,20 @@ podman exec snp-pipeline-dev ../snp_caller_benchmark/scripts/extract_ibs_ssr_cra
   --input-dir <CRAM directory> \
   --output-dir <output directory> \
   --reference <reference.fa> \
-  --threads 4
+  --bed <SSR loci BED> \
+  --expected-regions <number of loci> \
+  --output-label <label> \
+  --threads 4 --dry-run
 ```
 
-The BED is `IBS_SSR_BED`, by default
-`<output-dir>/GRCh38_primary_autosomes_SSR_2000.seed42.bed`, and must hold
-exactly 2,000 loci. `IBS_EXPECTED_SAMPLES` (default 157) is the sample count
-expected; another count is reported, not refused.
+`--input-dir`, `--output-dir`, `--reference`, `--bed` and
+`--expected-regions` are required: the BED must hold exactly that many
+regions, so another BED is not extracted by mistake. Each sample's output is
+`<output-dir>/<sample>.<label>.sorted.cram`; `--output-label` defaults to the
+BED's file name without `.bed`. `--expected-samples` (or
+`IBS_EXPECTED_SAMPLES`) is the sample count expected, if any; another count is
+reported, not refused. `--dry-run` checks every input and lists each sample's
+input and output without writing anything; drop it to extract.
 
 ### One BED from several CRAM collections
 
@@ -332,20 +343,22 @@ podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/prepa
 ```
 
 `preflight` reports the plan, `run` extracts (`--jobs`,
-`--threads-per-job`, `--force`), `verify` audits the outputs. The run config
-(`schema_version: ibs-selected-bed-crams-config-v1`) is checked strictly, as
-the one study that uses it needs it:
+`--threads-per-job`, `--force`), `verify` audits the outputs. `--config` is
+required. The run config (`schema_version: ibs-selected-bed-crams-config-v1`;
+[`config/selected_bed_crams.example.yaml`](../config/selected_bed_crams.example.yaml)
+documents every key) says:
 
 - `reference_fasta`, and `regions_bed` with `expected_regions_sha256`,
   `expected_interval_count` and `expected_selected_bases`; the BED must be
-  sorted in reference order, non-overlapping, and cover exactly `chr1` to
-  `chr22`;
-- `collections`: exactly two, named `random_coverage` and `contaminated`,
-  each an `input_dir`, an `output_dir` that must be `<input_dir>/selected_bed`,
-  and a `filename_glob` ending in `.cram`; each collection must hold exactly
-  `expected_sample_count` CRAMs, each with its `.crai`, named `HG<digits>.`...;
+  sorted in reference order and non-overlapping. Optionally
+  `expected_contigs`, the contigs it must cover exactly;
+- `collections`: one or more, by any name, built in the order given, each an
+  `input_dir`, an `output_dir` that must be `<input_dir>/selected_bed` (no two
+  the same), and a `filename_glob` ending in `.cram`; each collection must hold
+  exactly `expected_sample_count` CRAMs, each with its `.crai`, and every
+  collection the same samples;
+- `sample_id_pattern` (optional): the regular expression, with one group, that
+  reads a sample id from a CRAM's file name; by default everything before the
+  first dot (`HG01500.final.cram` is `HG01500`);
 - `runtime` (`jobs`, `samtools_threads_per_job`, `max_total_threads`) and
   `tools`.
-
-The toolkit ships no example of it yet. Pass `--config`: its default is one
-study's file name.

@@ -42,6 +42,16 @@ from snp_pipeline.run_caller import (
 
 
 class CallerInterfaceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # run_caller.main() takes results/.caller_execution.lock in the working
+        # directory, the study root it assumes it runs from. Each test gets an
+        # empty one of its own, so none writes into this checkout.
+        study = tempfile.TemporaryDirectory()
+        self.addCleanup(study.cleanup)
+        previous = Path.cwd()
+        os.chdir(study.name)
+        self.addCleanup(os.chdir, previous)
+
     def _base_manifest(self, caller: str = "freebayes") -> dict:
         return {
             "run": {

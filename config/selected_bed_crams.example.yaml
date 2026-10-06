@@ -1,0 +1,57 @@
+# Run config of prepare_pop_selected_bed_crams.py: extract one pinned BED from
+# every whole-genome CRAM collection listed here, into <input_dir>/selected_bed.
+#
+#   uv run python ../snp_caller_benchmark/scripts/prepare_pop_selected_bed_crams.py \
+#     --config config/<this file> preflight | run | verify
+#
+# Relative paths resolve against --project-root (default: the working
+# directory, the study root). Everything below is a study's choice; nothing has
+# a default except where noted.
+schema_version: ibs-selected-bed-crams-config-v1
+
+# The reference the CRAMs are encoded against; its .fai must sit beside it.
+reference_fasta: source/genomes/GRCh38_full_analysis_set_plus_decoy_hla.fa
+
+# The BED, and what it must be: its SHA-256, interval count and selected bases
+# are checked before anything is read, so a changed BED is refused rather than
+# extracted. It must be sorted in reference order and non-overlapping.
+regions_bed: data/intervals/selected_regions.bed
+expected_regions_sha256: 5d1f6a1f2e4c9b7a8d3e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e
+expected_interval_count: 1000
+expected_selected_bases: 5000000
+# Optional: the contigs the BED must cover, exactly (e.g. chr1 to chr22).
+# Without it, only the checksum, count and bases above are checked.
+# expected_contigs: [chr1, chr2, chr3]
+
+# The collections, built in this order. Each is a directory of indexed CRAMs
+# (filename_glob must end in .cram, each CRAM with its .crai) whose regional
+# copies go to output_dir, which must be <input_dir>/selected_bed. Every
+# collection must hold expected_sample_count CRAMs, and all collections the
+# same samples.
+collections:
+  full_coverage:
+    input_dir: source/crams/full_coverage
+    output_dir: source/crams/full_coverage/selected_bed
+    filename_glob: "*.cram"
+  downsampled:
+    input_dir: source/crams/downsampled
+    output_dir: source/crams/downsampled/selected_bed
+    filename_glob: "*.downsampled.cram"
+
+expected_sample_count: 20
+
+# Optional: how a sample id is read from a CRAM's file name, a regular
+# expression whose one group is the id. Default: everything before the first
+# dot (HG01500.final.cram -> HG01500).
+# sample_id_pattern: "^(HG[0-9]+)\\."
+
+runtime:
+  jobs: 4
+  samtools_threads_per_job: 2
+  # jobs x samtools_threads_per_job may not exceed it, nor may --jobs and
+  # --threads-per-job.
+  max_total_threads: 8
+
+tools:
+  # Default: samtools on PATH.
+  samtools: samtools

@@ -101,15 +101,17 @@ uv run python ../snp_caller_benchmark/scripts/run_coverage_robustness_callers.py
 - Without `--no-prepare-alignments` it builds a missing alignment (or every
   one, with `--force-alignments`) with `snp_pipeline.coverage`
   ([input_preparation.md](input_preparation.md#deterministic-target-coverages)):
-  the sample's `source_alignment` in the run config's dataset, downsampled whole, with coverage measured
-  over its `confident_bed`, into the file the `coverage_alignment` template
-  names -- in the container, through `podman exec`, from the host. A
-  template that names a file the module does not write (it writes
-  `<dir>/{sample}.{label}.seed{seed}.<bam|cram>`) is refused.
-- It stops at the first failed run. For a long matrix, a study launcher that
-  resumes, carries on past a failure and waits on the caller lock before
-  clearing a failed cell is worth having; the reference study's
-  `scripts/run_coverage_sweep.sh` is one.
+  the sample's `source_alignment` in the run config's dataset, downsampled
+  whole, with coverage measured over its `confident_bed`, into the file the
+  `coverage_alignment` template names -- in the container, through `podman
+  exec`, from the host. A template that names a file the module does not
+  write (it writes `<dir>/{sample}.{label}.seed{seed}.<bam|cram>`) is refused.
+- It stops at the first failed run. For a long matrix, write the manifests
+  with `--manifests-only --no-prepare-alignments` and run them with the
+  toolkit's sweep executor, which resumes, carries on past a failure and waits
+  on the caller lock before clearing a failed cell
+  ([caller_sweeps.md](caller_sweeps.md)); the reference study's
+  `scripts/run_coverage_sweep.sh` is a launcher for it.
 
 The full-coverage arm is one managed run per sample and caller into
 `<results>/<run_directory>/<caller>/<sample>/`, `<run_directory>` as the run

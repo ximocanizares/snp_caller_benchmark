@@ -8,8 +8,10 @@ scope.
 
 ## Inputs
 
-A run config (`schema_version: ibs-regional-imputation-inputs-config-v2`) in
-the study's `config/`. The toolkit ships no example of it yet; its keys are:
+A run config (`schema_version: ibs-regional-imputation-inputs-config-v3`) in
+the study's `config/`;
+[`config/regional_imputation_inputs.example.yaml`](../config/regional_imputation_inputs.example.yaml)
+is an example. Its keys are:
 
 | Key | Meaning |
 | --- | --- |
@@ -20,7 +22,10 @@ the study's `config/`. The toolkit ships no example of it yet; its keys are:
 | `inputs.vcf_pattern` | the callset file name, with `{chrom}` |
 | `inputs.expected_sample_count` | the number of `*.final.cram` the directory must hold, exactly |
 | `regions.core_bed`, `regions.processing_bed` | the core regions and the processing regions around them, by region id (fourth column) |
+| `regions.expected_region_count` | how many regions each BED holds, exactly |
+| `regions.processing_length_bp`, `regions.core_length_bp` | each processing region's length and its core's, centred in it: a flank of `(processing - core) / 2` on either side |
 | `output_root` | the bundle's directory |
+| `output_prefix` | what the cohort-wide files are named with (`<prefix>.samples.tsv`, `<prefix>.regions.biallelic_snps.vcf.gz`, ...) |
 | `sampling.coverages_x`, `sampling.seeds` | the downsampled targets |
 | `runtime` | `jobs`, `samtools_threads_per_job`, `bcftools_threads`, `max_total_threads`, `coverage_relative_tolerance` |
 | `tools` | `samtools`, `bcftools`, `bgzip`, `tabix` |
@@ -29,10 +34,12 @@ Relative paths resolve against `--project-root` (default: the working
 directory). The machine configuration is `--machine-config`, else
 `SNP_PIPELINE_CONFIG`, else `<project-root>/config/machine.local.yaml`.
 
-The regions are checked strictly, as the one study that uses this needs them:
-exactly six, each processing region 4 Mb with its 2 Mb core centred in it
-(1 Mb either side), in reference order and not overlapping. The output names
-also carry that study's cohort (`IBS.157.*`).
+The regions are checked against those keys: exactly
+`regions.expected_region_count` of them in each BED, with the same ids, each
+processing region `processing_length_bp` long with its `core_length_bp` core
+centred in it, in reference order and not overlapping. A v2 run config, which
+left the count, the lengths and the prefix to the toolkit (6, 4 Mb, 2 Mb,
+`IBS.157`), is refused with what to add.
 
 ## Run
 
@@ -68,12 +75,13 @@ is on a data disk, declare it as `writable` in `container.data_mounts`.
 
 ## Outputs
 
-Under `output_root`: `beds/` (the two BEDs), `samples/`, and the CRAMs, each
+Under `output_root`: `beds/` (the two BEDs), `samples/<prefix>.samples.tsv`, and the CRAMs, each
 with its `.crai` and a `.metadata.json`:
 `crams/source_actual/<sample>.source_actual.regions.cram` at the source
 coverage and `crams/<label>/seed_<seed>/<sample>.<label>.seed<seed>.regions.cram`
 per target (labels look like `0p5x`, `10x`); `truth/` (the
-biallelic SNPs over the regions, the variable subset, a sites table and the
-VCF's sample list), and `manifests/`: `crams.tsv`,
+biallelic SNPs over the regions, `<prefix>.regions.biallelic_snps.vcf.gz`, the
+variable subset, a sites table and the VCF's sample list), and `manifests/`:
+`crams.tsv`,
 `cram_interval_coverage.tsv`, `snps.json`, `effective_config.yaml` and
 `dataset.json`.
