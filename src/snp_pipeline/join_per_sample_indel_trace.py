@@ -13,7 +13,10 @@ own such as the trio_common_100 cohort -- this:
 3. runs ``pop_var_caller inspect-psp`` over the same windows;
 4. classifies every error site (`snp_pipeline.benchmark.indel_error_trace`),
    with its SSR stratum from the study's typed regions, read and checked as
-   the SSR benchmark reads them.
+   the SSR benchmark reads them -- typed over the run's own BED. They are read
+   from the loci directory an SSR benchmark run config names
+   (``--ssr-run-config``) or, for a run over a BED no SSR benchmark types, from
+   one named directly under the machine's data root (``--loci-directory``).
 
 Nothing is written until every sample has been read, re-run and checked.
 
@@ -899,6 +902,7 @@ def trace_run(
             "run_id": selection.run_id,
         },
         "accuracy_table": str(accuracy),
+        "loci_directory": str(loci_directory),
         "toolkit": toolkit_state(),
         "caller": {"commit": caller.commit, **dict(caller.provenance)},
         "samples": samples_provenance,
@@ -942,6 +946,20 @@ def write_tables(
     return written
 
 
+def data_relative_directory(value: str) -> Path:
+    """A directory named under the machine's data root, never outside it."""
+    directory = PurePosixPath(value)
+    if not value.strip() or directory.is_absolute() or ".." in directory.parts:
+        raise _invalid(
+            f"--loci-directory {value!r} must name a directory relative to the machine's "
+            "data root, without '..': the typed regions are read from "
+            "<data>/<directory>/<SAMPLE>/.",
+            "TRACE_LOCI_DIRECTORY_INVALID",
+            loci_directory=value,
+        )
+    return Path(directory)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -956,9 +974,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--coverage", type=float, help="The run's coverage, with --seed.")
     parser.add_argument("--seed", type=int, help="The run's seed, with --coverage.")
     parser.add_argument("--run-id", help="A run named by its directory, e.g. trio_common_100.")
-    parser.add_argument(
-        "--ssr-run-config", type=Path, required=True,
+    loci = parser.add_mutually_exclusive_group(required=True)
+    loci.add_argument(
+        "--ssr-run-config", type=Path,
         help="The SSR benchmark run config whose loci directory holds the typed regions.",
+    )
+    loci.add_argument(
+        "--loci-directory",
+        help=(
+            "The typed regions' directory, relative to the machine's data root "
+            "(<data>/<directory>/<SAMPLE>/, as snp_pipeline.hipstr_loci writes them): "
+            "for a run over a BED no SSR benchmark types, e.g. hipstr_loci_trio_common_100."
+        ),
     )
     parser.add_argument("--config", type=Path, help="The machine configuration.")
     parser.add_argument(
@@ -973,8 +1000,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         # Before the container is touched: a table that cannot locate its runs
         # is refused for what it is, not for a container that happens to be down.
         recorded_results_layout(args.accuracy)
+        if args.loci_directory is not None:
+            loci_directory = data_relative_directory(args.loci_directory)
+        else:
+            loci_directory = load_ssr_benchmark_config(args.ssr_run_config).loci_directory
         machine = load_machine_config(args.config)
-        ssr_config = load_ssr_benchmark_config(args.ssr_run_config)
         workspace = Path.cwd()
         podman = PodmanRunner(container=args.container, engine=args.engine)
         caller = prepare_caller(runner=podman, workspace=workspace)
@@ -984,7 +1014,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             workspace=workspace,
             results_root=machine.results_root,
             data_root=machine.data_root,
-            loci_directory=ssr_config.loci_directory,
+            loci_directory=loci_directory,
             runner=podman,
             caller=caller,
             report=lambda line: print(line, flush=True),

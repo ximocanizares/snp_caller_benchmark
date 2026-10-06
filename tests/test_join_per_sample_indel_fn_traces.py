@@ -100,7 +100,9 @@ class Study:
         return f"/workspace/{path.relative_to(self.root).as_posix()}"
 
 
-def write_study(tmp_path: Path, *, parameters: bool = False, **overrides) -> Study:
+def write_study(
+    tmp_path: Path, *, parameters: bool = False, loci_directory: str = "hipstr_loci", **overrides
+) -> Study:
     study = Study(tmp_path / "study", **overrides)
     root = study.root
     _fasta(root / "source" / "ref.fa")
@@ -184,7 +186,7 @@ def write_study(tmp_path: Path, *, parameters: bool = False, **overrides) -> Stu
         encoding="utf-8",
     )
 
-    loci = study.data / "hipstr_loci" / SAMPLE
+    loci = study.data / loci_directory / SAMPLE
     loci.mkdir(parents=True)
     typed = loci / f"{SAMPLE}.typed_regions.tsv"
     typed.write_text(fx.typed_regions_text(), encoding="utf-8")
@@ -606,3 +608,93 @@ def test_the_explain_loci_version_recorded_is_the_files(tmp_path: Path, monkeypa
     study = write_study(tmp_path)
     result = _trace(study, StubRunner(explain_version="7"))
     assert result.provenance["samples"][SAMPLE]["explain_loci_columns_version"] == "7"
+
+
+# -- where the typed regions are ------------------------------------------------------------
+
+
+def _main_on(study: Study, monkeypatch, *arguments: str) -> int:
+    """`main` from the study root, with the stub standing in for the container."""
+    import types
+
+    runner = StubRunner()
+    prepared: list[Path] = []
+
+    def prepare_caller(*, runner, workspace):  # noqa: ARG001 - the stub's signature
+        prepared.append(workspace)
+        return CALLER
+
+    monkeypatch.chdir(study.root)
+    monkeypatch.setattr(jt, "PodmanRunner", lambda **_kwargs: runner)
+    monkeypatch.setattr(jt, "prepare_caller", prepare_caller)
+    monkeypatch.setattr(
+        jt,
+        "load_machine_config",
+        lambda _path: types.SimpleNamespace(results_root=study.results, data_root=study.data),
+    )
+    code = jt.main(
+        ["--accuracy", str(study.accuracy), "--coverage", "100", "--seed", "7", *arguments]
+    )
+    study.prepared = prepared  # type: ignore[attr-defined]
+    return code
+
+
+def test_the_typed_regions_can_be_named_by_their_directory_under_the_data_root(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """A run over another BED has its loci typed elsewhere; no SSR benchmark names them."""
+    study = write_study(tmp_path, loci_directory="typed_elsewhere")
+    output = tmp_path / "out"
+
+    code = _main_on(
+        study, monkeypatch, "--loci-directory", "typed_elsewhere", "--output-dir", str(output)
+    )
+
+    assert code == 0, capsys.readouterr().err
+    sidecar = json.loads(
+        (output / "join_per_sample_indel_error_summary.tsv.metadata.json").read_text("utf-8")
+    )
+    assert sidecar["loci_directory"] == "typed_elsewhere"
+    typed = study.data / "typed_elsewhere" / SAMPLE / f"{SAMPLE}.typed_regions.tsv"
+    assert sidecar["input_files"][str(typed)]["role"] == "loci.typed_regions"
+
+
+def test_the_ssr_run_configs_loci_directory_is_recorded_as_the_one_read(tmp_path: Path) -> None:
+    study = write_study(tmp_path)
+    result = _trace(study, StubRunner())
+    assert result.provenance["loci_directory"] == "hipstr_loci"
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        [],
+        ["--loci-directory", "hipstr_loci", "--ssr-run-config", "ssr.yaml"],
+    ],
+    ids=["neither", "both"],
+)
+def test_the_typed_regions_are_named_exactly_one_way(
+    tmp_path: Path, monkeypatch, arguments
+) -> None:
+    study = write_study(tmp_path)
+    with pytest.raises(SystemExit) as raised:
+        _main_on(study, monkeypatch, *arguments, "--output-dir", str(tmp_path / "out"))
+    assert raised.value.code == 2
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("directory", ["/abs/hipstr_loci", "../hipstr_loci", "a/../../b", ""])
+def test_a_loci_directory_outside_the_data_root_is_refused_before_the_container(
+    tmp_path: Path, monkeypatch, capsys, directory: str
+) -> None:
+    study = write_study(tmp_path)
+
+    code = _main_on(
+        study, monkeypatch, "--loci-directory", directory, "--output-dir", str(tmp_path / "out")
+    )
+
+    assert code != 0
+    error = capsys.readouterr().err
+    assert error.startswith("ERROR [TRACE_LOCI_DIRECTORY_INVALID]")
+    assert study.prepared == []  # type: ignore[attr-defined]
+    assert not (tmp_path / "out").exists()
