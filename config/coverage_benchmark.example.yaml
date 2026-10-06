@@ -5,11 +5,17 @@
 # that define its experiment. No path to data appears here: each sample's
 # confident_bed (the regions hap.py evaluates inside) and truth_vcf, and the
 # dataset's reference with its vcfeval_sdf, come from the machine configuration
-# (config/machine.local.yaml), as they do for run_coverage_robustness_callers.py.
-# Nothing has a default but full_coverage.run_id, and only the downsampled arm
-# may be left out -- any other missing value is an error.
+# (config/machine.local.yaml). Nothing has a default but full_coverage.run_id,
+# trio and caller_settings, and only the downsampled arm may be left out -- any
+# other missing value is an error.
 #
 #   python <toolkit>/scripts/run_coverage_benchmarks.py --config <this file>
+#
+# The same file is the matrix run_coverage_robustness_callers.py calls: the
+# dataset, samples, callers and downsampled coverages and seeds, with each
+# caller's manifest settings from caller_settings below.
+#
+#   python <toolkit>/scripts/run_coverage_robustness_callers.py --config <this file>
 #
 # Before any work, each sample's confident_bed is checked against the study's
 # config/intervals.manifest.yaml when an interval of the machine configuration
@@ -26,10 +32,21 @@ schema_version: coverage-benchmark-config-v1
 
 # The machine-configuration dataset whose samples are benchmarked.
 dataset: giab_trio
+# Any samples the dataset declares: HG001, the Han Chinese trio HG005-HG007...
 samples: [HG002, HG003, HG004]
-# Callers whose runs are benchmarked; the toolkit's runner knows freebayes,
-# gatk, deepvariant and join_per_sample.
+# Callers whose runs are benchmarked, any of them. The tables put the callers
+# the toolkit knows first, in its order, and any other after them by name.
+# run_coverage_robustness_callers.py calls only those the common caller
+# interface runs (freebayes, gatk, deepvariant, join_per_sample).
 callers: [freebayes, gatk, deepvariant, join_per_sample]
+# Optional. Whose child and parents the samples are: the family_role every
+# accuracy row carries (child, father, mother; none for a sample outside the
+# trio). Left out, the GIAB Ashkenazi trio below; the Han Chinese one is
+# {child: HG005, father: HG006, mother: HG007}.
+trio:
+  child: HG002
+  father: HG003
+  mother: HG004
 # The region_stratum label every accuracy row carries: name the regions, so a
 # table over other regions cannot be mistaken for this one.
 region_stratum: GIAB_CONFIDENT
@@ -69,6 +86,43 @@ full_coverage:
   # analysis_cache/truth/<run_directory>/, so a coverage-labelled arm at the
   # same coverage and seed, over other regions, keeps reusing its own.
   # run_id: coverage
+
+# Optional; read by run_coverage_robustness_callers.py only. Per caller, the
+# manifest's params and caller_args, copied as written (see the common caller
+# interface, design/common_caller_interface.md); {threads} in an argument
+# becomes the runner's --threads. Given, it names every caller above and no
+# other. Left out, the runner calls each with the settings written here, which
+# are its defaults.
+caller_settings:
+  freebayes:
+    params:
+      model_type: null
+      emit_gvcf: false
+      min_base_quality: null
+      min_mapping_quality: null
+    caller_args: ["--min-alternate-count=2"]
+  gatk:
+    params:
+      model_type: null
+      emit_gvcf: false
+      min_base_quality: null
+      min_mapping_quality: null
+    caller_args: []
+  deepvariant:
+    params:
+      # DeepVariant requires a model type.
+      model_type: WGS
+      emit_gvcf: true
+      min_base_quality: null
+      min_mapping_quality: null
+    caller_args: ["--num_shards={threads}"]
+  join_per_sample:
+    params:
+      model_type: null
+      emit_gvcf: false
+      min_base_quality: null
+      min_mapping_quality: null
+    caller_args: []
 
 outputs:
   # Where this run config's tables go, under the machine's results root. A

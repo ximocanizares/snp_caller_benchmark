@@ -24,6 +24,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 import yaml
 
@@ -34,6 +35,7 @@ from snp_pipeline.benchmark.run_paths import (
     coverage_run_root,
     recorded_results_layout,
 )
+from snp_pipeline.benchmark.trio import DEFAULT_TRIO, Trio, trio_from_mapping
 from snp_pipeline.errors import InputValidationError, PipelineError
 from snp_pipeline.project_config import MachineConfig
 
@@ -44,12 +46,17 @@ TOP_LEVEL_KEYS = (
     "dataset",
     "samples",
     "callers",
+    "trio",
     "region_stratum",
     "downsampled",
     "full_coverage",
+    "caller_settings",
     "outputs",
 )
 DOWNSAMPLED_KEYS = ("coverages", "seeds")
+CALLER_SETTING_KEYS = ("params", "caller_args")
+# Keys that mark a machine configuration, which a run config never has.
+MACHINE_CONFIG_KEYS = frozenset({"machine", "roots", "references", "datasets"})
 OUTPUT_KEYS = ("tables_directory", "matrix")
 # The per-sample fields of the machine's dataset this benchmark reads: the
 # regions the calls were made over and hap.py evaluates inside, and the truth.
@@ -76,6 +83,13 @@ class CoverageBenchmarkConfig:
     tables_directory: Path
     # The benchmark matrix it writes, resolved against this file's directory.
     matrix_output: Path
+    # Whose child, father and mother the samples are: the family_role each
+    # accuracy row carries. Optional, the GIAB Ashkenazi trio when left out.
+    trio: Trio = DEFAULT_TRIO
+    # Per caller, the params and caller_args of the manifests
+    # run_coverage_robustness_callers.py writes; None when the run config
+    # leaves them to that runner's own (its DEFAULT_CALLER_SETTINGS).
+    caller_settings: Mapping[str, Mapping[str, Any]] | None = None
 
     @property
     def coverages(self) -> tuple[float, ...]:
@@ -194,6 +208,60 @@ def _downsampled_arm(raw: Mapping, *, path: Path) -> tuple[list, list]:
     return coverages, seeds
 
 
+def _trio(raw: Mapping, *, path: Path) -> Trio:
+    """The run config's trio, or the Ashkenazi one when it names none."""
+    if "trio" not in raw:
+        return DEFAULT_TRIO
+    try:
+        return trio_from_mapping(raw["trio"], source=f"{path}: trio")
+    except InputValidationError as error:
+        raise _invalid(path, "trio", f"is invalid: {error}") from error
+
+
+def _caller_settings(
+    raw: Mapping, callers: Sequence[str], *, path: Path
+) -> dict[str, dict[str, Any]] | None:
+    """Each caller's manifest params and caller_args, or None when not given.
+
+    Given, the block covers every caller of the run config and no other, as a
+    repeatability run config's does: a setting for a caller that is not run is
+    a typo or a leftover, and a caller without one would silently run with
+    another's.
+    """
+    if "caller_settings" not in raw:
+        return None
+    block = raw["caller_settings"]
+    if not isinstance(block, dict):
+        raise _invalid(path, "caller_settings", "must be a mapping of caller to its settings.")
+    extra = sorted(set(map(str, block)) - set(callers))
+    if extra:
+        raise _invalid(
+            path,
+            "caller_settings",
+            f"configures {', '.join(extra)}, which callers does not list.",
+        )
+    settings: dict[str, dict[str, Any]] = {}
+    for caller in callers:
+        field = f"caller_settings.{caller}"
+        entry = block.get(caller)
+        if not isinstance(entry, dict):
+            raise _invalid(
+                path, field, "is required once caller_settings is given: a mapping of "
+                "params and caller_args."
+            )
+        _refuse_unknown(entry, CALLER_SETTING_KEYS, path=path, prefix=field)
+        params = _required(entry, "params", path=path, prefix=field)
+        if not isinstance(params, dict):
+            raise _invalid(path, f"{field}.params", f"must be a mapping, not {params!r}.")
+        caller_args = _required(entry, "caller_args", path=path, prefix=field)
+        if not isinstance(caller_args, list) or not all(isinstance(a, str) for a in caller_args):
+            raise _invalid(
+                path, f"{field}.caller_args", f"must be a list of strings, not {caller_args!r}."
+            )
+        settings[caller] = {"params": dict(params), "caller_args": list(caller_args)}
+    return settings
+
+
 def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig:
     """Read a run config, refusing a missing value or an unknown key."""
     if path is None:
@@ -225,6 +293,15 @@ def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig
         ) from exc
     if not isinstance(raw, dict):
         raise _invalid(path, "the configuration", "must be a mapping.")
+    machine_keys = sorted(MACHINE_CONFIG_KEYS & set(map(str, raw)))
+    if "schema_version" not in raw and machine_keys:
+        raise InputValidationError(
+            f"{path} looks like a machine configuration (it has {', '.join(machine_keys)}), "
+            "not a coverage benchmark run config: pass it as --machine-config, and the run "
+            f"config (made from the toolkit's config/{EXAMPLE_CONFIG_NAME}) as --config.",
+            code="COVERAGE_BENCHMARK_CONFIG_IS_MACHINE_CONFIG",
+            context={"path": str(path)},
+        )
     _refuse_unknown(raw, TOP_LEVEL_KEYS, path=path, prefix="")
     version = _required(raw, "schema_version", path=path)
     if version != CONFIG_SCHEMA_VERSION:
@@ -246,6 +323,8 @@ def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig
         check=_is_name,
         kind="caller names",
     )
+    trio = _trio(raw, path=path)
+    caller_settings = _caller_settings(raw, callers, path=path)
     region_stratum = _text(raw, "region_stratum", path=path)
     coverages, seeds = _downsampled_arm(raw, path=path)
     layout = ResultsLayout.from_mapping(
@@ -294,6 +373,8 @@ def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig
         layout=layout,
         tables_directory=Path(tables_path),
         matrix_output=path.parent / matrix,
+        trio=trio,
+        caller_settings=caller_settings,
     )
 
 

@@ -20,7 +20,7 @@ from statistics import mean
 from snp_pipeline.benchmark.accuracy import AccuracyRecord
 from snp_pipeline.benchmark.mendelian import MendelianRecord
 from snp_pipeline.errors import ReportingError
-from snp_pipeline.reporting.accuracy import CALLER_LABELS
+from snp_pipeline.reporting.accuracy import caller_label
 
 def trio_coverage_label(coverage: float) -> str:
     """The label a coverage point carries on the trio pages: its own value.
@@ -319,7 +319,7 @@ def accuracy_trend_rows(
         rows.append(
             {
                 "caller": caller,
-                "caller_label": CALLER_LABELS[caller],
+                "caller_label": caller_label(caller),
                 "coverage": label,
                 "coverage_x": trio_coverage_x(label),
                 "sample_count": len({record.sample_id for record in point}),
@@ -380,7 +380,7 @@ def caller_output_trend_rows(
         rows.append(
             {
                 "caller": caller,
-                "caller_label": CALLER_LABELS[caller],
+                "caller_label": caller_label(caller),
                 "coverage": label,
                 "coverage_x": trio_coverage_x(label),
                 "sample_count": len({record.sample_id for record in point}),

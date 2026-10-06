@@ -6,9 +6,9 @@ from pathlib import Path
 from matplotlib import pyplot as plt
 from matplotlib.figure import Figure
 
-from snp_pipeline.benchmark.accuracy import CALLER_ORDER
+from snp_pipeline.benchmark.accuracy import ordered_callers
 from snp_pipeline.errors import ReportingError
-from snp_pipeline.reporting.accuracy import CALLER_COLORS, CALLER_LABELS
+from snp_pipeline.reporting.accuracy import caller_color, caller_label
 
 
 METADATA_CALLER_NAMES = {
@@ -19,7 +19,7 @@ METADATA_CALLER_NAMES = {
 
 def load_runtime_rows(metadata_paths: dict[str, Path]) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
-    for caller in CALLER_ORDER:
+    for caller in ordered_callers(metadata_paths):
         path = metadata_paths.get(caller)
         if path is None or not path.exists():
             continue
@@ -32,7 +32,7 @@ def load_runtime_rows(metadata_paths: dict[str, Path]) -> list[dict[str, object]
         rows.append(
             {
                 "caller": caller,
-                "caller_label": CALLER_LABELS[caller],
+                "caller_label": caller_label(caller),
                 "run_id": metadata["run_id"],
                 "sample_id": metadata["sample_id"],
                 "duration_seconds": duration_seconds,
@@ -71,7 +71,7 @@ def plot_runtime_resources(rows: list[dict[str, object]], *, title: str) -> Figu
         fig, (time_axis, memory_axis) = plt.subplots(1, 2, figsize=(11.5, 4.5))
         labels = [str(row["caller_label"]) for row in rows]
         positions = list(range(len(rows)))
-        colors = [CALLER_COLORS[str(row["caller"])] for row in rows]
+        colors = [caller_color(str(row["caller"])) for row in rows]
 
         time_bars = time_axis.bar(
             positions,

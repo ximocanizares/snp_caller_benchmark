@@ -423,6 +423,32 @@ def test_caller_overlap_upset_plot_renders() -> None:
     assert len(figure.axes) == 2
 
 
+def test_a_caller_the_toolkit_does_not_list_reaches_the_quality_summaries_and_plots() -> None:
+    """Its rows follow the known callers', and every figure draws it."""
+    records = [
+        make_record("TP", 30, caller="octopus", pos=10),
+        make_record("TP", 31, caller="gatk", pos=10),
+        make_record("FP", 12, caller="octopus", pos=30),
+        make_record("TP", 40, caller="gatk", pos=40),
+        make_record("FP", 5, caller="gatk", pos=50),
+    ]
+
+    overlap = summarize_caller_overlap(records, variant_type="SNP")
+    assert {str(row["intersection_id"]) for row in overlap} == {"gatk|octopus", "octopus", "gatk"}
+    assert all("octopus" in row and "gatk" in row for row in overlap)
+    figure = plot_caller_overlap_upset(overlap, title="Shared calls")
+    assert {label.get_text() for label in figure.axes[1].get_yticklabels()} == {
+        "GATK",
+        "octopus",
+    }
+
+    sweep = quality_sweep(records)
+    assert [row["caller"] for row in best_quality_thresholds(sweep)] == ["gatk", "octopus"]
+    plot_quality_sweep(sweep, variant_type="SNP")
+    plot_quality_distributions(records, variant_type="SNP")
+    plot_quality_by_coverage_status_boxplot(records, variant_type="SNP")
+
+
 def realistic_callset(kind: str, count: int, seed: int) -> list[tuple[str, float]]:
     """Statuses and QUALs shaped like the ones this benchmark measures.
 

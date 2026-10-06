@@ -69,7 +69,7 @@ def fixture_plan(
             path=Path("coverage_benchmark.yaml"),
             dataset="giab_trio",
             samples=samples,
-            callers=coverage_benchmarks.CALLERS,
+            callers=("freebayes", "gatk", "deepvariant", "join_per_sample"),
             region_stratum=region_stratum,
             downsampled_coverages=(5.0, 10.0, 15.0, 20.0, 30.0, 50.0),
             seeds=(42, 43, 44),
@@ -1379,29 +1379,83 @@ def test_a_selection_outside_the_run_config_is_refused(
         )
 
 
-def test_a_run_config_sample_the_accuracy_table_cannot_hold_is_refused_up_front(
-    tmp_path: Path, machine
+def test_any_giab_sample_and_caller_reach_the_accuracy_table_with_the_trio_s_roles(
+    tmp_path: Path, machine, monkeypatch
 ) -> None:
-    """The accuracy schema accepts the GIAB trio only; say so before any work."""
+    """HG001 and the Han Chinese trio, called by a caller the toolkit does not
+    list: each row carries the role the run config's trio gives its sample."""
     import yaml
 
+    from snp_pipeline.benchmark.coverage_benchmark_config import (
+        load_coverage_benchmark_config,
+        resolve_coverage_benchmark_plan,
+    )
+    from snp_pipeline.project_config import load_machine_config
+
+    monkeypatch.chdir(tmp_path)
+    samples = ["HG005", "HG006", "HG007", "HG001"]
     machine_path = Path(machine.path)
     raw = yaml.safe_load(machine_path.read_text(encoding="utf-8"))
-    raw["datasets"]["giab_trio"]["samples"]["HG001"] = dict(
-        raw["datasets"]["giab_trio"]["samples"]["HG002"]
-    )
-    machine_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
-
-    with pytest.raises(SystemExit, match="HG001"):
-        coverage_benchmarks.main(
-            [
-                "--config",
-                str(_write_run_config(tmp_path, samples=["HG001", "HG002"])),
-                "--machine-config",
-                str(machine_path),
-                "--skip-happy",
-            ]
+    for sample in samples:
+        raw["datasets"]["giab_trio"]["samples"][sample] = dict(
+            raw["datasets"]["giab_trio"]["samples"]["HG002"]
         )
+    machine_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    config_path = _write_run_config(
+        tmp_path,
+        samples=samples,
+        callers=["octopus", "gatk"],
+        trio={"child": "HG005", "father": "HG006", "mother": "HG007"},
+    )
+    plan = resolve_coverage_benchmark_plan(
+        load_coverage_benchmark_config(config_path), load_machine_config(machine_path)
+    )
+    _write_summaries(plan, samples, ("octopus", "gatk"), (5.0, 10.0, 300.0), (42, 43))
+    tables = tmp_path / "tables"
+    matrix = tmp_path / "matrix.yaml"
+
+    code = coverage_benchmarks.main(
+        [
+            "--config",
+            str(config_path),
+            "--machine-config",
+            str(machine_path),
+            "--skip-happy",
+            "--skip-quality",
+            "--tables-dir",
+            str(tables),
+            "--matrix-output",
+            str(matrix),
+        ]
+    )
+
+    assert code == 0
+    records = load_accuracy_tsv(tables / "accuracy.tsv")
+    assert {(record.sample_id, record.family_role) for record in records} == {
+        ("HG005", "child"),
+        ("HG006", "father"),
+        ("HG007", "mother"),
+        ("HG001", "none"),
+    }
+    # The known caller first, then the one the toolkit does not list.
+    callers_in_order = [record.caller for record in records]
+    assert callers_in_order.index("octopus") > max(
+        index for index, caller in enumerate(callers_in_order) if caller == "gatk"
+    )
+    entries = yaml.safe_load(matrix.read_text(encoding="utf-8"))["entries"]
+    assert {(entry["sample_id"], entry["family_role"]) for entry in entries} == {
+        ("HG005", "child"),
+        ("HG006", "father"),
+        ("HG007", "mother"),
+        ("HG001", "none"),
+    }
+
+
+def test_the_caller_overlap_table_has_a_column_per_run_config_caller() -> None:
+    assert coverage_benchmarks.caller_overlap_fieldnames(
+        ["octopus", "join_per_sample", "freebayes"]
+    ) == (*coverage_benchmarks.CALLER_OVERLAP_BASE_FIELDNAMES, "freebayes", "join_per_sample",
+          "octopus")
 
 
 def test_hap_py_needs_an_sdf_and_says_where_to_declare_it(tmp_path: Path, machine) -> None:
@@ -1966,19 +2020,6 @@ def test_a_selection_outside_the_run_config_names_it_and_what_it_lists(
     assert allowed in message
 
 
-def test_a_run_config_caller_the_runner_does_not_know_is_named_with_those_it_does(
-    tmp_path: Path, machine
-) -> None:
-    config = _write_run_config(tmp_path, callers=["freebayes", "strelka"])
-
-    with pytest.raises(SystemExit) as raised:
-        coverage_benchmarks.main(
-            ["--config", str(config), "--machine-config", str(machine.path), "--skip-happy"]
-        )
-
-    message = str(raised.value)
-    assert "strelka" in message and str(config) in message
-    assert ", ".join(coverage_benchmarks.CALLERS) in message
 
 
 # -- a full-coverage arm that is a run of its own ------------------------------------

@@ -37,8 +37,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from snp_pipeline.benchmark.accuracy import (
     AccuracyRecord,
-    SAMPLE_ROLES,
     load_accuracy_tsv,
+    ordered_callers,
     write_accuracy_tsv,
 )
 from snp_pipeline.benchmark.coverage_benchmark_config import (
@@ -93,20 +93,13 @@ from snp_pipeline.reporting.genotype_quality_tables import (
 from snp_pipeline.reporting.quality import quality_sweep
 
 
-# The callers this runner knows. A run config selects among them; the
-# caller-overlap table has one column per entry, in this order.
-CALLERS = (
-    "freebayes",
-    "gatk",
-    "deepvariant",
-    "join_per_sample",
-)
-# `join_per_sample_no_dust_no_baq` was dropped from this tuple on 2026-09-15.
-# The rewritten caller exposes no flag to disable BAQ or the complexity filter,
-# so no new runs of that arm exist. Its result directories still hold runs made
-# by the previous caller version, and benchmarking them here would put two
-# caller versions in one accuracy table under labels that do not say so. The
-# helpers below still resolve the label, so the archived runs stay readable.
+# The callers are the run config's, any it names: hap.py reads their VCFs
+# whatever made them. The tables order them as `benchmark.accuracy` does, the
+# known callers first; the caller-overlap table has one column per run-config
+# caller, in that order. (A run config naming join_per_sample_no_dust_no_baq
+# would benchmark that label's archived runs, made by the caller before its
+# 2026-09-15 rewrite; the rewritten caller has no flag to disable BAQ or the
+# complexity filter, so no new runs of that arm exist.)
 RTG_BIN = "/opt/hap.py/libexec/rtg-tools-install/rtg"
 DEFAULT_HAPPY_IMAGE = "docker.io/jmcdani20/hap.py:v0.3.12"
 # Where hap.py's container sees the working directory.
@@ -1054,7 +1047,7 @@ def matrix_entries(
                 "caller": job.caller,
                 "run_id": plan.run_id(job.sample_id, job.caller, job.coverage, job.seed),
                 "sample_id": job.sample_id,
-                "family_role": SAMPLE_ROLES[job.sample_id],
+                "family_role": plan.config.trio.role(job.sample_id),
                 "region_stratum": plan.config.region_stratum,
                 "coverage": job.coverage,
                 "replicate": plan.replicate(job.coverage, job.seed),
@@ -1078,7 +1071,7 @@ def accuracy_fragment_parameters(
     return {
         "caller": job.caller,
         "coverage": job.coverage,
-        "family_role": SAMPLE_ROLES[job.sample_id],
+        "family_role": plan.config.trio.role(job.sample_id),
         "filters": ["ALL", "PASS"],
         "region_stratum": plan.config.region_stratum,
         "replicate": plan.replicate(job.coverage, job.seed),
@@ -1123,7 +1116,7 @@ def build_accuracy_fragment(
         caller=job.caller,
         run_id=plan.run_id(job.sample_id, job.caller, job.coverage, job.seed),
         sample_id=job.sample_id,
-        family_role=SAMPLE_ROLES[job.sample_id],
+        family_role=plan.config.trio.role(job.sample_id),
         region_stratum=plan.config.region_stratum,
         coverage=job.coverage,
         replicate=plan.replicate(job.coverage, job.seed),
@@ -1458,7 +1451,7 @@ def build_qual_histogram_rows(
             clipped_qual = min(record.qual, qual_max)
             bin_index = min(bins - 1, int(clipped_qual / bin_width))
             counts[(record.caller, record.status, bin_index)] += 1
-        for caller in CALLERS:
+        for caller in ordered_callers(record.caller for record in group_records):
             for status in ("TP", "FP"):
                 for bin_index in range(bins):
                     count = counts.get((caller, status, bin_index), 0)
@@ -1504,6 +1497,11 @@ def build_qual_sweep_rows(records: Iterable[QualityRecord]) -> list[dict[str, ob
                 }
             )
     return rows
+
+
+def caller_overlap_fieldnames(callers: Iterable[str]) -> tuple[str, ...]:
+    """The caller-overlap table's columns: one per caller, known callers first."""
+    return (*CALLER_OVERLAP_BASE_FIELDNAMES, *ordered_callers(callers))
 
 
 def build_caller_overlap_rows(records: Iterable[QualityRecord]) -> list[dict[str, object]]:
@@ -2123,7 +2121,7 @@ def write_dashboard_materialized_quality_tables(
         "caller_overlap": (
             tables_dir / "caller_overlap.tsv",
             build_caller_overlap_rows(records),
-            (*CALLER_OVERLAP_BASE_FIELDNAMES, *CALLERS),
+            caller_overlap_fieldnames(plan.config.callers),
             (),
         ),
     }
@@ -2360,27 +2358,12 @@ def resolve_selection(
     """A sitting's selection: the run config's matrix, or a subset of it.
 
     The run config bounds what may be selected, so a value outside it is
-    refused rather than run against a layout nothing declared for it. The
-    config's own callers must be ones this runner knows, and its samples ones
-    the accuracy table accepts.
+    refused rather than run against a layout nothing declared for it. Within
+    it, any sample the machine declares and any caller is measured: a sample's
+    family role is the one the run config's trio gives it.
     """
     config = plan.config
     named = f"The run config {config.path}"
-    validate_selection(
-        config.callers,
-        CALLERS,
-        f"caller in the run config {config.path}",
-        source="This runner",
-    )
-    roles_missing = [sample for sample in config.samples if sample not in SAMPLE_ROLES]
-    if roles_missing:
-        raise SystemExit(
-            f"Unsupported sample in the run config {config.path}: "
-            f"{', '.join(roles_missing)}. The "
-            "accuracy table records a GIAB trio family role per sample "
-            f"(benchmark.accuracy.SAMPLE_ROLES: {', '.join(sorted(SAMPLE_ROLES))}) and "
-            "accepts no other sample yet."
-        )
     return (
         validate_selection(samples or config.samples, config.samples, "sample", source=named),
         validate_selection(callers or config.callers, config.callers, "caller", source=named),

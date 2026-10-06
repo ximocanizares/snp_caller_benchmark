@@ -6,10 +6,14 @@ from math import isfinite
 from pathlib import Path
 from typing import ClassVar, Iterable
 
+from snp_pipeline.benchmark.trio import FAMILY_ROLES, NO_FAMILY_ROLE
 from snp_pipeline.errors import ComparisonError
 
 
 ACCURACY_SCHEMA_VERSION = "giab-trio-accuracy-v2"
+# The order the callers this toolkit knows are tabulated and drawn in. It is an
+# order, not a list of what is accepted: any other caller a run config names
+# follows them, by name (`ordered_callers`).
 CALLER_ORDER = (
     "freebayes",
     "gatk",
@@ -22,13 +26,23 @@ CALLER_ORDER = (
     # binary, and one line cannot stand for two.
     "join_per_sample_previous",
 )
-SAMPLE_ROLES = {
-    "HG002": "child",
-    "HG003": "father",
-    "HG004": "mother",
-}
+# The roles an accuracy row's family_role may hold: the trio's three, or none
+# for a sample outside the trio its run config declares (`benchmark.trio`).
+ACCURACY_FAMILY_ROLES = (*FAMILY_ROLES, NO_FAMILY_ROLE)
 VARIANT_TYPES = {"SNP", "INDEL", "ALL"}
 FILTER_MODES = {"ALL", "PASS"}
+
+
+def caller_sort_key(caller: str) -> tuple[int, str]:
+    """Known callers in `CALLER_ORDER`, then any other by name."""
+    if caller in CALLER_ORDER:
+        return CALLER_ORDER.index(caller), caller
+    return len(CALLER_ORDER), caller
+
+
+def ordered_callers(callers: Iterable[str]) -> tuple[str, ...]:
+    """The distinct ``callers``, known ones in `CALLER_ORDER` and the rest by name."""
+    return tuple(sorted(set(callers), key=caller_sort_key))
 
 
 @dataclass(frozen=True)
@@ -73,15 +87,16 @@ class AccuracyRecord:
     def __post_init__(self) -> None:
         if self.schema_version != ACCURACY_SCHEMA_VERSION:
             raise ComparisonError(f"Unsupported accuracy schema: {self.schema_version}")
-        if self.caller not in CALLER_ORDER:
-            raise ComparisonError(f"Unsupported caller: {self.caller}")
-        expected_role = SAMPLE_ROLES.get(self.sample_id)
-        if expected_role is None:
-            raise ComparisonError(f"Unsupported GIAB trio sample: {self.sample_id}")
-        if self.family_role != expected_role:
+        if not self.caller.strip():
+            raise ComparisonError("An accuracy row needs a caller.")
+        if not self.sample_id.strip():
+            raise ComparisonError("An accuracy row needs a sample.")
+        # Which sample holds which role is the trio's to say, and a row does
+        # not know the trio; a table does, and refuses a sample given two roles.
+        if self.family_role not in ACCURACY_FAMILY_ROLES:
             raise ComparisonError(
-                f"Sample {self.sample_id} must have family role {expected_role}, "
-                f"not {self.family_role}"
+                f"Unsupported family role: {self.family_role} (expected one of "
+                f"{', '.join(ACCURACY_FAMILY_ROLES)})"
             )
         if self.variant_type not in VARIANT_TYPES:
             raise ComparisonError(f"Unsupported variant type: {self.variant_type}")
@@ -176,12 +191,33 @@ class AccuracyRecord:
         return record
 
 
+def require_consistent_family_roles(records: Iterable[AccuracyRecord], *, source: str) -> None:
+    """Refuse records that give one sample two family roles."""
+    roles: dict[str, set[str]] = {}
+    for record in records:
+        roles.setdefault(record.sample_id, set()).add(record.family_role)
+    conflicting = {sample: sorted(found) for sample, found in roles.items() if len(found) > 1}
+    if conflicting:
+        described = "; ".join(
+            f"{sample} {', '.join(found)}" for sample, found in sorted(conflicting.items())
+        )
+        raise ComparisonError(
+            f"{source} gives a sample more than one family role: {described}. A role is "
+            "the trio's: every row of a sample carries the role its run config's trio "
+            "gives it.",
+            code="ACCURACY_FAMILY_ROLE_CONFLICT",
+            context={"source": source, "samples": conflicting},
+        )
+
+
 def write_accuracy_tsv(records: Iterable[AccuracyRecord], output_path: Path) -> None:
+    records = list(records)
+    require_consistent_family_roles(records, source=f"The accuracy table {output_path}")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     ordered_records = sorted(
         records,
         key=lambda record: (
-            CALLER_ORDER.index(record.caller),
+            caller_sort_key(record.caller),
             record.sample_id,
             record.variant_type,
             record.region_stratum,
@@ -201,4 +237,6 @@ def load_accuracy_tsv(input_path: Path) -> list[AccuracyRecord]:
         reader = csv.DictReader(handle, delimiter="\t")
         if tuple(reader.fieldnames or ()) != AccuracyRecord.FIELDNAMES:
             raise ComparisonError(f"Invalid accuracy table columns in {input_path}")
-        return [AccuracyRecord.from_row(row) for row in reader]
+        records = [AccuracyRecord.from_row(row) for row in reader]
+    require_consistent_family_roles(records, source=f"The accuracy table {input_path}")
+    return records

@@ -257,3 +257,47 @@ def test_load_run_manifest_rejects_unknown_schema(tmp_path: Path) -> None:
 
     with pytest.raises(ComparisonError, match="Unsupported run manifest schema"):
         load_run_manifest(path)
+
+
+def test_run_manifest_takes_the_family_roles_from_the_trio_it_is_given(
+    tmp_path: Path,
+) -> None:
+    """The Han Chinese trio's runs carry its roles; a sample outside it, none."""
+    from snp_pipeline.benchmark.run_manifest import main
+    from snp_pipeline.benchmark.trio import Trio
+
+    for sample_id in ("HG005", "HG001"):
+        write_run_bundle(
+            tmp_path,
+            Path(f"results/hg005_trio/gatk/{sample_id}"),
+            run_id="hg005_trio",
+            caller="gatk",
+            sample_id=sample_id,
+            reads_bam=f"source/{sample_id}.bam",
+            intervals_bed="source/trio.bed",
+        )
+    trio = Trio(child="HG005", father="HG006", mother="HG007")
+
+    manifest = build_run_manifest(tmp_path, created_at="2026-06-16T00:00:00Z", trio=trio)
+
+    assert manifest["samples"] == {
+        "HG005": {"family_role": "child"},
+        "HG006": {"family_role": "father"},
+        "HG007": {"family_role": "mother"},
+    }
+    roles = {run["sample_id"]: run["family_role"] for run in manifest["experiments"][0]["runs"]}
+    assert roles == {"HG005": "child", "HG001": None}
+
+    output = tmp_path / "manifest.json"
+    arguments = ["--project-root", str(tmp_path), "--output", str(output)]
+    arguments += ["--created-at", "2026-06-16T00:00:00Z"]
+    arguments += ["--child-sample-id", "HG005", "--father-sample-id", "HG006"]
+    arguments += ["--mother-sample-id", "HG007"]
+    assert main(arguments) == 0
+    assert load_run_manifest(output)["samples"] == manifest["samples"]
+    # Without a trio, the default is the Ashkenazi one, as before.
+    assert build_run_manifest(tmp_path, created_at="2026-06-16T00:00:00Z")["samples"] == {
+        "HG002": {"family_role": "child"},
+        "HG003": {"family_role": "father"},
+        "HG004": {"family_role": "mother"},
+    }

@@ -19,7 +19,7 @@ from typing import ClassVar, Iterable, Sequence
 
 import yaml
 
-from snp_pipeline.benchmark.accuracy import CALLER_ORDER, FILTER_MODES
+from snp_pipeline.benchmark.accuracy import CALLER_ORDER, FILTER_MODES, caller_sort_key
 from snp_pipeline.benchmark.quality import (
     DEFAULT_QUAL_SWEEP_POINTS,
     anchored_qual_sweep_grid,
@@ -27,11 +27,16 @@ from snp_pipeline.benchmark.quality import (
 # Re-exported, not used here: the rule moved to quality and readers that had it
 # from this module keep working. New callers should take it from quality.
 from snp_pipeline.benchmark.quality import qual_sweep_thresholds as qual_sweep_thresholds
+from snp_pipeline.benchmark.trio import Trio, add_trio_arguments, trio_from_arguments
 from snp_pipeline.errors import ComparisonError, PipelineError
 
 
 MENDELIAN_SCHEMA_VERSION = "giab-trio-mendelian-v1"
-MENDELIAN_CALLER_ORDER = (*CALLER_ORDER, "truth")
+# The truth trio's rows, drawn beside the callers'.
+TRUTH_CALLER = "truth"
+# The order of the known callers, then the truth. Any other caller sits between
+# the two, by name (`mendelian_caller_sort_key`).
+MENDELIAN_CALLER_ORDER = (*CALLER_ORDER, TRUTH_CALLER)
 VARIANT_TYPES = {"SNP", "INDEL", "ALL"}
 VIOLATION_CATEGORIES = {
     "apparent_denovo",
@@ -39,6 +44,11 @@ VIOLATION_CATEGORIES = {
     "inherited_allele_combination_invalid",
 }
 DEFAULT_GQ_THRESHOLDS = (0, 10, 20, 30, 40, 50, 60)
+
+
+def mendelian_caller_sort_key(caller: str) -> tuple[int, tuple[int, str]]:
+    """The callers in `benchmark.accuracy`'s order, the truth trio last."""
+    return (1, (0, caller)) if caller == TRUTH_CALLER else (0, caller_sort_key(caller))
 
 
 @dataclass(frozen=True)
@@ -156,8 +166,8 @@ class MendelianRecord:
     def __post_init__(self) -> None:
         if self.schema_version != MENDELIAN_SCHEMA_VERSION:
             raise ComparisonError(f"Unsupported Mendelian schema: {self.schema_version}")
-        if self.caller not in MENDELIAN_CALLER_ORDER:
-            raise ComparisonError(f"Unsupported caller: {self.caller}")
+        if not self.caller.strip():
+            raise ComparisonError("A Mendelian row needs a caller.")
         if self.filter_mode not in FILTER_MODES:
             raise ComparisonError(f"Unsupported filter mode: {self.filter_mode}")
         if self.variant_type not in VARIANT_TYPES:
@@ -1286,7 +1296,7 @@ def write_mendelian_tsv(records: Iterable[MendelianRecord], output_path: Path) -
     ordered_records = sorted(
         records,
         key=lambda record: (
-            MENDELIAN_CALLER_ORDER.index(record.caller),
+            mendelian_caller_sort_key(record.caller),
             record.coverage,
             record.replicate,
             record.filter_mode,
@@ -1307,7 +1317,7 @@ def _mendelian_sort_key(
     record: MendelianRecord | MendelianGQRecord | GenotypePatternRecord | TestabilityRecord,
 ) -> tuple[object, ...]:
     return (
-        MENDELIAN_CALLER_ORDER.index(record.caller),
+        mendelian_caller_sort_key(record.caller),
         record.coverage,
         record.replicate,
         record.filter_mode,
@@ -2451,7 +2461,7 @@ def write_denovo_review_tsv(rows: Iterable[dict[str, object]], output_path: Path
     ordered = sorted(
         rows,
         key=lambda row: (
-            MENDELIAN_CALLER_ORDER.index(str(row["caller"])),
+            mendelian_caller_sort_key(str(row["caller"])),
             row["coverage"],
             row["replicate"],
             str(row["filter_mode"]),
@@ -2914,11 +2924,17 @@ def _load_truth_sites_by_filter(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Build a GT-based Mendelian violation table for HG002/HG003/HG004"
+        description=(
+            "Build a GT-based Mendelian violation table for a trio (by default the "
+            "GIAB Ashkenazi trio, HG002/HG003/HG004)"
+        )
     )
     parser.add_argument("--child-vcf", required=True, type=Path)
     parser.add_argument("--father-vcf", required=True, type=Path)
     parser.add_argument("--mother-vcf", required=True, type=Path)
+    # The sample ids the per-variant quality records carry. They label the
+    # three VCFs, whose sample columns are read by position, not by name.
+    add_trio_arguments(parser)
     parser.add_argument("--regions-bed", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--violations-output", type=Path)
@@ -3024,6 +3040,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--bcftools", default="bcftools")
     args = parser.parse_args(argv)
+    trio: Trio = trio_from_arguments(args)
 
     sweep_families = tuple(
         family
@@ -3102,9 +3119,9 @@ def main(argv: list[str] | None = None) -> int:
                 load_vcf_qualities(vcf_path, sample_id=sample_id), args.regions_bed
             )
             for sample_id, vcf_path in (
-                ("HG002", args.child_vcf),
-                ("HG003", args.father_vcf),
-                ("HG004", args.mother_vcf),
+                (trio.child, args.child_vcf),
+                (trio.father, args.father_vcf),
+                (trio.mother, args.mother_vcf),
             )
         }
 
@@ -3124,9 +3141,9 @@ def main(argv: list[str] | None = None) -> int:
         annotated_by_filter = {
             filter_mode: annotate_sites_with_quality(
                 sites,
-                child_records=quality_by_sample["HG002"],
-                father_records=quality_by_sample["HG003"],
-                mother_records=quality_by_sample["HG004"],
+                child_records=quality_by_sample[trio.child],
+                father_records=quality_by_sample[trio.father],
+                mother_records=quality_by_sample[trio.mother],
             )
             for filter_mode, sites in sites_by_filter.items()
         }

@@ -75,7 +75,7 @@ from snp_pipeline.benchmark.mendelian import MendelianRecord, load_mendelian_tsv
 from snp_pipeline.benchmark.quality import QualityRecord, load_quality_tsv
 from snp_pipeline.benchmark.run_paths import recorded_results_layout
 from snp_pipeline.errors import InputValidationError, PipelineError, ReportingError
-from snp_pipeline.reporting.accuracy import CALLER_LABELS
+from snp_pipeline.reporting.accuracy import caller_label
 from snp_pipeline.reporting import quality as quality_reporting
 from snp_pipeline.reporting import trio_summary as trio_summary_reporting
 from snp_pipeline.reporting.quality import (
@@ -700,7 +700,7 @@ def qual_boxplot_rows(
             {
                 **keys,
                 "caller": box.caller,
-                "caller_label": CALLER_LABELS[box.caller],
+                "caller_label": caller_label(box.caller),
                 "coverage": box.coverage,
                 "status": box.status,
                 "pooled_samples": ",".join(box.sample_ids),
@@ -737,7 +737,7 @@ def qual_boxplot_rows(
                     **keys,
                     "y_range": y_range,
                     "caller": caller_axis.caller,
-                    "caller_label": CALLER_LABELS[caller_axis.caller],
+                    "caller_label": caller_label(caller_axis.caller),
                     "cap_quantile": summary.cap_quantile if y_range == "capped" else None,
                     "axis_lower": axis.lower,
                     "axis_upper": axis.upper,

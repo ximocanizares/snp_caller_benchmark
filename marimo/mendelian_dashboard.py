@@ -9,7 +9,7 @@ def _():
     import marimo as mo
     from matplotlib import pyplot as plt
 
-    from snp_pipeline.benchmark.accuracy import CALLER_ORDER
+    from snp_pipeline.benchmark.accuracy import ordered_callers
     from snp_pipeline.benchmark.mendelian import load_mendelian_tsv
     from snp_pipeline.errors import ComparisonError
     from snp_pipeline.reporting.accuracy import CALLER_COLORS, CALLER_LABELS
@@ -39,7 +39,6 @@ def _():
     return (
         CALLER_COLORS,
         CALLER_LABELS,
-        CALLER_ORDER,
         ComparisonError,
         MENDELIAN_TABLE_COMMAND,
         caller_label,
@@ -56,6 +55,7 @@ def _():
         mendelian_parts_root,
         missing_mendelian_tables,
         mo,
+        ordered_callers,
         plt,
         qual_filter_row,
         require_grid_threshold,
@@ -118,7 +118,7 @@ def _(CALLER_LABELS, mo):
 
 
 @app.cell
-def _(CALLER_ORDER, load_mendelian_tsv, mendelian_parts_root, mo):
+def _(load_mendelian_tsv, mendelian_parts_root, mo, ordered_callers):
     from snp_pipeline.project_config import results_root
 
     tables_root = results_root("trio_benchmark", "tables")
@@ -127,11 +127,12 @@ def _(CALLER_ORDER, load_mendelian_tsv, mendelian_parts_root, mo):
     mendelian_records = (
         load_mendelian_tsv(mendelian_path) if mendelian_path.exists() else []
     )
-    sample_ids = ("HG002", "HG003", "HG004")
+    # Every caller the table holds, the known ones first; the truth trio is
+    # drawn apart from them.
     callers = [
         caller
-        for caller in CALLER_ORDER
-        if any(record.caller == caller for record in mendelian_records)
+        for caller in ordered_callers(record.caller for record in mendelian_records)
+        if caller != "truth"
     ]
     run_ids = {
         record.run_id for record in mendelian_records if record.caller in callers
@@ -151,7 +152,7 @@ def _(CALLER_ORDER, load_mendelian_tsv, mendelian_parts_root, mo):
         ),
         kind="success" if mendelian_records and callers else "warn",
     )
-    return callers, mendelian_records, parts_root, run_id, sample_ids
+    return callers, mendelian_records, parts_root, run_id
 
 
 @app.cell
@@ -192,10 +193,23 @@ def _(
     quality_records_by_caller = {
         _caller: _tables.variant_quality for _caller, _tables in table_sets.items()
     }
+    # The trio's samples as its per-variant records name them: whichever trio
+    # build_mendelian_table.py was given (--child-sample-id and the others).
+    sample_ids = tuple(
+        sorted(
+            {_record.sample_id for _record in truth_quality_records}
+            | {
+                _record.sample_id
+                for _records in quality_records_by_caller.values()
+                for _record in _records
+            }
+        )
+    )
     return (
         missing_tables,
         panel_callers,
         quality_records_by_caller,
+        sample_ids,
         table_errors,
         table_sets,
         truth_quality_records,
@@ -355,7 +369,11 @@ def _(
     sample_ids,
     select_variant_quality,
 ):
-    _sample_colors = {"HG002": "#0072B2", "HG003": "#D55E00", "HG004": "#009E73"}
+    _palette = ("#0072B2", "#D55E00", "#009E73")
+    _sample_colors = {
+        _sample: _palette[_index % len(_palette)]
+        for _index, _sample in enumerate(sample_ids)
+    }
     _quality_panels = []
     for _caller in panel_callers:
         _records = select_variant_quality(
@@ -459,7 +477,11 @@ def _(
     select_variant_quality,
     truth_quality_records,
 ):
-    _sample_colors = {"HG002": "#0072B2", "HG003": "#D55E00", "HG004": "#009E73"}
+    _palette = ("#0072B2", "#D55E00", "#009E73")
+    _sample_colors = {
+        _sample: _palette[_index % len(_palette)]
+        for _index, _sample in enumerate(sample_ids)
+    }
     _panels = []
     _records_by_panel = {"truth": truth_quality_records}
     _records_by_panel.update(quality_records_by_caller)

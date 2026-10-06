@@ -44,3 +44,9 @@ It writes `trio_summary_accuracy_trend.tsv`,
 into the tables directory (`--output-dir` elsewhere). The dashboard warns when
 an input changed after the summary was built, and says how to rebuild it.
 Each coverage point is labelled with its own coverage.
+
+Unlike the canonical tables, which take any caller and sample, the joint
+summary reports a fixed set of callers, in a fixed order
+(`reporting.trio_summary_tables.TRIO_SUMMARY_CALLERS`: freebayes, gatk,
+deepvariant, join_per_sample and join_per_sample_previous), and leaves the
+rows of any other caller out of every table; its page draws those callers.

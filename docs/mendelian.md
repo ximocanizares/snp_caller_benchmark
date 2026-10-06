@@ -59,6 +59,14 @@ podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build
   --truth-mother-vcf <truth HG004, subset to the BED>
 ```
 
+- The trio is the GIAB Ashkenazi one (HG002, son of HG003 and HG004) unless
+  `--child-sample-id`, `--father-sample-id` and `--mother-sample-id` name
+  another, such as the Han Chinese trio (HG005, HG006, HG007). They label the
+  per-variant records of `--variant-quality-output`, from which the dashboard
+  takes the samples it draws; the three VCFs are read by position, child,
+  father and mother, whatever their sample columns are called. Any caller
+  name is accepted; tables put the callers the toolkit knows first, any other
+  after them by name, and the truth last.
 - `--run-id` is the run's id, the one its hap.py accuracy rows carry when
   that run is benchmarked with `full_coverage.run_id: directory`
   ([giab_coverage_benchmark.md](giab_coverage_benchmark.md#a-run-that-is-not-a-coverage-sweep)).
