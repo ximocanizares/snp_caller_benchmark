@@ -3,7 +3,7 @@ set -euo pipefail
 
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Where the runner runs, which is not always this repository. It resolves the
-# machine configuration, its base manifests (config/manifests/) and results/
+# machine configuration, the run config it is handed (--config) and results/
 # against its working directory, and those belong to the study that owns the
 # experiment. This script used to `cd` here and `uv run` from here, so since the
 # repositories split it ran against the toolkit's tree -- and with the toolkit's

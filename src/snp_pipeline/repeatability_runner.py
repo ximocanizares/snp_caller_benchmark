@@ -5,33 +5,29 @@ import json
 import subprocess
 import sys
 from dataclasses import dataclass
-from math import isfinite
 from pathlib import Path
 from typing import Iterable, Mapping
 
 import yaml
 
-from snp_pipeline.benchmark.repeatability import REPEATABILITY_CALLERS, REPLICATES
+from snp_pipeline.benchmark.repeatability import REPLICATES
 from snp_pipeline import dev_container
 from snp_pipeline.coverage import coverage_label
 from snp_pipeline.errors import InputValidationError, PipelineError
 from snp_pipeline.project_config import MachineConfig, load_machine_config
+from snp_pipeline.repeatability_config import (
+    RepeatabilityConfig,
+    alignment_paths,
+    build_caller_manifest,
+    load_repeatability_config,
+)
 
 
-SAMPLES = ("HG002", "HG003", "HG004")
-# Paths come from the machine's configuration, never from this file: the two
-# machines that run this project keep their data in different places.
-DATASET = "giab_trio"
-# Repeatability used to exercise join_per_sample only through its
-# no-DUST/no-BAQ ablation. That arm was retired on 2026-09-15 because the
-# rewritten caller exposes no flag to disable either filter, so the caller is
-# now measured in its single available configuration.
-BASE_MANIFEST_SUFFIXES = {
-    "freebayes": "freebayes",
-    "gatk": "gatk",
-    "deepvariant": "deepvariant",
-    "join_per_sample": "join_per_sample",
-}
+# What is run -- dataset, samples, callers, coverage, seed and each caller's
+# settings -- comes from the study's run config (repeatability_config); where
+# its inputs are, from the machine's configuration. Neither is written here:
+# the runner used to copy hand-edited base manifests only one study had, and
+# read the 30x one whatever coverage it was asked for.
 # How each caller is started, the way the study's working launchers start them.
 # The runner runs on the host, in the workspace -- the study, not this toolkit --
 # and the commands built here name modules, not toolkit scripts: a path to one
@@ -100,83 +96,23 @@ def experiment_root(machine: MachineConfig, coverage: float, seed: int) -> Path:
     return machine.results("repeatability", f"{coverage_label(coverage)}.seed{seed}")
 
 
-def alignment_paths(
-    machine: MachineConfig, sample_id: str, coverage: float, seed: int
-) -> tuple[Path, Path]:
-    alignment = machine.dataset(DATASET).template(
-        "coverage_alignment",
-        sample=sample_id,
-        label=coverage_label(coverage),
-        seed=seed,
-    )
-    return alignment, Path(f"{alignment}.bai")
-
-
-def base_manifest_path(sample_id: str, caller: str) -> Path:
-    suffix = BASE_MANIFEST_SUFFIXES[caller]
-    return Path("config/manifests") / f".coverage.{sample_id.lower()}.30x.{suffix}.yaml"
-
-
-def build_repeatability_manifest(
-    base_manifest: dict[str, object],
-    *,
-    machine: MachineConfig,
-    sample_id: str,
-    caller: str,
-    replicate: int,
-    coverage: float,
-    seed: int,
-    force: bool,
-) -> dict[str, object]:
-    manifest = yaml.safe_load(yaml.safe_dump(base_manifest))
-    label = coverage_label(coverage)
-    alignment, alignment_index = alignment_paths(machine, sample_id, coverage, seed)
-    run_label = caller
-    manifest["run"]["run_id"] = (
-        f"repeatability_{label}_{sample_id.lower()}_{run_label}_r{replicate}"
-    )
-    manifest["run"]["sample_id"] = sample_id
-    manifest["inputs"]["reads_bam"] = str(alignment)
-    manifest["inputs"]["reads_bam_bai"] = str(alignment_index)
-    manifest["runtime"]["existing_output_policy"] = "replace" if force else "reuse"
-    manifest["runtime"]["calculate_output_checksums"] = True
-    manifest["runtime"]["telemetry_sampling_interval_seconds"] = 1
-    return manifest
-
-
-def load_base_manifest(path: Path) -> dict[str, object]:
-    try:
-        payload = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as exc:
-        raise InputValidationError(
-            f"Unable to load repeatability base manifest {path}: {exc}",
-            code="REPEATABILITY_MANIFEST_INVALID",
-            context={"path": str(path)},
-        ) from exc
-    if not isinstance(payload, dict):
-        raise InputValidationError(
-            f"Repeatability base manifest is not a mapping: {path}",
-            code="REPEATABILITY_MANIFEST_INVALID",
-            context={"path": str(path)},
-        )
-    return payload
-
-
 def build_repeatability_jobs(
+    config: RepeatabilityConfig,
     *,
     machine: MachineConfig,
     root: Path,
-    samples: Iterable[str],
-    callers: Iterable[str],
-    coverage: float,
-    seed: int,
+    samples: Iterable[str] | None = None,
+    callers: Iterable[str] | None = None,
     force: bool = False,
 ) -> list[RepeatabilityJob]:
+    """Write every replicate's manifest under ``root`` and return its job.
+
+    ``samples`` and ``callers`` narrow the run config's own lists; by default
+    the whole experiment is written.
+    """
     jobs: list[RepeatabilityJob] = []
-    for sample_id in samples:
-        for caller in callers:
-            base_path = base_manifest_path(sample_id, caller)
-            base_manifest = load_base_manifest(base_path)
+    for sample_id in config.samples if samples is None else samples:
+        for caller in config.callers if callers is None else callers:
             for replicate in REPLICATES:
                 manifest_path = (
                     root
@@ -188,19 +124,20 @@ def build_repeatability_jobs(
                 output_dir = (
                     root / "runs" / sample_id / caller / f"replicate_{replicate}"
                 )
-                manifest = build_repeatability_manifest(
-                    base_manifest,
+                manifest = build_caller_manifest(
+                    config,
                     machine=machine,
                     sample_id=sample_id,
                     caller=caller,
                     replicate=replicate,
-                    coverage=coverage,
-                    seed=seed,
                     force=force,
                 )
                 manifest_path.parent.mkdir(parents=True, exist_ok=True)
+                # Keys sorted, as every manifest this runner has written: the
+                # ones copied from a base manifest went through a sorting
+                # round trip, and a run reused from before reads the same file.
                 manifest_path.write_text(
-                    yaml.safe_dump(manifest, sort_keys=False),
+                    yaml.safe_dump(manifest, sort_keys=True),
                     encoding="utf-8",
                 )
                 jobs.append(
@@ -208,8 +145,8 @@ def build_repeatability_jobs(
                         sample_id=sample_id,
                         caller=caller,
                         replicate=replicate,
-                        coverage=coverage,
-                        seed=seed,
+                        coverage=config.coverage,
+                        seed=config.seed,
                         manifest_path=manifest_path,
                         output_dir=output_dir,
                     )
@@ -334,18 +271,21 @@ def preflight_container(
 
 
 def missing_alignments(
-    machine: MachineConfig, samples: Iterable[str], coverage: float, seed: int
+    machine: MachineConfig, dataset: str, samples: Iterable[str], coverage: float, seed: int
 ) -> list[str]:
     return [
         sample_id
         for sample_id in samples
-        if not all(p.exists() for p in alignment_paths(machine, sample_id, coverage, seed))
+        if not all(
+            p.exists() for p in alignment_paths(machine, dataset, sample_id, coverage, seed)
+        )
     ]
 
 
 def prepare_alignment_command(
     *,
     machine: MachineConfig,
+    dataset: str,
     sample_id: str,
     coverage: float,
     seed: int,
@@ -353,9 +293,9 @@ def prepare_alignment_command(
     container_python: str,
     threads: int,
 ) -> list[str]:
-    dataset = machine.dataset(DATASET)
-    sample = dataset.sample(sample_id)
-    reference = machine.reference(dataset.reference)
+    declared = machine.dataset(dataset)
+    sample = declared.sample(sample_id)
+    reference = machine.reference(declared.reference)
     # The module, in the workspace: scripts/build_coverage_crams.sh lives in the
     # toolkit and `cd`s there, so neither /workspace/scripts/... (absent from a
     # study) nor the script itself would write where this run reads back from.
@@ -373,7 +313,7 @@ def prepare_alignment_command(
         "--output-dir",
         # Where the downsampled reads land is this machine's business; derive
         # it from the same template the runs read them back through.
-        str(alignment_paths(machine, sample_id, coverage, seed)[0].parent),
+        str(alignment_paths(machine, dataset, sample_id, coverage, seed)[0].parent),
         "--sample-id",
         sample_id,
         "--target-coverage",
@@ -393,6 +333,7 @@ def prepare_alignment_command(
 def ensure_alignments(
     *,
     machine: MachineConfig,
+    dataset: str,
     samples: Iterable[str],
     coverage: float,
     seed: int,
@@ -403,7 +344,7 @@ def ensure_alignments(
 ) -> dict[str, Path]:
     shared_alignments: dict[str, Path] = {}
     for sample_id in samples:
-        alignment, index = alignment_paths(machine, sample_id, coverage, seed)
+        alignment, index = alignment_paths(machine, dataset, sample_id, coverage, seed)
         if not alignment.exists() or not index.exists():
             if not prepare_missing:
                 raise InputValidationError(
@@ -413,6 +354,7 @@ def ensure_alignments(
                 )
             command = prepare_alignment_command(
                 machine=machine,
+                dataset=dataset,
                 sample_id=sample_id,
                 coverage=coverage,
                 seed=seed,
@@ -459,42 +401,73 @@ def write_experiment_metadata(
     )
 
 
+def _narrowed(
+    requested: list[str] | None, declared: tuple[str, ...], *, what: str, config: Path
+) -> tuple[str, ...]:
+    """The run config's own list, or the part of it the command line asks for."""
+    if not requested:
+        return declared
+    selected = tuple(dict.fromkeys(requested))
+    unknown = [value for value in selected if value not in declared]
+    if unknown:
+        raise InputValidationError(
+            f"--{what} {', '.join(unknown)} is not in the run config {config}, which lists "
+            f"{', '.join(declared)}. The run config defines the experiment; the command line "
+            "only narrows it.",
+            code="REPEATABILITY_SELECTION_UNKNOWN",
+            context={"option": f"--{what}", "unknown": unknown, "declared": list(declared)},
+        )
+    return selected
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run three caller replicates on one shared alignment per sample"
+        description=(
+            "Run three caller replicates on one shared alignment per sample, as the "
+            "study's repeatability run config declares"
+        )
     )
     parser.add_argument(
         "--config",
         type=Path,
         default=None,
-        help="Machine data layout (default: config/machine.local.yaml).",
+        help=(
+            "The study's repeatability run config (required; made from the toolkit's "
+            "config/repeatability.example.yaml): dataset, samples, callers, coverage, "
+            "seed and each caller's settings."
+        ),
     )
-    parser.add_argument("--coverage", type=float, default=30.0)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--sample", action="append", choices=SAMPLES)
-    parser.add_argument("--caller", action="append", choices=REPEATABILITY_CALLERS)
-    parser.add_argument("--output-root", type=Path)
+    parser.add_argument(
+        "--machine-config",
+        type=Path,
+        default=None,
+        help="Machine data layout (default: config/machine.local.yaml, or SNP_PIPELINE_CONFIG).",
+    )
+    parser.add_argument("--sample", action="append", help="Restrict to a run-config sample.")
+    parser.add_argument("--caller", action="append", help="Restrict to a run-config caller.")
+    parser.add_argument(
+        "--output-root",
+        type=Path,
+        help="Default: <results>/repeatability/<coverage>x.seed<seed>.",
+    )
     parser.add_argument("--container-name", default="snp-pipeline-dev")
     parser.add_argument(
         "--container-python",
         default=DEFAULT_CONTAINER_PYTHON,
         help=f"Interpreter inside the development container (default: {DEFAULT_CONTAINER_PYTHON}).",
     )
-    parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument("--threads", type=int, default=8, help="Threads for alignment preparation.")
     parser.add_argument("--no-prepare-alignments", action="store_true")
     parser.add_argument("--manifests-only", action="store_true")
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args(argv)
 
-    if not isfinite(args.coverage) or args.coverage <= 0:
-        raise InputValidationError("Coverage must be finite and greater than zero.")
-    if args.seed < 0:
-        raise InputValidationError("Seed must be zero or greater.")
-    samples = tuple(dict.fromkeys(args.sample or SAMPLES))
-    callers = tuple(dict.fromkeys(args.caller or REPEATABILITY_CALLERS))
-    machine = load_machine_config(args.config)
+    config = load_repeatability_config(args.config)
+    samples = _narrowed(args.sample, config.samples, what="sample", config=config.path)
+    callers = _narrowed(args.caller, config.callers, what="caller", config=config.path)
+    machine = load_machine_config(args.machine_config)
     machine.require_existing()
-    root = args.output_root or experiment_root(machine, args.coverage, args.seed)
+    root = args.output_root or experiment_root(machine, config.coverage, config.seed)
     workspace = Path.cwd()
     container_callers = [caller for caller in callers if caller not in HOST_CALLERS]
     if container_callers:
@@ -506,7 +479,7 @@ def main(argv: list[str] | None = None) -> int:
     # run that prepares nothing touches no container at all.
     will_run = not args.manifests_only
     will_prepare = not args.no_prepare_alignments and bool(
-        missing_alignments(machine, samples, args.coverage, args.seed)
+        missing_alignments(machine, config.dataset, samples, config.coverage, config.seed)
     )
     container: ContainerIdentity | None = None
     if (will_run and container_callers) or will_prepare:
@@ -519,27 +492,27 @@ def main(argv: list[str] | None = None) -> int:
 
     alignments = ensure_alignments(
         machine=machine,
+        dataset=config.dataset,
         samples=samples,
-        coverage=args.coverage,
-        seed=args.seed,
+        coverage=config.coverage,
+        seed=config.seed,
         container_name=args.container_name,
         container_python=args.container_python,
         threads=args.threads,
         prepare_missing=not args.no_prepare_alignments,
     )
     jobs = build_repeatability_jobs(
+        config,
         machine=machine,
         root=root,
         samples=samples,
         callers=callers,
-        coverage=args.coverage,
-        seed=args.seed,
         force=args.force,
     )
     write_experiment_metadata(
         root=root,
-        coverage=args.coverage,
-        seed=args.seed,
+        coverage=config.coverage,
+        seed=config.seed,
         samples=samples,
         callers=callers,
         alignments=alignments,

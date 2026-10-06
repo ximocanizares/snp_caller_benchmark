@@ -49,6 +49,29 @@ There is deliberately no default layout. Reads, references, region files and
 results live in different places on different machines, so the project asks
 rather than guesses; a missing configuration is an error that says what to do.
 
+## Caller repeatability
+
+`scripts/run_repeatability.sh` runs every caller three times on one shared
+downsampled alignment per sample, and `scripts/build_repeatability_tables.py`
+compares the replicates. What is run is the study's run config, made from
+`config/repeatability.example.yaml`: the machine-configuration dataset, its
+samples, the callers, the one coverage and seed, and each caller's manifest
+`params` and `caller_args`. Where the inputs are comes from the machine
+configuration: the dataset's reference (and, for join_per_sample, its
+`repeat_catalog`), each sample's `confident_bed` and `truth_vcf`, and the
+`coverage_alignment` template the shared alignment is read through (and drawn
+into from `source_alignment` when it is missing). Run it from the study root,
+on the host:
+
+```bash
+SNP_PIPELINE_WORKSPACE_ROOT="$PWD" \
+  ../snp_caller_benchmark/scripts/run_repeatability.sh --config config/repeatability.run.yaml
+```
+
+`--sample` and `--caller` narrow the run config; they cannot add to it.
+`--manifests-only` writes the manifests under
+`<results>/repeatability/<coverage>x.seed<seed>/manifests/` and runs nothing.
+
 ## Dashboards
 
 The Marimo dashboards in `marimo/` read a study's canonical tables under

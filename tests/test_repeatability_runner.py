@@ -10,62 +10,52 @@ import pytest
 import yaml
 
 from snp_pipeline.errors import InputValidationError
+from snp_pipeline.repeatability_config import (
+    EXAMPLE_CONFIG_NAME,
+    alignment_paths,
+    load_repeatability_config,
+)
 from snp_pipeline.repeatability_runner import (
     DEFAULT_CONTAINER_PYTHON,
     ContainerIdentity,
-    alignment_paths,
     build_repeatability_jobs,
-    build_repeatability_manifest,
     experiment_root,
     main,
     prepare_alignment_command,
     run_caller_invocation,
 )
 
+EXAMPLE = Path(__file__).resolve().parents[1] / "config" / EXAMPLE_CONFIG_NAME
 
-def base_manifest() -> dict[str, object]:
-    return {
-        "run": {"run_id": "hg002_30x", "sample_id": "HG002", "caller": "freebayes"},
-        "inputs": {
-            "reads_bam": "old.bam",
-            "reads_bam_bai": "old.bam.bai",
-        },
-        "runtime": {
-            "existing_output_policy": "reuse",
-            "calculate_output_checksums": False,
-            "telemetry_sampling_interval_seconds": 60,
-        },
+
+def run_config(directory: Path, **changes: object) -> Path:
+    """The toolkit's example run config, with ``changes`` applied, in ``directory``."""
+    raw = yaml.safe_load(EXAMPLE.read_text(encoding="utf-8"))
+    raw.update(changes)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "repeatability.yaml"
+    path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+    return path
+
+
+def test_replicates_share_the_alignment_of_the_configured_coverage(
+    tmp_path: Path, machine
+) -> None:
+    config = load_repeatability_config(run_config(tmp_path / "cfg", coverage=20, seed=7))
+
+    jobs = build_repeatability_jobs(
+        config, machine=machine, root=tmp_path / "experiment", samples=["HG002"],
+        callers=["freebayes"],
+    )
+
+    manifests = [yaml.safe_load(job.manifest_path.read_text()) for job in jobs]
+    assert {m["inputs"]["reads_bam"] for m in manifests} == {
+        str(machine.source_root / "coverage" / "HG002" / "HG002.20x.seed7.bam")
     }
-
-
-def test_manifest_reuses_same_configurable_coverage_alignment(machine) -> None:
-    first = build_repeatability_manifest(
-        base_manifest(),
-        machine=machine,
-        sample_id="HG002",
-        caller="freebayes",
-        replicate=1,
-        coverage=20,
-        seed=7,
-        force=False,
-    )
-    third = build_repeatability_manifest(
-        base_manifest(),
-        machine=machine,
-        sample_id="HG002",
-        caller="freebayes",
-        replicate=3,
-        coverage=20,
-        seed=7,
-        force=False,
-    )
-
-    assert first["inputs"]["reads_bam"] == third["inputs"]["reads_bam"]
-    assert first["inputs"]["reads_bam"] == str(
-        machine.source_root / "coverage" / "HG002" / "HG002.20x.seed7.bam"
-    )
-    assert first["run"]["run_id"] != third["run"]["run_id"]
-    assert first["runtime"]["calculate_output_checksums"] is True
+    assert [m["run"]["run_id"] for m in manifests] == [
+        f"repeatability_20x_hg002_freebayes_r{n}" for n in (1, 2, 3)
+    ]
+    assert all(m["runtime"]["calculate_output_checksums"] is True for m in manifests)
 
 
 def test_experiment_paths_include_coverage_and_seed(machine) -> None:
@@ -73,7 +63,7 @@ def test_experiment_paths_include_coverage_and_seed(machine) -> None:
         machine.results_root / "repeatability" / "12p5x.seed9"
     )
     expected = machine.source_root / "coverage" / "HG003" / "HG003.12p5x.seed9.bam"
-    assert alignment_paths(machine, "HG003", 12.5, 9) == (
+    assert alignment_paths(machine, "giab_trio", "HG003", 12.5, 9) == (
         expected,
         Path(f"{expected}.bai"),
     )
@@ -82,6 +72,7 @@ def test_experiment_paths_include_coverage_and_seed(machine) -> None:
 def test_prepare_alignment_command_uses_one_requested_sampling(machine) -> None:
     command = prepare_alignment_command(
         machine=machine,
+        dataset="giab_trio",
         sample_id="HG004",
         coverage=25,
         seed=11,
@@ -95,26 +86,56 @@ def test_prepare_alignment_command_uses_one_requested_sampling(machine) -> None:
     assert command[command.index("--seed") + 1] == "11"
 
 
-def test_build_jobs_writes_three_manifests(monkeypatch, tmp_path: Path, machine) -> None:
-    base_path = tmp_path / "base.yaml"
-    base_path.write_text(yaml.safe_dump(base_manifest()), encoding="utf-8")
-    monkeypatch.setattr(
-        "snp_pipeline.repeatability_runner.base_manifest_path",
-        lambda sample_id, caller: base_path,
-    )
+def test_build_jobs_writes_three_manifests(tmp_path: Path, machine) -> None:
+    config = load_repeatability_config(run_config(tmp_path / "cfg"))
 
     jobs = build_repeatability_jobs(
+        config,
         machine=machine,
         root=tmp_path / "experiment",
         samples=["HG002"],
         callers=["freebayes"],
-        coverage=30,
-        seed=42,
     )
 
     assert len(jobs) == 3
     assert len({job.output_dir for job in jobs}) == 3
     assert all(job.manifest_path.exists() for job in jobs)
+
+
+def test_by_default_the_whole_run_config_is_written(tmp_path: Path, machine) -> None:
+    config = load_repeatability_config(run_config(tmp_path / "cfg"))
+
+    jobs = build_repeatability_jobs(config, machine=machine, root=tmp_path / "experiment")
+
+    assert len(jobs) == 3 * 4 * 3
+    assert {(job.sample_id, job.caller) for job in jobs} == {
+        (sample, caller) for sample in config.samples for caller in config.callers
+    }
+
+
+def test_manifests_are_written_with_sorted_keys(tmp_path: Path, machine) -> None:
+    """As every manifest the runner wrote when it copied base manifests, which
+    went through a sorting round trip: a run reused from then reads the same
+    file now."""
+    config = load_repeatability_config(run_config(tmp_path / "cfg"))
+
+    job = build_repeatability_jobs(
+        config, machine=machine, root=tmp_path / "e", samples=["HG002"], callers=["gatk"]
+    )[0]
+
+    text = job.manifest_path.read_text(encoding="utf-8")
+    manifest = yaml.safe_load(text)
+    assert text == yaml.safe_dump(manifest, sort_keys=True)
+    assert list(manifest) == sorted(manifest)
+
+
+def test_the_runner_names_no_study_sample_dataset_or_base_manifest() -> None:
+    """Samples, dataset and caller settings are the run config's; the runner
+    reads no hidden base manifest and fixes no coverage."""
+    text = (Path(__file__).parents[1] / "src/snp_pipeline/repeatability_runner.py").read_text()
+    code = [line for line in text.splitlines() if not line.strip().startswith("#")]
+    for needle in ('"HG00', '"giab_trio"', "config/manifests", ".coverage.", "30x"):
+        assert not any(needle in line for line in code), needle
 
 
 def test_repeatability_paths_come_from_the_machine_configuration(tmp_path) -> None:
@@ -148,19 +169,13 @@ def test_repeatability_paths_come_from_the_machine_configuration(tmp_path) -> No
 def _job(tmp_path: Path, machine, caller: str, monkeypatch):
     """The first replicate's job, written under a workspace-relative root."""
     monkeypatch.chdir(tmp_path)
-    base_path = tmp_path / "base.yaml"
-    base_path.write_text(yaml.safe_dump(base_manifest()), encoding="utf-8")
-    monkeypatch.setattr(
-        "snp_pipeline.repeatability_runner.base_manifest_path",
-        lambda sample_id, caller: base_path,
-    )
+    config = load_repeatability_config(run_config(tmp_path / "cfg"))
     jobs = build_repeatability_jobs(
+        config,
         machine=machine,
         root=Path("results/repeatability/30x.seed42"),
         samples=["HG002"],
         callers=[caller],
-        coverage=30,
-        seed=42,
     )
     return jobs[0]
 
@@ -239,6 +254,7 @@ def test_a_container_caller_needs_the_measured_container(
 def test_prepare_alignment_runs_the_module_not_a_workspace_script(machine) -> None:
     command = prepare_alignment_command(
         machine=machine,
+        dataset="giab_trio",
         sample_id="HG002",
         coverage=30,
         seed=42,
@@ -278,6 +294,7 @@ roots:
 references:
   grch38_giab:
     fasta: ${source}/ref.fa
+    repeat_catalog: ${data}/ref.repeats.parquet
 datasets:
   giab_trio:
     reference: grch38_giab
@@ -292,16 +309,17 @@ datasets:
 
 @pytest.fixture
 def study(tmp_path: Path, monkeypatch) -> Path:
+    """A study with a machine configuration and a run config, and no base
+    manifests: nothing under config/manifests/ is read any more."""
     root = (tmp_path / "study").resolve()
-    (root / "config" / "manifests").mkdir(parents=True)
+    (root / "config").mkdir(parents=True)
     (root / "config" / "machine.local.yaml").write_text(STUDY_CONFIG, encoding="utf-8")
+    run_config(root / "config", samples=["HG002"])
     for name in ("ref.fa", "ref.fa.fai", "HG002.bed", "HG002.src.bam"):
         (root / "source" / name).parent.mkdir(parents=True, exist_ok=True)
         (root / "source" / name).touch()
-    for caller in ("freebayes", "gatk", "deepvariant", "join_per_sample"):
-        (root / "config" / "manifests" / f".coverage.hg002.30x.{caller}.yaml").write_text(
-            yaml.safe_dump(base_manifest()), encoding="utf-8"
-        )
+    (root / "data").mkdir()
+    (root / "data" / "ref.repeats.parquet").write_text("x\n", encoding="utf-8")
     monkeypatch.chdir(root)
     return root
 
@@ -395,7 +413,9 @@ def _podman(monkeypatch, podman: Podman) -> Podman:
 
 
 def _main(*args: str) -> int:
-    return main(["--container-name", CONTAINER, "--sample", "HG002", *args])
+    return main(
+        ["--config", "config/repeatability.yaml", "--container-name", CONTAINER, *args]
+    )
 
 
 def test_manifests_only_without_preparation_calls_no_podman_and_runs_nothing(
@@ -568,3 +588,55 @@ def test_an_output_root_outside_the_workspace_is_refused_for_container_callers(
         )
         == 0
     )
+
+
+# --- the run config ------------------------------------------------------------
+
+
+def test_without_a_run_config_nothing_is_written(study: Path, monkeypatch, launched) -> None:
+    _podman(monkeypatch, Podman(workspace=study, forbidden=True))
+
+    with pytest.raises(InputValidationError) as raised:
+        main(["--manifests-only", "--no-prepare-alignments"])
+
+    assert raised.value.code == "REPEATABILITY_CONFIG_MISSING"
+    assert not (study / "results").exists()
+
+
+def test_coverage_and_seed_come_from_the_run_config(
+    study: Path, monkeypatch, launched
+) -> None:
+    run_config(study / "config", samples=["HG002"], coverage=20, seed=7)
+    alignment = study / "source" / "coverage" / "HG002" / "HG002.20x.seed7.bam"
+    alignment.parent.mkdir(parents=True)
+    alignment.touch()
+    Path(f"{alignment}.bai").touch()
+    _podman(monkeypatch, Podman(workspace=study, forbidden=True))
+
+    assert _main("--manifests-only", "--no-prepare-alignments") == 0
+
+    experiment = study / "results" / "repeatability" / "20x.seed7"
+    manifest = yaml.safe_load(
+        (experiment / "manifests" / "HG002" / "gatk" / "replicate_1.yaml").read_text()
+    )
+    assert manifest["inputs"]["reads_bam"] == "source/coverage/HG002/HG002.20x.seed7.bam"
+    assert manifest["run"]["run_id"] == "repeatability_20x_hg002_gatk_r1"
+    recorded = json.loads((experiment / "experiment.json").read_text())
+    assert (recorded["coverage"], recorded["seed"]) == (20.0, 7)
+    assert not (study / "results" / "repeatability" / "30x.seed42").exists()
+
+
+def test_the_command_line_only_narrows_the_run_config(
+    study: Path, monkeypatch, launched
+) -> None:
+    _with_alignment(study)
+    _podman(monkeypatch, Podman(workspace=study, forbidden=True))
+
+    assert _main("--manifests-only", "--no-prepare-alignments", "--caller", "gatk") == 0
+    written = sorted(study.glob("results/repeatability/30x.seed42/manifests/HG002/*/*.yaml"))
+    assert {path.parent.name for path in written} == {"gatk"}
+
+    with pytest.raises(InputValidationError) as raised:
+        _main("--manifests-only", "--no-prepare-alignments", "--sample", "HG003")
+    assert raised.value.code == "REPEATABILITY_SELECTION_UNKNOWN"
+    assert "HG003" in str(raised.value)

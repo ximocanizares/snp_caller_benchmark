@@ -1,0 +1,83 @@
+# A study's caller repeatability experiment: which callers run three times, on
+# which samples, at which coverage and seed, and how each caller is configured.
+#
+# Example only. A study copies this into its own config/ and pins the values
+# that define its experiment. No path to data appears here: everything a caller
+# manifest names comes from the machine configuration (config/machine.local.yaml),
+# as it does for run_coverage_robustness_callers.py:
+#
+#   - the dataset's reference: its fasta, fai and, for join_per_sample only,
+#     its repeat_catalog;
+#   - each sample's confident_bed (the regions called, and the confident
+#     regions) and, when declared, its truth_vcf (with <truth_vcf>.tbi);
+#   - the dataset's coverage_alignment template, filled with {sample}, {label}
+#     (the coverage label, e.g. 30x) and {seed}: the one downsampled alignment
+#     all replicates of all callers of a sample share. When it is missing, the
+#     runner draws it from the sample's source_alignment over its confident_bed.
+#
+# Nothing has a default: a missing value, or a key not listed here, is an error.
+#
+#   SNP_PIPELINE_WORKSPACE_ROOT="$PWD" \
+#     <toolkit>/scripts/run_repeatability.sh --config config/<this file>
+#
+# Manifests and runs go under <results>/repeatability/<coverage>x.seed<seed>/
+# (--output-root overrides it), as manifests/<sample>/<caller>/replicate_<n>.yaml
+# and runs/<sample>/<caller>/replicate_<n>/. Each replicate's run id is
+# repeatability_<coverage>x_<sample lowercase>_<caller>_r<n>.
+
+schema_version: repeatability-config-v1
+
+# The machine-configuration dataset the samples, reference and alignments come from.
+dataset: giab_trio
+# Samples of that dataset. Each is downsampled once, and that alignment is reused
+# by every replicate of every caller. The repeatability tables read the GIAB trio
+# today (HG002, HG003, HG004).
+samples: [HG002, HG003, HG004]
+# Any of freebayes, gatk, deepvariant and join_per_sample, each with an entry in
+# caller_settings below. deepvariant runs on the host (podman run); the others in
+# the development container.
+callers: [freebayes, gatk, deepvariant, join_per_sample]
+# The coverage the shared alignment is downsampled to, and the sampling seed.
+coverage: 30
+seed: 42
+
+# inputs.reference_build of every manifest.
+reference_build: GRCh38
+# resources of every manifest: threads handed to the caller, and its memory.
+resources:
+  threads: 4
+  memory_gb: 16
+
+# Per caller, the manifest's params and caller_args, copied as written (see the
+# common caller interface, design/common_caller_interface.md).
+caller_settings:
+  freebayes:
+    params:
+      model_type: null
+      emit_gvcf: false
+      min_base_quality: null
+      min_mapping_quality: null
+    caller_args: ["--min-alternate-count=2"]
+  gatk:
+    params:
+      model_type: null
+      emit_gvcf: false
+      min_base_quality: null
+      min_mapping_quality: null
+    caller_args: []
+  deepvariant:
+    params:
+      # DeepVariant requires a model type.
+      model_type: WGS
+      emit_gvcf: true
+      min_base_quality: null
+      min_mapping_quality: null
+    # Shards: match resources.threads.
+    caller_args: ["--num_shards=4"]
+  join_per_sample:
+    params:
+      model_type: null
+      emit_gvcf: false
+      min_base_quality: null
+      min_mapping_quality: null
+    caller_args: []
