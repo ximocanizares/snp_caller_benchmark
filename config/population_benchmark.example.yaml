@@ -112,7 +112,8 @@ outputs:
   # callers/<caller>/, truth/, comparisons/<caller>/, tables/,
   # population_structure/, cnv_context/, config/effective_config.yaml and the
   # bundle's run_manifest.json. The population dashboard reads
-  # results/ibs_population_benchmark unless IBS_DASHBOARD_ROOT names another.
+  # <roots.results>/ibs_population_benchmark unless IBS_DASHBOARD_ROOT names
+  # another.
   root: results/ibs_population_benchmark
 
 runtime:

@@ -82,9 +82,9 @@ def _(mo):
 
 
 @app.cell
-def _(CALLER_LABELS, mo):
+def _(mo):
     mo.callout(
-        mo.md(f"""
+        mo.md("""
     **The testable denominator changed, and with it every number on this page.**
 
     A site is testable when child, father and mother all have a genotype. This
@@ -94,21 +94,11 @@ def _(CALLER_LABELS, mo):
 
     This page used to build its own trio sites from the three per-sample VCFs
     and leave an absent member missing, which counted far fewer sites as
-    testable. On `trio_common_100` that cut freebayes's testable denominator
-    from 1,779 sites to 661.
-
-    What the old reading did was not shift the rates: it shrank three of the
-    four denominators until no violation survived in them. freebayes, gatk and
-    {CALLER_LABELS["join_per_sample"]} each scored exactly 0.0000, and only DeepVariant, at
-    0.0142, had a rate to report at all. Under the standard reading every
-    caller has one — DeepVariant 0.0070, {CALLER_LABELS["join_per_sample"]} 0.0040, gatk 0.0013,
-    freebayes 0.0006.
-
-    The ranking does not reverse; DeepVariant is the highest under both
-    readings. What changes is that the old one turned a 1.75x spread into
-    three perfect scores, and a benchmark reporting three callers at exactly
-    zero violations should have been read as a broken denominator rather than
-    as three flawless callers.
+    testable. That reading did not just shift the rates: it shrank the
+    denominators until, for some callers, no violation survived in them, and
+    reported those callers at exactly zero violations. A benchmark that reports
+    a caller at exactly zero violations should be read as a broken denominator
+    rather than as a flawless caller.
 
     **Figures produced before this change are not comparable with these.**
     """),
@@ -119,9 +109,9 @@ def _(CALLER_LABELS, mo):
 
 @app.cell
 def _(load_mendelian_tsv, mendelian_parts_root, mo, ordered_callers):
-    from snp_pipeline.project_config import results_root
+    from snp_pipeline.reporting.dashboard_roots import trio_tables_root
 
-    tables_root = results_root("trio_benchmark", "tables")
+    tables_root = trio_tables_root()
     parts_root = mendelian_parts_root(tables_root)
     mendelian_path = tables_root / "mendelian.tsv"
     mendelian_records = (
@@ -134,10 +124,12 @@ def _(load_mendelian_tsv, mendelian_parts_root, mo, ordered_callers):
         for caller in ordered_callers(record.caller for record in mendelian_records)
         if caller != "truth"
     ]
+    # The run is the one the table names: every run it names, if several, and
+    # none if it names none. No run is assumed.
     run_ids = {
         record.run_id for record in mendelian_records if record.caller in callers
     }
-    run_id = next(iter(run_ids)) if len(run_ids) == 1 else "trio_common_100"
+    run_id = ", ".join(sorted(run_ids)) or "none"
     # The strata the table carries, as it names them: none assumed.
     region_stratum = (
         ", ".join(sorted({record.region_stratum for record in mendelian_records})) or "none"

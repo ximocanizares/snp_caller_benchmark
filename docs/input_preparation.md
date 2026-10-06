@@ -116,17 +116,36 @@ repeatability runners read these through the machine configuration's
 `${source}/coverage/{sample}/{sample}.{label}.seed{seed}.bam`, so write them
 where that template points, in the format it names.
 
-`scripts/build_coverage_crams.sh` wraps the same module but changes into the
-toolkit's directory first, so relative paths resolve against the toolkit, not
-the study; call the module as above.
+`scripts/build_coverage_crams.sh` runs the same module from where it is
+called, with the same options: from the study root, relative paths resolve
+against the study.
+
+### Regional alignments
 
 `scripts/prepare_giab_regional_coverage_crams.sh` is a different thing: it
-keeps only the reads inside each sample's confident BED (`samtools view -L`)
-and writes `<sample>.<label>.seed<seed>.regions.cram`. It still carries one
-study's sample list, input names and layout and changes into the toolkit's
-directory first, so it does not work from a study. The coverage robustness
-runner nevertheless calls it for every missing alignment unless given
-`--no-prepare-alignments`: prepare the alignments with the module instead.
+keeps only the reads inside each sample's regions BED (`samtools view -L`),
+downsampled to a target mean coverage measured over that BED, and writes
+`<output-dir>/<sample>/<sample>.<label>.seed<seed>.regions.cram` with its
+index and a `.regions.coverage.json` record (`coverage-regional-cram-v1`).
+Every input comes from the machine configuration's dataset: the reference,
+each sample's `source_alignment`, and the BED its `--regions-field` names
+(default `confident_bed`). It needs samtools, so run it in the container,
+from the study root:
+
+```bash
+podman exec snp-pipeline-dev bash -lc 'cd /workspace && \
+  ../snp_caller_benchmark/scripts/prepare_giab_regional_coverage_crams.sh \
+    --dataset <dataset> --output-dir data/coverage_regions \
+    --coverage 30 --seed 42 --seed 43 --seed 44'
+```
+
+`--dataset`, `--output-dir`, and at least one `--coverage` and `--seed` are
+required; `--sample-id` (repeatable) narrows the dataset's samples;
+`--config`, `--threads`, `--force` and `--check-only` (validate the inputs and
+print the plan) are the rest. The log and a lock go in the output directory
+(the log under `GIAB_COVERAGE_LOG_DIR` when that is set). Nothing else
+calls it: the coverage robustness runner builds a missing alignment with
+`snp_pipeline.coverage`, as above.
 
 ### A random coverage per alignment
 

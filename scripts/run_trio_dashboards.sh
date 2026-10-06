@@ -31,12 +31,22 @@ if [[ "$workspace_root" != "$project_root" ]]; then
   notebook_root="$toolkit_mount"
 fi
 
+# Both pages read their tables from GIAB_TRIO_BENCHMARK_ROOT's tables/ when
+# it is set (relative to the workspace), else from the machine
+# configuration's <roots.results>/trio_benchmark/tables; the per-sample page
+# shows only GIAB_SAMPLE_ID's sample when that is set. The containers see
+# none of this shell's environment, so every one that is set is passed on.
+env_args=(-e "GIAB_DASHBOARD_HOST=${dashboard_host}")
+while IFS= read -r name; do
+  env_args+=(-e "${name}=${!name}")
+done < <(compgen -e | grep -E '^(GIAB_TRIO_BENCHMARK_ROOT|GIAB_SAMPLE_ID)$' || true)
+
 podman rm -f giab-marimo-trio giab-marimo-summary >/dev/null 2>&1 || true
 
 podman run -d \
   --name giab-marimo-trio \
   --network host \
-  -e "GIAB_DASHBOARD_HOST=${dashboard_host}" \
+  "${env_args[@]}" \
   "${mount_args[@]}" \
   -w /workspace \
   "$image" \
@@ -49,7 +59,7 @@ podman run -d \
 podman run -d \
   --name giab-marimo-summary \
   --network host \
-  -e "GIAB_DASHBOARD_HOST=${dashboard_host}" \
+  "${env_args[@]}" \
   "${mount_args[@]}" \
   -w /workspace \
   "$image" \

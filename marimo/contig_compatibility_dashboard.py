@@ -7,6 +7,7 @@ app = marimo.App(width="full")
 @app.cell
 def _():
     import json
+    import os
     from pathlib import Path
 
     import marimo as mo
@@ -26,30 +27,35 @@ def _():
         json,
         load_config,
         mo,
+        os,
     )
 
 
 @app.cell
 def _(mo):
     mo.md("""
-    # Compatibilidad de contigs
+    # Contig compatibility
 
-    Comprueba que la referencia, el alineamiento, las regiones BED y el truth
-    VCF utilizan los mismos nombres y longitudes. El CRAM/BAM y el VCF se
-    inspeccionan mediante sus cabeceras e índices, sin recorrer sus registros.
+    Checks that the reference, the alignment, the BED regions and the truth
+    VCF use the same contig names and lengths. The CRAM/BAM and the VCF are
+    inspected through their headers and indexes, without reading their
+    records.
     """)
     return
 
 
 @app.cell
-def _(Path, mo):
+def _(Path, mo, os):
     manifest_paths = sorted(Path("config/manifests").glob("*.yaml"))
     manifest_options = [str(path) for path in manifest_paths]
+    # The manifest selected first: CONTIG_DASHBOARD_MANIFEST when it names one
+    # of those listed (as listed, `config/manifests/<name>.yaml`), else the
+    # first in name order.
     preferred_manifest = next(
         (
             path
             for path in manifest_options
-            if path.endswith("manifest.hg002_100.gatk.yaml")
+            if path == os.environ.get("CONTIG_DASHBOARD_MANIFEST")
         ),
         manifest_options[0] if manifest_options else None,
     )
@@ -91,7 +97,7 @@ def _(
 def _(mo, selected_manifest, validation_error):
     if not selected_manifest:
         status_view = mo.callout(
-            mo.md("No se han encontrado manifiestos en `config/manifests/`."),
+            mo.md("No manifest was found in `config/manifests/`."),
             kind="warn",
         )
     elif validation_error is None:
@@ -124,7 +130,7 @@ def _(caller_label, manifest, mo, report, validation_error):
         summary_view = mo.hstack(
             [
                 mo.callout(
-                    mo.md(f"**Muestra**\n\n`{run['sample_id']}`"),
+                    mo.md(f"**Sample**\n\n`{run['sample_id']}`"),
                     kind="neutral",
                 ),
                 mo.callout(
@@ -132,11 +138,11 @@ def _(caller_label, manifest, mo, report, validation_error):
                     kind="neutral",
                 ),
                 mo.callout(
-                    mo.md(f"**Referencia**\n\n`{inputs['reference_build']}`"),
+                    mo.md(f"**Reference**\n\n`{inputs['reference_build']}`"),
                     kind="neutral",
                 ),
                 mo.callout(
-                    mo.md(f"**Contigs evaluables**\n\n{len(report['contigs'])}"),
+                    mo.md(f"**Evaluable contigs**\n\n{len(report['contigs'])}"),
                     kind="neutral",
                 ),
             ],
@@ -151,11 +157,11 @@ def _(caller_label, manifest, mo, report, validation_error):
 @app.cell
 def _(mo):
     mo.md("""
-    ## Fuentes inspeccionadas
+    ## Inspected sources
 
-    `declared_contigs` procede de `.fai`, `@SQ`, BED o `##contig`.
-    En el truth VCF, `indexed_contigs` indica los cromosomas que contienen
-    registros según tabix.
+    `declared_contigs` comes from the `.fai`, the `@SQ` lines, the BED or the
+    `##contig` lines. For the truth VCF, `indexed_contigs` lists the
+    chromosomes that hold records according to its tabix index.
     """)
     return
 
@@ -164,7 +170,7 @@ def _(mo):
 def _(folded_table, mo, report, validation_error):
     if validation_error is not None:
         _sources_view = mo.md(
-            "_El resumen no está disponible hasta corregir la incompatibilidad._"
+            "_No summary until the incompatibility is fixed._"
         )
     elif report["sources"]:
         _sources_view = folded_table("Inspected sources", report["sources"], pagination=True)
@@ -177,10 +183,10 @@ def _(folded_table, mo, report, validation_error):
 @app.cell
 def _(mo):
     mo.md("""
-    ## Contigs evaluables
+    ## Evaluable contigs
 
-    La tabla se limita a contigs presentes en los BED o con registros indexados
-    en el truth VCF. Las longitudes deben coincidir con la referencia.
+    The table is limited to contigs present in the BEDs or with indexed records
+    in the truth VCF. Their lengths must match the reference.
     """)
     return
 
@@ -188,7 +194,7 @@ def _(mo):
 @app.cell
 def _(folded_table, mo, report, validation_error):
     if validation_error is not None:
-        _contigs_view = mo.md("_No hay tabla de contigs porque la validación ha fallado._")
+        _contigs_view = mo.md("_No contig table, because the validation failed._")
     elif report["contigs"]:
         _contigs_view = folded_table("Evaluable contigs", report["contigs"], pagination=True)
     else:
@@ -214,7 +220,7 @@ def _(json, mo, report, selected_manifest, validation_error):
             ).encode("utf-8"),
             filename="contig_compatibility_report.json",
             mimetype="application/json",
-            label="Descargar informe JSON",
+            label="Download the JSON report",
         )
     else:
         download_view = mo.md("")
@@ -226,14 +232,14 @@ def _(json, mo, report, selected_manifest, validation_error):
 def _(mo):
     mo.md("""
     ---
-    ### Coste de la comprobación
+    ### Cost of the check
 
-    - Referencia: lectura del fichero `.fai`.
-    - CRAM/BAM: solo cabecera `@SQ`.
-    - Truth VCF: cabecera y listado de cromosomas del índice tabix.
-    - BED: lectura completa para validar nombres y límites de cada intervalo.
+    - Reference: reads the `.fai` file.
+    - CRAM/BAM: the `@SQ` header lines only.
+    - Truth VCF: the header and the chromosome list of the tabix index.
+    - BED: read in full, to check every interval's name and bounds.
 
-    No se escanean las lecturas del CRAM/BAM ni las variantes del VCF.
+    Neither the CRAM/BAM reads nor the VCF variants are scanned.
     """)
     return
 

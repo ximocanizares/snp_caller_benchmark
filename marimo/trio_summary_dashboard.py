@@ -94,9 +94,9 @@ def _(CALLER_LABELS, mo):
 def _(TRIO_SUMMARY_TABLE_SPECS, TRIO_SUMMARY_TABLES_COMMAND, load_trio_summary_tables, mo):
     from pathlib import Path
 
-    from snp_pipeline.project_config import results_root
+    from snp_pipeline.reporting.dashboard_roots import trio_tables_root
 
-    tables_dir = results_root("trio_benchmark", "tables")
+    tables_dir = trio_tables_root()
     summary = load_trio_summary_tables(tables_dir)
 
     def input_state(role):

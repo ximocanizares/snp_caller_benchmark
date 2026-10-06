@@ -7,7 +7,7 @@ app = marimo.App(width="full")
 @app.cell
 def _():
 
-    from snp_pipeline.project_config import results_root
+    from snp_pipeline.reporting.dashboard_roots import trio_tables_root
     from snp_pipeline.reporting.caller_labels import caller_label
     from snp_pipeline.reporting.dashboard_views import folded_table
 
@@ -19,7 +19,7 @@ def _():
 
     from matplotlib import pyplot as plt
 
-    TABLE = results_root("trio_benchmark", "tables", "caller_version_comparison.tsv")
+    TABLE = trio_tables_root() / "caller_version_comparison.tsv"
     return TABLE, caller_label, csv, defaultdict, folded_table, mean, mo, plt
 
 

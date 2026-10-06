@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# What gets mounted at /workspace. The page reads the SSR benchmark's tables
+# under the study's results root, and the machine configuration that names it
+# relative to its working directory, so the workspace has to be the study that
+# holds them, not the toolkit that holds the notebook. Same convention as
+# run_trio_dashboards.sh and container.sh.
+workspace_root="${SNP_PIPELINE_WORKSPACE_ROOT:-$project_root}"
+image="${SNP_PIPELINE_IMAGE:-localhost/snp-pipeline:py3.13.12}"
+# The container name and port the page was served on by hand before it had a
+# launcher, so a container started that way is replaced, not joined.
+container_name="${SNP_PIPELINE_SSR_DASHBOARD_CONTAINER:-giab-marimo-ssr}"
+port="${SNP_PIPELINE_SSR_DASHBOARD_PORT:-2724}"
+dashboard_host="${GIAB_DASHBOARD_HOST:-}"
+
+if [[ -z "$dashboard_host" ]]; then
+  dashboard_host="$(hostname -I 2>/dev/null | awk '{print $1}')"
+fi
+dashboard_host="${dashboard_host:-localhost}"
+
+# The notebook lives in this repository whatever the workspace is. When the
+# workspace is a study, this repository is mounted beside it -- at /<name>,
+# which is where the study's lock resolves `../snp_caller_benchmark` from
+# /workspace -- and the notebook is named by that path.
+mount_args=(--volume "${workspace_root}:/workspace")
+notebook_root="/workspace"
+if [[ "$workspace_root" != "$project_root" ]]; then
+  toolkit_mount="/$(basename "$project_root")"
+  mount_args+=(--volume "${project_root}:${toolkit_mount}")
+  notebook_root="$toolkit_mount"
+fi
+
+# The page reads the build's directory from SSR_DASHBOARD_ROOT when it is set
+# (relative to the workspace), else from the machine configuration's
+# <roots.results>/ssr_benchmark, and its genotype-table bound from
+# SSR_DASHBOARD_MAX_GENOTYPE_ROWS. The container sees none of this shell's
+# environment, so every SSR_DASHBOARD_* variable that is set is passed on.
+env_args=(-e "GIAB_DASHBOARD_HOST=${dashboard_host}")
+while IFS= read -r name; do
+  env_args+=(-e "${name}=${!name}")
+done < <(compgen -e | grep -E '^SSR_DASHBOARD_' || true)
+
+podman rm -f "$container_name" >/dev/null 2>&1 || true
+
+podman run -d \
+  --name "$container_name" \
+  --network host \
+  "${env_args[@]}" \
+  "${mount_args[@]}" \
+  -w /workspace \
+  "$image" \
+  uv run --frozen marimo run "${notebook_root}/marimo/ssr_dashboard.py" \
+    --host 0.0.0.0 \
+    --port "$port" \
+    --headless \
+    --no-token
+
+echo "Mounted at /workspace: ${workspace_root}"
+echo "SSR dashboard: http://${dashboard_host}:${port}"

@@ -17,9 +17,10 @@ from snp_pipeline.benchmark.quality import load_normalized_bcf
 from snp_pipeline.benchmark.quality import NormalizedVariant
 from snp_pipeline.benchmark.run_paths import ResultsLayout, RunPaths, recorded_results_layout
 from snp_pipeline.errors import PipelineError
+from snp_pipeline.project_config import load_machine_config
 
 
-def _run_paths(record: object, *, project_root: Path, layout: ResultsLayout) -> RunPaths:
+def _run_paths(record: object, *, results_root: Path, layout: ResultsLayout) -> RunPaths:
     """Resolve where this accuracy row's BCFs were written.
 
     The run id alone cannot say: `run_coverage_benchmarks` labels the
@@ -28,7 +29,7 @@ def _run_paths(record: object, *, project_root: Path, layout: ResultsLayout) -> 
     the row is what decides, under the layout the accuracy table records, and
     the shared resolver is what the writer lays them down with.
     """
-    return RunPaths.for_record(record, layout=layout, results_root=project_root / "results")
+    return RunPaths.for_record(record, layout=layout, results_root=results_root)
 
 
 def _require_existing(path: Path, *, label: str) -> Path:
@@ -40,7 +41,7 @@ def _require_existing(path: Path, *, label: str) -> Path:
 def build_false_negative_snp_records(
     *,
     accuracy_path: Path,
-    project_root: Path,
+    results_root: Path,
     filter_mode: str,
     bcftools: str,
 ) -> list[FalseNegativeSnpRecord]:
@@ -54,7 +55,7 @@ def build_false_negative_snp_records(
         if record.variant_type == "SNP" and record.filter_mode == filter_mode
     ]
     for record in selected_accuracy:
-        paths = _run_paths(record, project_root=project_root, layout=layout)
+        paths = _run_paths(record, results_root=results_root, layout=layout)
         truth_bcf = _require_existing(
             paths.truth_analysis_bcf(),
             label=f"truth BCF for {record.sample_id}",
@@ -93,20 +94,35 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--accuracy",
         type=Path,
-        default=Path("results/trio_benchmark/tables/accuracy.tsv"),
-        help="Canonical accuracy table used to discover runs.",
+        default=None,
+        help=(
+            "Canonical accuracy table used to discover runs "
+            "(default: <results root>/trio_benchmark/tables/accuracy.tsv)."
+        ),
     )
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path("results/trio_benchmark/tables/false_negative_snps.tsv"),
-        help="Output TSV with false-negative SNP positions.",
+        default=None,
+        help=(
+            "Output TSV with false-negative SNP positions "
+            "(default: <results root>/trio_benchmark/tables/false_negative_snps.tsv)."
+        ),
     )
     parser.add_argument(
-        "--project-root",
+        "--results-root",
         type=Path,
-        default=Path("."),
-        help="Project root containing results/.",
+        default=None,
+        help=(
+            "Results root the accuracy table's runs are under "
+            "(default: the machine configuration's roots.results)."
+        ),
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Machine data layout (default: config/machine.local.yaml, or SNP_PIPELINE_CONFIG).",
     )
     parser.add_argument(
         "--filter-mode",
@@ -118,17 +134,28 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        # The runs are under the results root the machine configuration
+        # declares, as the writers of the accuracy table put them there; this
+        # used to be `<--project-root>/results` whatever the configuration
+        # said. The configuration is read only when something needs it.
+        results_root = args.results_root
+        if results_root is None or args.accuracy is None or args.output is None:
+            configured = load_machine_config(args.config).results_root
+            results_root = results_root or configured
+        tables = results_root / "trio_benchmark" / "tables"
+        accuracy_path = args.accuracy or tables / "accuracy.tsv"
+        output_path = args.output or tables / "false_negative_snps.tsv"
         records = build_false_negative_snp_records(
-            accuracy_path=args.accuracy,
-            project_root=args.project_root,
+            accuracy_path=accuracy_path,
+            results_root=results_root,
             filter_mode=args.filter_mode,
             bcftools=args.bcftools,
         )
     except PipelineError as error:
         print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)
         return error.exit_code
-    write_false_negative_snps_tsv(records, args.output)
-    print(f"Wrote {len(records)} false-negative SNP rows to {args.output}", flush=True)
+    write_false_negative_snps_tsv(records, output_path)
+    print(f"Wrote {len(records)} false-negative SNP rows to {output_path}", flush=True)
     return 0
 
 
