@@ -14,10 +14,14 @@ from snp_pipeline.prepare_pop_selected_bed_crams import (
     create_output,
     discover_collection,
     load_config,
+    main,
     output_lock,
     output_paths,
     validate_bed,
 )
+
+EXAMPLE = Path(__file__).resolve().parents[1] / "config" / "selected_bed_crams.example.yaml"
+AUTOSOMES = [f"chr{chrom}" for chrom in range(1, 23)]
 
 
 def bed_text() -> str:
@@ -34,6 +38,7 @@ def base_config(tmp_path: Path) -> dict[str, object]:
         "expected_interval_count": 22,
         "expected_selected_bases": 220,
         "expected_sample_count": 1,
+        "expected_contigs": AUTOSOMES,
         "collections": {
             "random_coverage": {
                 "input_dir": "random",
@@ -76,11 +81,11 @@ def write_inputs(tmp_path: Path) -> None:
 def load_test_config(tmp_path: Path, raw: dict[str, object] | None = None):
     write_inputs(tmp_path)
     path = tmp_path / "run.yaml"
-    path.write_text(yaml.safe_dump(raw or base_config(tmp_path)), encoding="utf-8")
+    path.write_text(yaml.safe_dump(raw or base_config(tmp_path), sort_keys=False), encoding="utf-8")
     return load_config(path, tmp_path)
 
 
-def test_load_config_resolves_two_safe_output_directories(tmp_path: Path) -> None:
+def test_load_config_resolves_each_collection_s_safe_output_directory(tmp_path: Path) -> None:
     config = load_test_config(tmp_path)
 
     assert config.jobs == 2
@@ -206,3 +211,152 @@ def test_create_output_recovers_partial_and_uses_direct_cram_extraction(
     assert output.read_bytes() == b"regional-cram"
     assert output_index.read_bytes() == b"regional-index"
     assert metadata.is_file()
+
+
+def _write_config(tmp_path: Path, raw: dict[str, object]):
+    path = tmp_path / "run.yaml"
+    path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+    return load_config(path, tmp_path)
+
+
+def test_collections_are_whatever_the_run_config_names_in_its_order(tmp_path: Path) -> None:
+    """Which collections, and how many, are a study's: this one's were a
+    random-coverage and a contaminated one, and the toolkit used to insist."""
+    write_inputs(tmp_path)
+    raw = base_config(tmp_path)
+    collections = raw["collections"]  # type: ignore[assignment]
+    raw["collections"] = {
+        "second": collections["contaminated"],  # type: ignore[index]
+        "first": collections["random_coverage"],  # type: ignore[index]
+    }
+    assert [item.name for item in _write_config(tmp_path, raw).collections] == [
+        "second",
+        "first",
+    ]
+
+    raw["collections"] = {"only": collections["random_coverage"]}  # type: ignore[index]
+    [only] = _write_config(tmp_path, raw).collections
+    assert only.output_dir == tmp_path / "random" / "selected_bed"
+
+
+@pytest.mark.parametrize("collections", [{}, None])
+def test_a_run_config_without_collections_is_refused(
+    tmp_path: Path, collections: object
+) -> None:
+    write_inputs(tmp_path)
+    raw = base_config(tmp_path)
+    raw["collections"] = collections
+
+    with pytest.raises(InputValidationError) as captured:
+        _write_config(tmp_path, raw)
+
+    assert captured.value.code == "SELECTED_BED_CONFIG_INVALID"
+
+
+def test_two_collections_may_not_write_to_one_directory(tmp_path: Path) -> None:
+    write_inputs(tmp_path)
+    raw = base_config(tmp_path)
+    raw["collections"]["contaminated"] = dict(  # type: ignore[index]
+        raw["collections"]["random_coverage"]  # type: ignore[index]
+    )
+
+    with pytest.raises(InputValidationError) as captured:
+        _write_config(tmp_path, raw)
+
+    assert captured.value.code == "SELECTED_BED_OUTPUT_UNSAFE"
+
+
+def test_a_sample_id_is_the_file_name_before_its_first_dot_by_default(tmp_path: Path) -> None:
+    write_inputs(tmp_path)
+    raw = base_config(tmp_path)
+    (tmp_path / "random" / "HG001.final.5x.seed42.cram").rename(
+        tmp_path / "random" / "NA12878.final.5x.seed42.cram"
+    )
+    (tmp_path / "random" / "HG001.final.5x.seed42.cram.crai").rename(
+        tmp_path / "random" / "NA12878.final.5x.seed42.cram.crai"
+    )
+    config = _write_config(tmp_path, raw)
+
+    [unit] = discover_collection(config, config.collections[0])
+
+    assert unit.sample_id == "NA12878"
+
+
+def test_the_run_config_s_sample_id_pattern_reads_the_id(tmp_path: Path) -> None:
+    write_inputs(tmp_path)
+    raw = base_config(tmp_path)
+    raw["sample_id_pattern"] = r"^(HG[0-9]+)\."
+    config = _write_config(tmp_path, raw)
+    assert discover_collection(config, config.collections[0])[0].sample_id == "HG001"
+
+    raw["sample_id_pattern"] = r"^(NA[0-9]+)\."
+    config = _write_config(tmp_path, raw)
+    with pytest.raises(InputValidationError) as captured:
+        discover_collection(config, config.collections[0])
+    assert captured.value.code == "SELECTED_BED_SAMPLE_INVALID"
+
+
+@pytest.mark.parametrize("pattern", ["^HG[0-9]+\\.", "^(HG)([0-9]+)", "(", ""])
+def test_a_sample_id_pattern_without_exactly_one_group_is_refused(
+    tmp_path: Path, pattern: str
+) -> None:
+    write_inputs(tmp_path)
+    raw = base_config(tmp_path)
+    raw["sample_id_pattern"] = pattern
+
+    with pytest.raises(InputValidationError) as captured:
+        _write_config(tmp_path, raw)
+
+    assert captured.value.code == "SELECTED_BED_CONFIG_INVALID"
+
+
+def test_the_contigs_a_bed_covers_are_checked_only_against_what_the_config_pins(
+    tmp_path: Path,
+) -> None:
+    write_inputs(tmp_path)
+    text = "chr1\t0\t10\nchr2\t0\t10\n"
+    (tmp_path / "regions.bed").write_text(text, encoding="ascii")
+    raw = base_config(tmp_path)
+    raw.update(
+        expected_regions_sha256=hashlib.sha256(text.encode()).hexdigest(),
+        expected_interval_count=2,
+        expected_selected_bases=20,
+    )
+    del raw["expected_contigs"]
+    assert validate_bed(_write_config(tmp_path, raw)).contigs == ("chr1", "chr2")
+
+    raw["expected_contigs"] = ["chr1", "chr2"]
+    assert validate_bed(_write_config(tmp_path, raw)).contigs == ("chr1", "chr2")
+
+    raw["expected_contigs"] = AUTOSOMES
+    with pytest.raises(InputValidationError) as captured:
+        validate_bed(_write_config(tmp_path, raw))
+    assert captured.value.code == "SELECTED_BED_MISMATCH"
+
+
+@pytest.mark.parametrize("contigs", [[], ["chr1", "chr1"], "chr1", [""]])
+def test_expected_contigs_must_be_distinct_names(tmp_path: Path, contigs: object) -> None:
+    write_inputs(tmp_path)
+    raw = base_config(tmp_path)
+    raw["expected_contigs"] = contigs
+
+    with pytest.raises(InputValidationError) as captured:
+        _write_config(tmp_path, raw)
+
+    assert captured.value.code == "SELECTED_BED_CONFIG_INVALID"
+
+
+def test_the_run_config_has_no_default_location(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as raised:
+        main(["preflight"])
+
+    assert raised.value.code == 2
+    assert "--config" in capsys.readouterr().err
+
+
+def test_the_example_run_config_loads(tmp_path: Path) -> None:
+    config = load_config(EXAMPLE, tmp_path)
+
+    assert [item.name for item in config.collections] == ["full_coverage", "downsampled"]
+    assert config.sample_id_pattern.pattern == r"^([^.]+)\."
+    assert config.expected_contigs is None

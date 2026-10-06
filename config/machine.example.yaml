@@ -44,14 +44,13 @@ container:
   # inside it), with no ${source}/${data}/${results}: those would name the root
   # twice. It must stay inside `root` after symlinks are followed.
   data_mounts:
-    thousand_genomes_ibs:
-      root: "/path/to/1000genomes_IBS"
+    cohort:
+      root: "/path/to/cohort_disk"
       writable:
-        - "1000genomes/bams/bams_to_test_imputation"
-        - "1000genomes/bams/bams_coverage_azar/selected_bed"
-        - "1000genomes/bams/bams_coverage_contamination/selected_bed"
+        - "imputation_inputs"
+        - "crams/full_coverage/selected_bed"
     giab:
-      root: "/path/to/genome_bottle"
+      root: "/path/to/giab_disk"
       writable:
         - "coverage_regions"
 
@@ -59,12 +58,12 @@ references:
   # A reference is named here and referred to by name everywhere else, so
   # moving one is a one-line change.
   grch38_giab:
-    fasta: "${source}/genomes/GRCh38_hg002.fna"
+    fasta: "${source}/genomes/GRCh38_GIABv3_no_alt_analysis_set.fasta"
     # fai defaults to <fasta>.fai; declare it only if it lives elsewhere.
     # The tandem-repeat catalog join_per_sample segments against. Build it with
     # `pop_var_caller repeat-catalog --reference <fasta>`; it is specific to
     # the reference and is NOT portable between machines with different ones.
-    repeat_catalog: "${data}/repeat_catalogs/GRCh38_hg002.repeats.parquet"
+    repeat_catalog: "${data}/repeat_catalogs/grch38_giab.repeats.parquet"
     # The RTG SDF hap.py's vcfeval engine reads this reference as. The coverage
     # benchmark (run_coverage_benchmarks.py) builds it here on its first hap.py
     # run, so --check does not require it to exist; declare it only for a
@@ -72,35 +71,38 @@ references:
     vcfeval_sdf: "${data}/rtg_sdf/grch38_giab.sdf"
 
   grch38_1000g:
-    fasta: "${source}/genomes/genome_1000g/GRCh38_full_analysis_set_plus_decoy_hla.fa"
-    repeat_catalog: "${data}/repeat_catalogs/GRCh38_1000g.repeats.parquet"
+    fasta: "${source}/genomes/GRCh38_full_analysis_set_plus_decoy_hla.fa"
+    repeat_catalog: "${data}/repeat_catalogs/grch38_1000g.repeats.parquet"
 
 intervals:
   # Region files. Their checksums and extents are in
   # config/intervals.manifest.yaml, which git does carry: the content is data,
   # the identity is provenance.
-  giab_trio_common_random_100.seed42: "${source}/giav/trio_common_evaluable.random_100.seed42.bed"
-  HG002_bench_azar_sorted_1000: "${source}/giav/HG002_bench_azar_sorted_1000.bed"
+  trio_shared_regions: "${data}/intervals/trio_shared_regions.bed"
+  selected_regions: "${data}/intervals/selected_regions.bed"
 
 datasets:
   giab_trio:
     reference: grch38_giab
+    # Each sample's evaluation regions (the GIAB confident regions, or a subset
+    # of them the study selected), its truth callset restricted to them, and the
+    # alignment the coverage subsamples are drawn from.
     samples:
       HG002:
-        confident_bed: "${source}/giav/HG002_bench_azar_merged_100.bed"
-        truth_vcf: "${source}/reference_vcfs/HG002_GRCh38_1_22_v4.2.1_benchmark.selected_100.vcf.gz"
-        source_alignment: "${source}/giav/HG002_reads_selected_100_rg.cram"
-        noinconsistent_bed: "${source}/giav/HG002_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed"
+        confident_bed: "${data}/giab/HG002.regions.bed"
+        truth_vcf: "${data}/giab/HG002_GRCh38_1_22_v4.2.1_benchmark.regions.vcf.gz"
+        source_alignment: "${source}/giab/HG002.GRCh38.bam"
+        noinconsistent_bed: "${source}/giab/HG002_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed"
       HG003:
-        confident_bed: "${source}/giav/HG003_bench_azar_merged_100.bed"
-        truth_vcf: "${source}/reference_vcfs/HG003_GRCh38_1_22_v4.2.1_benchmark.selected_100.vcf.gz"
-        source_alignment: "${source}/giav/HG003_bench_azar_merged_100.prepared.bam"
-        noinconsistent_bed: "${source}/giav/HG003_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed"
+        confident_bed: "${data}/giab/HG003.regions.bed"
+        truth_vcf: "${data}/giab/HG003_GRCh38_1_22_v4.2.1_benchmark.regions.vcf.gz"
+        source_alignment: "${source}/giab/HG003.GRCh38.bam"
+        noinconsistent_bed: "${source}/giab/HG003_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed"
       HG004:
-        confident_bed: "${source}/giav/HG004_bench_azar_merged_100.bed"
-        truth_vcf: "${source}/reference_vcfs/HG004_GRCh38_1_22_v4.2.1_benchmark.selected_100.vcf.gz"
-        source_alignment: "${source}/giav/HG004_bench_azar_merged_100.prepared.bam"
-        noinconsistent_bed: "${source}/giav/HG004_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed"
+        confident_bed: "${data}/giab/HG004.regions.bed"
+        truth_vcf: "${data}/giab/HG004_GRCh38_1_22_v4.2.1_benchmark.regions.vcf.gz"
+        source_alignment: "${source}/giab/HG004.GRCh38.bam"
+        noinconsistent_bed: "${source}/giab/HG004_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed"
     templates:
       # {sample}, {label} (e.g. 30x) and {seed} are filled by the caller.
       coverage_alignment: "${source}/coverage/{sample}/{sample}.{label}.seed{seed}.bam"
@@ -116,17 +118,18 @@ datasets:
         truth_vcf: "${source}/giab_tr/HG002_GRCh38_TandemRepeats_v1.0.1.vcf.gz"
         tier1_bed: "${source}/giab_tr/HG002_GRCh38_TandemRepeats_v1.0.1_Tier1.bed.gz"
 
-  ibs_pilot:
+  population_pilot:
+    # A cohort's per-sample regional alignments and callsets, by template.
     reference: grch38_1000g
     templates:
-      alignment: "${data}/1000_genomes_ibs_trial2_bench_azar_merfed_100/bams/{sample}.regions.bam"
-      truth_vcf: "${data}/1000_genomes_ibs_trial2_bench_azar_merfed_100/vcfs/{sample}.regions.vcf.gz"
+      alignment: "${data}/population_pilot/bams/{sample}.regions.bam"
+      truth_vcf: "${data}/population_pilot/vcfs/{sample}.regions.vcf.gz"
 
-  thousand_genomes_ibs:
+  thousand_genomes:
     # The 1000 Genomes high-coverage callsets, one VCF per chromosome. A run
     # configuration names this directory by key (inputs.vcf_dir of the regional
     # imputation inputs) and says which files in it to read; the directory is
     # this machine's to declare. A template without {fields} is a fixed path.
     reference: grch38_1000g
     templates:
-      chromosome_vcf_dir: "/path/to/1000genomes_IBS/1000genomes/vcfs_IBS_original"
+      chromosome_vcf_dir: "/path/to/cohort_disk/vcfs"

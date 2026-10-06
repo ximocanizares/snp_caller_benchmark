@@ -1,10 +1,11 @@
 """Where `scripts/build_1000g_ibs_variable_vcf.sh` reads and writes.
 
-Its inputs default to `source/...` and its outputs to `data/...`, and those
-resolved against the directory the script sits in: the toolkit's own tree,
-which holds no data, rather than the study that runs it. They now resolve
-against the workspace -- SNP_PIPELINE_WORKSPACE_ROOT, or the working
-directory -- as the other launchers' do.
+Its outputs default to `data/...`, which used to resolve against the directory
+the script sits in: the toolkit's own tree, which holds no data, rather than the
+study that runs it. They now resolve against the workspace --
+SNP_PIPELINE_WORKSPACE_ROOT, or the working directory -- as the other
+launchers' do. Its inputs and its population used to default to one study's
+layout (`source/1000_genemes/...`) and population (IBS); they are required now.
 
 The script runs with a stub `bcftools` first on PATH. Nothing here needs
 data or bcftools: it passes on an empty tree.
@@ -31,7 +32,7 @@ OUTPUT_DIRECTORY = Path("data/1000_genomes_snv")
 
 STUB_BCFTOOLS = """#!/usr/bin/env bash
 case "$1" in
-  query) printf 'HG01\\nHG02\\n' ;;
+  query) printf 'HG01\\nHG02\\nHG03\\n' ;;
   view)
     out=""
     previous=""
@@ -60,7 +61,10 @@ needs_tools = pytest.mark.skipif(
 
 
 def run_script(
-    tmp_path: Path, cwd: Path, extra_env: dict[str, str] | None = None
+    tmp_path: Path,
+    cwd: Path,
+    extra_env: dict[str, str] | None = None,
+    arguments: list[str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     stubs = tmp_path / "stubs"
     stubs.mkdir(exist_ok=True)
@@ -76,13 +80,21 @@ def run_script(
     environment["PATH"] = f"{stubs}{os.pathsep}{environment.get('PATH', '')}"
     environment.update(extra_env or {})
     return subprocess.run(
-        ["bash", str(SCRIPT)],
+        ["bash", str(SCRIPT), *(arguments or [])],
         cwd=cwd,
         env=environment,
         capture_output=True,
         text=True,
         timeout=60,
     )
+
+
+def inputs(workspace: Path, population: str = "IBS") -> list[str]:
+    return [
+        "--source-vcf", str(workspace / SOURCE_VCF),
+        "--population-table", str(workspace / POPULATION_TABLE),
+        "--population", population,
+    ]
 
 
 def make_workspace(root: Path) -> Path:
@@ -113,7 +125,7 @@ def test_it_reads_and_writes_in_the_working_directory(
 ) -> None:
     workspace = make_workspace(tmp_path / "study")
 
-    result = run_script(tmp_path, cwd=workspace)
+    result = run_script(tmp_path, cwd=workspace, arguments=inputs(workspace))
 
     assert result.returncode == 0, result.stderr
     output = workspace / OUTPUT_DIRECTORY
@@ -133,7 +145,10 @@ def test_the_workspace_variable_names_the_workspace(
     elsewhere.mkdir()
 
     result = run_script(
-        tmp_path, cwd=elsewhere, extra_env={"SNP_PIPELINE_WORKSPACE_ROOT": str(workspace)}
+        tmp_path,
+        cwd=elsewhere,
+        extra_env={"SNP_PIPELINE_WORKSPACE_ROOT": str(workspace)},
+        arguments=inputs(workspace),
     )
 
     assert result.returncode == 0, result.stderr
@@ -142,17 +157,68 @@ def test_the_workspace_variable_names_the_workspace(
 
 
 @needs_tools
-def test_an_absent_input_is_named_inside_the_workspace(
-    tmp_path: Path, toolkit_output_untouched
-) -> None:
+def test_an_absent_input_is_named_as_given(tmp_path: Path, toolkit_output_untouched) -> None:
     workspace = tmp_path / "empty_study"
     workspace.mkdir()
 
-    result = run_script(tmp_path, cwd=workspace)
+    result = run_script(tmp_path, cwd=workspace, arguments=inputs(workspace))
 
     assert result.returncode == 1
     assert f"Input VCF not found or empty: {workspace / SOURCE_VCF}" in result.stderr
     assert str(TOOLKIT) not in result.stderr
+
+
+@needs_tools
+def test_its_inputs_and_population_have_no_default(
+    tmp_path: Path, toolkit_output_untouched
+) -> None:
+    """They used to be one study's source/1000_genemes/... files and IBS."""
+    workspace = make_workspace(tmp_path / "study")
+
+    result = run_script(tmp_path, cwd=workspace)
+
+    assert result.returncode == 2
+    for option in ("--source-vcf", "--population-table", "--population"):
+        assert f"{option} is required" in result.stderr
+    assert "There is no default" in result.stderr
+    assert not (workspace / OUTPUT_DIRECTORY).exists()
+
+
+@needs_tools
+def test_the_population_given_is_the_one_kept_and_names_the_outputs(
+    tmp_path: Path, toolkit_output_untouched
+) -> None:
+    workspace = make_workspace(tmp_path / "study")
+
+    result = run_script(tmp_path, cwd=workspace, arguments=inputs(workspace, "GBR"))
+
+    assert result.returncode == 0, result.stderr
+    output = workspace / OUTPUT_DIRECTORY
+    assert (output / "GBR.samples.population.txt").read_text() == "HG03\n"
+    assert (
+        output / "GBR.wgs.mergedSV.v8.20130502.svs.genotypes.GRCh38.variable.vcf.gz"
+    ).is_file()
+
+
+@needs_tools
+def test_the_variables_still_stand_in_for_their_options(
+    tmp_path: Path, toolkit_output_untouched
+) -> None:
+    workspace = make_workspace(tmp_path / "study")
+
+    result = run_script(
+        tmp_path,
+        cwd=workspace,
+        extra_env={
+            "SOURCE_VCF": str(workspace / SOURCE_VCF),
+            "POPULATION_TABLE": str(workspace / POPULATION_TABLE),
+            "POPULATION": "IBS",
+            "OUT_DIR": str(tmp_path / "elsewhere"),
+        },
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "elsewhere" / "IBS.samples.txt").read_text() == "HG01\nHG02\n"
 
 
 @needs_tools

@@ -24,7 +24,10 @@ from snp_pipeline.errors import InputValidationError, PipelineError
 
 CONFIG_SCHEMA = "ibs-selected-bed-crams-config-v1"
 OUTPUT_SCHEMA = "ibs-selected-bed-cram-v1"
-SAMPLE_PATTERN = re.compile(r"^(HG[0-9]+)\.")
+# How a sample id is read from a CRAM's file name, unless the run config says
+# otherwise (sample_id_pattern): everything before the first dot, as in
+# HG01500.final.cram. Its one group is the id.
+DEFAULT_SAMPLE_ID_PATTERN = r"^([^.]+)\."
 COMMANDS = ("preflight", "run", "verify")
 _LOG_LOCK = threading.Lock()
 _LOG_HANDLES: list[Any] = []
@@ -70,6 +73,9 @@ class Config:
     threads_per_job: int
     max_threads: int
     samtools: str
+    sample_id_pattern: re.Pattern[str] = re.compile(DEFAULT_SAMPLE_ID_PATTERN)
+    # The contigs the BED must cover, exactly, when the run config pins them.
+    expected_contigs: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -133,15 +139,18 @@ def load_config(path: Path, project_root: Path) -> Config:
         )
     if not isinstance(tools, dict):
         raise InputValidationError("tools must be a mapping", code="SELECTED_BED_CONFIG_INVALID")
-    expected_collection_names = ("random_coverage", "contaminated")
-    if set(raw_collections) != set(expected_collection_names):
+    if not raw_collections:
         raise InputValidationError(
-            f"collections must be {expected_collection_names}",
+            "collections must name at least one CRAM collection",
             code="SELECTED_BED_CONFIG_INVALID",
         )
     collections: list[Collection] = []
-    for name in expected_collection_names:
-        value = raw_collections[name]
+    # In the run config's order: it is the order the collections are built in.
+    for name, value in raw_collections.items():
+        if not isinstance(name, str) or not name:
+            raise InputValidationError(
+                f"Invalid collection name: {name!r}", code="SELECTED_BED_CONFIG_INVALID"
+            )
         if not isinstance(value, dict):
             raise InputValidationError(
                 "Invalid collection entry", code="SELECTED_BED_CONFIG_INVALID"
@@ -161,10 +170,9 @@ def load_config(path: Path, project_root: Path) -> Config:
                 code="SELECTED_BED_OUTPUT_UNSAFE",
             )
         collections.append(Collection(name, input_dir, output_dir, filename_glob))
-    if len(collections) != 2 or len({item.name for item in collections}) != 2:
+    if len({item.output_dir.resolve() for item in collections}) != len(collections):
         raise InputValidationError(
-            "Exactly two uniquely named collections are required",
-            code="SELECTED_BED_CONFIG_INVALID",
+            "Two collections share an output_dir", code="SELECTED_BED_OUTPUT_UNSAFE"
         )
     jobs = _positive_int(runtime.get("jobs"), "runtime.jobs")
     threads_per_job = _positive_int(
@@ -184,6 +192,8 @@ def load_config(path: Path, project_root: Path) -> Config:
         )
     reference = _resolve(project_root, raw.get("reference_fasta"), "reference_fasta")
     return Config(
+        sample_id_pattern=_sample_id_pattern(raw.get("sample_id_pattern")),
+        expected_contigs=_expected_contigs(raw.get("expected_contigs")),
         config_path=path,
         project_root=project_root,
         reference=reference,
@@ -205,6 +215,42 @@ def load_config(path: Path, project_root: Path) -> Config:
         max_threads=max_threads,
         samtools=str(tools.get("samtools", "samtools")),
     )
+
+
+def _sample_id_pattern(value: object) -> re.Pattern[str]:
+    """The regex a sample id is read from a CRAM's file name with: one group, the id."""
+    if value is None:
+        return re.compile(DEFAULT_SAMPLE_ID_PATTERN)
+    try:
+        pattern = re.compile(value) if isinstance(value, str) and value else None
+    except re.error as exc:
+        raise InputValidationError(
+            f"sample_id_pattern is not a regular expression: {exc}",
+            code="SELECTED_BED_CONFIG_INVALID",
+        ) from exc
+    if pattern is None or pattern.groups != 1:
+        raise InputValidationError(
+            "sample_id_pattern must be a regular expression with exactly one group, "
+            f"the sample id; got {value!r}",
+            code="SELECTED_BED_CONFIG_INVALID",
+        )
+    return pattern
+
+
+def _expected_contigs(value: object) -> tuple[str, ...] | None:
+    if value is None:
+        return None
+    if (
+        not isinstance(value, list)
+        or not value
+        or not all(isinstance(item, str) and item for item in value)
+        or len(set(value)) != len(value)
+    ):
+        raise InputValidationError(
+            "expected_contigs must be a non-empty list of distinct contig names",
+            code="SELECTED_BED_CONFIG_INVALID",
+        )
+    return tuple(value)
 
 
 def run(command: Sequence[str], description: str) -> str:
@@ -344,10 +390,14 @@ def validate_bed(config: Config) -> BedSummary:
         summary.sha256 != config.expected_bed_sha256
         or summary.interval_count != config.expected_interval_count
         or summary.selected_bases != config.expected_selected_bases
-        or set(summary.contigs) != {f"chr{number}" for number in range(1, 23)}
+        or (
+            config.expected_contigs is not None
+            and set(summary.contigs) != set(config.expected_contigs)
+        )
     ):
         raise InputValidationError(
-            "BED does not match the HG002 1000-region selection",
+            "BED does not match the selection the run config pins (expected_regions_sha256, "
+            "expected_interval_count, expected_selected_bases, expected_contigs)",
             code="SELECTED_BED_MISMATCH",
             context={
                 "sha256": summary.sha256,
@@ -366,11 +416,11 @@ def find_index(cram: Path) -> Path:
     raise InputValidationError(f"Missing CRAI for {cram}", code="SELECTED_BED_INDEX_MISSING")
 
 
-def sample_id(path: Path) -> str:
-    match = SAMPLE_PATTERN.match(path.name)
-    if match is None:
+def sample_id(path: Path, pattern: re.Pattern[str]) -> str:
+    match = pattern.match(path.name)
+    if match is None or not match.group(1):
         raise InputValidationError(
-            f"Unable to parse sample from {path.name}",
+            f"Unable to parse sample from {path.name} with sample_id_pattern {pattern.pattern!r}",
             code="SELECTED_BED_SAMPLE_INVALID",
         )
     return match.group(1)
@@ -390,7 +440,10 @@ def discover_collection(config: Config, collection: Collection) -> tuple[Unit, .
             f"{collection.name}: expected {config.expected_sample_count} CRAMs, found {len(crams)}",
             code="SELECTED_BED_SAMPLE_COUNT_INVALID",
         )
-    units = tuple(Unit(collection, sample_id(cram), cram, find_index(cram)) for cram in crams)
+    units = tuple(
+        Unit(collection, sample_id(cram, config.sample_id_pattern), cram, find_index(cram))
+        for cram in crams
+    )
     names = [unit.sample_id for unit in units]
     if len(set(names)) != len(names):
         raise InputValidationError(
@@ -431,7 +484,7 @@ def preflight(config: Config) -> Snapshot:
     }
     if len({frozenset(values) for values in sample_sets.values()}) != 1:
         raise InputValidationError(
-            "The two collections contain different sample sets",
+            "The collections contain different sample sets",
             code="SELECTED_BED_SAMPLE_MISMATCH",
             context={name: sorted(values) for name, values in sample_sets.items()},
         )
@@ -847,15 +900,17 @@ def execute(snapshot: Snapshot, command: str, *, force: bool) -> None:
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(
         description=(
-            "Extract the exact HG002 1000-region BED from random-coverage and "
-            "contaminated IBS whole-genome CRAM collections"
+            "Extract one pinned BED from every whole-genome CRAM collection a run config "
+            "lists, checking the BED's checksum, interval count and selected bases first"
         )
     )
     result.add_argument("command", choices=COMMANDS)
     result.add_argument(
         "--config",
         type=Path,
-        default=Path("config/ibs_selected_bed_crams.run.yaml"),
+        required=True,
+        help="the run config (schema ibs-selected-bed-crams-config-v1; the toolkit's "
+        "config/selected_bed_crams.example.yaml documents it)",
     )
     result.add_argument("--project-root", type=Path, default=Path.cwd())
     result.add_argument("--jobs", type=int)

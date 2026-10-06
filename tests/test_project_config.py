@@ -405,7 +405,7 @@ def test_the_example_declares_a_parseable_container_section() -> None:
     config = load_machine_config(example)
 
     assert config.join_repo == Path("../join_per_sample_vcfs")
-    assert sorted(config.data_mounts) == ["giab", "thousand_genomes_ibs"]
+    assert sorted(config.data_mounts) == ["cohort", "giab"]
     assert config.data_mounts["giab"].writable == (Path("coverage_regions"),)
 
 

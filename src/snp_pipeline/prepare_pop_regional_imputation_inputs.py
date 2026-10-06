@@ -25,8 +25,19 @@ from snp_pipeline.project_config import MachineConfig, load_machine_config, reso
 
 # v2: inputs.vcf_dir names a template of the machine configuration rather than
 # holding a path, which in v1 was one machine's directory written into git.
-CONFIG_SCHEMA = "ibs-regional-imputation-inputs-config-v2"
+# v3: the region count, the processing and core lengths and the output names'
+# prefix are the run config's (regions.expected_region_count,
+# regions.processing_length_bp, regions.core_length_bp, output_prefix); v2 fixed
+# them at one study's 6, 4 Mb, 2 Mb and IBS.157.
+CONFIG_SCHEMA = "ibs-regional-imputation-inputs-config-v3"
 _PREVIOUS_CONFIG_SCHEMA = "ibs-regional-imputation-inputs-config-v1"
+_V2_CONFIG_SCHEMA = "ibs-regional-imputation-inputs-config-v2"
+_V2_FIXED = {
+    "regions.expected_region_count": 6,
+    "regions.processing_length_bp": 4_000_000,
+    "regions.core_length_bp": 2_000_000,
+    "output_prefix": "IBS.157",
+}
 CRAM_SCHEMA = "ibs-regional-cram-v1"
 SNP_SCHEMA = "ibs-regional-snps-v1"
 COMMANDS = ("preflight", "crams", "snps", "all", "verify")
@@ -86,6 +97,13 @@ class Config:
     # Where vcf_dir came from: the machine configuration, and the key in it.
     machine_config: Path
     vcf_dir_key: str
+    # The regions' shape: how many, and each processing region's length with
+    # its core centred in it, the same flank on either side.
+    region_count: int
+    processing_length: int
+    core_length: int
+    # What the bundle's cohort-wide files are named with, e.g. <prefix>.samples.tsv.
+    output_prefix: str
 
 
 @dataclass(frozen=True)
@@ -179,6 +197,15 @@ def load_config(path: Path, root: Path, machine: MachineConfig) -> Config:
             code="REGIONAL_CONFIG_INVALID",
             context={"vcf_dir": str(previous), "machine_config": str(machine.path)},
         )
+    if isinstance(raw, dict) and raw.get("schema_version") == _V2_CONFIG_SCHEMA:
+        fixed = ", ".join(f"{key}: {value}" for key, value in _V2_FIXED.items())
+        raise InputValidationError(
+            f"{path} is {_V2_CONFIG_SCHEMA}, whose region count, region lengths and output "
+            f"names the toolkit fixed. Make it {CONFIG_SCHEMA} and state them; what v2 "
+            f"meant is {fixed}.",
+            code="REGIONAL_CONFIG_INVALID",
+            context={"fixed_in_v2": _V2_FIXED},
+        )
     if not isinstance(raw, dict) or raw.get("schema_version") != CONFIG_SCHEMA:
         raise InputValidationError(
             f"schema_version must be {CONFIG_SCHEMA}", code="REGIONAL_CONFIG_INVALID"
@@ -221,6 +248,31 @@ def load_config(path: Path, root: Path, machine: MachineConfig) -> Config:
         raise InputValidationError("Invalid coverage tolerance", code="REGIONAL_CONFIG_INVALID")
     reference = resolve(root, inputs.get("reference_fasta"), "inputs.reference_fasta")
     vcf_dir, vcf_dir_key = machine_vcf_dir(root, inputs.get("vcf_dir"), machine)
+    region_count = positive_int(
+        regions.get("expected_region_count"), "regions.expected_region_count"
+    )
+    processing_length = positive_int(
+        regions.get("processing_length_bp"), "regions.processing_length_bp"
+    )
+    core_length = positive_int(regions.get("core_length_bp"), "regions.core_length_bp")
+    if core_length >= processing_length or (processing_length - core_length) % 2:
+        raise InputValidationError(
+            "regions.core_length_bp must be shorter than regions.processing_length_bp by an "
+            "even number of bases, a flank on either side of the core",
+            code="REGIONAL_CONFIG_INVALID",
+        )
+    output_prefix = raw.get("output_prefix")
+    if (
+        not isinstance(output_prefix, str)
+        or not output_prefix
+        or "/" in output_prefix
+        or output_prefix.startswith(".")
+    ):
+        raise InputValidationError(
+            "output_prefix must name the bundle's cohort files, e.g. COHORT.42: a non-empty "
+            f"file-name prefix without '/' that does not start with '.'; got {output_prefix!r}",
+            code="REGIONAL_CONFIG_INVALID",
+        )
     return Config(
         config_path=path.resolve(),
         root=root,
@@ -251,6 +303,10 @@ def load_config(path: Path, root: Path, machine: MachineConfig) -> Config:
         tabix=str(tools.get("tabix", "tabix")),
         machine_config=machine.path,
         vcf_dir_key=vcf_dir_key,
+        region_count=region_count,
+        processing_length=processing_length,
+        core_length=core_length,
+        output_prefix=output_prefix,
     )
 
 
@@ -290,7 +346,7 @@ def version(command: str) -> str:
     return lines[0] if lines else command
 
 
-def read_bed(path: Path) -> tuple[Region, ...]:
+def read_bed(path: Path, expected_count: int) -> tuple[Region, ...]:
     result: list[Region] = []
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
@@ -311,14 +367,25 @@ def read_bed(path: Path) -> tuple[Region, ...]:
                 f"Invalid BED coordinates: {line}", code="REGIONAL_BED_INVALID"
             )
         result.append(region)
-    if len(result) != 6 or len({item.region_id for item in result}) != 6:
+    if len(result) != expected_count or len({item.region_id for item in result}) != expected_count:
         raise InputValidationError(
-            "BED must contain six unique regions", code="REGIONAL_BED_INVALID"
+            f"{path} must hold {expected_count} uniquely named regions "
+            "(regions.expected_region_count)",
+            code="REGIONAL_BED_INVALID",
         )
     return tuple(result)
 
 
-def validate_beds(core: Sequence[Region], processing: Sequence[Region], fai: Path) -> None:
+def validate_beds(
+    core: Sequence[Region],
+    processing: Sequence[Region],
+    fai: Path,
+    processing_length: int,
+    core_length: int,
+) -> None:
+    """Each processing region is ``processing_length`` long, with a core of
+    ``core_length`` centred in it, in reference order and not overlapping."""
+    flank = (processing_length - core_length) // 2
     lengths: dict[str, int] = {}
     order: dict[str, int] = {}
     for index, line in enumerate(fai.read_text(encoding="utf-8").splitlines()):
@@ -339,10 +406,10 @@ def validate_beds(core: Sequence[Region], processing: Sequence[Region], fai: Pat
                 f"Invalid contig/bounds: {region.region_id}", code="REGIONAL_BED_INVALID"
             )
         if (
-            region.length != 4_000_000
-            or inner.length != 2_000_000
-            or inner.start - region.start != 1_000_000
-            or region.end - inner.end != 1_000_000
+            region.length != processing_length
+            or inner.length != core_length
+            or inner.start - region.start != flank
+            or region.end - inner.end != flank
         ):
             raise InputValidationError(
                 f"Invalid core/buffer geometry: {region.region_id}", code="REGIONAL_BED_INVALID"
@@ -427,8 +494,9 @@ def preflight(config: Config) -> Snapshot:
     }
     if "fill-tags" not in run([config.bcftools, "plugin", "-l"], "check plugins").splitlines():
         raise InputValidationError("fill-tags plugin missing", code="REGIONAL_TOOL_MISSING")
-    cores, regions = read_bed(config.core_bed), read_bed(config.processing_bed)
-    validate_beds(cores, regions, config.fai)
+    cores = read_bed(config.core_bed, config.region_count)
+    regions = read_bed(config.processing_bed, config.region_count)
+    validate_beds(cores, regions, config.fai, config.processing_length, config.core_length)
     crams = sorted(config.source_dir.glob("*.final.cram"))
     if len(crams) != config.expected_samples:
         raise InputValidationError(
@@ -483,14 +551,16 @@ def preflight(config: Config) -> Snapshot:
         ).splitlines()
         if not requested.issubset(observed):
             raise InputValidationError(
-                f"IBS samples missing in {path}", code="REGIONAL_VCF_INVALID"
+                f"Samples missing in {path}", code="REGIONAL_VCF_INVALID"
             )
         if reference_order is not None and observed != reference_order:
             raise InputValidationError("VCF sample orders differ", code="REGIONAL_VCF_INVALID")
         reference_order = observed
     snapshot = Snapshot(config, cores, regions, tuple(samples), vcfs, versions)
+    processing_mb = sum(region.length for region in regions) / 1_000_000
     log(
-        f"Preflight OK: samples={len(samples)} expected_crams={expected_cram_count(snapshot)} processing=24Mb"
+        f"Preflight OK: samples={len(samples)} expected_crams={expected_cram_count(snapshot)} "
+        f"processing={processing_mb:g}Mb"
     )
     return snapshot
 
@@ -609,7 +679,9 @@ def prepare_output(snapshot: Snapshot, force: bool) -> None:
     rows = ["sample_id\tinput_alignment\tsource_coverage_x"] + [
         f"{s.sample_id}\t{s.cram}\t{s.source_coverage:.12f}" for s in snapshot.samples
     ]
-    atomic_text(config.output / "samples" / "IBS.157.samples.tsv", "\n".join(rows) + "\n")
+    atomic_text(
+        config.output / "samples" / f"{config.output_prefix}.samples.tsv", "\n".join(rows) + "\n"
+    )
     effective = {
         "schema_version": CONFIG_SCHEMA,
         "config": str(config.config_path),
@@ -708,7 +780,7 @@ def coverage_rows(config: Config, cram: Path) -> tuple[list[dict[str, Any]], flo
             }
         )
         bases, depth = bases + length, depth + total
-    if len(result) != 6 or not bases:
+    if len(result) != config.region_count or not bases:
         raise PipelineError("Invalid bedcov output", code="REGIONAL_COVERAGE_FAILED")
     return result, depth / bases
 
@@ -896,10 +968,10 @@ def build_crams(snapshot: Snapshot, force: bool) -> list[dict[str, Any]]:
 
 
 def truth_paths(config: Config) -> dict[str, Path]:
-    root = config.output / "truth"
-    all_vcf = root / "IBS.157.regions.biallelic_snps.vcf.gz"
-    variable = root / "IBS.157.regions.variable_biallelic_snps.vcf.gz"
-    sites = root / "IBS.157.regions.variable_biallelic_snps.sites.tsv.gz"
+    root, prefix = config.output / "truth", config.output_prefix
+    all_vcf = root / f"{prefix}.regions.biallelic_snps.vcf.gz"
+    variable = root / f"{prefix}.regions.variable_biallelic_snps.vcf.gz"
+    sites = root / f"{prefix}.regions.variable_biallelic_snps.sites.tsv.gz"
     return {
         "all": all_vcf,
         "all_index": Path(f"{all_vcf}.csi"),
@@ -907,7 +979,7 @@ def truth_paths(config: Config) -> dict[str, Path]:
         "variable_index": Path(f"{variable}.csi"),
         "sites": sites,
         "sites_index": Path(f"{sites}.tbi"),
-        "samples": root / "IBS.157.vcf_samples.txt",
+        "samples": root / f"{prefix}.vcf_samples.txt",
         "fingerprint": root / "snps.fingerprint.json",
         "manifest": config.output / "manifests" / "snps.json",
     }
@@ -1210,9 +1282,20 @@ def execute_command(snapshot: Snapshot, args: argparse.Namespace) -> None:
 
 
 def parser() -> argparse.ArgumentParser:
-    result = argparse.ArgumentParser(description="Prepare regional IBS CRAMs and 1000 Genomes SNPs")
+    result = argparse.ArgumentParser(
+        description=(
+            "Prepare a regional imputation input bundle: each sample's CRAM over the "
+            "regions, at its source coverage and downsampled, and the cohort's biallelic SNPs"
+        )
+    )
     result.add_argument("command", choices=COMMANDS)
-    result.add_argument("--config", type=Path, required=True)
+    result.add_argument(
+        "--config",
+        type=Path,
+        required=True,
+        help=f"the run config ({CONFIG_SCHEMA}; the toolkit's "
+        "config/regional_imputation_inputs.example.yaml documents it)",
+    )
     result.add_argument("--project-root", type=Path, default=Path.cwd())
     result.add_argument(
         "--machine-config",

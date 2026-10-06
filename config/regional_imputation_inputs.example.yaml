@@ -1,0 +1,67 @@
+# Run config of prepare_pop_regional_imputation_inputs.py: a versioned bundle of
+# each sample's CRAM over a set of regions -- at its source coverage and
+# downsampled to every target coverage and seed -- and the cohort's biallelic
+# SNPs over the same regions, with manifests, checksums and provenance.
+#
+#   uv run python ../snp_caller_benchmark/scripts/prepare_pop_regional_imputation_inputs.py \
+#     --config config/<this file> preflight | crams | snps | all | verify
+#
+# Relative paths resolve against --project-root (default: the working
+# directory, the study root). Every key is required unless marked otherwise.
+schema_version: ibs-regional-imputation-inputs-config-v3
+
+inputs:
+  # Every *.final.cram here, each with its .crai; the sample is the file name
+  # without .final.cram and must be every read group's SM.
+  source_cram_dir: source/crams/full_coverage
+  # Each CRAM's source coverage (columns sample_id, source_coverage); its
+  # samples must be exactly the CRAMs', each above every target coverage.
+  coverage_manifest: source/crams/full_coverage/random_coverage_manifest.tsv
+  reference_fasta: source/genomes/GRCh38_full_analysis_set_plus_decoy_hla.fa
+  # Where this machine keeps the per-chromosome callsets is the machine
+  # configuration's to say: datasets.<dataset>.templates.<template> there.
+  vcf_dir:
+    dataset: thousand_genomes
+    template: chromosome_vcf_dir
+  # Which files in that directory to read; {chrom} is filled per region.
+  vcf_pattern: cohort_{chrom}.vcf.gz
+  # The number of *.final.cram the directory must hold, exactly.
+  expected_sample_count: 100
+
+regions:
+  # Region id in the fourth column; the same ids in both files.
+  core_bed: data/intervals/imputation_core.bed
+  processing_bed: data/intervals/imputation_processing.bed
+  # How many regions each BED holds, exactly.
+  expected_region_count: 6
+  # Each processing region's length, and its core's, centred in it: the flank
+  # on either side is (processing - core) / 2. In reference order, not
+  # overlapping.
+  processing_length_bp: 4000000
+  core_length_bp: 2000000
+
+output_root: data/imputation_inputs
+# The cohort-wide files are named with it: samples/<prefix>.samples.tsv,
+# truth/<prefix>.regions.biallelic_snps.vcf.gz, and so on.
+output_prefix: COHORT.100
+
+sampling:
+  coverages_x: [0.5, 1, 2, 5, 10]
+  seeds: [42, 43, 44]
+
+runtime:
+  jobs: 4
+  samtools_threads_per_job: 2
+  bcftools_threads: 8
+  # jobs x samtools_threads_per_job, and bcftools_threads, may not exceed it.
+  max_total_threads: 8
+  # Optional (default 0.5): how far a downsampled CRAM's achieved coverage may
+  # stray from its target, relatively, before it is refused.
+  coverage_relative_tolerance: 0.5
+
+tools:
+  # Optional: each defaults to the command of that name on PATH.
+  samtools: samtools
+  bcftools: bcftools
+  bgzip: bgzip
+  tabix: tabix
