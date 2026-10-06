@@ -25,6 +25,7 @@ from snp_pipeline.benchmark.coverage_benchmark_config import (
     resolve_coverage_benchmark_plan,
 )
 from snp_pipeline.benchmark.run_paths import ResultsLayout
+from snp_pipeline.benchmark.trio import DEFAULT_TRIO, Trio
 from snp_pipeline.errors import InputValidationError
 from snp_pipeline.project_config import load_machine_config
 
@@ -200,6 +201,109 @@ def test_a_value_that_cannot_define_the_matrix_is_refused(
 
     assert raised.value.code == "COVERAGE_BENCHMARK_CONFIG_INVALID"
     assert field in str(raised.value)
+
+
+def test_the_trio_is_the_ashkenazi_one_unless_the_run_config_names_another(
+    tmp_path: Path,
+) -> None:
+    assert load_coverage_benchmark_config(write(tmp_path, config_mapping())).trio == DEFAULT_TRIO
+
+    mapping = config_mapping()
+    mapping.update(
+        samples=["HG005", "HG006", "HG007", "HG001"],
+        trio={"child": "HG005", "father": "HG006", "mother": "HG007"},
+    )
+    config = load_coverage_benchmark_config(write(tmp_path, mapping))
+
+    assert config.trio == Trio(child="HG005", father="HG006", mother="HG007")
+    assert [config.trio.role(sample) for sample in config.samples] == [
+        "child",
+        "father",
+        "mother",
+        "none",
+    ]
+
+
+@pytest.mark.parametrize(
+    "trio",
+    [
+        ["HG005", "HG006", "HG007"],
+        {"child": "HG005", "father": "HG005", "mother": "HG007"},
+        {"child": "HG005", "father": "HG006"},
+    ],
+)
+def test_a_trio_that_is_not_three_distinct_samples_is_refused(tmp_path: Path, trio) -> None:
+    mapping = config_mapping()
+    mapping["trio"] = trio
+
+    with pytest.raises(InputValidationError) as raised:
+        load_coverage_benchmark_config(write(tmp_path, mapping))
+
+    assert raised.value.code == "COVERAGE_BENCHMARK_CONFIG_INVALID"
+    assert "trio" in str(raised.value)
+
+
+def _settings(caller_args: list[str] | None = None) -> dict:
+    return {
+        "params": {"model_type": None, "emit_gvcf": False},
+        "caller_args": caller_args or [],
+    }
+
+
+def test_caller_settings_are_optional_and_read_per_caller(tmp_path: Path) -> None:
+    assert load_coverage_benchmark_config(write(tmp_path, config_mapping())).caller_settings is None
+
+    mapping = config_mapping()
+    mapping["caller_settings"] = {
+        "freebayes": _settings(["--min-alternate-count=3"]),
+        "gatk": _settings(),
+    }
+    config = load_coverage_benchmark_config(write(tmp_path, mapping))
+
+    assert config.caller_settings == {
+        "freebayes": {
+            "params": {"model_type": None, "emit_gvcf": False},
+            "caller_args": ["--min-alternate-count=3"],
+        },
+        "gatk": {"params": {"model_type": None, "emit_gvcf": False}, "caller_args": []},
+    }
+
+
+@pytest.mark.parametrize(
+    ("settings", "named"),
+    [
+        ({"freebayes": _settings()}, "caller_settings.gatk"),
+        (
+            {"freebayes": _settings(), "gatk": _settings(), "octopus": _settings()},
+            "octopus",
+        ),
+        ({"freebayes": _settings(), "gatk": {"params": {}}}, "caller_settings.gatk.caller_args"),
+        (
+            {"freebayes": _settings(), "gatk": {"params": [], "caller_args": []}},
+            "caller_settings.gatk.params",
+        ),
+        (
+            {"freebayes": _settings(), "gatk": {"params": {}, "caller_args": [1]}},
+            "caller_settings.gatk.caller_args",
+        ),
+        (
+            {"freebayes": _settings(), "gatk": {**_settings(), "engine": "gatk"}},
+            "engine",
+        ),
+        (["freebayes"], "caller_settings"),
+    ],
+)
+def test_caller_settings_cover_exactly_the_callers_in_the_expected_shape(
+    tmp_path: Path, settings: object, named: str
+) -> None:
+    mapping = config_mapping()
+    mapping["caller_settings"] = settings
+
+    with pytest.raises(InputValidationError) as raised:
+        load_coverage_benchmark_config(write(tmp_path, mapping))
+
+    assert raised.value.code == "COVERAGE_BENCHMARK_CONFIG_INVALID"
+    assert named in str(raised.value)
 
 
 # -- resolving on a machine -------------------------------------------------------

@@ -13,12 +13,13 @@ from snp_pipeline.benchmark.stratifications import (
     load_bed,
     merge_intervals,
 )
+from snp_pipeline.benchmark.trio import DEFAULT_TRIO
 from snp_pipeline.errors import StratificationError
 
 
-DEFAULT_CHILD_SAMPLE_ID = "HG002"
-DEFAULT_FATHER_SAMPLE_ID = "HG003"
-DEFAULT_MOTHER_SAMPLE_ID = "HG004"
+DEFAULT_CHILD_SAMPLE_ID = DEFAULT_TRIO.child
+DEFAULT_FATHER_SAMPLE_ID = DEFAULT_TRIO.father
+DEFAULT_MOTHER_SAMPLE_ID = DEFAULT_TRIO.mother
 
 
 def _utc_now_iso() -> str:
@@ -149,7 +150,10 @@ def build_trio_common_bed(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Build the common evaluable BED shared by HG002/HG003/HG004"
+        description=(
+            "Build the common evaluable BED shared by a trio's three samples "
+            "(by default the GIAB Ashkenazi trio, HG002/HG003/HG004)"
+        )
     )
     parser.add_argument("--child-bed", required=True, type=Path)
     parser.add_argument("--father-bed", required=True, type=Path)
