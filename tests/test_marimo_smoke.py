@@ -523,6 +523,72 @@ def test_the_mendelian_dashboard_renders_the_numbers_its_tables_contain(
     assert "GIAB truth" in page
 
 
+def test_the_mendelian_dashboard_draws_another_trio_under_its_own_names(
+    tmp_path: Path,
+) -> None:
+    """The QUAL and GQ panels draw the samples the per-variant records name.
+
+    Built for the Han Chinese trio, a page that drew HG002, HG003 and HG004 in
+    fixed colours has no colour for HG005 and loses both panels.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from test_mendelian_analysis import _build_trio_fixture  # noqa: PLC0415
+
+    from snp_pipeline.benchmark.mendelian import main  # noqa: PLC0415
+
+    results_root = tmp_path / "render_results"
+    tables_root = results_root / "trio_benchmark" / "tables"
+    parts = tables_root / "mendelian_parts"
+    parts.mkdir(parents=True)
+    work = tmp_path / "work"
+    work.mkdir()
+    fixture = _build_trio_fixture(work)
+    caller_vcfs, truth_vcfs = fixture["caller_vcfs"], fixture["truth_vcfs"]
+    trio = ["--child-sample-id", "HG005", "--father-sample-id", "HG006",
+            "--mother-sample-id", "HG007"]
+    assert main(
+        [
+            "--child-vcf", str(caller_vcfs["HG002"]),
+            "--father-vcf", str(caller_vcfs["HG003"]),
+            "--mother-vcf", str(caller_vcfs["HG004"]),
+            "--truth-child-vcf", str(truth_vcfs["HG002"]),
+            "--truth-father-vcf", str(truth_vcfs["HG003"]),
+            "--truth-mother-vcf", str(truth_vcfs["HG004"]),
+            "--regions-bed", str(fixture["regions"]),
+            "--output", str(parts / "gatk.tsv"),
+            "--violations-output", str(parts / "gatk.violations.tsv"),
+            "--qual-sweep-output", str(parts / "gatk.qual_sweep.tsv"),
+            "--gq-qual-sweep-output", str(parts / "gatk.gq_qual_sweep.tsv"),
+            "--genotype-pattern-qual-sweep-output",
+            str(parts / "gatk.genotype_pattern_qual_sweep.tsv"),
+            "--testability-qual-sweep-output", str(parts / "gatk.testability_qual_sweep.tsv"),
+            "--denovo-review-output", str(parts / "gatk.denovo_review.tsv"),
+            "--variant-quality-output", str(parts / "gatk.variant_quality.parquet"),
+            "--qual-sweep-points", "6",
+            "--caller", "gatk",
+            "--run-id", "run1",
+            "--coverage", "30",
+            "--bcftools", str(fixture["bcftools"]),
+            *trio,
+        ]
+    ) == 0
+    (tables_root / "mendelian.tsv").write_text(
+        (parts / "gatk.tsv").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+
+    page = _export_notebook(
+        Path(__file__).resolve().parents[1] / "marimo" / "mendelian_dashboard.py",
+        results_root,
+        tmp_path,
+    )
+
+    # Both per-sample panels drew a figure with its SVG download, and no cell
+    # failed on a sample it had no colour for.
+    assert "mendelian_qual_distribution_gatk.svg" in page
+    assert "mendelian_gq_distribution_gatk.svg" in page
+    assert "KeyError" not in page
+
+
 def test_the_mendelian_dashboard_names_the_stratum_its_table_carries(tmp_path: Path) -> None:
     """The header's stratum is read from mendelian.tsv, not a label the page assumes.
 

@@ -136,6 +136,15 @@ def test_the_mendelian_prose_quotes_no_study_figures(tmp_path: Path) -> None:
     assert "1.75x" not in page
 
 
+_ASHKENAZI = re.compile(r"HG00[234]")
+
+
+def test_the_mendelian_page_names_no_trio_of_its_own(tmp_path: Path) -> None:
+    """Its prose and its figures name the trio its tables name, and no other."""
+    page = _unescaped(_mendelian_page(tmp_path, ("run_alpha",)))
+    assert _ASHKENAZI.findall(page) == []
+
+
 # -- per-sample trio page --------------------------------------------------------------------------
 
 
@@ -190,6 +199,41 @@ def test_the_trio_page_ignores_a_false_negative_table_beside_the_working_directo
     page = _unescaped(_export("trio_dashboard.py", tmp_path, results))
 
     assert "optional table not generated" in page
+
+
+def test_the_trio_page_offers_no_sample_its_tables_do_not_name(tmp_path: Path) -> None:
+    results = tmp_path / "results_root"
+    (results / "trio_benchmark" / "tables").mkdir(parents=True)
+
+    page = _unescaped(_export("trio_dashboard.py", tmp_path, results))
+
+    assert _ASHKENAZI.findall(page) == []
+
+
+def test_the_trio_page_fixed_to_a_sample_offers_that_one(tmp_path: Path) -> None:
+    results = tmp_path / "results_root"
+    (results / "trio_benchmark" / "tables").mkdir(parents=True)
+
+    page = _unescaped(
+        _export("trio_dashboard.py", tmp_path, results, {"GIAB_SAMPLE_ID": "HG005"})
+    )
+
+    assert "HG005" in page
+    assert _ASHKENAZI.findall(page) == []
+
+
+# -- repeatability page ------------------------------------------------------------------------------
+
+
+def test_the_repeatability_page_without_an_experiment_assumes_no_samples(
+    tmp_path: Path,
+) -> None:
+    results = tmp_path / "results_root"
+    (results / "repeatability").mkdir(parents=True)
+
+    page = _unescaped(_export("repeatability_dashboard.py", tmp_path, results))
+
+    assert _ASHKENAZI.findall(page) == []
 
 
 # -- contig compatibility page -----------------------------------------------------------------------

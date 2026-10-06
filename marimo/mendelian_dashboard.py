@@ -14,6 +14,7 @@ def _():
     from snp_pipeline.errors import ComparisonError
     from snp_pipeline.reporting.accuracy import CALLER_COLORS, CALLER_LABELS
     from snp_pipeline.reporting.caller_labels import caller_label
+    from snp_pipeline.reporting.dashboard_samples import sample_colors
     from snp_pipeline.reporting.dashboard_views import folded_table
     from snp_pipeline.reporting.export import figure_to_svg_bytes, rows_to_tsv_bytes
     from snp_pipeline.reporting.mendelian_tables import (
@@ -60,6 +61,7 @@ def _():
         qual_filter_row,
         require_grid_threshold,
         rows_to_tsv_bytes,
+        sample_colors,
         select_variant_quality,
         summary_records_at,
         summary_rows,
@@ -73,7 +75,8 @@ def _(mo):
     mo.md("""
     # Mendelian consistency dashboard
 
-    GT-based trio check for HG002/HG003/HG004 on the common evaluable BED.
+    GT-based check of a trio (child, father, mother) on the common evaluable
+    BED: the samples its tables name.
     Every figure and table below is selected from tables the pipeline wrote;
     this page opens no VCF and no BAM, and its QUAL control picks a
     precomputed row rather than starting a computation.
@@ -358,14 +361,11 @@ def _(
     plt,
     quality_records_by_caller,
     quality_thresholds,
+    sample_colors,
     sample_ids,
     select_variant_quality,
 ):
-    _palette = ("#0072B2", "#D55E00", "#009E73")
-    _sample_colors = {
-        _sample: _palette[_index % len(_palette)]
-        for _index, _sample in enumerate(sample_ids)
-    }
+    _sample_colors = sample_colors(sample_ids)
     _quality_panels = []
     for _caller in panel_callers:
         _records = select_variant_quality(
@@ -465,15 +465,12 @@ def _(
     plt,
     quality_records_by_caller,
     quality_thresholds,
+    sample_colors,
     sample_ids,
     select_variant_quality,
     truth_quality_records,
 ):
-    _palette = ("#0072B2", "#D55E00", "#009E73")
-    _sample_colors = {
-        _sample: _palette[_index % len(_palette)]
-        for _index, _sample in enumerate(sample_ids)
-    }
+    _sample_colors = sample_colors(sample_ids)
     _panels = []
     _records_by_panel = {"truth": truth_quality_records}
     _records_by_panel.update(quality_records_by_caller)
@@ -861,10 +858,10 @@ def _(denovo_review_rows, folded_table, mo):
                 "QUAL threshold at which the candidate still stands. Raising "
                 "the threshold can only mask a member back to `./.`, so the "
                 "candidate set shrinks and nothing has to be recomputed.\n\n"
-                "Candidates are annotated against exact GIAB truth alleles for "
-                "HG002/HG003/HG004. `truth_supported_denovo_candidate` means "
-                "the allele is present in HG002 truth and absent from both "
-                "parent truth genotypes; `parent_truth_has_allele` points to a "
+                "Candidates are annotated against the trio's exact GIAB truth "
+                "alleles. `truth_supported_denovo_candidate` means the allele is "
+                "present in the child's truth and absent from both parent truth "
+                "genotypes; `parent_truth_has_allele` points to a "
                 "likely missed parental allele by the caller; "
                 "`child_truth_lacks_allele` is a likely child false positive."
             ),

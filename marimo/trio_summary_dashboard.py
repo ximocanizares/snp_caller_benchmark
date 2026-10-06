@@ -71,7 +71,7 @@ def _(CALLER_LABELS, mo):
     mo.md(f"""
     # GIAB trio joint summary
 
-    Combined view of HG002, HG003, and HG004 for FreeBayes, GATK,
+    Combined view of the trio's samples for FreeBayes, GATK,
     DeepVariant, and {CALLER_LABELS["join_per_sample"]} without DUST or BAQ and without an
     additional QUAL filter.
 

@@ -128,5 +128,5 @@ which are missing and prints the command, and draws nothing.
 The QUAL control moves along the grid, not freely. Because the grid is drawn
 at ranks of the alleles it is finest where the alleles are and coarse only in
 the sparse high-QUAL tail. An experiment with no
-`experiment.json` is labelled 30x seed 42 and HG002, HG003 and HG004 by the
-page's fallback.
+`experiment.json` is labelled 30x seed 42 by the page's fallback, and offers
+no sample.

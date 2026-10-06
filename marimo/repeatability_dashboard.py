@@ -112,16 +112,15 @@ def _(Path, REPEATABILITY_CALLERS, experiment_selector, json):
         experiment_metadata = {
             "coverage": 30.0,
             "seed": 42,
-            "samples": ["HG002", "HG003", "HG004"],
+            # No experiment, no samples: none is assumed.
+            "samples": [],
             "callers": list(REPEATABILITY_CALLERS),
             "replicates": [1, 2, 3],
             "shared_alignment_by_sample": {},
         }
     experiment_coverage = float(experiment_metadata["coverage"])
     experiment_callers = tuple(experiment_metadata.get("callers", REPEATABILITY_CALLERS))
-    experiment_samples = tuple(
-        experiment_metadata.get("samples", ("HG002", "HG003", "HG004"))
-    )
+    experiment_samples = tuple(experiment_metadata.get("samples", ()))
     return (
         experiment_callers,
         experiment_coverage,
@@ -209,7 +208,7 @@ def _(
 def _(experiment_samples, mo):
     sample_selector = mo.ui.dropdown(
         options=list(experiment_samples),
-        value=experiment_samples[0],
+        value=experiment_samples[0] if experiment_samples else None,
         label="Sample",
     )
     filter_selector = mo.ui.dropdown(

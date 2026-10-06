@@ -43,6 +43,7 @@ def _():
         quality_panel_points,
         select_histogram_rows,
     )
+    from snp_pipeline.reporting.dashboard_samples import offered_samples
     from snp_pipeline.reporting.dashboard_views import folded_table
     from snp_pipeline.reporting.export import (
         figure_to_svg_bytes,
@@ -106,6 +107,7 @@ def _():
         metadata_to_json_bytes,
         mo,
         CALLER_LABELS,
+        offered_samples,
         os,
         plot_accuracy_metrics,
         plot_caller_overlap_upset,
@@ -283,11 +285,14 @@ def _(
 
 
 @app.cell
-def _(accuracy_records, fixed_sample_id, mo):
-    sample_options = sorted({record.sample_id for record in accuracy_records}) or ["HG002"]
+def _(accuracy_records, fixed_sample_id, mo, offered_samples):
+    # The samples accuracy.tsv names; with none, no sample is assumed.
+    sample_options = offered_samples(
+        (record.sample_id for record in accuracy_records), fixed=fixed_sample_id
+    )
     sample_selector = mo.ui.dropdown(
         options=sample_options,
-        value=sample_options[0],
+        value=sample_options[0] if sample_options else None,
         label="Sample",
         disabled=fixed_sample_id is not None,
     )

@@ -72,8 +72,10 @@ OPTIONAL_TABLE_SUFFIXES: dict[str, str] = {"violations": "violations.tsv"}
 MENDELIAN_TABLE_COMMAND = (
     "uv run python ../snp_caller_benchmark/scripts/build_mendelian_table.py "
     "--caller <caller> --run-id <run> --coverage <x> "
-    "--child-vcf <HG002.vcf.gz> --father-vcf <HG003.vcf.gz> "
-    "--mother-vcf <HG004.vcf.gz> --regions-bed <regions.bed> "
+    "--child-vcf <child.vcf.gz> --father-vcf <father.vcf.gz> "
+    "--mother-vcf <mother.vcf.gz> --regions-bed <regions.bed> "
+    "--child-sample-id <child> --father-sample-id <father> "
+    "--mother-sample-id <mother> "
     "--output <tables>/mendelian_parts/<caller>.tsv "
     "--qual-sweep-output <tables>/mendelian_parts/<caller>.qual_sweep.tsv "
     "--gq-qual-sweep-output <tables>/mendelian_parts/<caller>.gq_qual_sweep.tsv "
@@ -84,8 +86,8 @@ MENDELIAN_TABLE_COMMAND = (
     "--denovo-review-output <tables>/mendelian_parts/<caller>.denovo_review.tsv "
     "--variant-quality-output "
     "<tables>/mendelian_parts/<caller>.variant_quality.parquet "
-    "--truth-child-vcf <truth HG002> --truth-father-vcf <truth HG003> "
-    "--truth-mother-vcf <truth HG004>"
+    "--truth-child-vcf <child truth> --truth-father-vcf <father truth> "
+    "--truth-mother-vcf <mother truth>"
 )
 
 # The violating-sites table is written once, unswept: the CLI takes the ALL
