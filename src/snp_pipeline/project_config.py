@@ -27,7 +27,7 @@ from pathlib import Path, PurePosixPath
 
 import yaml
 
-from snp_pipeline.errors import InputValidationError
+from snp_pipeline.errors import InputValidationError, PipelineError
 
 CONFIG_ENV_VAR = "SNP_PIPELINE_CONFIG"
 DEFAULT_CONFIG_PATH = Path("config/machine.local.yaml")
@@ -557,6 +557,16 @@ def region_extent(path: Path) -> dict[str, int]:
 
 
 def _read_interval_manifest(path: Path) -> dict[str, dict]:
+    if not path.exists():
+        raise InputValidationError(
+            f"There is no interval manifest at {path}. It is where this project "
+            f"pins the region files it measures (see the toolkit's "
+            f"config/intervals.manifest.example.yaml); a project that pins none yet "
+            f"still has one, holding `intervals: {{}}`. Create it, run from the "
+            f"project root, and commit it.",
+            code="INTERVAL_MANIFEST_MISSING",
+            context={"path": str(path)},
+        )
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     except (OSError, yaml.YAMLError) as exc:
@@ -717,14 +727,25 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{mount.host}\t{mount.destination}\t{mount.mode}")
         return 0
 
-    config = load_machine_config(args.config)
+    try:
+        return _report(args.config, check=args.check)
+    except PipelineError as exc:
+        import sys
+
+        # The error says what to do; a traceback around it only hides that.
+        print(f"ERROR [{exc.code}] {exc}", file=sys.stderr)
+        return exc.exit_code
+
+
+def _report(path: Path | None, *, check: bool) -> int:
+    config = load_machine_config(path)
     print(f"machine:   {config.machine_id}")
     print(f"config:    {config.path}")
     print(f"roots:     source={config.source_root} data={config.data_root} results={config.results_root}")
     print(f"references: {', '.join(sorted(config.references)) or '(none)'}")
     print(f"datasets:   {', '.join(sorted(config.datasets)) or '(none)'}")
     print(f"intervals:  {', '.join(sorted(config.intervals)) or '(none)'}")
-    if args.check:
+    if check:
         config.require_existing()
         # What `container.sh up` would mount, so --check cannot pass while up fails.
         mounts = config.container_mounts()

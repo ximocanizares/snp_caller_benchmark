@@ -481,17 +481,92 @@ def test_a_container_path_must_be_a_string(tmp_path: Path, body: str) -> None:
     assert raised.value.code == "MACHINE_CONFIG_INVALID"
 
 
-def test_check_validates_the_container_section_too(tmp_path: Path, monkeypatch) -> None:
+def test_check_validates_the_container_section_too(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
     """--check must not pass on a configuration that `up` refuses."""
     from snp_pipeline.project_config import main
 
     config = _container_config(tmp_path, f"container:\n  join_repo: {tmp_path / 'absent'}\n")
     monkeypatch.chdir(tmp_path)
 
-    with pytest.raises(InputValidationError) as raised:
-        main(["--config", str(config), "--check"])
+    assert main(["--config", str(config), "--check"]) == 2
 
-    assert raised.value.code == "MACHINE_CONFIG_MOUNT_MISSING"
+    assert "ERROR [MACHINE_CONFIG_MOUNT_MISSING]" in capsys.readouterr().err
+
+
+def test_check_without_a_configuration_says_what_to_do_without_a_traceback(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """A fresh study runs --check before it has a configuration: the answer is
+    the error's code and what to do, not a Python traceback around it."""
+    from snp_pipeline.project_config import main
+
+    monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    assert main(["--check"]) == 2
+
+    captured = capsys.readouterr()
+    assert captured.err.startswith("ERROR [MACHINE_CONFIG_MISSING] ")
+    assert "machine.example.yaml" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_check_cli_exits_non_zero_without_a_traceback(tmp_path: Path) -> None:
+    """The same, as `python -m snp_pipeline.project_config --check` runs it."""
+    import subprocess
+    import sys
+
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {CONFIG_ENV_VAR, "PYTHONPATH"}
+    }
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    completed = subprocess.run(
+        [sys.executable, "-m", "snp_pipeline.project_config", "--check"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 2
+    assert completed.stderr.startswith("ERROR [MACHINE_CONFIG_MISSING] ")
+    assert "Traceback" not in completed.stderr
+
+
+def test_check_without_an_interval_manifest_names_the_file_to_create(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from snp_pipeline.project_config import main
+
+    config = _write(tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    assert main(["--config", str(config), "--check"]) == 2
+
+    captured = capsys.readouterr()
+    assert captured.err.startswith("ERROR [INTERVAL_MANIFEST_MISSING] ")
+    assert "config/intervals.manifest.yaml" in captured.err
+    assert "intervals: {}" in captured.err
+
+
+def test_check_passes_with_an_empty_interval_manifest(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from snp_pipeline.project_config import main
+
+    config = _write(tmp_path)
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "intervals.manifest.yaml").write_text("intervals: {}\n")
+    monkeypatch.chdir(tmp_path)
+
+    assert main(["--config", str(config), "--check"]) == 0
+
+    assert "OK:" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("character", ["\t", "\n", ":"])
