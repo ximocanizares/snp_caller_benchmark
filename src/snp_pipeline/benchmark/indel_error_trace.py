@@ -1102,6 +1102,15 @@ def _tract_boundary_at(
     )
 
 
+def _crosses_built_tract(primary: HappyError, facts: _SiteFacts, placer: EventPlacer) -> bool:
+    """The site's left-aligned truth deletion straddles the edge of a built repeat tract."""
+    return any(
+        locus.kind == REPEAT_TRACT
+        and _crosses(primary.chrom, primary.pos, primary.line.ref, primary.alleles, locus, placer)
+        for locus in facts.built
+    )
+
+
 def _genotype_cause(
     site: TracedSite, facts: _SiteFacts, evidence: SampleEvidence, placer: EventPlacer
 ) -> str:
@@ -1112,7 +1121,11 @@ def _genotype_cause(
         return "false_allele"
     if not any(genotype_alleles(primary.call_gt) or ()):
         # hap.py matched no call to the truth allele, yet an FP of a call at the
-        # event joined the site: the caller called something else there.
+        # event joined the site: the caller called something else there. When
+        # the truth indel runs across a tract's edge, the call is its part on
+        # one side, and the edge is why.
+        if _crosses_built_tract(primary, facts, placer):
+            return "tract_boundary"
         return "wrong_allele"
     called = (
         facts.call_locus.genotype(evidence.sample_id)
@@ -1152,9 +1165,8 @@ def _not_called_cause(
         )
         if not stored:
             return "no_locus_repeat_cluster" if interval.kind == "ssr_bundle" else "no_locus_satellite"
-    for locus in facts.built:
-        if locus.kind == REPEAT_TRACT and _crosses(chrom, pos, ref, alts, locus, placer):
-            return "tract_boundary"
+    if _crosses_built_tract(primary, facts, placer):
+        return "tract_boundary"
     outcomes = {locus.outcome for locus in facts.loci}
     if "dropped_by_paralog_filter" in outcomes:
         return "paralog_filter"

@@ -426,6 +426,31 @@ def test_a_site_an_fp_joins_was_called_with_an_allele_that_is_not_the_truths() -
     assert site.evidence["truth_allele_status"] == "."
 
 
+def test_a_call_at_the_flank_of_a_truth_deletion_across_a_tract_edge_is_a_tract_boundary() -> None:
+    """HG004 chr10:68636979 reduced: the truth deletion runs from the generic
+    flank into the CA tract. The flank's locus calls its part of it, the tract
+    refuses the rest, and hap.py writes the flank's call as an FP at the same
+    POS. Called, so a genotype error; the edge is why the allele was wrong."""
+    across = fx.deletion(98, 6)  # deletes 99..104, over the tract's start at 101
+    flank = fx.deletion(98, 2)  # deletes 99..100, the generic flank's part
+    explain = fx.called_locus(
+        96, 100, alleles={fx.bases(96, 100): "kept_as_candidate_0", "X": "kept_as_candidate_1"},
+        reads={"X": 190}, genotype="0/1",
+    ) + _tract("0/0", selection="not_periodic", refused=True)
+    sites = _classify(
+        [
+            fx.happy_line(across, truth_gt="1/1", bk="lm"),
+            fx.happy_line(flank, truth_gt=".", truth_bd=".", query_gt="0/1", query_bd="FP",
+                          bk="lm"),
+        ],
+        explain,
+        fx.psp_record(96, 100) + fx.psp_record(*fx.TRACT, kind="repeat_tract"),
+    )
+    site = _only(sites)
+    assert [(e.decision, e.pos) for e in site.members] == [("FN", 98), ("FP", 98)]
+    assert (site.diagnosis, site.cause) == ("genotype_error", "tract_boundary")
+
+
 def test_the_same_fn_without_a_call_joining_it_is_still_not_called() -> None:
     site = _only(_chr13_like(with_call=False))
     assert [(e.decision, e.pos) for e in site.members] == [("FN", 31)]
