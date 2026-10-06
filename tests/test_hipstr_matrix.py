@@ -711,3 +711,28 @@ def test_main_refuses_a_layout_the_coverage_tables_were_not_built_with(
 
     assert code != 0
     assert "RESULTS_LAYOUT_MISMATCH" in capsys.readouterr().err
+
+
+def test_a_study_without_a_downsampled_arm_plans_only_full_coverage(
+    machine, tmp_path: Path
+) -> None:
+    import yaml
+
+    example = yaml.safe_load(EXAMPLE.read_text(encoding="utf-8"))
+    del example["downsampled"]
+    layout = yaml.safe_load(
+        (EXAMPLE.parent / example["results_layout"]).read_text(encoding="utf-8")
+    )
+    layout.pop("downsampled", None)
+    (tmp_path / example["results_layout"]).write_text(yaml.safe_dump(layout), encoding="utf-8")
+    path = tmp_path / "hipstr.run.yaml"
+    path.write_text(yaml.safe_dump(example), encoding="utf-8")
+
+    cells = hipstr_matrix.plan_matrix(hipstr_config.load_hipstr_study_config(path), machine)
+
+    assert [cell.run_id for cell in cells] == [
+        "coverage_hg002_300x_seed42_hipstr",
+        "coverage_hg003_300x_seed42_hipstr",
+        "coverage_hg004_300x_seed42_hipstr",
+    ]
+    assert all(cell.is_full_coverage for cell in cells)

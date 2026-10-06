@@ -7,6 +7,8 @@ writes are named relative to the machine's data and results roots. What the
 file does pin is what makes one experiment comparable to another: the pinned
 HipSTR image, every HipSTR option, and every type-regions threshold the loci
 are built under. Nothing has a default: a missing value is an error naming it.
+The one block that may be left out is ``downsampled``: a study without a
+downsampled arm -- a run of its own, called once at full coverage -- has none.
 
 Where the full-coverage runs go is not restated here. ``results_layout`` names
 the study's coverage benchmark run config (relative to this file), whose
@@ -83,9 +85,14 @@ class FullCoverage:
 
 @dataclass(frozen=True)
 class Downsampled:
+    """The downsampled arm; empty, with no template, for a study that has none."""
+
     coverages: tuple[float, ...]
     seeds: tuple[int, ...]
-    alignment_template: str
+    alignment_template: str | None
+
+
+NO_DOWNSAMPLED_ARM = Downsampled(coverages=(), seeds=(), alignment_template=None)
 
 
 @dataclass(frozen=True)
@@ -180,6 +187,35 @@ def _coverages(
     return coverages
 
 
+def _downsampled_arm(raw: dict, *, path: Path, full_coverage: float) -> Downsampled:
+    """The downsampled arm; none when the config has no ``downsampled`` block.
+
+    A run of its own -- called once, at full coverage, over one BED -- has no
+    downsampled arm, as its coverage benchmark run config has none. A block
+    that is there must be complete: one left empty, or half declared, is
+    refused rather than read as no arm.
+    """
+    if "downsampled" not in raw:
+        return NO_DOWNSAMPLED_ARM
+    downsampled = _get(raw, "downsampled", path=path, prefix="")
+    return Downsampled(
+        coverages=_coverages(
+            _get(downsampled, "coverages", path=path, prefix="downsampled"),
+            path=path,
+            field="downsampled.coverages",
+            full_coverage=full_coverage,
+        ),
+        seeds=_integers(
+            _get(downsampled, "seeds", path=path, prefix="downsampled"),
+            path=path,
+            field="downsampled.seeds",
+        ),
+        alignment_template=_text(
+            downsampled, "alignment_template", path=path, prefix="downsampled"
+        ),
+    )
+
+
 def load_hipstr_study_config(path: Path) -> HipstrStudyConfig:
     path = Path(path)
     try:
@@ -222,7 +258,7 @@ def load_hipstr_study_config(path: Path) -> HipstrStudyConfig:
     full_seed = _get(full, "seed", path=path, prefix="full_coverage")
     check_full_coverage_cell(layout, coverage=full_coverage_value, seed=full_seed, fail=fail)
 
-    downsampled = _get(raw, "downsampled", path=path, prefix="")
+    downsampled = _downsampled_arm(raw, path=path, full_coverage=layout.full_coverage)
     loci = _get(raw, "loci", path=path, prefix="")
     pop_var_caller = _get(loci, "pop_var_caller", path=path, prefix="loci")
     thresholds = _get(loci, "type_regions", path=path, prefix="loci")
@@ -273,22 +309,7 @@ def load_hipstr_study_config(path: Path) -> HipstrStudyConfig:
             seed=full_seed,
             alignment_field=_text(full, "alignment_field", path=path, prefix="full_coverage"),
         ),
-        downsampled=Downsampled(
-            coverages=_coverages(
-                _get(downsampled, "coverages", path=path, prefix="downsampled"),
-                path=path,
-                field="downsampled.coverages",
-                full_coverage=layout.full_coverage,
-            ),
-            seeds=_integers(
-                _get(downsampled, "seeds", path=path, prefix="downsampled"),
-                path=path,
-                field="downsampled.seeds",
-            ),
-            alignment_template=_text(
-                downsampled, "alignment_template", path=path, prefix="downsampled"
-            ),
-        ),
+        downsampled=downsampled,
         loci_directory=_relative_directory(loci, "directory", path=path, prefix="loci"),
         typed_regions_reference_directory=_relative_directory(
             loci, "typed_regions_reference_directory", path=path, prefix="loci"

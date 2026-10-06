@@ -37,6 +37,8 @@ full_coverage:
   seed: 42
   alignment_field: source_alignment
 
+# Leave the block out for a study without a downsampled arm (a run called once,
+# at full coverage); a block that is here must be complete.
 downsampled:
   coverages: [5, 10, 15, 20, 30, 50]
   seeds: [42, 43, 44]

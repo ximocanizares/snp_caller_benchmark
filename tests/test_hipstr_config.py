@@ -304,3 +304,45 @@ def test_a_read_floor_below_one_is_refused(tmp_path: Path) -> None:
         hipstr_config.load_hipstr_study_config(write(tmp_path, mapping))
 
     assert "min_reads" in str(raised.value)
+
+
+# -- a study without a downsampled arm ------------------------------------------------------
+
+
+def test_a_config_without_a_downsampled_block_has_no_downsampled_arm(tmp_path: Path) -> None:
+    """A run of its own, called once at full coverage over one BED -- a cohort run
+    -- has no downsampled cells, as its coverage benchmark run config has none."""
+    mapping = config_mapping()
+    del mapping["downsampled"]
+    layout = coverage_benchmark_mapping()
+    del layout["downsampled"]
+
+    config = hipstr_config.load_hipstr_study_config(write(tmp_path, mapping, layout=layout))
+
+    assert config.downsampled.coverages == ()
+    assert config.downsampled.seeds == ()
+    assert config.downsampled.alignment_template is None
+    assert config.full_coverage.coverage == 300.0
+
+
+@pytest.mark.parametrize(
+    ("value", "field"),
+    [
+        (None, "downsampled"),
+        ({"coverages": [5], "seeds": [42]}, "downsampled.alignment_template"),
+        ({"coverages": [], "seeds": [], "alignment_template": "x"}, "downsampled.coverages"),
+    ],
+    ids=["left-empty", "half-declared", "empty-lists"],
+)
+def test_a_downsampled_block_that_is_there_must_be_complete(
+    tmp_path: Path, value: object, field: str
+) -> None:
+    """Leaving the block out says there is no arm; an empty or partial one is a typo."""
+    mapping = config_mapping()
+    mapping["downsampled"] = value
+
+    with pytest.raises(InputValidationError) as raised:
+        hipstr_config.load_hipstr_study_config(write(tmp_path, mapping))
+
+    assert raised.value.code == "HIPSTR_CONFIG_INVALID"
+    assert raised.value.context["field"] == field
