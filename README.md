@@ -166,9 +166,10 @@ The configuration has `roots` (`source`, `data`, `results`, which `${source}`,
 name), `datasets` (per-sample files and path `templates`), and an optional
 `container` section of what the development container mounts.
 `config/machine.example.yaml` explains every key. `--check` verifies that
-every declared input exists, that every pinned region file still has the
-checksum and extent `config/intervals.manifest.yaml` records, and that the
-container section can be mounted.
+every declared input exists, that every region file the manifest pins and
+the configuration names under `intervals` still has the checksum and extent
+`config/intervals.manifest.yaml` records, and that the container section can
+be mounted.
 
 ## Documentation
 

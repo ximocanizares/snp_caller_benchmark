@@ -16,9 +16,11 @@ per-locus explanation switched on, and classifies each error site.
   root (`--loci-directory <directory>`, read as `<data>/<directory>/<SAMPLE>/`)
   for a run over a BED no SSR benchmark types.
 - The machine configuration (`--config`).
-- The development container, running and mounting the join_per_sample_vcfs
-  checkout at the commit the run recorded as its `caller_version`, with no
-  uncommitted changes.
+- The development container, running, mounting the working directory (the
+  study root) at `/workspace`, and mounting the join_per_sample_vcfs checkout
+  at the commit the run recorded as its `caller_version`, with no uncommitted
+  changes and with `target/release/pop_var_caller` already built
+  (`TRACE_CALLER_NOT_BUILT` otherwise; any join_per_sample run builds it).
 
 ## Run
 
@@ -43,7 +45,7 @@ uv run python ../snp_caller_benchmark/scripts/build_join_per_sample_indel_fn_tra
   --loci-directory <loci directory>
 ```
 
-For each sample with INDEL errors it:
+For each sample it (steps 2 and 3 only for a sample with INDEL errors):
 
 1. reads hap.py's INDEL FN and PASS FP inside the confident regions
    (genotype errors included) and refuses unless their counts are the
@@ -54,7 +56,8 @@ For each sample with INDEL errors it:
    errors, and refuses unless the re-run VCF is the run's record by record and
    its report agrees with the run's `stdout.log`;
 3. runs `pop_var_caller inspect-psp` over the same windows;
-4. classifies every error site (`missing_data`, `not_called`,
+4. reads and checks its typed regions, typed over the run's own BED, and
+   classifies every error site (`missing_data`, `not_called`,
    `genotype_error`, with a finer cause and the SSR stratum), by the rules of
    `snp_pipeline.benchmark.indel_error_trace`.
 

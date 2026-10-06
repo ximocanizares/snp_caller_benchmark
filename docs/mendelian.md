@@ -66,7 +66,9 @@ podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build
   carries (its run config's `region_stratum`): the trio summary's Pareto pairs
   a point only with Mendelian rows of its own stratum.
 - Everything from `--qual-sweep-output` down is what the Mendelian dashboard
-  reads. The dashboard opens no VCF: when a table is absent it says which file
+  reads per caller; it takes the callers and the truth row from
+  `mendelian.tsv` (below) and shows no panels without it. The dashboard opens
+  no VCF: when a table is absent it says which file
   is missing and which command writes it, and shows no panel for that caller.
 - `--testability-qual-sweep-output` and `--denovo-review-output` compare the
   caller with the truth trio's exact alleles, so they need all three
@@ -116,7 +118,8 @@ podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build
 
 ## mendelian.tsv
 
-`<tables>/mendelian.tsv`, which the trio summary reads, is the per-caller
+`<tables>/mendelian.tsv`, which the Mendelian dashboard and the trio summary
+read, is the per-caller
 summaries -- truth included -- under one header:
 
 ```bash

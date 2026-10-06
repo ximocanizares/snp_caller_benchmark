@@ -7,9 +7,10 @@ and the points missing from it, GQ/DP means, and the TP/FP QUAL box plots.
 
 ## Inputs
 
-All from the trio benchmark's tables directory, `<results>/trio_benchmark/tables`
+From the trio benchmark's tables directory, `<results>/trio_benchmark/tables`
 (`--tables-dir`), the results root being the machine configuration's
-(`roots.results`; `--config` names the machine configuration):
+(`roots.results`; `--config` names the machine configuration), except the
+Pareto's accuracy table, which is another run's:
 
 | Input | Built by | Option |
 | --- | --- | --- |
@@ -21,8 +22,9 @@ All from the trio benchmark's tables directory, `<results>/trio_benchmark/tables
 
 The Pareto's GIAB-error axis must be measured over the regions the Mendelian
 rows were: the accuracy of the same run, over the same BED. By default it is
-`<results>/<run_id>/tables/accuracy.tsv` for the one run id of
-`mendelian.tsv`, which is where a run benchmarked with
+`<tables-dir>/../../<run_id>/tables/accuracy.tsv` for the one run id of
+`mendelian.tsv` -- `<results>/<run_id>/tables/accuracy.tsv` with the default
+`--tables-dir`, but it moves with `--tables-dir` -- which is where a run benchmarked with
 `full_coverage.run_id: directory` and `tables_directory: <run_id>/tables` puts
 it. A Mendelian table with rows of several runs needs `--pareto-accuracy`.
 

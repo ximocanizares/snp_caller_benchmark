@@ -13,12 +13,12 @@ the study's `config/`. The toolkit ships no example of it yet; its keys are:
 
 | Key | Meaning |
 | --- | --- |
-| `inputs.source_cram_dir` | the whole-genome CRAMs |
-| `inputs.coverage_manifest` | each CRAM's source coverage (a `random_coverage_manifest.tsv`, [input_preparation.md](input_preparation.md#a-random-coverage-per-alignment)) |
+| `inputs.source_cram_dir` | the whole-genome CRAMs: every `*.final.cram` in it, each with its `.crai`; the sample is the name without `.final.cram`, and must be every read group's `SM` |
+| `inputs.coverage_manifest` | each CRAM's source coverage (a `random_coverage_manifest.tsv`, [input_preparation.md](input_preparation.md#a-random-coverage-per-alignment)); its samples must be exactly the CRAMs', and each source coverage above every target |
 | `inputs.reference_fasta` | the reference the CRAMs are encoded against, with its `.fai` |
 | `inputs.vcf_dir` | `{dataset, template}`: a template of the machine configuration naming the per-chromosome callset directory, e.g. `datasets.<dataset>.templates.chromosome_vcf_dir` |
 | `inputs.vcf_pattern` | the callset file name, with `{chrom}` |
-| `inputs.expected_sample_count` | the cohort size the inputs must hold |
+| `inputs.expected_sample_count` | the number of `*.final.cram` the directory must hold, exactly |
 | `regions.core_bed`, `regions.processing_bed` | the core regions and the processing regions around them, by region id (fourth column) |
 | `output_root` | the bundle's directory |
 | `sampling.coverages_x`, `sampling.seeds` | the downsampled targets |
@@ -48,21 +48,31 @@ podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/prepa
 ```
 
 - `preflight` is read-only and reports the plan.
-- `crams` and `snps` run the two halves independently; `all` runs both.
-- `verify` audits an existing bundle without modifying it.
+- `crams` and `snps` run the two halves independently; `all` runs both and
+  then `verify`. After `crams` or `snps` alone, `manifests/dataset.json` says
+  `complete: false`: finish with `verify`.
+- `verify` audits the bundle's outputs. It is not read-only: like every stage
+  but `preflight` it takes the lock, writes the log, clears interrupted
+  artifacts, rewrites the samples table, `effective_config.yaml` and (if they
+  changed) the BED copies, and on success rewrites `dataset.json`.
 
 `--jobs`, `--samtools-threads` and `--bcftools-threads` override the run
-config's budget (their product may not exceed `max_total_threads`);
-`--force-crams` and `--force-snps` rebuild one half. An output is reused only
+config's budget: `jobs x samtools threads` may not exceed `max_total_threads`,
+and neither may the bcftools threads on their own. An output is reused only
 when it validates and its fingerprint (source, reference, BED, target, seed,
-parameters) matches. A lock in the output root keeps two runs apart, and the
+parameters) matches; one whose fingerprint does not match is refused
+(`REGIONAL_OUTPUT_STALE`) rather than rebuilt, unless `--force-crams` or
+`--force-snps` is given for its half. A lock in the output root keeps two runs apart, and the
 log goes to `logs/prepare_ibs_regional_inputs.log` there. When the output root
 is on a data disk, declare it as `writable` in `container.data_mounts`.
 
 ## Outputs
 
-Under `output_root`: `beds/` (the two BEDs), `samples/`, `crams/<coverage
-label>/` (one CRAM per sample and cell, with its index), `truth/` (the
+Under `output_root`: `beds/` (the two BEDs), `samples/`, and the CRAMs, each
+with its `.crai` and a `.metadata.json`:
+`crams/source_actual/<sample>.source_actual.regions.cram` at the source
+coverage and `crams/<label>/seed_<seed>/<sample>.<label>.seed<seed>.regions.cram`
+per target (labels look like `0p5x`, `10x`); `truth/` (the
 biallelic SNPs over the regions, the variable subset, a sites table and the
 VCF's sample list), and `manifests/`: `crams.tsv`,
 `cram_interval_coverage.tsv`, `snps.json`, `effective_config.yaml` and

@@ -23,11 +23,18 @@ comes from, where it runs, and how it is pinned.
 | HipSTR | `quay.io/biocontainers/hipstr:0.7--hcf09f9e_1` | host podman | digest, in the HipSTR run config ([ssr_hipstr.md](ssr_hipstr.md)) |
 | pop_var_caller (join_per_sample) | a checkout of `github.com/JoseBlanca/pop_var_caller` (the `join_per_sample_vcfs` repository), declared as `container.join_repo` | container, `cargo run --release` | the checkout's commit, recorded by every run; needs an x86-64-v3 CPU |
 | Repeat catalog | `pop_var_caller repeat-catalog` ([callers.md](callers.md#the-repeat-catalog)) | container | bound to its exact reference; not portable |
-| wget, md5sum | host | host | for `download_ftp_files.sh` only |
+| wget | host | host | `download_ftp_files.sh` and `download_1000_genomes_ibs` (the image has none) |
+| md5sum | host | host | `download_ftp_files.sh` |
 
-Host bcftools and container bcftools both normalize: DeepVariant's
-normalization runs on the host, the other callers' in the container. A run
-records the bcftools and htslib versions that normalized it.
+Host bcftools and container bcftools both normalize, so their versions can
+differ between runs. In a GIAB run through the caller interface, DeepVariant's
+normalization runs on the host and the other callers' in the container; a
+population runner normalizes every caller's output on the host, and also
+validates, concatenates and indexes there. A GIAB run's bcftools version is in
+its `normalized.vcf.gz` header (`##bcftools_normVersion`); the population
+normalization writes no version into the VCF (`--no-version`), and it is
+recorded in the manifests: the renormalization's `normalization` block and the
+bundle.
 
 ## Which stages run where
 
@@ -36,6 +43,9 @@ records the bcftools and htslib versions that normalized it.
   and repeatability runners, the population runners, hap.py
   (`run_coverage_benchmarks.py`), HipSTR (`hipstr_matrix`, `run_hipstr`), the
   HipSTR loci build, the INDEL error trace -- and the dashboard launchers.
+  The population runners and DeepVariant's managed runs also validate,
+  concatenate, normalize and index with the host's samtools, bcftools and
+  tabix, which must be on its `PATH`.
 - **Container** (`podman exec snp-pipeline-dev ...`): the callers themselves,
   alignment subsampling and extraction (samtools), and the table builders that
   call bcftools, as the reference study runs them.

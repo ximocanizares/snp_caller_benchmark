@@ -26,11 +26,11 @@ uv run python -m snp_pipeline.download_1000_genomes_ibs \
   `1000G_698_related_high_coverage.sequence.index`. The sample list comes from
   the first (population `IBS`), the URLs and MD5s from the other two.
 - `--output-dir` receives `<file>.cram`, its `.crai` and a `.md5` sidecar per
-  sample. To write it from inside the container instead, it has to be
-  writable there: on a data disk, declare it under that disk's `writable` in
-  `container.data_mounts`.
-- A CRAM already present with the expected MD5, and a CRAI newer than it, is
-  reused. A download goes to `<file>.cram.part` (resumed with `wget -c`) and
+  sample. The helper cannot run in the development container, which has no
+  `wget`.
+- A CRAM already present with the expected MD5 is not downloaded again; its
+  CRAI is rebuilt if it is missing or older than the CRAM, and always after a
+  download. A download goes to `<file>.cram.part` (resumed with `wget -c`) and
   is renamed only once its MD5 matches. `--retries` (default 3) is how many
   times one sample's download and indexing is attempted, `--timeout`
   (seconds, default 60) is `wget`'s, and `--threads` is passed to
@@ -50,9 +50,9 @@ each and checking its MD5 when one is given.
 ```
 
 The list has one file per line: the URL, then, optionally, a **tab** and the
-file's MD5. Blank lines and lines starting with `#` are skipped.
-[`scripts/downloads.example.txt`](../scripts/downloads.example.txt) is an
-example:
+file's MD5. Blank lines and lines starting with `#` are skipped. The format
+(the shipped [`scripts/downloads.example.txt`](../scripts/downloads.example.txt)
+has its example lines commented out):
 
 ```text
 # With an MD5:

@@ -32,7 +32,7 @@ From the machine configuration (`config/machine.local.yaml`):
 | `datasets.<dataset>.samples.<sample>.confident_bed` | the regions called, and the regions hap.py evaluates in |
 | `datasets.<dataset>.samples.<sample>.truth_vcf` | the truth hap.py compares with (tabix-indexed) |
 | `datasets.<dataset>.templates.coverage_alignment` | the downsampled alignment of `{sample}`, `{label}` (e.g. `30x`) and `{seed}` |
-| `intervals.<name>` | a pinned BED; a sample's `confident_bed` that an interval names is checked against `config/intervals.manifest.yaml` before any work |
+| `intervals.<name>` | a pinned BED; `run_coverage_benchmarks.py` checks a sample's `confident_bed` that an interval names against `config/intervals.manifest.yaml` before any hap.py work (the caller runners do not) |
 
 From the study's run config, made from the toolkit's
 [`config/coverage_benchmark.example.yaml`](../config/coverage_benchmark.example.yaml)
@@ -65,8 +65,10 @@ uv run python ../snp_caller_benchmark/scripts/run_coverage_robustness_callers.py
   matrix, which is otherwise HG002, HG003 and HG004; freebayes, gatk,
   deepvariant and join_per_sample; 5, 10, 15, 20, 30 and 50x; seeds 42, 43, 44.
   freebayes runs with `--min-alternate-count=2`.
-- `--manifests-only` writes the manifests and runs nothing;
-  `--skip-existing-success` skips a cell whose `exit_status.json` says success.
+- `--manifests-only` writes the manifests and runs no caller, but still tries
+  to build every missing alignment unless `--no-prepare-alignments` is given
+  too; `--skip-existing-success` skips a cell whose `exit_status.json` says
+  success.
 - Without `--no-prepare-alignments` it tries to build a missing alignment with
   `scripts/prepare_giab_regional_coverage_crams.sh` relative to the study,
   which a study does not have; build the alignments first
@@ -97,30 +99,35 @@ then rebuilds every table from all of them:
 | Table (in `outputs.tables_directory`) | Content |
 | --- | --- |
 | `accuracy.tsv` | hap.py's `ALL` and `PASS` rows, per caller, sample, cell and variant type; genotype concordance as `QUERY.TP / (QUERY.TP + FP.gt)` |
-| `quality.tsv` | each call's exact normalized-allele TP/FP status, with its QUAL |
+| `quality.tsv` | each PASS (or unfiltered) call inside the confident BED, with its exact normalized-allele TP/FP status and its QUAL |
 | `qual_histograms.tsv`, `qual_threshold_sweeps.tsv` | QUAL distributions and threshold sweeps |
 | `genotype_quality_summary.tsv`, `genotype_quality_histograms.tsv` | GQ and DP summaries |
 | `caller_overlap.tsv` | calls shared between callers |
 | `coverage_benchmark_run_history.tsv`, `coverage_benchmark_run_summary.json` | what each invocation did |
 
-Each table has a `.metadata.json` sidecar. The benchmark matrix
+Each table but the run history and run summary has a `.metadata.json`
+sidecar. The benchmark matrix
 (`config/benchmark_matrix.example.yaml` format) goes to the run config's
 `outputs.matrix`.
 
 Options worth knowing:
 
 - `--sample`, `--caller`, `--coverage`, `--seed` restrict the run to part of
-  the run config (never beyond it).
+  the run config (never beyond it). **A restricted run rebuilds the tables and
+  the matrix from its selection alone and replaces the full ones**: follow it
+  with a full `--skip-happy` run, which reuses every hap.py output and
+  rebuilds the tables over the whole run config.
 - `--skip-happy` reuses every hap.py summary and cache and only rebuilds the
   tables; `--force` reruns hap.py; `--skip-accuracy`, `--skip-quality`,
   `--force-accuracy`, `--force-quality` and `--force-analysis-cache` do the
   same per table family.
-- `--sdf-dir` names the vcfeval SDF when the machine configuration does not
-  (`references.<name>.vcfeval_sdf`); `--skip-sdf` and `--force-sdf` control
+- `--sdf-dir` names the vcfeval SDF, overriding the machine configuration's
+  `references.<name>.vcfeval_sdf`; `--skip-sdf` and `--force-sdf` control
   building it.
-- `--jobs`, `--threads-per-job`, `--max-total-threads`, `--memory-per-job-gb`
-  and `--max-memory-gb` bound the parallel hap.py jobs; `--happy-image` and
-  `--bcftools` name the tools.
+- `--jobs` and `--threads-per-job` set the parallel hap.py jobs.
+  `--max-total-threads`, `--memory-per-job-gb` and `--max-memory-gb` declare a
+  budget, and a request exceeding it is refused; no memory limit is applied to
+  the jobs. `--happy-image` and `--bcftools` name the tools.
 - `--machine-config` names the machine configuration; `--tables-dir` and
   `--matrix-output` override the run config's outputs.
 
@@ -132,10 +139,10 @@ matrix alone. The same holds for a full-coverage query cache directory.
 
 The run config's `full_coverage` block is the study's results layout, and its
 one declaration. The runner records it in the sidecars of `accuracy.tsv` and
-`quality.tsv`, and every later reader takes it from there: the dashboards, the
-caller-version comparison, the false-negative builder, the INDEL error trace,
-and the HipSTR and SSR run configs (which name the coverage run config as
-`results_layout:`). Tables written before the layout was recorded carry none,
+`quality.tsv`, and the table readers take it from there: the dashboards, the
+caller-version comparison, the false-negative builder and the INDEL error
+trace. The HipSTR and SSR run configs take it from the coverage run config
+they name (`results_layout:`) instead. Tables written before the layout was recorded carry none,
 and those readers say so: rebuild them with `--skip-happy`, which reuses every
 hap.py summary and rewrites the tables byte for byte, then rebuild the
 caller-version comparison and the trio summary tables so their sidecars carry
@@ -147,8 +154,10 @@ The same runner benchmarks a run called once, such as a trio called over one
 shared BED: give it a run config of its own with no `downsampled` block,
 `full_coverage.run_directory` naming the run's directory, and
 `full_coverage.run_id: directory`. Its rows then carry the directory's name as
-their run id -- the id a Mendelian table of the same run carries, which is how
-the trio summary's Pareto pairs the two -- and its fragments, truth and query
+their run id. Give the Mendelian tables of the same run that name too
+(`build_mendelian_table.py --run-id <run directory name>`, which takes whatever
+it is given): matching run ids are how the trio summary's Pareto pairs the
+two. Its fragments, truth and query
 caches are its own. Point its `tables_directory` at `<run_directory>/tables`,
 where the trio summary looks for it ([trio_summary.md](trio_summary.md)).
 
@@ -163,8 +172,14 @@ replicate, filters) and build the table:
 ```bash
 podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build_accuracy_table.py \
   --matrix config/benchmark_matrix.local.yaml \
-  --output results/trio_benchmark/tables/accuracy.tsv
+  --output results/<analysis>/accuracy.tsv
 ```
+
+Write it somewhere of its own: aimed at the runner's tables directory it
+would replace the runner's `accuracy.tsv` and leave its sidecar stale. This
+table records no results layout (it writes no sidecar), so the readers that
+need one -- the dashboards, the caller-version comparison, the false-negative
+builder, the INDEL error trace -- cannot use it.
 
 `python -m snp_pipeline.benchmark.happy` converts one hap.py summary the same
 way.
@@ -180,7 +195,11 @@ podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build
   --output results/trio_benchmark/tables/false_negative_snps.tsv
 ```
 
-`--filter-mode` is `PASS` (default) or `ALL`.
+`--filter-mode` is `PASS` (default) or `ALL`; it selects the accuracy rows,
+but the query calls are read from the PASS-only query caches either way, so
+`ALL` lists the same misses as `PASS`. The builder finds the runs under
+`<--project-root>/results` (default `./results`), not under the machine
+configuration's results root.
 
 A consolidated manifest of every managed run bundle -- status, inputs,
 outputs, provenance, resource summary -- linking the canonical tables, and

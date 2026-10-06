@@ -18,15 +18,21 @@ callset) and across callers. The `pop_*` modules are this machinery.
 5. Compare each caller with the reference.
 6. Summarize the comparisons.
 7. Build the population-structure tables, once per allele universe.
-8. Optionally: the CNV context, the block-decomposition audit.
+8. Optionally: the CNV context; the block-decomposition audit, for VCFs that
+   predate atomization.
 9. Build the bundle, then serve the dashboard ([dashboards.md](dashboards.md)).
 
-Every stage takes the run config with `--config` and writes under its
-`outputs.root`. The caller runners run on the host, from the study root: they
-hand every stage to a wrapper that execs it into the development container
-(DeepVariant alone is started with `podman run` of its own image), and record
-which container image and join_per_sample checkout ran. The table builders run
-in the container, as shown.
+Every stage but the block-decomposition audit takes the run config with
+`--config` and writes under its `outputs.root`; the audit takes its inputs and
+its required `--output-dir` explicitly. The caller runners run on the host,
+from the study root: they hand each *caller* stage to a wrapper that execs it
+into the development container (DeepVariant alone is started with `podman
+run` of its own image), and record which container image and join_per_sample
+checkout ran. Everything else a runner does runs with the **host's** tools:
+input validation (`samtools view -H`), concatenating, reordering and indexing
+the partitions, output validation (bcftools, tabix) and the canonical
+normalization. So the host needs samtools, bcftools and tabix on its `PATH`.
+The table builders are shown in the container.
 
 ## The run config
 
@@ -102,9 +108,12 @@ writes `<outputs.root>/callers/<label>/`: the stages' outputs, `raw.vcf.gz`,
 `normalized.vcf.gz`, a `run_manifest.json` with its fingerprint sidecar, and
 runtime records. The labels are `freebayes`, `gatk_<joint calling>_<strategy>`
 (e.g. `gatk_combinegvcfs_by_chrom`), `deepvariant_glnexus` and
-`join_per_sample`. Every stage is fingerprinted: a rerun reuses a stage whose
-inputs and parameters are unchanged and reruns one whose are not; `--force`
-reruns everything. `--output-dir` overrides the run directory.
+`join_per_sample`. Every caller stage is fingerprinted: a rerun reuses a
+stage whose inputs and parameters are unchanged and reruns one whose are not;
+`--force` reruns everything. What follows the caller stages is not reused the
+same way: freebayes, GATK and DeepVariant + GLnexus concatenate the partitions
+and normalize again on every run that is not a dry run, while join_per_sample
+reuses them when its last stage was reused. `--output-dir` overrides the run directory.
 
 `--dry-run` plans without calling: it writes a placeholder for every output
 and a run manifest that says `dry_run`, which the dashboard skips. It takes
@@ -146,10 +155,13 @@ podman exec snp-pipeline-dev uv run python $TK/build_population_bundle.py --conf
 | `build_pop_caller_comparison.py` | `comparisons/<caller>/`: the caller's alleles and genotypes, allele and genotype concordance, allele frequency, `ploidy_quarantine.tsv`, `comparison_manifest.json` |
 | `build_pop_comparison_summary.py` | `tables/`: compact summaries for the dashboard (all of `comparisons/*` without `--comparison-dir`) |
 | `build_population_structure.py` | `population_structure/<universe>/`: distance metrics and matrix correlations, over the union of alleles or the reference's |
-| `build_population_bundle.py` | `run_manifest.json`, `config/effective_config.yaml`, `tables/runtime.tsv` and the global tables: the bundle the dashboard opens |
+| `build_population_bundle.py` | `run_manifest.json`, `config/effective_config.yaml`, `tables/runtime.tsv` and `inputs/`; the manifest records the global tables (`tables/sample_accuracy.tsv`, `allele_concordance.tsv`, ...) and Parquet datasets the other stages wrote, with their sizes and fingerprints, but does not write them |
 
-Every stage takes `--output-dir` (the bundle `--output-root`) to write
-elsewhere, `--force` to rebuild, and most take `--dry-run` and `--bcftools`.
+The reference, comparison, summary and structure stages take `--output-dir`
+to write elsewhere, `--force` to rebuild and `--dry-run`; the reference
+callset, reference tables and caller comparison also take `--bcftools`. The
+bundle takes only `--config`, `--output-root` and `--created-at`, and its
+`--output-root` is also where it reads `callers/` from.
 
 ### CNV context
 
@@ -167,22 +179,32 @@ podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build
 
 `--evaluable-scope` is the denominator outside CNVs: `whole_autosomes` for
 whole-genome callsets (the default), `config_regions` for a run over a BED,
-`custom_bed` with `--evaluable-bed`, or `cnv_only`. `--flank-bp` and
-`--include-non-autosomal` adjust the intervals. Outputs go to
-`<outputs.root>/cnv_context/` (`cnv_intervals.tsv`, `.bed.gz` and its index).
+`custom_bed` with `--evaluable-bed`, or `cnv_only`. `--flank-bp` (default
+500) sets the width of the flank strata around each CNV, and with it the
+outside-CNV denominator; `--include-non-autosomal` keeps the sex chromosomes.
+Outputs go to `<outputs.root>/cnv_context/`: `cnv_intervals.tsv`,
+`cnv_intervals.bed.gz` and its index, `cnv_strata_coverage.tsv` and
+`cnv_context_manifest.json`.
 
 ### Block-decomposition audit
 
-A haplotype caller writes nearby substitutions as one block record, which the
+A haplotype caller writes nearby substitutions as one block record, which an
 exact-allele comparison counts as `query_only` whether the block describes the
 reference callset's variation in another notation or variation that is not
 there. The audit decomposes each block, one record at a time, and looks its
-atoms up in the reference:
+atoms up in the reference.
+
+The canonical normalization now atomizes (`bcftools norm -a`, isolated per
+record), so a current `normalized.vcf.gz` holds no block records, and the
+audit refuses a multiallelic VCF (`IBS_BLOCK_DECOMPOSITION_MULTIALLELIC`), so
+it cannot read a raw one either. It applies to normalized VCFs written before
+atomization, such as an archived run's; on a current run there is nothing for
+it to find. It takes no run config:
 
 ```bash
 podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build_pop_block_decomposition_audit.py \
   --caller freebayes \
-  --caller-vcf <outputs.root>/callers/freebayes/normalized.vcf.gz \
+  --caller-vcf <archived run>/callers/freebayes/normalized.vcf.gz \
   --truth-alleles <outputs.root>/truth/tables/truth_reference_alleles.tsv \
   --reference-fasta <reference.fa> \
   --output-dir <outputs.root>/diagnostics/block_decomposition/freebayes \
@@ -190,8 +212,8 @@ podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build
 ```
 
 It writes `block_decomposition_audit.tsv`, `block_decomposition_atoms.tsv` and
-`block_decomposition_manifest.json`. It reads the comparison's
-`ploidy_quarantine.tsv`, so rebuild it after the comparisons.
+`block_decomposition_manifest.json` into `--output-dir`. It reads the
+comparison's `ploidy_quarantine.tsv`, so rebuild it after the comparisons.
 
 ## Normalizing a caller run again
 

@@ -59,8 +59,9 @@ locus against the BED (a locus that straddles its edge is excluded and listed)
 and against the reference's own bases. Every other row kind is counted, with
 its bases and the reason it cannot be a HipSTR region, in the loci manifest.
 The outputs, under `<data>/<loci.directory>/<SAMPLE>/`, are published only once
-every check passes. Pinned BEDs are checked against
-`config/intervals.manifest.yaml` first.
+every check passes. The build does not check the BEDs against
+`config/intervals.manifest.yaml` (it records each BED's sha256): run
+`uv run python -m snp_pipeline.project_config --check` first.
 
 - `--sample` restricts the build; `--force` replaces regions files whose loci
   would change.

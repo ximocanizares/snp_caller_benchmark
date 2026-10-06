@@ -11,7 +11,10 @@ for you; this page is the interface itself, for one run by hand.
 
 Start from the toolkit's example manifest. Real manifests name one machine's
 paths and one run's parameters, so they stay out of git: keep them under the
-study's `config/manifests/` (gitignored by the study template).
+study's `config/manifests/` (gitignored by the study template). A hand-written
+manifest is not filled in from the machine configuration: every path in it is
+written out, relative to the study root. Its `run.caller` names one caller, so
+write one manifest per caller.
 
 ```bash
 mkdir -p config/manifests
@@ -31,16 +34,34 @@ and the join_per_sample checkout it mounts, then runs
 caller-specific argument. DeepVariant is the exception: it is started with
 `podman run`, which the container cannot do, so its managed mode runs the
 runner on the host with the study's environment -- use `run_deepvariant.sh
---manifest`, below, never `run_caller.sh --caller deepvariant`. Paths in the manifest are relative to the
-study root; the caller receives them as `/workspace/<path>`.
+--manifest`, below, never `run_caller.sh --caller deepvariant`. Since that
+runner then runs on the host, the host needs samtools, bcftools and tabix on
+its `PATH`. Paths in the manifest are relative to the study root; the
+container callers receive them as `/workspace/<path>`, and DeepVariant, which
+gets the study root mounted read-only at `/input`, as `/input/<path>`.
+
+What each caller needs beyond the example's inputs:
+
+| Caller | Manifest requirements |
+| --- | --- |
+| freebayes, gatk | none; `inputs.intervals_bed` restricts the regions |
+| deepvariant | `params.model_type` (e.g. `WGS`); the example's `null` is refused (`CALLER_PARAMETER_MISSING`) |
+| join_per_sample | `inputs.repeat_catalog` (`CALLER_INPUT_MISSING` without it), and optionally `inputs.parameters_file`, a cohort fit; without one the binary's defaults are used |
 
 The output directory receives the bundle: `raw.vcf.gz`, `normalized.vcf.gz`,
 `run_metadata.json`, `effective_config.yaml`, `command.sh`, `stdout.log`,
 `stderr.log`, `resource_usage.jsonl` and `exit_status.json`. Exit code 0 is
-not enough: the runner validates the VCF and its index and normalizes again
-with `bcftools norm`. A manifest's `runtime.existing_output_policy: reuse`
-reuses only a complete bundle whose execution fingerprint matches; a changed
-parameter is a new run, never a cached one.
+not enough: the runner sorts and indexes the caller's `raw.vcf.gz`, validates
+it, and writes `normalized.vcf.gz` from it with `bcftools norm` (multiallelic
+records split, indels left-aligned against the reference).
+
+`runtime.existing_output_policy` says what happens when the output directory
+already holds files. `reuse` reuses a complete bundle whose execution
+fingerprint matches, and **refuses** (`EXISTING_RUN_NOT_REUSABLE`) one that is
+incomplete or was run with other parameters: point `--output-dir` elsewhere,
+or set `replace`, which deletes the directory and runs again. `fail` refuses
+any non-empty directory (`OUTPUT_DIRECTORY_EXISTS`). A changed parameter is
+never served from a cache.
 
 Each wrapper's managed mode is the same call:
 
@@ -55,7 +76,9 @@ Each wrapper's managed mode is the same call:
   --output-dir results/example_run/join_per_sample/<sample>
 ```
 
-Runs on one machine are serialized by `results/.caller_execution.lock`.
+Managed runs started from the same study root are serialized by
+`results/.caller_execution.lock`, relative to the working directory; runs from
+another study, or another working directory, do not wait on it.
 
 ## The callers one by one
 
@@ -131,13 +154,15 @@ Used by the population DeepVariant + GLnexus runner, inside the container:
 ## The repeat catalog
 
 join_per_sample segments the genome against a tandem-repeat catalog built from
-the exact reference it calls against. Build one per reference, once (about six
-minutes for GRCh38), and declare it as `references.<name>.repeat_catalog` in
+the exact reference it calls against. Build one per reference, once (under two
+minutes for GRCh38 at the default `--threads 1`, plus the first release build
+of pop_var_caller), and declare it as `references.<name>.repeat_catalog` in
 the machine configuration. It binds to that reference's contig digests and is
 not portable between machines with different references; keep it under the
 study's `data/`.
 
 ```bash
+mkdir -p data/repeat_catalogs    # create the output directory first
 ../snp_caller_benchmark/scripts/run_join_per_sample.sh repeat-catalog \
   --reference /workspace/source/genomes/<reference>.fa \
   --output /workspace/data/repeat_catalogs/<reference>.repeats.parquet

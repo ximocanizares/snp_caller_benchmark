@@ -17,15 +17,15 @@ SNP_PIPELINE_WORKSPACE_ROOT="$PWD" ../snp_caller_benchmark/scripts/run_trio_dash
 
 | Launcher | Notebook | Container | Port (variable) | Reads |
 | --- | --- | --- | --- | --- |
-| `run_trio_dashboards.sh` | `trio_dashboard.py` | `giab-marimo-trio` | 2718 (`GIAB_TRIO_DASHBOARD_PORT`) | `<results>/trio_benchmark/tables/`: `accuracy_with_baseline.tsv` or `accuracy.tsv`, `quality.tsv`, `false_negative_snps.tsv`, the QUAL and GQ tables |
+| `run_trio_dashboards.sh` | `trio_dashboard.py` | `giab-marimo-trio` | 2718 (`GIAB_TRIO_DASHBOARD_PORT`) | `<results>/trio_benchmark/tables/`: `accuracy_with_baseline.tsv` or `accuracy.tsv`, `quality.tsv`, the QUAL and GQ tables; and `results/trio_benchmark/tables/false_negative_snps.tsv`, always study-relative |
 | | `trio_summary_dashboard.py` | `giab-marimo-summary` | 2719 (`GIAB_TRIO_SUMMARY_PORT`) | the `trio_summary_*.tsv` tables ([trio_summary.md](trio_summary.md)) |
-| `run_mendelian_dashboard.sh` | `mendelian_dashboard.py` | `giab-marimo-mendelian` | 2720 (`SNP_PIPELINE_MENDELIAN_DASHBOARD_PORT`) | `<results>/trio_benchmark/tables/mendelian_parts/` ([mendelian.md](mendelian.md)) |
+| `run_mendelian_dashboard.sh` | `mendelian_dashboard.py` | `giab-marimo-mendelian` | 2720 (`SNP_PIPELINE_MENDELIAN_DASHBOARD_PORT`) | `<results>/trio_benchmark/tables/mendelian.tsv` and `mendelian_parts/` ([mendelian.md](mendelian.md)) |
 | `run_repeatability_dashboard.sh` | `repeatability_dashboard.py` | `giab-marimo-repeatability` | 2721 (`SNP_PIPELINE_REPEATABILITY_DASHBOARD_PORT`) | `results/repeatability/*/tables/` ([repeatability.md](repeatability.md)) |
 | `run_population_dashboard.sh` | `population_dashboard.py` | `giab-marimo-ibs` | 2722 (`SNP_PIPELINE_POPULATION_DASHBOARD_PORT`) | `results/ibs_population_benchmark/` ([population.md](population.md)) |
 | `run_caller_version_dashboard.sh` | `caller_version_dashboard.py` | `giab-marimo-caller-version` | 2723 (`SNP_PIPELINE_CALLER_VERSION_DASHBOARD_PORT`) | `<results>/trio_benchmark/tables/caller_version_comparison.tsv` ([caller_version_comparison.md](caller_version_comparison.md)) |
 
-`<results>` is the machine configuration's results root; the other pages read
-`results/...` relative to the study.
+`<results>` is the machine configuration's results root; `results/...` is
+relative to the study, whatever the results root.
 
 - **Without `SNP_PIPELINE_WORKSPACE_ROOT` a launcher mounts the toolkit**,
   which holds no results.

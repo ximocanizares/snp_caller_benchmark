@@ -46,8 +46,9 @@ create now; otherwise it refuses, and you run `down`, then `up`.
 are not there, and the error names the file, not the mount.
 
 When the container starts, its entrypoint runs `uv sync --frozen` in
-`/workspace`, against the study's `uv.lock`. A study without a committed
-`uv.lock` is not synced.
+`/workspace`, against the study's `uv.lock`. A workspace without both
+`pyproject.toml` and `uv.lock` is not synced; commit the lock, so every
+machine's container installs the same environment.
 
 ## The other commands
 

@@ -2,8 +2,10 @@
 
 Region files, coverage subsamples, regional CRAMs and VCFs: the inputs the
 benchmarks read, built from the downloads ([downloads.md](downloads.md)).
-Every tool here takes explicit paths; none has a default location. The
-container form is shown for tools that need samtools or bcftools.
+Every tool here takes explicit paths, and the locations that matter --
+inputs, outputs -- have no default; the few defaults there are are named
+below. Commands are shown in container form, which is where samtools and
+bcftools are; the pure-Python ones also run on the host with `uv run`.
 
 ## Region files and their pins
 
@@ -33,13 +35,17 @@ awk '{ s += $3 - $2 } END { print s }' <regions.bed>
 ```
 
 `uv run python -m snp_pipeline.project_config --check` compares every pinned
-name with the file the machine configuration names for it and refuses a
-changed checksum (`INTERVAL_CHECKSUM_MISMATCH`) or extent
-(`INTERVAL_EXTENT_MISMATCH`). The coverage benchmark, the repeatability runner
-and the HipSTR loci build check the BEDs they read the same way. A region file
-whose checksum changes is a different experiment: bump its entry in the same
-commit as whatever regenerated it. A name the manifest does not pin is not
-checked, and the runners say so.
+name that the machine configuration also declares under `intervals`, with an
+existing file, against that file, and refuses a changed checksum
+(`INTERVAL_CHECKSUM_MISMATCH`) or extent (`INTERVAL_EXTENT_MISMATCH`). A
+pinned name the machine does not declare, or whose file is absent, is not
+checked. Among the runners, only the coverage benchmark
+(`run_coverage_benchmarks.py`) checks the BEDs it reads the same way, before
+any hap.py work, and prints a `NOTE` for a BED no interval names; the
+repeatability runner and the HipSTR loci build do not (the loci build records
+each BED's sha256), so run `--check` before them. A region file whose checksum
+changes is a different experiment: bump its entry in the same commit as
+whatever regenerated it.
 
 ## GIAB regions
 
@@ -98,8 +104,11 @@ podman exec snp-pipeline-dev uv run python -m snp_pipeline.coverage \
   --output-format bam
 ```
 
-Outputs are `<output-dir>/<sample>.<coverage>x.seed<seed>.<bam|cram>` with
-their index and a `.coverage.json` record. Without `--target-coverage` the
+Outputs are `<output-dir>/<sample>.<label>.seed<seed>.<bam|cram>` with their
+index and a coverage record, `<sample>.<label>.seed<seed>.coverage.json` for a
+CRAM and `<sample>.<label>.seed<seed>.bam.coverage.json` for a BAM; labels
+look like `5x` or `2p5x`. The whole alignment is downsampled; the BED is only
+where coverage is measured. Without `--target-coverage` the
 targets are 5, 10, 20 and 30; without `--seed`, 42. One seed is enough for a
 pilot; several give the final uncertainty bands. The coverage and
 repeatability runners read these through the machine configuration's
@@ -111,10 +120,13 @@ where that template points, in the format it names.
 toolkit's directory first, so relative paths resolve against the toolkit, not
 the study; call the module as above.
 
-`scripts/prepare_giab_regional_coverage_crams.sh` (the coverage robustness
-runner's alignment preparation) still carries one study's sample list, input
-names and layout and also changes into the toolkit's directory: prepare the
-alignments with the module instead.
+`scripts/prepare_giab_regional_coverage_crams.sh` is a different thing: it
+keeps only the reads inside each sample's confident BED (`samtools view -L`)
+and writes `<sample>.<label>.seed<seed>.regions.cram`. It still carries one
+study's sample list, input names and layout and changes into the toolkit's
+directory first, so it does not work from a study. The coverage robustness
+runner nevertheless calls it for every missing alignment unless given
+`--no-prepare-alignments`: prepare the alignments with the module instead.
 
 ### A random coverage per alignment
 
@@ -140,7 +152,8 @@ podman exec snp-pipeline-dev ../snp_caller_benchmark/scripts/build_subsample_cra
 ```
 
 It samples with seed 42, drops repeated tags from the `@RG` header lines,
-indexes the output and writes `<output>.count.txt` and `<output>.stats` beside it.
+indexes the output and writes `<output without .cram>.count.txt` and
+`<output without .cram>.stats` beside it.
 
 ### Contamination
 
@@ -163,10 +176,11 @@ the mixture.
 
 ### Reads overlapping a BED, from a directory of CRAMs
 
-Smaller, coordinate-sorted, indexed CRAMs from every indexed `*.cram` in a
+Smaller, coordinate-sorted, indexed CRAMs from every `*.cram` in a
 directory, with only mapped reads overlapping the BED and each original header
-kept. Inputs are never modified; existing outputs are refused unless
-`--force`:
+kept. Every CRAM must have its `.crai`: one without aborts the run
+(`CRAM_INPUT_INDEX_MISSING`). Inputs are never modified; existing outputs are
+refused unless `--force`:
 
 ```bash
 podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/extract_cram_regions.py \
@@ -232,7 +246,11 @@ podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/selec
 
 It writes `bams/`, `vcfs/` and `metadata/` under `--output-dir`;
 `metadata/selected_samples.txt` records the selection. `--sample` (repeatable)
-restricts the eligible samples before the draw. Inside the container, every
+restricts the eligible samples before the draw. `--vcf-glob` defaults to
+`*.recalibrated_variants.vcf.gz` (the 1000 Genomes per-chromosome callsets),
+and `--reference-fasta` to
+`source/1000_genomes/genome/GRCh38_full_analysis_set_plus_decoy_hla.fa`, one
+study's layout: pass it. Inside the container, every
 directory a `source/` symlink points into has to be mounted
 (`container.data_mounts`).
 
@@ -296,10 +314,19 @@ podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/prepa
 
 `preflight` reports the plan, `run` extracts (`--jobs`,
 `--threads-per-job`, `--force`), `verify` audits the outputs. The run config
-(`schema_version: ibs-selected-bed-crams-config-v1`) names `reference_fasta`,
-`regions_bed` with `expected_regions_sha256`, `expected_interval_count` and
-`expected_selected_bases`, the `collections` (each an `input_dir`,
-`output_dir` and `filename_glob`), `expected_sample_count`, `runtime`
-(`jobs`, `samtools_threads_per_job`, `max_total_threads`) and `tools`. The
-toolkit ships no example of it yet. Pass `--config`: its default is one
-study's file name. Sample names are expected to match `HG<digits>.`.
+(`schema_version: ibs-selected-bed-crams-config-v1`) is checked strictly, as
+the one study that uses it needs it:
+
+- `reference_fasta`, and `regions_bed` with `expected_regions_sha256`,
+  `expected_interval_count` and `expected_selected_bases`; the BED must be
+  sorted in reference order, non-overlapping, and cover exactly `chr1` to
+  `chr22`;
+- `collections`: exactly two, named `random_coverage` and `contaminated`,
+  each an `input_dir`, an `output_dir` that must be `<input_dir>/selected_bed`,
+  and a `filename_glob` ending in `.cram`; each collection must hold exactly
+  `expected_sample_count` CRAMs, each with its `.crai`, named `HG<digits>.`...;
+- `runtime` (`jobs`, `samtools_threads_per_job`, `max_total_threads`) and
+  `tools`.
+
+The toolkit ships no example of it yet. Pass `--config`: its default is one
+study's file name.

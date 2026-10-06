@@ -43,7 +43,13 @@ launcher takes the toolkit as the workspace, and would read its configuration
 and write its results there.
 
 - `--sample` and `--caller` narrow the run config; they cannot add to it.
-- `--manifests-only` writes the manifests and runs nothing.
+  The tables below, however, need every caller of HG002, HG003 and HG004 with
+  all three replicates, so a narrowed experiment cannot be tabulated until the
+  rest has run.
+- `--manifests-only` runs no caller, but writes the manifests,
+  `experiment.json` and its provenance, and still draws any missing shared
+  alignment; with `--no-prepare-alignments` as well, a missing alignment is
+  refused (`REPEATABILITY_ALIGNMENT_MISSING`).
 - `--machine-config` names the machine configuration; `--output-root`
   overrides where the experiment goes; `--no-prepare-alignments`, `--threads`,
   `--container-name`, `--container-python` and `--force` are the rest
@@ -70,8 +76,12 @@ podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build
 `--config config/<repeatability>.yaml` can stand in for `--runs-dir` (the
 runs are then `<results>/repeatability/<coverage>x.seed<seed>/runs` on this
 machine), and `--output-dir` defaults to `tables/` beside the runs. Every row
-is labelled with the coverage and seed of the runner's `experiment.json`
-beside the runs; a `--coverage` that contradicts it is refused.
+carries the coverage of the runner's `experiment.json` beside the runs (the
+rows have no seed column; the seed is recorded in the dashboard tables'
+sidecars); a `--coverage` that contradicts it is refused. The builder reads
+every caller (freebayes, gatk, deepvariant, join_per_sample) of HG002, HG003
+and HG004, three replicates each, and refuses with the count of missing VCFs
+if any is absent.
 
 It writes `repeatability.tsv`, `repeatability_pairs.tsv` and
 `repeatability_variants.tsv` at the requested thresholds (`--filter-mode`,
@@ -90,9 +100,9 @@ for smaller tables.
 
 `repeatability_variants.tsv` is deprecated. Every row of it is derivable from
 `repeatability_variant_detail.parquet`, which also carries each replicate's
-`FILTER` and so answers both filter modes, at a tenth of the size (36 MB
-against 3.7 MB on a 1.1M-call run). Stop reading it; it will stop being
-written.
+`FILTER` and so answers both filter modes, at about a tenth of the size
+(7.54 MB against 0.70 MB on the run the module documents). Stop reading it;
+it will stop being written.
 
 ## Dashboard
 
@@ -110,10 +120,8 @@ precomputed row rather than re-deriving SNP/INDEL Jaccard, genotype
 concordance and 1/3, 2/3 or 3/3 variant presence. Without the tables it says
 which are missing and prints the command, and draws nothing.
 
-The QUAL control moves along the grid. Because the grid is drawn at ranks of
-the alleles it is finest where the alleles are: at 200 points the displacement
-from a freely chosen threshold is at most about 2.7 QUAL over the range
-thresholds are actually set in, and it is coarse only in the far tail above
-about QUAL 1000, where under 1% of the alleles lie. An experiment with no
+The QUAL control moves along the grid, not freely. Because the grid is drawn
+at ranks of the alleles it is finest where the alleles are and coarse only in
+the sparse high-QUAL tail. An experiment with no
 `experiment.json` is labelled 30x seed 42 and HG002, HG003 and HG004 by the
 page's fallback.
