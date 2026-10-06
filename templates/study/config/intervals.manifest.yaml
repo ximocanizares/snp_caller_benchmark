@@ -1,0 +1,20 @@
+# Identity of the region files this study measures over.
+#
+# The files themselves are data and live outside git, where each machine keeps
+# its own copy; config/machine.local.yaml names each under `intervals`. What a
+# commit records is WHICH regions an experiment measured: for each name, the
+# file's SHA-256 and its extent (non-header lines, distinct contigs, and the
+# summed end - start). `python -m snp_pipeline.project_config --check` compares
+# every pinned name with the file the machine names for it. See the toolkit's
+# config/intervals.manifest.example.yaml.
+#
+# A region file whose checksum stops matching is a different experiment, not a
+# corrected one. Bump its entry in the same commit as whatever regenerated it.
+#
+# intervals:
+#   my_regions:
+#     sha256: <sha256sum of the BED>
+#     intervals: <lines>
+#     contigs: <distinct contigs>
+#     bases: <sum of end - start>
+intervals: {}

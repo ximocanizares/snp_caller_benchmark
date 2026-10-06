@@ -42,3 +42,6 @@ testpaths = ["tests"]
 [tool.ruff]
 line-length = 100
 target-version = "py313"
+# A new study's files, not this project's: its pyproject.toml carries its own
+# [tool.ruff], which would otherwise make ruff file a cache inside the template.
+extend-exclude = ["templates"]

@@ -7,7 +7,8 @@ or ~/devel/... is a guess that is right on one machine and, on the other,
 reads or writes somewhere nobody chose. Examples use /path/to/... instead.
 
 The scan covers what runs, or is copied to configure a run: src/, scripts/,
-marimo/ and the example configurations. Documentation and tests are left out:
+marimo/, the example configurations and templates/, which every new study
+starts from. Documentation and tests are left out:
 they may name a path to explain it, and the tests build layouts of their own.
 In a git checkout it reads the tracked files; elsewhere -- an exported tree, a
 worktree mounted without its repository -- it walks the same directories.
@@ -24,7 +25,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-SCANNED_DIRECTORIES = ("src", "scripts", "marimo")
+SCANNED_DIRECTORIES = ("src", "scripts", "marimo", "templates")
 # A git pathspec, whose `*` also matches `/`: config/manifests/ is included.
 SCANNED_EXAMPLES = "config/*.example.yaml"
 # A user's or a disk's absolute path: /home, /media, /mnt (WSL's /mnt/c too) and
@@ -46,6 +47,7 @@ KNOWN_FILES = (
     "src/snp_pipeline/project_config.py",
     "marimo/trio_dashboard.py",
     "config/machine.example.yaml",
+    "templates/study/pyproject.toml",
 )
 
 
@@ -137,6 +139,7 @@ def test_without_git_the_same_directories_are_walked(tmp_path: Path, monkeypatch
         "marimo/notebook.py": "x = 2\n",
         "config/machine.example.yaml": "a: 1\n",
         "config/manifests/manifest.example.yaml": "b: 2\n",
+        "templates/study/pyproject.toml": "c = 3\n",
         # Left out: not scanned, or not source.
         "config/machine.local.yaml": "root: /media/someone\n",
         "tests/test_x.py": "'/home/someone'\n",
@@ -154,6 +157,7 @@ def test_without_git_the_same_directories_are_walked(tmp_path: Path, monkeypatch
         "marimo/notebook.py",
         "config/machine.example.yaml",
         "config/manifests/manifest.example.yaml",
+        "templates/study/pyproject.toml",
     }
 
     # Not a repository, and then no git at all: both fall back to the walk.

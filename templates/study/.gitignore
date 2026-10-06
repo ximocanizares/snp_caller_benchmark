@@ -1,0 +1,23 @@
+# Python environment artifacts
+.venv/
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+*.py[cod]
+
+# Marimo session state
+__marimo__/
+
+# Each machine's own configuration: where it keeps its data
+config/*.local.yaml
+# Caller manifests name one machine's paths and one run's parameters
+config/manifests/
+
+# Region files are data: their identity lives in
+# config/intervals.manifest.yaml, their content on each machine.
+config/intervals/
+
+# The data lifecycle: inputs (read-only), derived data and results
+source/
+data/
+results/

@@ -1,0 +1,36 @@
+# This project is a study, not a package: it carries the run configurations,
+# plans and launchers that pin one benchmark's invariants. The tooling it runs
+# lives in snp-caller-benchmark, which it declares as a dependency. Nothing here
+# is built or installed, so there is no build backend.
+[project]
+name = "{{study_name}}"
+version = "0.1.0"
+description = "A germline SNP/INDEL caller benchmark study"
+readme = "README.md"
+# The toolkit's own pin. uv refuses an editable path dependency whose
+# requires-python this project does not satisfy, so the two must be one.
+requires-python = "==3.13.12"
+dependencies = [
+  # Editable while the toolkit's interfaces still move: a caller rewrite or a
+  # schema bump should not need a release on both sides to be tried here.
+  "snp-caller-benchmark",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3.0",
+  "ruff>=0.6.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+# The toolkit checkout sits beside this study, under exactly this name: the
+# development container mounts it at /snp_caller_benchmark for this path to
+# resolve from /workspace.
+snp-caller-benchmark = { path = "../snp_caller_benchmark", editable = true }
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
