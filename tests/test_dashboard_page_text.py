@@ -136,6 +136,28 @@ def test_the_mendelian_prose_quotes_no_study_figures(tmp_path: Path) -> None:
     assert "1.75x" not in page
 
 
+def test_the_mendelian_page_lists_a_caller_the_toolkit_does_not_know(tmp_path: Path) -> None:
+    """Every caller of mendelian.tsv is the page's, the toolkit's own or not;
+    the truth trio is drawn apart from them."""
+    results = tmp_path / "results_root"
+    tables = results / "trio_benchmark" / "tables"
+    tables.mkdir(parents=True)
+    write_mendelian_tsv(
+        [
+            _mendelian_record("run_alpha", "gatk"),
+            _mendelian_record("run_alpha", "a_study_caller"),
+            _mendelian_record("run_alpha", "truth"),
+        ],
+        tables / "mendelian.tsv",
+    )
+
+    page = _unescaped(_export("mendelian_dashboard.py", tmp_path, results))
+
+    assert "callers in the table: <strong>2</strong>" in page
+    # Its tables are looked for, and reported missing, like any other caller's.
+    assert "a_study_caller" in page
+
+
 _ASHKENAZI = re.compile(r"HG00[234]")
 
 
