@@ -200,18 +200,28 @@ def psp_record(
     non_reference: int = 0,
     kind: str = "generic",
     observations: tuple[tuple[str, int], ...] = (),
+    partial: int = 0,
+    without_observation: int = 0,
     mapq: float = 60.0,
 ) -> list[str]:
+    """One stored record: its complete observations, and ``partial`` reads that
+    ran out inside it, as inspect-psp writes them."""
     head = (
         f"{CHROM}\t{start}\t{end}\t{kind}\t\t\t\t{bases(start, end)}\t{non_reference}\t"
-        f"{compared}\t0\t0\tdecoded"
+        f"{compared}\t{without_observation}\t0\tdecoded"
     )
     if not observations:
         observations = ((bases(start, end), compared),)
-    return [
+    rows = [
         f"{head}\t{observed}\tcomplete\t\tHG002\t{count}\t{count // 2}\t-10.0\t{mapq:.2f}\t0.00"
         for observed, count in observations
     ]
+    if partial:
+        rows.append(
+            f"{head}\t{bases(start, start)}\tpartial\t0-1\tHG002\t{partial}\t{partial // 2}\t"
+            f"-5.0\t{mapq:.2f}\t0.00"
+        )
+    return rows
 
 
 def psp_everywhere(compared: int = 90, *, skip: tuple[int, int] = (160, 320)) -> list[str]:

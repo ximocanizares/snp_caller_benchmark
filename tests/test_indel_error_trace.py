@@ -20,10 +20,12 @@ def _classify(happy_lines, explain_rows, psp_rows, *, mean_depth=fx.MEAN_DEPTH):
     lines = trace.parse_happy_vcf(fx.happy_vcf(happy_lines), source="happy")
     evidence = trace.SampleEvidence(
         sample_id=SAMPLE,
-        explain_rows=trace.parse_explain_loci(fx.explain_text(explain_rows), source="explain"),
+        explain_rows=trace.parse_explain_loci(
+            fx.explain_text(explain_rows), source="explain"
+        ).rows,
         psp=trace.parse_inspect_psp(fx.inspect_text(psp_rows), source="psp"),
         mean_depth=mean_depth,
-        truth_indels=tuple(trace.truth_indels(lines)),
+        truth_variants=tuple(trace.truth_variants(lines)),
     )
     return trace.classify_sample(
         trace.happy_indel_errors(lines), evidence, strata=fx.strata(), placer=placer
@@ -83,6 +85,10 @@ def test_an_explain_loci_column_version_this_build_does_not_know_is_refused() ->
     assert caught.value.code == "EXPLAIN_LOCI_COLUMNS_VERSION_UNKNOWN"
 
 
+def test_the_explain_loci_version_is_the_files() -> None:
+    assert trace.parse_explain_loci(fx.explain_text([]), source="x").columns_version == "1"
+
+
 # -- hap.py ------------------------------------------------------------------------------
 
 
@@ -102,6 +108,7 @@ def test_errors_are_the_indel_fn_and_fp_in_confident_regions_genotype_errors_inc
     errors = trace.happy_indel_errors(lines)
     assert [(e.decision, e.pos, e.bk) for e in errors] == [("FN", 21, "am"), ("FP", 21, "am")]
     assert [line.pos for line in trace.truth_indels(lines)] == [21, 40, 70]
+    assert [line.pos for line in trace.truth_variants(lines)] == [21, 40, 60, 70]
 
 
 def test_errors_that_are_not_the_ones_the_summary_counts_are_refused() -> None:
@@ -355,3 +362,174 @@ def test_the_cause_summary_keeps_a_cause_apart_per_diagnosis() -> None:
         ("genotype_error", "tract_boundary"): ("1", "1", "1"),
         ("not_called", "tract_boundary"): ("1", "1", "0"),
     }
+
+
+
+# -- sites -------------------------------------------------------------------------------
+
+
+def test_an_fp_joins_the_fn_at_its_own_position_before_any_fn_whose_locus_holds_it() -> None:
+    """Two FNs in one locus, and the FP at the second one's position."""
+    first, second = fx.insertion(51, "AG"), fx.deletion(54, 1)
+    explain = fx.called_locus(
+        51, 58, alleles={fx.bases(51, 58): "kept_as_candidate_0", "X": "kept_as_candidate_1"},
+        reads={"X": 80}, genotype="0/1",
+    )
+    sites = _classify(
+        [
+            fx.happy_line(first, truth_gt="0/1"),
+            fx.happy_line(second, truth_gt="1/1", query_gt="0/1", query_bd="FP", bk="am"),
+        ],
+        explain,
+        fx.psp_record(51, 58),
+    )
+    members = {site.primary.pos: [(e.decision, e.pos) for e in site.members] for site in sites}
+    assert members == {51: [("FN", 51)], 54: [("FN", 54), ("FP", 54)]}
+
+
+# -- the truth allele at its locus ---------------------------------------------------------
+
+
+def test_a_tract_indel_anchored_on_the_base_before_the_tract_is_found_among_its_alleles() -> None:
+    inside = fx.deletion(100, 4)  # anchored on R1's last base, deleting the tract's CACA
+    site = _only(
+        _classify(
+            [fx.happy_line(inside, truth_gt="0/1", query_gt="1/1", query_bd="FP", bk="am")],
+            fx.called_locus(
+                *fx.TRACT, kind="repeat_tract",
+                alleles={fx.bases(*fx.TRACT): "kept_as_candidate_0",
+                         "CA" * 13: "kept_as_candidate_1"},
+                reads={"CA" * 13: 70}, genotype="1/1",
+            ),
+            fx.psp_record(*fx.TRACT, kind="repeat_tract"),
+        )
+    )
+    assert site.evidence["truth_allele_status"] == "kept_as_candidate_1"
+
+
+def test_the_truth_allele_carries_every_truth_variant_of_its_haplotype_in_the_locus() -> None:
+    insertion = fx.insertion(51, "AG")
+    snp = (53, fx.bases(53, 53), "A" if fx.bases(53, 53) != "A" else "C")
+    reference = fx.bases(51, 58)
+    haplotype = reference[0] + "AG" + reference[1] + snp[2] + reference[3:]
+    site = _only(
+        _classify(
+            [
+                fx.happy_line(insertion, truth_gt="1/1", query_gt="0/1", query_bd="FP", bk="am"),
+                fx.happy_line(snp, truth_gt="1/1", truth_bd="TP", query_gt="1/1",
+                              query_bd="TP", vtype="SNP"),
+            ],
+            fx.called_locus(
+                51, 58,
+                alleles={reference: "kept_as_candidate_0", "X": "kept_as_candidate_1",
+                         haplotype: "kept_as_candidate_2"},
+                reads={reference: 20, haplotype: 70}, genotype="0/2",
+            ),
+            fx.psp_record(51, 58),
+        )
+    )
+    assert site.evidence["truth_allele_status"] == "kept_as_candidate_2"
+
+
+# -- every other cause -------------------------------------------------------------------
+
+
+def _kept(start, end, variant, *, genotype, outcome, filter_value="PASS"):
+    pos, ref, alt = variant
+    reference = fx.bases(start, end)
+    offset = pos - start
+    with_alt = reference[:offset] + alt + reference[offset + len(ref):]
+    return fx.called_locus(
+        start, end, alleles={reference: "kept_as_candidate_0", with_alt: "kept_as_candidate_1"},
+        reads={reference: 60, with_alt: 30}, genotype=genotype, outcome=outcome,
+        filter_value=filter_value,
+    )
+
+
+def test_a_kept_allele_written_with_a_filter_is_filtered() -> None:
+    variant = fx.deletion(31, 2)
+    explain = _kept(31, 33, variant, genotype="0/1", outcome="written", filter_value="lowDepth")
+    site = _only(_classify([fx.happy_line(variant)], explain, fx.psp_record(31, 33)))
+    assert (site.diagnosis, site.cause) == ("not_called", "filtered")
+
+
+def test_a_kept_allele_genotyped_hom_ref_is_a_genotype_error() -> None:
+    variant = fx.deletion(31, 2)
+    explain = _kept(31, 33, variant, genotype="0/0", outcome="not_written")
+    site = _only(_classify([fx.happy_line(variant)], explain, fx.psp_record(31, 33)))
+    assert (site.diagnosis, site.cause) == ("genotype_error", "genotyped_hom_ref")
+
+
+def test_a_kept_allele_genotyped_with_it_and_not_written_is_not_genotyped_hom_ref() -> None:
+    variant = fx.deletion(31, 2)
+    explain = _kept(31, 33, variant, genotype="0/1", outcome="not_written")
+    site = _only(_classify([fx.happy_line(variant)], explain, fx.psp_record(31, 33)))
+    assert (site.diagnosis, site.cause) == ("not_called", "kept_not_written")
+
+
+def test_a_locus_over_the_depth_ceiling_is_not_called() -> None:
+    variant = fx.deletion(41, 3)
+    site = _only(_classify([fx.happy_line(variant)], fx.dropped(41, 44, "over_depth_ceiling"),
+                           fx.psp_record(41, 44)))
+    assert (site.diagnosis, site.cause) == ("not_called", "over_depth_ceiling")
+
+
+def test_a_locus_with_nobody_to_call_is_set_aside() -> None:
+    variant = fx.deletion(41, 3)
+    site = _only(_classify([fx.happy_line(variant)], fx.dropped(41, 44, "nobody_to_call"),
+                           fx.psp_record(41, 44)))
+    assert (site.diagnosis, site.cause) == ("not_called", "set_aside")
+
+
+def test_a_het_called_homalt_says_so() -> None:
+    variant = fx.deletion(31, 2)
+    explain = _kept(31, 33, variant, genotype="1/1", outcome="written")
+    site = _only(_classify(
+        [fx.happy_line(variant, truth_gt="0/1", query_gt="1/1", query_bd="FP", bk="am")],
+        explain, fx.psp_record(31, 33),
+    ))
+    assert (site.diagnosis, site.cause) == ("genotype_error", "het_called_homalt")
+
+
+def test_a_call_the_truth_lacks_is_a_false_allele() -> None:
+    variant = fx.deletion(31, 2)
+    explain = _kept(31, 33, variant, genotype="0/1", outcome="written")
+    site = _only(_classify(
+        [fx.happy_line(variant, truth_gt=".", truth_bd=".", query_gt="0/1", query_bd="FP")],
+        explain, fx.psp_record(31, 33),
+    ))
+    assert (site.diagnosis, site.cause, site.primary.decision) == (
+        "genotype_error", "false_allele", "FP",
+    )
+
+
+def test_any_other_wrong_genotype_is_genotype_other() -> None:
+    variant = fx.deletion(31, 2)
+    explain = _kept(31, 33, variant, genotype="0/1", outcome="written")
+    site = _only(_classify(
+        [fx.happy_line(variant, truth_gt="0/1", query_gt="1/2", query_bd="FP", bk="am",
+                       alts=f"{variant[2]},{variant[1]}T")],
+        explain, fx.psp_record(31, 33),
+    ))
+    assert (site.diagnosis, site.cause) == ("genotype_error", "genotype_other")
+
+
+# -- depth -------------------------------------------------------------------------------
+
+
+def test_depth_counts_the_reads_that_ran_out_inside_a_record_not_only_the_compared_ones() -> None:
+    """A tract record compares only the reads spanning it; the rest are partial."""
+    variant = fx.deletion(41, 3)
+    site = _only(_classify(
+        [fx.happy_line(variant)], fx.quiet(38, 47),
+        fx.psp_record(41, 44, compared=10, partial=70, without_observation=10),
+    ))
+    assert site.cause == "evidence_not_in_reads"
+    assert site.evidence["psp_depth"] == "90"
+
+
+def test_an_event_with_no_psp_record_outside_bundles_and_satellites_was_not_stored() -> None:
+    variant = fx.deletion(41, 3)
+    site = _only(_classify([fx.happy_line(variant)], fx.quiet(38, 47), fx.psp_record(10, 12)))
+    assert (site.diagnosis, site.cause) == ("missing_data", "not_stored")
+    assert site.evidence["psp_depth"] == "."

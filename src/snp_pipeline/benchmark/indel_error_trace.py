@@ -111,6 +111,10 @@ DIAGNOSES = (MISSING_DATA, NOT_CALLED, GENOTYPE_ERROR)
 CAUSES: Mapping[str, tuple[str, str]] = {
     "almost_no_reads": (MISSING_DATA, "depth or quiet: almost no reads"),
     "evidence_not_in_reads": (MISSING_DATA, "depth or quiet: the evidence is not in the reads"),
+    "not_stored": (
+        MISSING_DATA,
+        "no psp record over the event, outside bundles and satellites",
+    ),
     "no_locus_repeat_cluster": (
         NOT_CALLED,
         "no locus built: repeat cluster without clean flanks",
@@ -135,17 +139,24 @@ CAUSES: Mapping[str, tuple[str, str]] = {
     "homalt_called_het_low_depth": (GENOTYPE_ERROR, "GT wrong: homalt called het at low depth"),
     "het_called_homalt": (GENOTYPE_ERROR, "GT wrong: het called homalt"),
     "genotyped_hom_ref": (GENOTYPE_ERROR, "GT wrong: allele kept, genotyped 0/0"),
+    "kept_not_written": (
+        NOT_CALLED,
+        "allele kept and genotyped, record not written",
+    ),
     "false_allele": (GENOTYPE_ERROR, "called an allele the truth does not carry"),
     "genotype_other": (GENOTYPE_ERROR, "GT wrong: other"),
 }
 UNCLASSIFIED = "unclassified"
 UNCLASSIFIED_LABEL = "no rule of this build matched"
 
-# A locus whose psp records compared fewer reads than this share of the run's
-# own mean per locus (the `reads a locus compared with the reference` the
-# calling report prints per sample) is at low depth. A quarter separates the
-# manual trace's cases by a wide margin: about 2 and 27 reads at a 300x run
-# against about 150 and more elsewhere.
+# A site whose psp records hold fewer reads than this share of the run's own
+# mean per locus (the `reads a locus compared with the reference` the calling
+# report prints per sample) is at low depth. A record's reads are every read
+# it stored an observation of, complete or partial, and those that showed
+# nothing there (`reads_without_observation`): a repeat tract compares only the
+# reads spanning it, so its `reads_compared_with_reference` alone would read a
+# deep tract as shallow. A quarter separates the manual trace's cases by a
+# wide margin: about 2 and 27 reads at a 300x run against 150 and more.
 LOW_DEPTH_FRACTION = 0.25
 # Bases either side of an error's event the re-run explains and inspects.
 WINDOW_PAD_BASES = 10
@@ -173,6 +184,7 @@ class PspRow:
     locus_kind: str
     non_reference_reads: int
     reads_compared: int
+    reads_without_observation: int
     reads_discarded_by_cap: int
     observed_bases: str
     witness: str
@@ -252,6 +264,7 @@ def parse_inspect_psp(text: str, *, source: str) -> InspectPsp:
                     locus_kind=values[index["locus_kind"]],
                     non_reference_reads=int(values[index["non_reference_reads"]]),
                     reads_compared=int(values[index["reads_compared_with_reference"]]),
+                    reads_without_observation=int(values[index["reads_without_observation"]]),
                     reads_discarded_by_cap=int(values[index["reads_discarded_by_cap"]]),
                     observed_bases=values[index["observed_bases"]],
                     witness=values[index["witness"]],
@@ -312,7 +325,13 @@ class ExplainRow:
         )
 
 
-def parse_explain_loci(text: str, *, source: str) -> tuple[ExplainRow, ...]:
+@dataclass(frozen=True)
+class ExplainLoci:
+    columns_version: str
+    rows: tuple[ExplainRow, ...]
+
+
+def parse_explain_loci(text: str, *, source: str) -> ExplainLoci:
     """--explain-loci's TSV, refused unless its column version is one this build reads."""
     lines = text.splitlines()
     header = _header_values(line for line in lines if line.startswith("#"))
@@ -358,7 +377,7 @@ def parse_explain_loci(text: str, *, source: str) -> tuple[ExplainRow, ...]:
                 path=source,
                 row=line_number,
             ) from exc
-    return tuple(rows)
+    return ExplainLoci(columns_version=version, rows=tuple(rows))
 
 
 @dataclass
@@ -597,6 +616,11 @@ def truth_indels(lines: Iterable[HappyLine]) -> list[HappyLine]:
     ]
 
 
+def truth_variants(lines: Iterable[HappyLine]) -> list[HappyLine]:
+    """Every truth variant hap.py saw, SNPs included, whatever it decided."""
+    return [line for line in lines if line.alleles(HAPPY_TRUTH)]
+
+
 def check_error_counts(
     errors: Sequence[HappyError], *, fn: int, fp: int, source: str
 ) -> None:
@@ -685,21 +709,138 @@ def _touched_intervals(
     return touched
 
 
-def _locus_allele(locus: ExplainLocus, pos: int, ref: str, alt: str, placer: EventPlacer):
-    """The locus's bases with the record's ALT in place, or None if the REF is not inside."""
-    if pos < locus.start or pos + len(ref) - 1 > locus.end:
+def _trim(pos: int, ref: str, alt: str) -> tuple[int, str, str]:
+    """0-based first base that differs, and the REF and ALT bases left after trimming."""
+    ref, alt = ref.upper(), alt.upper()
+    prefix = 0
+    while prefix < min(len(ref), len(alt)) and ref[prefix] == alt[prefix]:
+        prefix += 1
+    suffix = 0
+    while (
+        suffix < min(len(ref), len(alt)) - prefix
+        and ref[len(ref) - 1 - suffix] == alt[len(alt) - 1 - suffix]
+    ):
+        suffix += 1
+    return pos - 1 + prefix, ref[prefix : len(ref) - suffix], alt[prefix : len(alt) - suffix]
+
+
+def _fit_in_locus(
+    chrom: str, pos: int, ref: str, alt: str, start0: int, end0: int, placer: EventPlacer
+) -> tuple[int, int, str] | None:
+    """The change as (offset in the locus, bases removed, bases added), or None.
+
+    hap.py writes an indel left-anchored, and one in a repeat tract is often
+    anchored on the base before the tract and placed at its left end; its
+    trimmed bases are moved right, as a placement may be, until they lie
+    inside the locus (``start0``/``end0``, 0-based half-open).
+    """
+    first, removed, added = _trim(pos, ref, alt)
+    base = placer.reference.base
+    if removed and not added:
+        while first < start0 and base(chrom, first) == base(chrom, first + len(removed)):
+            removed = removed[1:] + (base(chrom, first + len(removed)) or "")
+            first += 1
+    elif added and not removed:
+        while first < start0 and base(chrom, first) == added[0]:
+            added = added[1:] + added[0]
+            first += 1
+    if first < start0 or first + len(removed) > end0:
         return None
-    bases = []
-    for position in range(locus.start, locus.end + 1):
-        base = placer.reference.base(locus.chrom, position - 1)
-        if base is None:
-            return None
-        bases.append(base)
-    reference = "".join(bases)
-    offset = pos - locus.start
-    if reference[offset : offset + len(ref)] != ref.upper():
-        return None
-    return reference[:offset] + alt.upper() + reference[offset + len(ref) :]
+    return first - start0, len(removed), added
+
+
+def _genotype_orders(genotype: str) -> list[tuple[str, ...]]:
+    tokens = _gt_tokens(genotype)
+    if "|" in genotype or len(set(tokens)) == 1:
+        return [tuple(tokens)]
+    return [tuple(tokens), tuple(reversed(tokens))]
+
+
+MAX_UNPHASED_ORDERINGS = 256
+
+
+def truth_haplotypes(
+    locus: ExplainLocus,
+    primary: HappyLine,
+    truth: Sequence[HappyLine],
+    placer: EventPlacer,
+) -> set[str]:
+    """The locus's bases on every truth haplotype that carries ``primary``'s allele.
+
+    Every truth variant over the locus is applied on the haplotypes its GT puts
+    it on; an unphased one is tried on either, so all the haplotypes it could
+    make are returned. A variant that reaches outside the locus is left out:
+    the locus cannot show it.
+    """
+    start0, end0 = locus.start - 1, locus.end
+    bases = [placer.reference.base(locus.chrom, position) for position in range(start0, end0)]
+    if any(base is None for base in bases):
+        return set()
+    reference = "".join(bases)  # type: ignore[arg-type]
+    over = [
+        line
+        for line in truth
+        if line.chrom == locus.chrom
+        and line.pos - 1 < end0
+        and line.pos - 1 + len(line.ref) >= start0
+    ]
+    if not any(line is primary for line in over):
+        over.append(primary)
+    orders = [_genotype_orders(line.truth.get("GT", ".")) for line in over]
+    combinations: list[list[tuple[str, ...]]] = [[]]
+    for choices in orders:
+        combinations = [chosen + [choice] for chosen in combinations for choice in choices]
+        if len(combinations) > MAX_UNPHASED_ORDERINGS:
+            return set()
+    haplotypes = set()
+    for chosen in combinations:
+        for copy in range(max((len(tokens) for tokens in chosen), default=0)):
+            changes = []
+            carries_primary = False
+            for line, tokens in zip(over, chosen, strict=True):
+                token = tokens[copy] if copy < len(tokens) else "0"
+                if token in ("0", "."):
+                    continue
+                fitted = _fit_in_locus(
+                    line.chrom, line.pos, line.ref, line.alts[int(token) - 1], start0, end0,
+                    placer,
+                )
+                if fitted is None:
+                    continue
+                changes.append(fitted)
+                carries_primary = carries_primary or line is primary
+            if not carries_primary:
+                continue
+            changes.sort(reverse=True)
+            sequence, limit = reference, len(reference) + 1
+            for offset, removed, added in changes:
+                if offset + removed > limit:
+                    break  # two changes over the same bases: no one haplotype holds both
+                sequence = sequence[:offset] + added + sequence[offset + removed :]
+                limit = offset
+            else:
+                haplotypes.add(sequence)
+    return haplotypes
+
+
+def _allele_statuses(
+    primary: HappyLine,
+    loci: Sequence[ExplainLocus],
+    truth: Sequence[HappyLine],
+    placer: EventPlacer,
+) -> list[tuple[ExplainLocus, str]]:
+    """Per built locus that can hold the truth allele, what the merge did with it."""
+    statuses = []
+    for locus in loci:
+        haplotypes = truth_haplotypes(locus, primary, truth, placer)
+        if not haplotypes:
+            continue
+        found = sorted(
+            (locus.alleles[haplotype] for haplotype in haplotypes if haplotype in locus.alleles),
+            key=lambda status: not status.startswith("kept"),
+        )
+        statuses.append((locus, found[0] if found else "not_assembled"))
+    return statuses
 
 
 # -- sites and their classification -----------------------------------------------------
@@ -713,7 +854,7 @@ class SampleEvidence:
     explain_rows: tuple[ExplainRow, ...]
     psp: InspectPsp
     mean_depth: float
-    truth_indels: tuple[HappyLine, ...]
+    truth_variants: tuple[HappyLine, ...]
 
 
 @dataclass
@@ -778,23 +919,32 @@ def group_sites(
     for error in errors:
         if error.decision != "FP":
             continue
-        home = None
-        for site in sites:
-            fn = site.primary
-            if fn.chrom != error.chrom:
-                continue
-            if fn.pos == error.pos:
-                home = site
-                break
-            if any(
-                locus.built
-                and locus.chrom == error.chrom
-                and _overlaps_any(locus.start, locus.end, site.spans)
-                and locus.start <= error.pos <= locus.end
-                for locus in loci
-            ):
-                home = site
-                break
+        # The FN at the FP's own position first, across every site; only then
+        # an FN whose locus holds it, so two FNs in one locus keep their own FPs.
+        home = next(
+            (
+                site
+                for site in sites
+                if (site.primary.chrom, site.primary.pos) == (error.chrom, error.pos)
+            ),
+            None,
+        )
+        if home is None:
+            home = next(
+                (
+                    site
+                    for site in sites
+                    if site.primary.chrom == error.chrom
+                    and any(
+                        locus.built
+                        and locus.chrom == error.chrom
+                        and _overlaps_any(locus.start, locus.end, site.spans)
+                        and locus.start <= error.pos <= locus.end
+                        for locus in loci
+                    )
+                ),
+                None,
+            )
         spans = event_spans(error.chrom, error.pos, error.line.ref, error.alleles, placer)
         if home is None:
             sites.append(TracedSite(_site_id(sample_id, error), error, [error], spans))
@@ -805,8 +955,14 @@ def group_sites(
     return sites
 
 
-def _median(values: Sequence[int]) -> float:
-    return float(statistics.median(values)) if values else 0.0
+def _median(values: Sequence[int]) -> float | None:
+    return float(statistics.median(values)) if values else None
+
+
+def record_depth(rows: Sequence[PspRow]) -> int:
+    """A stored record's reads: those it observed, complete or partial, and those
+    that showed nothing there."""
+    return sum(row.num_obs or 0 for row in rows) + rows[0].reads_without_observation
 
 
 def _format_number(value: float) -> str:
@@ -839,8 +995,16 @@ class _SiteFacts:
             if row.chrom == primary.chrom and _overlaps_any(row.start, row.end, self.spans):
                 records.setdefault(row.record, []).append(row)
         self.psp_records = records
-        self.depth = _median([rows[0].reads_compared for rows in records.values()])
-        self.low_depth = self.depth < LOW_DEPTH_FRACTION * evidence.mean_depth
+        self.compared = _median([rows[0].reads_compared for rows in records.values()])
+        self.depth = _median([record_depth(rows) for rows in records.values()])
+        self.low_depth = (
+            self.depth is not None and self.depth < LOW_DEPTH_FRACTION * evidence.mean_depth
+        )
+        self.allele_statuses = (
+            _allele_statuses(primary.line, self.built, evidence.truth_variants, placer)
+            if primary.decision == "FN"
+            else []
+        )
         sample = evidence.sample_id
         called = [locus for locus in self.built if locus.genotype(sample) is not None]
         carrying = [
@@ -869,8 +1033,9 @@ def _tract_boundary_at(
         return False
     return any(
         _crosses(line.chrom, line.pos, line.ref, line.alleles(HAPPY_TRUTH), locus, placer)
-        for line in evidence.truth_indels
-        if line.chrom == locus.chrom
+        for line in evidence.truth_variants
+        if line.truth.get("BVT") == "INDEL"
+        and line.chrom == locus.chrom
         and line.pos <= locus.end
         and line.pos + len(line.ref) - 1 >= locus.start - 1
     )
@@ -937,35 +1102,26 @@ def _not_called_cause(
     if outcomes & {"nobody_to_call", "bundle_set_aside"}:
         return "set_aside"
     if facts.built:
-        statuses = []
-        for locus in facts.built:
-            for alt in alts:
-                allele = _locus_allele(locus, pos, ref, alt, placer)
-                if allele is not None:
-                    statuses.append((locus, locus.alleles.get(allele, "not_assembled")))
-        kept = [(locus, status) for locus, status in statuses if status.startswith("kept")]
-        for locus, _status in kept:
+        kept = [locus for locus, status in facts.allele_statuses if status.startswith("kept")]
+        for locus in kept:
             if locus.outcome == "written" and locus.site_detail.get("filter", "PASS") != "PASS":
                 return "filtered"
+        for locus in kept:
+            genotype = genotype_alleles(locus.genotype(evidence.sample_id))
+            if genotype is not None and not any(genotype):
+                return "genotyped_hom_ref"
         if kept:
-            return "genotyped_hom_ref"
+            return "kept_not_written"
         return "allele_not_assembled"
+    if facts.depth is None:
+        return "not_stored"
     if facts.low_depth:
         return "almost_no_reads"
     return "evidence_not_in_reads"
 
 
-def _truth_allele_status(
-    site: TracedSite, facts: _SiteFacts, placer: EventPlacer
-) -> str:
-    primary = site.primary
-    statuses = []
-    for locus in facts.built:
-        for alt in primary.alleles:
-            allele = _locus_allele(locus, primary.pos, primary.line.ref, alt, placer)
-            if allele is not None:
-                statuses.append(locus.alleles.get(allele, "not_assembled"))
-    return ",".join(statuses) if statuses else "."
+def _truth_allele_status(facts: _SiteFacts) -> str:
+    return ",".join(status for _locus, status in facts.allele_statuses) or "."
 
 
 def _evidence_columns(
@@ -989,9 +1145,7 @@ def _evidence_columns(
         "explain_filter": ".",
         "explain_paralog": ".",
         "explain_reads": ".",
-        "truth_allele_status": _truth_allele_status(site, facts, placer)
-        if site.primary.decision == "FN"
-        else ".",
+        "truth_allele_status": _truth_allele_status(facts),
     }
     if locus is not None:
         genotype, detail = locus.genotypes[sample]
@@ -1014,7 +1168,10 @@ def _evidence_columns(
     columns.update(
         {
             "psp_records": str(len(facts.psp_records)),
-            "psp_reads_compared": _format_number(facts.depth),
+            "psp_depth": "." if facts.depth is None else _format_number(facts.depth),
+            "psp_reads_compared": (
+                "." if facts.compared is None else _format_number(facts.compared)
+            ),
             "psp_non_reference_reads": str(
                 max((row.non_reference_reads for row in rows), default=0)
             ),
@@ -1111,6 +1268,7 @@ ERRORS_COLUMNS = (
     "explain_reads",
     "truth_allele_status",
     "psp_records",
+    "psp_depth",
     "psp_reads_compared",
     "psp_non_reference_reads",
     "psp_reads_discarded_by_cap",

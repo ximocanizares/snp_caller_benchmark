@@ -755,7 +755,7 @@ def trace_run(
                 caller.binary, "inspect-psp", "--psp", psp, "--regions", bed, "--output", inspect,
             ]
             runner.run(inspect_argv, what=f"inspect {sample}'s psp")
-            explain_rows = trace.parse_explain_loci(
+            explained = trace.parse_explain_loci(
                 runner.read_text(explain), source=f"{sample} --explain-loci"
             )
             inspected = trace.parse_inspect_psp(
@@ -769,10 +769,10 @@ def trace_run(
                 )
             evidence = trace.SampleEvidence(
                 sample_id=sample,
-                explain_rows=explain_rows,
+                explain_rows=explained.rows,
                 psp=inspected,
                 mean_depth=mean_depth,
-                truth_indels=tuple(trace.truth_indels(lines)),
+                truth_variants=tuple(trace.truth_variants(lines)),
             )
             sites = trace.classify_sample(errors, evidence, strata=loci.strata, placer=placer)
             by_sample[sample] = sites
