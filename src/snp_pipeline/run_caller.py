@@ -58,11 +58,20 @@ def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
+def caller_execution_lock_path(project_root: Path) -> Path:
+    """The lock every managed caller run in ``project_root`` takes.
+
+    A sweep that clears a leftover output directory waits on it first
+    (``snp_pipeline.caller_sweep``), so the two name it in one place.
+    """
+    return project_root / "results" / ".caller_execution.lock"
+
+
 def acquire_caller_execution_lock(
     project_root: Path,
 ) -> tuple[TextIO, Path, float]:
     """Serialize managed caller executions across processes."""
-    lock_path = project_root / "results" / ".caller_execution.lock"
+    lock_path = caller_execution_lock_path(project_root)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     lock_file = lock_path.open("a+", encoding="utf-8")
     wait_started = time.monotonic()

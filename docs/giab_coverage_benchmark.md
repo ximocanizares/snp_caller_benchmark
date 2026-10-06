@@ -73,10 +73,12 @@ uv run python ../snp_caller_benchmark/scripts/run_coverage_robustness_callers.py
   `scripts/prepare_giab_regional_coverage_crams.sh` relative to the study,
   which a study does not have; build the alignments first
   ([input_preparation.md](input_preparation.md#deterministic-target-coverages)).
-- It stops at the first failed run. For a long matrix, a study launcher that
-  resumes, carries on past a failure and waits on the caller lock before
-  clearing a failed cell is worth having; the reference study's
-  `scripts/run_coverage_sweep.sh` is one.
+- It stops at the first failed run. For a long matrix, write the manifests
+  with `--manifests-only --no-prepare-alignments` and run them with the
+  toolkit's sweep executor, which resumes, carries on past a failure and waits
+  on the caller lock before clearing a failed cell
+  ([caller_sweeps.md](caller_sweeps.md)); the reference study's
+  `scripts/run_coverage_sweep.sh` is a launcher for it.
 
 The full-coverage arm is one managed run per sample and caller into
 `<results>/<run_directory>/<caller>/<sample>/`, `<run_directory>` as the run
