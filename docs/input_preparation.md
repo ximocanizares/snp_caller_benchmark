@@ -1,0 +1,305 @@
+# Preparing inputs
+
+Region files, coverage subsamples, regional CRAMs and VCFs: the inputs the
+benchmarks read, built from the downloads ([downloads.md](downloads.md)).
+Every tool here takes explicit paths; none has a default location. The
+container form is shown for tools that need samtools or bcftools.
+
+## Region files and their pins
+
+A region file (BED) is data: it lives outside git, under the study's `source/`
+or `data/`, and the machine configuration names it under `intervals.<name>`
+(and as a dataset sample's `confident_bed` where a workflow reads it that way).
+What git records is its identity, in the study's
+`config/intervals.manifest.yaml`:
+
+```yaml
+intervals:
+  <name>:
+    sha256: <sha256sum of the file>
+    intervals: <number of interval lines>
+    contigs: <number of distinct contigs>
+    bases: <sum of end - start>
+```
+
+Header, blank, `track` and `browser` lines are not intervals. For a BED with
+no such lines:
+
+```bash
+sha256sum <regions.bed>
+wc -l < <regions.bed>
+cut -f1 <regions.bed> | sort -u | wc -l
+awk '{ s += $3 - $2 } END { print s }' <regions.bed>
+```
+
+`uv run python -m snp_pipeline.project_config --check` compares every pinned
+name with the file the machine configuration names for it and refuses a
+changed checksum (`INTERVAL_CHECKSUM_MISMATCH`) or extent
+(`INTERVAL_EXTENT_MISMATCH`). The coverage benchmark, the repeatability runner
+and the HipSTR loci build check the BEDs they read the same way. A region file
+whose checksum changes is a different experiment: bump its entry in the same
+commit as whatever regenerated it. A name the manifest does not pin is not
+checked, and the runners say so.
+
+## GIAB regions
+
+### Stratified evaluable BEDs
+
+Intersect a sample's confident BED with each GIAB stratification listed in a
+stratification config (the toolkit's
+[`config/stratifications.example.yaml`](../config/stratifications.example.yaml):
+one `id` and `bed` per stratum):
+
+```bash
+podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build_stratification_beds.py \
+  --confident-bed source/giab/<sample>_confident.bed \
+  --config config/stratifications.local.yaml \
+  --output-dir source/stratifications/<sample>
+```
+
+It writes `<stratum id>.bed` per stratum and `stratifications.json`.
+
+### The trio's common evaluable BED
+
+Mendelian analysis needs regions every trio member is evaluable in:
+
+```bash
+podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build_trio_common_bed.py \
+  --child-bed source/giab/HG002_confident.bed \
+  --father-bed source/giab/HG003_confident.bed \
+  --mother-bed source/giab/HG004_confident.bed \
+  --output-bed source/giab/trio_common_evaluable.bed
+```
+
+It writes the BED and, beside it, `trio_common_evaluable.metadata.json`
+(`--metadata-json` to put it elsewhere): the inputs, interval counts and
+evaluable bases before and after merging, and the common evaluable bases.
+`--child-sample-id`, `--father-sample-id` and `--mother-sample-id` default to
+HG002, HG003 and HG004.
+
+## Coverage subsamples
+
+### Deterministic target coverages
+
+`snp_pipeline.coverage` downsamples one alignment to each target mean
+coverage, measured over the BED it is given, with each seed. Every output
+records its source, target, achieved coverage, sampling fraction, seed and
+commands.
+
+```bash
+podman exec snp-pipeline-dev uv run python -m snp_pipeline.coverage \
+  --input-cram source/giab/<sample>_reads.cram \
+  --reference-fasta source/genomes/<reference>.fa \
+  --regions-bed source/giab/<sample>_confident.bed \
+  --output-dir source/coverage/<sample> \
+  --sample-id <sample> \
+  --target-coverage 5 --target-coverage 10 --target-coverage 20 --target-coverage 30 \
+  --seed 42 --seed 43 --seed 44 \
+  --output-format bam
+```
+
+Outputs are `<output-dir>/<sample>.<coverage>x.seed<seed>.<bam|cram>` with
+their index and a `.coverage.json` record. Without `--target-coverage` the
+targets are 5, 10, 20 and 30; without `--seed`, 42. One seed is enough for a
+pilot; several give the final uncertainty bands. The coverage and
+repeatability runners read these through the machine configuration's
+`datasets.<dataset>.templates.coverage_alignment`, e.g.
+`${source}/coverage/{sample}/{sample}.{label}.seed{seed}.bam`, so write them
+where that template points, in the format it names.
+
+`scripts/build_coverage_crams.sh` wraps the same module but changes into the
+toolkit's directory first, so relative paths resolve against the toolkit, not
+the study; call the module as above.
+
+`scripts/prepare_giab_regional_coverage_crams.sh` (the coverage robustness
+runner's alignment preparation) still carries one study's sample list, input
+names and layout and also changes into the toolkit's directory: prepare the
+alignments with the module instead.
+
+### A random coverage per alignment
+
+One random integer coverage between 5x and 20x for every BAM or CRAM in a
+directory; outputs are sorted, indexed, and listed in
+`<output-dir>/random_coverage_manifest.tsv`:
+
+```bash
+podman exec snp-pipeline-dev ../snp_caller_benchmark/scripts/build_random_coverage_alignments.sh \
+  --input-dir source/input_alignments \
+  --output-dir data/random_coverage \
+  --reference-fasta source/genomes/<reference>.fa
+```
+
+`--output-format bam` writes BAM. `--min-coverage`, `--max-coverage`,
+`--random-seed` (default 42), `--threads` and `--force` are the other options.
+
+### A fixed number of reads
+
+```bash
+podman exec snp-pipeline-dev ../snp_caller_benchmark/scripts/build_subsample_cram.sh \
+  <input.cram> <reference.fa> <target reads> <output.cram>
+```
+
+It samples with seed 42, drops repeated tags from the `@RG` header lines,
+indexes the output and writes `<output>.count.txt` and `<output>.stats` beside it.
+
+### Contamination
+
+Mix each sample's reads with reads of other samples (1-2% by default):
+
+```bash
+podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/sample_contamination_simulator.py \
+  --input-dir data/random_coverage \
+  --output-dir data/contaminated \
+  --reference-fasta source/genomes/<reference>.fa
+```
+
+It reads the coverages from `<input-dir>/random_coverage_manifest.tsv` when
+present (`--coverage-manifest` otherwise) and writes
+`<output-dir>/contamination_manifest.tsv`. `--max-donors`,
+`--min-contamination-percent`, `--max-contamination-percent` and `--seed` set
+the mixture.
+
+## Regional extracts
+
+### Reads overlapping a BED, from a directory of CRAMs
+
+Smaller, coordinate-sorted, indexed CRAMs from every indexed `*.cram` in a
+directory, with only mapped reads overlapping the BED and each original header
+kept. Inputs are never modified; existing outputs are refused unless
+`--force`:
+
+```bash
+podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/extract_cram_regions.py \
+  --input-dir <CRAM directory> \
+  --output-dir <output directory> \
+  --regions-bed <regions.bed> \
+  --reference-fasta source/genomes/<reference>.fa \
+  --threads 8
+```
+
+The reference is optional when samtools can resolve it from the CRAM header or
+its reference cache. `--suffix x` names outputs `<name>_x.cram`.
+
+### VCF records inside a BED, from chromosome-split VCFs
+
+The extractor picks each chromosome's VCF from the chromosome token in its file
+name and streams the records, so it does not trust tabix indexes that list
+chromosomes a split file does not hold:
+
+```bash
+podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/extract_vcf_positions_in_bed.py \
+  --regions-bed <regions.bed> \
+  --vcf-dir source/vcfs_by_chromosome \
+  --vcf-glob "*.vcf.gz" \
+  --output results/vcf_positions_in_regions.tsv
+```
+
+When file names are ambiguous, map chromosomes explicitly (repeatable), or
+give a pattern:
+
+```bash
+podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/extract_vcf_positions_in_bed.py \
+  --regions-bed <regions.bed> \
+  --vcf-map chr1=source/vcfs/sample.chr1.vcf.gz \
+  --vcf-map chr2=source/vcfs/sample.chr2.vcf.gz \
+  --output positions.tsv
+```
+
+(`--vcf-pattern 'source/vcfs/sample.{chrom}.vcf.gz'` does the same by
+pattern.) A record is kept when its 1-based `POS` lies in the 0-based,
+half-open BED interval; `--overlap-mode ref-span` also keeps indels whose REF
+span overlaps an interval. `--allow-missing-chromosomes` tolerates BED
+chromosomes with no VCF.
+
+## 1000 Genomes cohort inputs
+
+### Random samples: regional BAMs and matching VCFs
+
+Select random samples and write, per sample, one sorted, indexed regional BAM
+and the matching single-sample VCF:
+
+```bash
+podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/select_1000_genomes_regions.py \
+  --sample-count 20 \
+  --regions-bed <regions.bed> \
+  --alignment-dir <CRAM directory> \
+  --vcf-dir <per-chromosome VCF directory> \
+  --reference-fasta source/genomes/<reference>.fa \
+  --output-dir data/<cohort name> \
+  --seed 42 \
+  --threads 8
+```
+
+It writes `bams/`, `vcfs/` and `metadata/` under `--output-dir`;
+`metadata/selected_samples.txt` records the selection. `--sample` (repeatable)
+restricts the eligible samples before the draw. Inside the container, every
+directory a `source/` symlink points into has to be mounted
+(`container.data_mounts`).
+
+### The population's variable SV/CNV calls
+
+`build_1000g_ibs_variable_vcf.sh` subsets the 1000 Genomes SV/CNV callset to
+one population's samples and keeps the sites still polymorphic among them --
+the input of the population CNV context ([population.md](population.md)).
+Inputs and outputs default to the workspace's (`SNP_PIPELINE_WORKSPACE_ROOT`,
+else the working directory) `source/` and `data/`, and every one can be named:
+
+```bash
+SOURCE_VCF=<ALL.wgs.mergedSV.v8.20130502.svs.genotypes.GRCh38.vcf.gz> \
+POPULATION_TABLE=<20130606_g1k_3202_samples_ped_population.txt> \
+OUT_DIR=data/1000_genomes_snv \
+POPULATION=IBS THREADS=4 \
+  ../snp_caller_benchmark/scripts/build_1000g_ibs_variable_vcf.sh
+```
+
+It needs bcftools (run it in the container, or on a host that has it) and
+writes `<POPULATION>.wgs.mergedSV.v8.20130502.svs.genotypes.GRCh38.variable.vcf.gz`
+with its index, the sample lists (`<POPULATION>.samples.txt`, those missing
+from the VCF) and a `README.md` describing the build. `OUTPUT_VCF` overrides
+the VCF's path. Without `SOURCE_VCF` and `POPULATION_TABLE` it reads them from
+`source/1000_genemes/...` (sic), one study's layout.
+
+### SSR loci CRAMs
+
+Extract the reads over an SSR locus BED from each `*.final.cram` of a directory,
+sorted and indexed, one CRAM per sample; sequential and resumable (a sample
+whose output is valid is skipped):
+
+```bash
+podman exec snp-pipeline-dev ../snp_caller_benchmark/scripts/extract_ibs_ssr_crams.sh \
+  --input-dir <CRAM directory> \
+  --output-dir <output directory> \
+  --reference <reference.fa> \
+  --threads 4
+```
+
+The BED is `IBS_SSR_BED`, by default
+`<output-dir>/GRCh38_primary_autosomes_SSR_2000.seed42.bed`, and must hold
+exactly 2,000 loci. `IBS_EXPECTED_SAMPLES` (default 157) is the sample count
+expected; another count is reported, not refused.
+
+### One BED from several CRAM collections
+
+`prepare_pop_selected_bed_crams.py` extracts one pinned BED from each
+collection of whole-genome CRAMs a run config lists (for example a
+random-coverage and a contaminated collection), checking the BED's checksum,
+interval count and selected bases before it starts:
+
+```bash
+podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/prepare_pop_selected_bed_crams.py \
+  --config config/<selected BED CRAMs>.yaml preflight
+podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/prepare_pop_selected_bed_crams.py \
+  --config config/<selected BED CRAMs>.yaml run
+podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/prepare_pop_selected_bed_crams.py \
+  --config config/<selected BED CRAMs>.yaml verify
+```
+
+`preflight` reports the plan, `run` extracts (`--jobs`,
+`--threads-per-job`, `--force`), `verify` audits the outputs. The run config
+(`schema_version: ibs-selected-bed-crams-config-v1`) names `reference_fasta`,
+`regions_bed` with `expected_regions_sha256`, `expected_interval_count` and
+`expected_selected_bases`, the `collections` (each an `input_dir`,
+`output_dir` and `filename_glob`), `expected_sample_count`, `runtime`
+(`jobs`, `samtools_threads_per_job`, `max_total_threads`) and `tools`. The
+toolkit ships no example of it yet. Pass `--config`: its default is one
+study's file name. Sample names are expected to match `HG<digits>.`.

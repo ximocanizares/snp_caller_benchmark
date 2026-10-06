@@ -36,7 +36,7 @@ from snp_pipeline.population import (
 TOOLKIT = Path(__file__).resolve().parents[1]
 EXAMPLE_CONFIG = TOOLKIT / "config" / "population_benchmark.example.yaml"
 EXAMPLE_SAMPLES = TOOLKIT / "config" / "population_samples.example.tsv"
-README = TOOLKIT / "README.md"
+POPULATION_DOC = TOOLKIT / "docs" / "population.md"
 FAI = "chr1\t248956422\t112\t70\t71\nchr2\t242193529\t252513167\t70\t71\n"
 BED = "chr1\t10000\t20000\nchr2\t30000\t40000\n"
 
@@ -95,8 +95,8 @@ def test_the_example_sample_table_names_every_column_the_loader_knows(tmp_path: 
     assert len({sample.sample_id for sample in samples}) == len(samples)
 
 
-def test_the_readme_documents_every_sample_table_column() -> None:
-    text = README.read_text(encoding="utf-8")
+def test_the_population_doc_documents_every_sample_table_column() -> None:
+    text = POPULATION_DOC.read_text(encoding="utf-8")
     section = text[text.index("### The sample table") :]
 
     for column in (*REQUIRED_SAMPLE_COLUMNS, *OPTIONAL_SAMPLE_COLUMNS):

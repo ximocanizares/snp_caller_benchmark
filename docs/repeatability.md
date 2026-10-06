@@ -1,0 +1,119 @@
+# Caller repeatability
+
+Each caller runs three times on the same input, and the replicates are
+compared: does a caller give the same calls when nothing changes?
+
+## Inputs
+
+What is run is the study's run config, made from the toolkit's
+[`config/repeatability.example.yaml`](../config/repeatability.example.yaml)
+(`repeatability-config-v1`): the machine-configuration dataset, its samples,
+the callers, the one coverage and seed, `reference_build`, `resources`, and
+each caller's manifest `params` and `caller_args`. Nothing has a default.
+
+Where the inputs are comes from the machine configuration:
+
+| Key | Used for |
+| --- | --- |
+| `datasets.<dataset>.reference` -> `references.<name>.fasta`, `fai` | every caller |
+| `references.<name>.repeat_catalog` | join_per_sample (required only when it runs) |
+| `datasets.<dataset>.samples.<sample>.confident_bed` | the regions called, and the confident regions |
+| `datasets.<dataset>.samples.<sample>.truth_vcf` (with `.tbi`) | required by the manifests |
+| `datasets.<dataset>.templates.coverage_alignment` | the one shared alignment per sample, `{sample}`, `{label}` (e.g. `30x`), `{seed}` |
+| `datasets.<dataset>.samples.<sample>.source_alignment` | what that alignment is drawn from, over the `confident_bed`, when it is missing |
+
+The run config is checked against the machine configuration -- every sample
+in the dataset with both fields, a repeat catalog for join_per_sample -- before
+the container is asked anything or a file is written.
+
+## Run
+
+From the study root, on the host, with the development container up and
+mounting the study; freebayes, gatk and join_per_sample run inside the
+container, deepvariant on the host:
+
+```bash
+SNP_PIPELINE_WORKSPACE_ROOT="$PWD" \
+  ../snp_caller_benchmark/scripts/run_repeatability.sh --config config/<repeatability>.yaml
+```
+
+Each sample is downsampled once, and that exact alignment is reused by all
+three replicates of all callers. Without `SNP_PIPELINE_WORKSPACE_ROOT` the
+launcher takes the toolkit as the workspace, and would read its configuration
+and write its results there.
+
+- `--sample` and `--caller` narrow the run config; they cannot add to it.
+- `--manifests-only` writes the manifests and runs nothing.
+- `--machine-config` names the machine configuration; `--output-root`
+  overrides where the experiment goes; `--no-prepare-alignments`, `--threads`,
+  `--container-name`, `--container-python` and `--force` are the rest
+  (`python -m snp_pipeline.repeatability_runner --help`).
+
+The experiment goes under `<results>/repeatability/<coverage>x.seed<seed>/`:
+`manifests/<sample>/<caller>/replicate_<n>.yaml`,
+`runs/<sample>/<caller>/replicate_<n>/` (a caller bundle each, run id
+`repeatability_<coverage>x_<sample lowercase>_<caller>_r<n>`),
+`experiment.json` (coverage, seed, samples, callers) and
+`experiment.provenance.json` (the run config's path and sha256, the dataset,
+the machine).
+
+## Tables
+
+After the runs finish:
+
+```bash
+podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build_repeatability_tables.py \
+  --runs-dir results/repeatability/<coverage>x.seed<seed>/runs \
+  --output-dir results/repeatability/<coverage>x.seed<seed>/tables
+```
+
+`--config config/<repeatability>.yaml` can stand in for `--runs-dir` (the
+runs are then `<results>/repeatability/<coverage>x.seed<seed>/runs` on this
+machine), and `--output-dir` defaults to `tables/` beside the runs. Every row
+is labelled with the coverage and seed of the runner's `experiment.json`
+beside the runs; a `--coverage` that contradicts it is refused.
+
+It writes `repeatability.tsv`, `repeatability_pairs.tsv` and
+`repeatability_variants.tsv` at the requested thresholds (`--filter-mode`,
+`--min-qual`) and, unless `--no-dashboard-tables` is given, the four tables
+the dashboard reads:
+
+- `repeatability_summary_sweep.tsv` and `repeatability_pairs_sweep.tsv`, at
+  every QUAL threshold on a bounded grid and in both `FILTER` modes;
+- `repeatability_variant_detail.parquet`, one row per allele;
+- `repeatability_qual_histogram.tsv`.
+
+Each carries a `.metadata.json` sidecar recording the grid it was built on, so
+tables from two runs cannot be joined by accident. `--qual-sweep-points` sizes
+that grid (default 200); a smaller value trades resolution in the QUAL control
+for smaller tables.
+
+`repeatability_variants.tsv` is deprecated. Every row of it is derivable from
+`repeatability_variant_detail.parquet`, which also carries each replicate's
+`FILTER` and so answers both filter modes, at a tenth of the size (36 MB
+against 3.7 MB on a 1.1M-call run). Stop reading it; it will stop being
+written.
+
+## Dashboard
+
+```bash
+SNP_PIPELINE_WORKSPACE_ROOT="$PWD" ../snp_caller_benchmark/scripts/run_repeatability_dashboard.sh
+```
+
+The page, on port 2721, selects the experiment's coverage and seed, the
+sample and the VCF `FILTER` mode, with an independent minimum QUAL per caller.
+It reads the tables above under `results/repeatability` (the page takes
+another root from `GIAB_REPEATABILITY_ROOT`, which the launcher does not pass
+on; see [dashboards.md](dashboards.md#serving-a-page-without-a-launcher)) and
+opens no VCF, so a threshold selects a
+precomputed row rather than re-deriving SNP/INDEL Jaccard, genotype
+concordance and 1/3, 2/3 or 3/3 variant presence. Without the tables it says
+which are missing and prints the command, and draws nothing.
+
+The QUAL control moves along the grid. Because the grid is drawn at ranks of
+the alleles it is finest where the alleles are: at 200 points the displacement
+from a freely chosen threshold is at most about 2.7 QUAL over the range
+thresholds are actually set in, and it is coarse only in the far tail above
+about QUAL 1000, where under 1% of the alleles lie. An experiment with no
+`experiment.json` is labelled 30x seed 42 and HG002, HG003 and HG004 by the
+page's fallback.

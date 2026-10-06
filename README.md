@@ -31,16 +31,126 @@ own project and imports this one.
   the truth, across coverages and between tools, plus hap.py accuracy split
   by typed-region stratum. `config/ssr_benchmark.example.yaml` documents it.
 
-## Using it from an analysis project
+## Starting a study
 
-```bash
-uv add --editable ../snp_caller_benchmark   # while interfaces still move
+A study is its own repository: its run configurations, the launchers that pin
+its samples and regions, its data and its results. It sits beside a checkout of
+this toolkit that is named exactly `snp_caller_benchmark`, and depends on it as
+an editable path dependency:
+
+```text
+<parent>/
+  snp_caller_benchmark/   this toolkit
+  <study>/                your study
 ```
 
-Then declare where that machine keeps its data:
+The name and the place are part of the contract: the study's `pyproject.toml`
+and `uv.lock` name the toolkit as `../snp_caller_benchmark`, and the
+development container mounts the toolkit at `/snp_caller_benchmark` so that
+path also resolves from `/workspace`. With any other name the container's
+`uv sync --frozen` fails. (A symlink named `snp_caller_benchmark` works, as
+long as the toolkit's scripts are run through it.)
+
+What you need first: git, [uv](https://docs.astral.sh/uv/), podman, and a
+Python 3 to run the helper; the full list is
+[docs/requirements.md](docs/requirements.md). The toolkit repository is
+private: the machine needs read access to clone it.
+
+1. **Clone the toolkit** under its required name, in the directory that will
+   hold both it and the study:
+
+   ```bash
+   git clone <toolkit repository URL> snp_caller_benchmark
+   ```
+
+2. **Make the study** from the toolkit's template (`templates/study/`):
+
+   ```bash
+   snp_caller_benchmark/scripts/new_study.sh my_study
+   cd my_study
+   git init
+   ```
+
+   The helper refuses a directory that exists and is not empty, a name that
+   cannot be a Python project name, and a target that would not sit beside
+   this toolkit under its name; it then writes `pyproject.toml` (the editable
+   dependency and the toolkit's Python pin, `==3.13.12`), `.python-version`,
+   a `.gitignore` for `source/`, `data/`, `results/`, `config/*.local.yaml`
+   and the environment, `config/intervals.manifest.yaml` (empty),
+   `config/machine.local.yaml` (a copy of
+   [`config/machine.example.yaml`](config/machine.example.yaml)), README and
+   CLAUDE stubs and an empty `scripts/`, and prints these steps.
+   `python -m snp_pipeline.new_study` is the same helper.
+
+3. **Lock and install** the study's environment. The first lock needs the
+   network (or a uv cache that holds every package):
+
+   ```bash
+   uv lock
+   uv sync --extra dev
+   ```
+
+4. **Describe this machine** in `config/machine.local.yaml` (next section):
+   where its references, datasets and region files are. Delete what the study
+   does not use; every input it declares must exist.
+
+5. **Pin the region files** the study measures in
+   `config/intervals.manifest.yaml`: each one's SHA-256 and extent
+   ([docs/input_preparation.md](docs/input_preparation.md#region-files-and-their-pins)).
+
+6. **Check** the configuration:
+
+   ```bash
+   uv run python -m snp_pipeline.project_config --check
+   ```
+
+   It prints what the machine declares and `OK: ...`, or `ERROR [<code>]
+   <what to do>` and a non-zero exit.
+
+7. **Commit**, `uv.lock` included: the development container's entrypoint
+   installs the study's environment from it.
+
+   ```bash
+   git add -A
+   git commit -m "Start the study"
+   ```
+
+8. **Start the development container** from the study root
+   ([docs/container.md](docs/container.md)), and build the repeat catalog of
+   each reference join_per_sample calls against
+   ([docs/callers.md](docs/callers.md#the-repeat-catalog)):
+
+   ```bash
+   SNP_PIPELINE_WORKSPACE_ROOT="$PWD" ../snp_caller_benchmark/scripts/container.sh up
+   ```
+
+Then copy the example run config of each workflow the study runs from the
+toolkit's `config/*.example.yaml` into the study's `config/`, and follow
+[docs/](docs/README.md).
+
+### Adding the toolkit to an existing project
+
+For a project not made from the template: set `requires-python =
+"==3.13.12"` in its `pyproject.toml` (uv refuses an editable path dependency
+whose Python pin the project does not satisfy), write `3.13.12` to
+`.python-version` (older uv versions find no interpreter for `==3.13.12`
+without it), then, from the project root:
 
 ```bash
-cp config/machine.example.yaml config/machine.local.yaml
+uv add --editable ../snp_caller_benchmark
+```
+
+and create `config/machine.local.yaml` and `config/intervals.manifest.yaml`
+as in steps 4 and 5.
+
+## Setting up a machine
+
+Each machine keeps its reads, references, region files and results in its own
+places, and declares them in the study's `config/machine.local.yaml`, which
+git does not carry. From a study's root:
+
+```bash
+cp ../snp_caller_benchmark/config/machine.example.yaml config/machine.local.yaml
 $EDITOR config/machine.local.yaml
 uv run python -m snp_pipeline.project_config --check
 ```
@@ -48,107 +158,42 @@ uv run python -m snp_pipeline.project_config --check
 There is deliberately no default layout. Reads, references, region files and
 results live in different places on different machines, so the project asks
 rather than guesses; a missing configuration is an error that says what to do.
+`SNP_PIPELINE_CONFIG` names a configuration elsewhere.
 
-## Population benchmark
+The configuration has `roots` (`source`, `data`, `results`, which `${source}`,
+`${data}` and `${results}` expand to), `references` (each a `fasta`, optional
+`fai`, `repeat_catalog` and `vcfeval_sdf`), `intervals` (region files by
+name), `datasets` (per-sample files and path `templates`), and an optional
+`container` section of what the development container mounts.
+`config/machine.example.yaml` explains every key. `--check` verifies that
+every declared input exists, that every pinned region file still has the
+checksum and extent `config/intervals.manifest.yaml` records, and that the
+container section can be mounted.
 
-The `pop_*` stages call one cohort jointly with every population caller
-(`scripts/run_pop_freebayes_population.py`, `run_pop_gatk_population.py`,
-`run_pop_deepvariant_glnexus_population.py`,
-`run_pop_join_per_sample_population.py`) and compare the calls with each
-sample's reference-callset genotypes and across callers. Every stage takes the
-study's run config with `--config`; `config/population_benchmark.example.yaml`
-documents every key a stage reads, which are required and the default of the
-rest.
+## Documentation
 
-The run config lives in the study's `config/` directory, and that is part of
-the contract: its relative paths -- the reference, the BED, the sample table,
-`outputs.root` -- resolve against the config's grandparent, the study root. A
-config anywhere else is refused (`IBS_CONFIG_LOCATION_INVALID`). The path as
-given decides, not a symlink's target: a link in `<study>/config/` to a file
-kept elsewhere belongs to that study, and a link to another study's `config/`
-is refused, naming both (`IBS_CONFIG_OTHER_STUDY`). `outputs.root`
-is required: every stage writes under it (`callers/<caller>/`, `truth/`,
-`comparisons/`, `tables/`, `population_structure/`, `cnv_context/`, the
-bundle), and none falls back to a directory of its own.
+How each workflow runs -- commands, inputs, outputs, order of steps -- is in
+[docs/](docs/README.md):
 
-### The sample table
+- [requirements](docs/requirements.md): external programs, images, versions,
+  and where the datasets come from
+- [the development container](docs/container.md) and
+  [running a caller](docs/callers.md)
+- [downloads](docs/downloads.md) and [preparing inputs](docs/input_preparation.md)
+- [GIAB coverage benchmark](docs/giab_coverage_benchmark.md),
+  [Mendelian consistency](docs/mendelian.md),
+  [trio summary](docs/trio_summary.md),
+  [repeatability](docs/repeatability.md),
+  [SSR genotyping with HipSTR](docs/ssr_hipstr.md),
+  [caller-version comparison](docs/caller_version_comparison.md),
+  [INDEL error traces](docs/indel_error_trace.md)
+- [population benchmark](docs/population.md), with its rebuild order and
+  renormalization, and the [regional imputation inputs](docs/regional_imputation_inputs.md)
+- [dashboards](docs/dashboards.md), their HTML exports and the export audit
 
-`inputs.sample_table` names a tab-separated file with a header row and one row
-per sample; `config/population_samples.example.tsv` is an example. Rows keep
-their order: it is the sample-column order every multisample VCF is checked
-against. Paths resolve as the run config's do. No toolkit stage writes this
-table: the study builds it from its own inputs.
-
-| Column | Required | Meaning |
-|---|---|---|
-| `sample_id` | yes | Unique. Must equal the `SM` of every read group of `bam`, and the single sample column of `truth_vcf`. |
-| `population` | yes | Population label (e.g. `IBS`). Recorded; no stage filters on it. |
-| `bam` | yes | The sample's alignment (BAM or CRAM) over the run's regions, with read-group IDs unique across the cohort. |
-| `bam_index` | yes | Its index (`.bai` or `.crai`). |
-| `truth_vcf` | yes | The sample's reference-callset genotypes (bgzipped VCF, one sample column) the callers are compared with; its header must declare every BED contig. |
-| `truth_vcf_index` | yes | Its tabix index. |
-| `sex` | no | Recorded; an empty value is accepted. |
-| `superpopulation` | no | Recorded (e.g. `EUR`). |
-| `batch` | no | Recorded: a free label for the sample's batch. |
-| `source_alignment` | no | Recorded: the whole-genome alignment `bam` was cut from, for provenance. |
-
-The required columns must be present and non-empty in every row, and each
-file must exist unless a stage is asked not to validate files. Other columns
-are ignored.
-
-## Caller repeatability
-
-`scripts/run_repeatability.sh` runs every caller three times on one shared
-downsampled alignment per sample, and `scripts/build_repeatability_tables.py`
-compares the replicates. What is run is the study's run config, made from
-`config/repeatability.example.yaml`: the machine-configuration dataset, its
-samples, the callers, the one coverage and seed, and each caller's manifest
-`params` and `caller_args`. Where the inputs are comes from the machine
-configuration: the dataset's reference (and, for join_per_sample, its
-`repeat_catalog`), each sample's `confident_bed` and `truth_vcf`, and the
-`coverage_alignment` template the shared alignment is read through (and drawn
-into from `source_alignment` when it is missing). Run it from the study root,
-on the host:
-
-```bash
-SNP_PIPELINE_WORKSPACE_ROOT="$PWD" \
-  ../snp_caller_benchmark/scripts/run_repeatability.sh --config config/repeatability.run.yaml
-```
-
-`--sample` and `--caller` narrow the run config; they cannot add to it.
-`build_repeatability_tables.py --runs-dir <experiment>/runs` (or `--config`
-with the same run config) labels every row with the coverage and seed of the
-runner's `experiment.json` beside the runs, and refuses a `--coverage` that
-contradicts it.
-`--manifests-only` writes the manifests under
-`<results>/repeatability/<coverage>x.seed<seed>/manifests/` and runs nothing.
-
-## Dashboards
-
-The Marimo dashboards in `marimo/` read a study's canonical tables under
-`results/...`, relative to their working directory. Each launcher serves its
-pages read-only (`marimo run`, no token) from the Podman image, with the study
-mounted at /workspace and this toolkit beside it. Run it from the study root:
-
-```bash
-SNP_PIPELINE_WORKSPACE_ROOT="$PWD" ../snp_caller_benchmark/scripts/run_population_dashboard.sh
-```
-
-| Launcher | Notebook | Container | Port |
-| --- | --- | --- | --- |
-| `run_trio_dashboards.sh` | `trio_dashboard.py`, `trio_summary_dashboard.py` | `giab-marimo-trio`, `giab-marimo-summary` | 2718, 2719 |
-| `run_mendelian_dashboard.sh` | `mendelian_dashboard.py` | `giab-marimo-mendelian` | 2720 |
-| `run_repeatability_dashboard.sh` | `repeatability_dashboard.py` | `giab-marimo-repeatability` | 2721 |
-| `run_population_dashboard.sh` | `population_dashboard.py` | `giab-marimo-ibs` | 2722 |
-| `run_caller_version_dashboard.sh` | `caller_version_dashboard.py` | `giab-marimo-caller-version` | 2723 |
-
-Without `SNP_PIPELINE_WORKSPACE_ROOT` a launcher mounts this toolkit, which
-holds no results. `SNP_PIPELINE_IMAGE` selects the image and
-`GIAB_DASHBOARD_HOST` the advertised host; each port has its own variable,
-named at the top of the script. A launcher replaces its own containers and no
-others. `run_population_dashboard.sh` also passes on every `IBS_DASHBOARD_*`
-variable that is set, such as `IBS_DASHBOARD_ROOT` (relative to the study) to
-show a results tree other than `results/ibs_population_benchmark`.
+The contracts behind them are in `design/`:
+[`design_principles.md`](design/design_principles.md) and
+[`common_caller_interface.md`](design/common_caller_interface.md).
 
 ## Development
 
@@ -161,28 +206,10 @@ That the tests pass on an empty tree is the contract: a toolkit that needs
 one machine's files is not a toolkit. `tests/test_no_machine_paths.py` fails,
 naming file and line, if a machine's path (`/home/...`, `/media/...`,
 `/mnt/...`, `/Users/...`, `C:\Users\...`, `~/devel/...`) is written back into
-`src/`, `scripts/`, `marimo/` or the example configurations, which use
+`src/`, `scripts/`, `marimo/`, `templates/` or the example configurations, which use
 `/path/to/...` placeholders. Locations come from the machine configuration or
 from required arguments; none has a machine's path as its default.
 
 Real caller runs need the Podman image, which carries samtools, bcftools,
-freebayes, GATK, GLnexus and Rust. The container is started from the study
-that owns the run:
-
-```bash
-SNP_PIPELINE_WORKSPACE_ROOT=<study> ./scripts/container.sh up
-```
-
-It mounts the study at /workspace and this toolkit beside it, plus whatever
-the study's `config/machine.local.yaml` declares under `container`: the
-join_per_sample_vcfs checkout (`join_repo`) and data disks with their
-writable outputs (`data_mounts`). See `config/machine.example.yaml`; nothing
-is mounted by default.
-
-The image is built from this repository's `Containerfile`, with this
-repository as the build context, whatever the study: `up` builds it when it is
-missing, and `./scripts/container.sh build` rebuilds it. It is labelled with
-the commit it was built from (`org.opencontainers.image.revision`) and with
-whether tracked files had uncommitted changes
-(`snp-caller-benchmark.tree-dirty`). The study's own lock is applied when the
-container starts.
+freebayes, GATK, GLnexus and Rust, and is started from the study that owns the
+run; see [docs/container.md](docs/container.md).

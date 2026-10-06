@@ -1,11 +1,11 @@
-# Archivo de ejemplo con lista de descargas
-# Formato: URL [TAB] MD5_CHECKSUM
-# Si no tienes el MD5, solo pone la URL
+# Example list of files for download_ftp_files.sh.
+# Format: URL [TAB] MD5_CHECKSUM
+# Without an MD5, give the URL alone. The separator must be a tab.
 #
-# Para usar este archivo:
-# ./download_ftp_files.sh downloads.txt ./descargas/
+# Usage:
+#   ./download_ftp_files.sh downloads.txt ./downloads/
 
-# Ejemplos (descomentar para usar):
+# Examples (uncomment to use):
 # ftp://ftp.1000genomes.ebi.ac.uk/vol1/ftp/technical/reference/human_g1k_v37.fasta.gz	d41d8cd98f00b204e9800998ecf8427e
-# ftp://example.com/archivo2.tar.gz	abc123def456
-# ftp://example.com/archivo3.bam
+# ftp://example.com/file2.tar.gz	abc123def456
+# ftp://example.com/file3.bam

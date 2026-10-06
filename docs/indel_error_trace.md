@@ -1,0 +1,74 @@
+# Tracing join_per_sample's INDEL errors
+
+Why join_per_sample got an INDEL wrong, for every hap.py INDEL FN and PASS FP
+of one run: the builder re-runs the caller on the run's own inputs with its
+per-locus explanation switched on, and classifies each error site.
+
+## Inputs
+
+- A benchmarked run of join_per_sample: an accuracy table whose sidecar
+  records the results layout ([giab_coverage_benchmark.md](giab_coverage_benchmark.md#the-results-layout)),
+  and the run's bundles and hap.py outputs under it.
+- The samples' typed regions, built by the HipSTR loci build over the run's
+  own BED ([ssr_hipstr.md](ssr_hipstr.md#build-the-loci)): named through the
+  SSR benchmark run config whose loci directory holds them
+  (`--ssr-run-config`), or directly as a directory under the machine's data
+  root (`--loci-directory <directory>`, read as `<data>/<directory>/<SAMPLE>/`)
+  for a run over a BED no SSR benchmark types.
+- The machine configuration (`--config`).
+- The development container, running and mounting the join_per_sample_vcfs
+  checkout at the commit the run recorded as its `caller_version`, with no
+  uncommitted changes.
+
+## Run
+
+From the study root, on the host:
+
+```bash
+uv run python ../snp_caller_benchmark/scripts/build_join_per_sample_indel_fn_traces.py \
+  --accuracy results/trio_benchmark/tables/accuracy.tsv \
+  --coverage 300 --seed 42 \
+  --ssr-run-config config/<ssr benchmark>.yaml
+```
+
+A cell of the coverage benchmark is named by `--coverage` and `--seed`; a run
+named by its directory -- benchmarked with `full_coverage.run_id: directory` --
+by `--run-id <run_id>`, with its own accuracy table and, when no SSR benchmark
+types its BED, `--loci-directory`:
+
+```bash
+uv run python ../snp_caller_benchmark/scripts/build_join_per_sample_indel_fn_traces.py \
+  --accuracy results/<run_id>/tables/accuracy.tsv \
+  --run-id <run_id> \
+  --loci-directory <loci directory>
+```
+
+For each sample with INDEL errors it:
+
+1. reads hap.py's INDEL FN and PASS FP inside the confident regions
+   (genotype errors included) and refuses unless their counts are the
+   accuracy table's;
+2. re-runs `pop_var_caller call-from-psps` in the container on the run's own
+   psps with the run's own arguments (from its `run_metadata.json`, checked
+   against its `command.sh`), adding `--explain-loci` over windows around the
+   errors, and refuses unless the re-run VCF is the run's record by record and
+   its report agrees with the run's `stdout.log`;
+3. runs `pop_var_caller inspect-psp` over the same windows;
+4. classifies every error site (`missing_data`, `not_called`,
+   `genotype_error`, with a finer cause and the SSR stratum), by the rules of
+   `snp_pipeline.benchmark.indel_error_trace`.
+
+Nothing is written until every sample has been read, re-run and checked. The
+caller's temporary files go to the container's `/tmp` and are removed.
+
+## Outputs
+
+Under `results/diagnostics/join_per_sample_indel_errors/<cell>/` (the cell is
+e.g. `coverage_300x.seed42`, or the run id), or `--output-dir`:
+`join_per_sample_indel_errors.tsv` (one row per error),
+`join_per_sample_indel_error_explain_loci.tsv`,
+`join_per_sample_indel_error_inspect_psp.tsv`,
+`join_per_sample_indel_error_summary.tsv` and
+`join_per_sample_indel_error_cause_summary.tsv`, each with a `.metadata.json`
+sidecar hashing every input it was built from. `--container` and `--engine`
+name the development container and the container engine.

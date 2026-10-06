@@ -1,0 +1,226 @@
+# GIAB coverage benchmark
+
+Truth-based accuracy of each caller, per sample, at full coverage and at a
+matrix of downsampled coverages and seeds: call every cell, run hap.py over
+it, and build the canonical tables the trio dashboards read.
+
+## Order of the steps
+
+1. Inputs: the reference, each sample's full-coverage alignment, confident BED
+   and truth VCF, declared in the machine configuration; the downsampled
+   alignments ([input_preparation.md](input_preparation.md#coverage-subsamples)).
+2. Call the full-coverage arm (one managed run per sample and caller,
+   [callers.md](callers.md)) and the downsampled matrix
+   (`run_coverage_robustness_callers.py`, below).
+3. Run hap.py and rebuild the tables (`run_coverage_benchmarks.py`).
+4. Optionally: the false-negative SNP list, the run manifest and the runtime
+   table.
+5. Mendelian consistency ([mendelian.md](mendelian.md)), then the trio summary
+   tables ([trio_summary.md](trio_summary.md)), then the dashboards
+   ([dashboards.md](dashboards.md)).
+
+## Inputs
+
+From the machine configuration (`config/machine.local.yaml`):
+
+| Key | Used for |
+| --- | --- |
+| `datasets.<dataset>.reference` | the reference name below |
+| `references.<name>.fasta` (and `fai`) | every caller and hap.py |
+| `references.<name>.repeat_catalog` | join_per_sample |
+| `references.<name>.vcfeval_sdf` | hap.py's vcfeval engine; built on the first hap.py run if missing |
+| `datasets.<dataset>.samples.<sample>.confident_bed` | the regions called, and the regions hap.py evaluates in |
+| `datasets.<dataset>.samples.<sample>.truth_vcf` | the truth hap.py compares with (tabix-indexed) |
+| `datasets.<dataset>.templates.coverage_alignment` | the downsampled alignment of `{sample}`, `{label}` (e.g. `30x`) and `{seed}` |
+| `intervals.<name>` | a pinned BED; a sample's `confident_bed` that an interval names is checked against `config/intervals.manifest.yaml` before any work |
+
+From the study's run config, made from the toolkit's
+[`config/coverage_benchmark.example.yaml`](../config/coverage_benchmark.example.yaml)
+(`coverage-benchmark-config-v1`): the dataset, samples, callers, the
+`region_stratum` label, the downsampled coverages and seeds, the
+full-coverage arm's layout (`full_coverage`: its nominal coverage and seed,
+`run_directory`, `query_cache_directory`, and `run_id`), and the outputs
+(`tables_directory`, under the results root, and `matrix`, beside the run
+config). The trio dashboards read `<results>/trio_benchmark/tables/`, so a
+study whose tables they should show sets `tables_directory:
+trio_benchmark/tables`.
+
+## Calling the downsampled matrix
+
+`run_coverage_robustness_callers.py` writes one manifest per sample, caller,
+coverage and seed under `<results>/coverage_<label>.seed<seed>/manifests/<sample>/<caller>.yaml`
+and runs each through its wrapper into
+`<results>/coverage_<label>.seed<seed>/<caller>/<sample>/`. Run it on the host
+from the study root, with the development container up:
+
+```bash
+uv run python ../snp_caller_benchmark/scripts/run_coverage_robustness_callers.py \
+  --no-prepare-alignments --skip-existing-success
+```
+
+- It reads the machine configuration's dataset `giab_trio` (fixed) and its
+  `coverage_alignment` template; `--config` names another machine
+  configuration.
+- `--sample`, `--caller`, `--coverage` and `--seed` (each repeatable) narrow the
+  matrix, which is otherwise HG002, HG003 and HG004; freebayes, gatk,
+  deepvariant and join_per_sample; 5, 10, 15, 20, 30 and 50x; seeds 42, 43, 44.
+  freebayes runs with `--min-alternate-count=2`.
+- `--manifests-only` writes the manifests and runs nothing;
+  `--skip-existing-success` skips a cell whose `exit_status.json` says success.
+- Without `--no-prepare-alignments` it tries to build a missing alignment with
+  `scripts/prepare_giab_regional_coverage_crams.sh` relative to the study,
+  which a study does not have; build the alignments first
+  ([input_preparation.md](input_preparation.md#deterministic-target-coverages)).
+- It stops at the first failed run. For a long matrix, a study launcher that
+  resumes, carries on past a failure and waits on the caller lock before
+  clearing a failed cell is worth having; the reference study's
+  `scripts/run_coverage_sweep.sh` is one.
+
+The full-coverage arm is one managed run per sample and caller into
+`<results>/<run_directory>/<caller>/<sample>/`, `<run_directory>` as the run
+config's `full_coverage.run_directory` names it.
+
+## hap.py and the tables
+
+Run on the host from the study root (hap.py runs under podman, from
+`docker.io/jmcdani20/hap.py:v0.3.12`):
+
+```bash
+uv run python ../snp_caller_benchmark/scripts/run_coverage_benchmarks.py \
+  --config config/<coverage benchmark>.yaml
+```
+
+For every sample, caller and cell it runs hap.py against the sample's truth
+inside its `confident_bed` (outputs under the cell's `benchmark/` directory),
+then rebuilds every table from all of them:
+
+| Table (in `outputs.tables_directory`) | Content |
+| --- | --- |
+| `accuracy.tsv` | hap.py's `ALL` and `PASS` rows, per caller, sample, cell and variant type; genotype concordance as `QUERY.TP / (QUERY.TP + FP.gt)` |
+| `quality.tsv` | each call's exact normalized-allele TP/FP status, with its QUAL |
+| `qual_histograms.tsv`, `qual_threshold_sweeps.tsv` | QUAL distributions and threshold sweeps |
+| `genotype_quality_summary.tsv`, `genotype_quality_histograms.tsv` | GQ and DP summaries |
+| `caller_overlap.tsv` | calls shared between callers |
+| `coverage_benchmark_run_history.tsv`, `coverage_benchmark_run_summary.json` | what each invocation did |
+
+Each table has a `.metadata.json` sidecar. The benchmark matrix
+(`config/benchmark_matrix.example.yaml` format) goes to the run config's
+`outputs.matrix`.
+
+Options worth knowing:
+
+- `--sample`, `--caller`, `--coverage`, `--seed` restrict the run to part of
+  the run config (never beyond it).
+- `--skip-happy` reuses every hap.py summary and cache and only rebuilds the
+  tables; `--force` reruns hap.py; `--skip-accuracy`, `--skip-quality`,
+  `--force-accuracy`, `--force-quality` and `--force-analysis-cache` do the
+  same per table family.
+- `--sdf-dir` names the vcfeval SDF when the machine configuration does not
+  (`references.<name>.vcfeval_sdf`); `--skip-sdf` and `--force-sdf` control
+  building it.
+- `--jobs`, `--threads-per-job`, `--max-total-threads`, `--memory-per-job-gb`
+  and `--max-memory-gb` bound the parallel hap.py jobs; `--happy-image` and
+  `--bcftools` name the tools.
+- `--machine-config` names the machine configuration; `--tables-dir` and
+  `--matrix-output` override the run config's outputs.
+
+A tables directory belongs to the run config that first wrote it: another run
+config aimed at it is refused, since each run rebuilds its tables from its own
+matrix alone. The same holds for a full-coverage query cache directory.
+
+### The results layout
+
+The run config's `full_coverage` block is the study's results layout, and its
+one declaration. The runner records it in the sidecars of `accuracy.tsv` and
+`quality.tsv`, and every later reader takes it from there: the dashboards, the
+caller-version comparison, the false-negative builder, the INDEL error trace,
+and the HipSTR and SSR run configs (which name the coverage run config as
+`results_layout:`). Tables written before the layout was recorded carry none,
+and those readers say so: rebuild them with `--skip-happy`, which reuses every
+hap.py summary and rewrites the tables byte for byte, then rebuild the
+caller-version comparison and the trio summary tables so their sidecars carry
+it too.
+
+### A run that is not a coverage sweep
+
+The same runner benchmarks a run called once, such as a trio called over one
+shared BED: give it a run config of its own with no `downsampled` block,
+`full_coverage.run_directory` naming the run's directory, and
+`full_coverage.run_id: directory`. Its rows then carry the directory's name as
+their run id -- the id a Mendelian table of the same run carries, which is how
+the trio summary's Pareto pairs the two -- and its fragments, truth and query
+caches are its own. Point its `tables_directory` at `<run_directory>/tables`,
+where the trio summary looks for it ([trio_summary.md](trio_summary.md)).
+
+## An accuracy table from a hand-written matrix
+
+`run_coverage_benchmarks.py` writes its own matrix. To collect hap.py
+summaries produced some other way, list them in a matrix like
+[`config/benchmark_matrix.example.yaml`](../config/benchmark_matrix.example.yaml)
+(summary path, caller, run id, sample, family role, region stratum, coverage,
+replicate, filters) and build the table:
+
+```bash
+podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build_accuracy_table.py \
+  --matrix config/benchmark_matrix.local.yaml \
+  --output results/trio_benchmark/tables/accuracy.tsv
+```
+
+`python -m snp_pipeline.benchmark.happy` converts one hap.py summary the same
+way.
+
+## False negatives, run manifest, runtime
+
+The SNPs of the truth each caller missed, for small calibration datasets
+(the per-sample dashboard reads `results/trio_benchmark/tables/false_negative_snps.tsv`):
+
+```bash
+podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build_false_negative_snps.py \
+  --accuracy results/trio_benchmark/tables/accuracy.tsv \
+  --output results/trio_benchmark/tables/false_negative_snps.tsv
+```
+
+`--filter-mode` is `PASS` (default) or `ALL`.
+
+A consolidated manifest of every managed run bundle -- status, inputs,
+outputs, provenance, resource summary -- linking the canonical tables, and
+the runtime and size table built from it:
+
+```bash
+podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build_run_manifest.py \
+  --output results/trio_benchmark/run_manifest.json
+podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build_runtime_table.py \
+  --manifest results/trio_benchmark/run_manifest.json \
+  --output results/trio_benchmark/tables/runtime.tsv
+```
+
+To have `run_manifest.json` list `runtime.tsv` among its canonical tables, run
+`build_run_manifest.py` once more after the runtime table.
+
+## The exact-allele quality table by hand
+
+`run_coverage_benchmarks.py` builds `quality.tsv`. For one cell outside it:
+
+```bash
+podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build_quality_table.py \
+  --truth-vcf source/giab/<sample>_truth.vcf.gz \
+  --query freebayes=results/<run>/freebayes/<sample>/raw.vcf.gz \
+  --query gatk=results/<run>/gatk/<sample>/raw.vcf.gz \
+  --reference-fasta source/genomes/<reference>.fa \
+  --regions-bed source/giab/<sample>_confident.bed \
+  --output results/<run>/quality.tsv \
+  --run-id <run> --sample-id <sample> --coverage <coverage>
+```
+
+This analysis is reported separately from hap.py on purpose: it tests
+`CHROM/POS/REF/ALT` concordance after biallelic splitting and
+left-normalization, not haplotype or genotype equivalence.
+
+## hap.py integration test
+
+The toolkit's real-hap.py test is opt-in because it needs a hap.py install.
+From the toolkit:
+
+```bash
+HAPPY_BIN=/path/to/hap.py/bin/hap.py uv run --extra dev pytest tests/test_happy_integration.py
+```

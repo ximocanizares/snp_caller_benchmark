@@ -33,21 +33,34 @@ needs one of those to pass, the change belongs in an analysis project.
 - `tests/` — pytest, one file per module.
 - `design/` — the tool's contract: `design_principles.md` (normative) and
   `common_caller_interface.md`.
+- `docs/` — how each workflow runs: commands, inputs, outputs, order of
+  steps. `tests/test_docs_commands.py` fails when a documented command names a
+  script, module, option or example config that does not exist, so a CLI
+  change updates its document in the same commit.
 - `config/` — schemas and examples only. Real configurations belong to the
   analysis project that owns them.
+- `templates/study/` — the skeleton `scripts/new_study.sh <dir>`
+  (`snp_pipeline.new_study`) makes a new study from, beside this checkout.
+  `tests/test_new_study.py` bootstraps one end to end.
 
 ## Two machines, one repository
 
 One machine develops, one runs the analyses. Their reads, references, region
 files and results live in different places, so **no path to data may be
-written into the source**. Each machine declares its own layout in
-`config/machine.local.yaml` — gitignored — from `config/machine.example.yaml`.
+written into the source**. Each machine declares its own layout in the study's
+`config/machine.local.yaml` — gitignored — from this toolkit's
+`config/machine.example.yaml`. From a study's root:
 
 ```bash
-cp config/machine.example.yaml config/machine.local.yaml
+cp ../snp_caller_benchmark/config/machine.example.yaml config/machine.local.yaml
 $EDITOR config/machine.local.yaml
 uv run python -m snp_pipeline.project_config --check
 ```
+
+A study sits beside this checkout, which must be named `snp_caller_benchmark`:
+its lock names the toolkit as `../snp_caller_benchmark`, and the container
+mounts the toolkit at `/snp_caller_benchmark` for that path to resolve. The
+README's "Starting a study" walks through making one.
 
 There is deliberately no default layout: a project that guesses one silently
 runs a machine's paths on another. A missing configuration is an error that
@@ -108,12 +121,15 @@ rather than asserting against whichever machine runs them.
   `.metadata.json` sidecar. Dashboards consume those tables, nothing else.
 - **Schema versions**: table schemas carry explicit version strings (e.g.
   `ibs-cnv-intervals-v1`). Changing a schema means bumping the version.
-- **Pinned launchers**: the `scripts/run_pop_bed_selected_*.sh` family
-  hard-codes the invariants of its cohort (expected sample count, interval
-  count, total bases, BED SHA-256) and refuses to run on a mismatch. They
-  also take a lock under `results/` so two runs cannot collide. Treat those
-  constants as part of the experiment definition: if an input legitimately
-  changes, update the expected values in the same commit.
+- **Pinned inputs**: what an experiment measured is pinned where it is
+  defined, not in toolkit code. A region file's SHA-256 and extent live in the
+  study's `config/intervals.manifest.yaml`, which `--check` and the runners
+  that read a BED verify, refusing a mismatch; a run config pins its cohort
+  (e.g. `expected_sample_count`, `expected_regions_sha256`). Launchers that
+  pin one cohort's samples, BEDs and coverages belong to the study that owns
+  it (`test_giab_1000/scripts/run_trio_common_100.sh`, for one), not here.
+  Treat those values as part of the experiment definition: if an input
+  legitimately changes, update them in the same commit.
 
 ## Development process
 

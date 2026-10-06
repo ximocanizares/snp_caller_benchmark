@@ -1,0 +1,254 @@
+# Population (cohort) benchmark
+
+One cohort of samples is called jointly by every population caller over one
+region set, then compared without an absolute truth: with each sample's
+reference-callset genotypes (for 1000 Genomes samples, the project's own
+callset) and across callers. The `pop_*` modules are this machinery.
+
+## Order of the steps
+
+1. The run config and the sample table (below), and the inputs they name:
+   per-sample regional alignments and reference-callset VCFs
+   ([input_preparation.md](input_preparation.md#1000-genomes-cohort-inputs)),
+   the reference, the BED, and for join_per_sample the repeat catalog
+   ([callers.md](callers.md#the-repeat-catalog)).
+2. Validate the inputs.
+3. Run each population caller.
+4. Build the reference callset and its tables.
+5. Compare each caller with the reference.
+6. Summarize the comparisons.
+7. Build the population-structure tables, once per allele universe.
+8. Optionally: the CNV context, the block-decomposition audit.
+9. Build the bundle, then serve the dashboard ([dashboards.md](dashboards.md)).
+
+Every stage takes the run config with `--config` and writes under its
+`outputs.root`. The caller runners run on the host, from the study root: they
+hand every stage to a wrapper that execs it into the development container
+(DeepVariant alone is started with `podman run` of its own image), and record
+which container image and join_per_sample checkout ran. The table builders run
+in the container, as shown.
+
+## The run config
+
+`config/population_benchmark.example.yaml` documents every key a stage reads:
+which are required and the default of the rest. A study copies it into its own
+`config/` and pins it.
+
+The run config lives in the study's `config/` directory, and that is part of
+the contract: its relative paths -- the reference, the BED, the sample table,
+`outputs.root` -- resolve against the config's grandparent, the study root. A
+config anywhere else, a nested `config/<subdirectory>/` included, is refused
+(`IBS_CONFIG_LOCATION_INVALID`). The path as given decides, not a symlink's
+target: a link in `<study>/config/` to a file kept elsewhere belongs to that
+study, and a link to another study's `config/` is refused, naming both
+(`IBS_CONFIG_OTHER_STUDY`). `outputs.root` is required: every stage writes
+under it (`callers/<caller>/`, `truth/`, `comparisons/`, `tables/`,
+`population_structure/`, `cnv_context/`, the bundle), and none falls back to a
+directory of its own.
+
+The population stages take their paths from the run config, not from the
+machine configuration.
+
+### The sample table
+
+`inputs.sample_table` names a tab-separated file with a header row and one row
+per sample; [`config/population_samples.example.tsv`](../config/population_samples.example.tsv)
+is an example. Rows keep their order: it is the sample-column order every
+multisample VCF is checked against. Paths resolve as the run config's do. No
+toolkit stage writes this table: the study builds it from its own inputs.
+
+| Column | Required | Meaning |
+|---|---|---|
+| `sample_id` | yes | Unique. Must equal the `SM` of every read group of `bam`, and the single sample column of `truth_vcf`. |
+| `population` | yes | Population label (e.g. `IBS`). Recorded; no stage filters on it. |
+| `bam` | yes | The sample's alignment (BAM or CRAM) over the run's regions, with read-group IDs unique across the cohort. |
+| `bam_index` | yes | Its index (`.bai` or `.crai`). |
+| `truth_vcf` | yes | The sample's reference-callset genotypes (bgzipped VCF, one sample column) the callers are compared with; its header must declare every BED contig. |
+| `truth_vcf_index` | yes | Its tabix index. |
+| `sex` | no | Recorded; an empty value is accepted. |
+| `superpopulation` | no | Recorded (e.g. `EUR`). |
+| `batch` | no | Recorded: a free label for the sample's batch. |
+| `source_alignment` | no | Recorded: the whole-genome alignment `bam` was cut from, for provenance. |
+
+The required columns must be present and non-empty in every row, and each
+file must exist unless a stage is asked not to validate files. Other columns
+are ignored.
+
+## Validate the inputs
+
+```bash
+podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/validate_population_inputs.py \
+  --config config/<population>.yaml --validate-contigs --validate-truth-genotypes
+```
+
+It checks the run config and the sample table, every file, and with the two
+flags the contigs of the reference, BED, alignments and VCFs and the truth
+genotypes. Each runner validates its inputs too unless given
+`--skip-input-validation`.
+
+## Run the callers
+
+From the study root, on the host, with the development container up:
+
+```bash
+uv run python ../snp_caller_benchmark/scripts/run_pop_freebayes_population.py --config config/<population>.yaml
+uv run python ../snp_caller_benchmark/scripts/run_pop_gatk_population.py --config config/<population>.yaml
+uv run python ../snp_caller_benchmark/scripts/run_pop_deepvariant_glnexus_population.py --config config/<population>.yaml
+uv run python ../snp_caller_benchmark/scripts/run_pop_join_per_sample_population.py --config config/<population>.yaml
+```
+
+Each reads only its own `callers.<key>` block and the `runtime` budget, and
+writes `<outputs.root>/callers/<label>/`: the stages' outputs, `raw.vcf.gz`,
+`normalized.vcf.gz`, a `run_manifest.json` with its fingerprint sidecar, and
+runtime records. The labels are `freebayes`, `gatk_<joint calling>_<strategy>`
+(e.g. `gatk_combinegvcfs_by_chrom`), `deepvariant_glnexus` and
+`join_per_sample`. Every stage is fingerprinted: a rerun reuses a stage whose
+inputs and parameters are unchanged and reruns one whose are not; `--force`
+reruns everything. `--output-dir` overrides the run directory.
+
+`--dry-run` plans without calling: it writes a placeholder for every output
+and a run manifest that says `dry_run`, which the dashboard skips. It takes
+only a run directory that is absent, empty or holds an earlier dry run, and
+refuses one that holds a real run; still, run it against a scratch study or an
+`--output-dir` of its own, never over results you keep.
+
+## Reference callset and comparisons
+
+From the study root, after the callers:
+
+```bash
+CFG=config/<population>.yaml
+ROOT=<outputs.root>
+TK=../snp_caller_benchmark/scripts
+podman exec snp-pipeline-dev uv run python $TK/build_pop_reference_callset.py --config $CFG
+podman exec snp-pipeline-dev uv run python $TK/build_pop_reference_tables.py --config $CFG
+for caller in freebayes gatk_combinegvcfs_by_chrom deepvariant_glnexus join_per_sample; do
+  podman exec snp-pipeline-dev uv run python $TK/build_pop_caller_comparison.py --config $CFG \
+    --caller "$caller" \
+    --caller-vcf "$ROOT/callers/$caller/normalized.vcf.gz"
+done
+podman exec snp-pipeline-dev uv run python $TK/build_pop_comparison_summary.py --config $CFG \
+  --comparison-dir $ROOT/comparisons/freebayes \
+  --comparison-dir $ROOT/comparisons/gatk_combinegvcfs_by_chrom \
+  --comparison-dir $ROOT/comparisons/deepvariant_glnexus \
+  --comparison-dir $ROOT/comparisons/join_per_sample
+podman exec snp-pipeline-dev uv run python $TK/build_population_structure.py --config $CFG \
+  --allele-universe union
+podman exec snp-pipeline-dev uv run python $TK/build_population_structure.py --config $CFG \
+  --allele-universe reference
+podman exec snp-pipeline-dev uv run python $TK/build_population_bundle.py --config $CFG
+```
+
+| Stage | Writes under `outputs.root` |
+| --- | --- |
+| `build_pop_reference_callset.py` | `truth/`: the cohort's reference callset from the sample table's `truth_vcf`s, normalized as the callers are (`truth_reference_cohort.normalized.vcf.gz`) |
+| `build_pop_reference_tables.py` | `truth/tables/`: `truth_reference_alleles.tsv`, `truth_reference_genotypes.tsv` |
+| `build_pop_caller_comparison.py` | `comparisons/<caller>/`: the caller's alleles and genotypes, allele and genotype concordance, allele frequency, `ploidy_quarantine.tsv`, `comparison_manifest.json` |
+| `build_pop_comparison_summary.py` | `tables/`: compact summaries for the dashboard (all of `comparisons/*` without `--comparison-dir`) |
+| `build_population_structure.py` | `population_structure/<universe>/`: distance metrics and matrix correlations, over the union of alleles or the reference's |
+| `build_population_bundle.py` | `run_manifest.json`, `config/effective_config.yaml`, `tables/runtime.tsv` and the global tables: the bundle the dashboard opens |
+
+Every stage takes `--output-dir` (the bundle `--output-root`) to write
+elsewhere, `--force` to rebuild, and most take `--dry-run` and `--bcftools`.
+
+### CNV context
+
+The population's CNV regions as interval tables, with the denominator
+outside them, for the CNV-context views of the callers. Its input is the
+population's variable SV/CNV callset
+([input_preparation.md](input_preparation.md#the-populations-variable-svcnv-calls)):
+
+```bash
+podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build_pop_cnv_context.py \
+  --config config/<population>.yaml \
+  --cnv-vcf data/1000_genomes_snv/IBS.wgs.mergedSV.v8.20130502.svs.genotypes.GRCh38.variable.vcf.gz \
+  --evaluable-scope config_regions
+```
+
+`--evaluable-scope` is the denominator outside CNVs: `whole_autosomes` for
+whole-genome callsets (the default), `config_regions` for a run over a BED,
+`custom_bed` with `--evaluable-bed`, or `cnv_only`. `--flank-bp` and
+`--include-non-autosomal` adjust the intervals. Outputs go to
+`<outputs.root>/cnv_context/` (`cnv_intervals.tsv`, `.bed.gz` and its index).
+
+### Block-decomposition audit
+
+A haplotype caller writes nearby substitutions as one block record, which the
+exact-allele comparison counts as `query_only` whether the block describes the
+reference callset's variation in another notation or variation that is not
+there. The audit decomposes each block, one record at a time, and looks its
+atoms up in the reference:
+
+```bash
+podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build_pop_block_decomposition_audit.py \
+  --caller freebayes \
+  --caller-vcf <outputs.root>/callers/freebayes/normalized.vcf.gz \
+  --truth-alleles <outputs.root>/truth/tables/truth_reference_alleles.tsv \
+  --reference-fasta <reference.fa> \
+  --output-dir <outputs.root>/diagnostics/block_decomposition/freebayes \
+  --ploidy-quarantine-table <outputs.root>/comparisons/freebayes/ploidy_quarantine.tsv
+```
+
+It writes `block_decomposition_audit.tsv`, `block_decomposition_atoms.tsv` and
+`block_decomposition_manifest.json`. It reads the comparison's
+`ploidy_quarantine.tsv`, so rebuild it after the comparisons.
+
+## Normalizing a caller run again
+
+When the canonical normalization changes and a caller run does not, normalize
+the run's own `raw.vcf.gz` again instead of re-running the caller. The
+runners cannot do this alone: they normalize only at the end of a run, after
+re-checking every caller stage against its fingerprint, and a stage whose
+inputs' recorded mtimes no longer match (for example, mtimes that lost their
+sub-second part when the files were copied) would be called again.
+
+`renormalize_pop_caller_run.py` does it for one caller, from the study root,
+in the container:
+
+```bash
+for caller in freebayes gatk_combinegvcfs_by_chrom deepvariant_glnexus join_per_sample; do
+  podman exec snp-pipeline-dev uv run python \
+    ../snp_caller_benchmark/scripts/renormalize_pop_caller_run.py \
+    --config config/<population>.yaml \
+    --caller "$caller"
+done
+```
+
+For each caller it takes the caller execution lock, so it never interleaves
+with a caller run. It refuses a run with no `run_manifest.json`, a dry run's
+manifest, a manifest naming another caller, one without its fingerprint
+sidecar, or one whose outputs are not inside the run directory -- so
+`--run-dir` on a copy of a run cannot rewrite the original. It refuses if any
+input the run recorded has changed since: same size and the same mtime to the
+second, the one difference accepted being a mtime that lost its sub-second
+part. It validates the `raw.vcf.gz` the manifest names as the runner did, and
+refuses to go on if it cannot name the toolkit commit it runs from, so run it
+from a git checkout of `snp_caller_benchmark` (the container's mount of it is
+one).
+
+It then normalizes the raw VCF again into a staging directory inside the run,
+and in the new manifest replaces only the `normalization` block -- which now
+records the toolkit commit, whether its tree was dirty, and the bcftools and
+htslib versions -- keeping the block it replaced under
+`superseded_normalizations`, with when it was replaced and the toolkit commit
+that produced it ("not recorded by the run that wrote it" for a runner's
+block). The caller's own sections are left as the run wrote them, the manifest
+keeps its `schema_version`, and it is fingerprinted again over the inputs its
+sidecar recorded. Only when all of that exists are the VCF, its index, their
+fingerprint and the manifest with its sidecar renamed into place, the manifest
+last; a failure before then leaves the run exactly as it was. `--run-dir`
+overrides the default `<outputs.root>/callers/<caller>`; `--bcftools` names the
+binary.
+
+## Rebuild order
+
+Everything built from the normalized VCFs is stale after a caller run or a
+renormalization. Rebuild in the order of
+[Reference callset and comparisons](#reference-callset-and-comparisons):
+reference callset, reference tables, every caller comparison, the comparison
+summary, both population-structure universes, the bundle. The reference
+callset is normalized again by the first command on its own, because its
+fingerprint names the normalization. The block-decomposition audit, if it is
+kept, reads the comparisons' `ploidy_quarantine.tsv` and is rebuilt after
+them. The CNV context depends only on the CNV callset, the reference index and
+the regions, so a caller run does not make it stale.

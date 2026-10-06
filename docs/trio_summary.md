@@ -1,0 +1,44 @@
+# Trio summary tables
+
+The joint trio summary dashboard draws precomputed `trio_summary_*.tsv` tables
+rather than reducing the canonical tables itself: accuracy and caller-output
+trends over coverage, the Pareto of GIAB error against Mendelian violations
+and the points missing from it, GQ/DP means, and the TP/FP QUAL box plots.
+
+## Inputs
+
+All from the trio benchmark's tables directory, `<results>/trio_benchmark/tables`
+(`--tables-dir`), the results root being the machine configuration's
+(`roots.results`; `--config` names the machine configuration):
+
+| Input | Built by | Option |
+| --- | --- | --- |
+| `accuracy_with_baseline.tsv` if present, else `accuracy.tsv` | [caller_version_comparison.md](caller_version_comparison.md), [giab_coverage_benchmark.md](giab_coverage_benchmark.md) | `--accuracy` |
+| `quality.tsv` | [giab_coverage_benchmark.md](giab_coverage_benchmark.md) | `--quality` |
+| `mendelian.tsv` | [mendelian.md](mendelian.md) | `--mendelian` |
+| `genotype_quality_summary.tsv` | [giab_coverage_benchmark.md](giab_coverage_benchmark.md) | `--genotype-quality-summary` |
+| the hap.py accuracy of the run the Mendelian rows come from | its own coverage benchmark run config | `--pareto-accuracy` |
+
+The Pareto's GIAB-error axis must be measured over the regions the Mendelian
+rows were: the accuracy of the same run, over the same BED. By default it is
+`<results>/<run_id>/tables/accuracy.tsv` for the one run id of
+`mendelian.tsv`, which is where a run benchmarked with
+`full_coverage.run_id: directory` and `tables_directory: <run_id>/tables` puts
+it. A Mendelian table with rows of several runs needs `--pareto-accuracy`.
+
+## Build
+
+From the study root, after any of the inputs changes:
+
+```bash
+uv run python ../snp_caller_benchmark/scripts/build_trio_summary_tables.py
+```
+
+It writes `trio_summary_accuracy_trend.tsv`,
+`trio_summary_caller_output_trend.tsv`, `trio_summary_pareto.tsv`,
+`trio_summary_pareto_missing.tsv`, `trio_summary_gq_dp_trend.tsv`,
+`trio_summary_qual_boxplot.tsv`, `trio_summary_qual_boxplot_fliers.tsv` and
+`trio_summary_qual_boxplot_axes.tsv`, each with a `.metadata.json` sidecar,
+into the tables directory (`--output-dir` elsewhere). The dashboard warns when
+an input changed after the summary was built, and says how to rebuild it.
+Each coverage point is labelled with its own coverage.
