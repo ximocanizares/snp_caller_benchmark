@@ -69,10 +69,14 @@ uv run python ../snp_caller_benchmark/scripts/run_coverage_robustness_callers.py
   to build every missing alignment unless `--no-prepare-alignments` is given
   too; `--skip-existing-success` skips a cell whose `exit_status.json` says
   success.
-- Without `--no-prepare-alignments` it tries to build a missing alignment with
-  `scripts/prepare_giab_regional_coverage_crams.sh` relative to the study,
-  which a study does not have; build the alignments first
-  ([input_preparation.md](input_preparation.md#deterministic-target-coverages)).
+- Without `--no-prepare-alignments` it builds a missing alignment (or every
+  one, with `--force-alignments`) with `snp_pipeline.coverage`
+  ([input_preparation.md](input_preparation.md#deterministic-target-coverages)):
+  the sample's `source_alignment`, downsampled whole, with coverage measured
+  over its `confident_bed`, into the file the `coverage_alignment` template
+  names -- in the container, through `podman exec`, from the host. A
+  template that names a file the module does not write (it writes
+  `<dir>/{sample}.{label}.seed{seed}.<bam|cram>`) is refused.
 - It stops at the first failed run. For a long matrix, a study launcher that
   resumes, carries on past a failure and waits on the caller lock before
   clearing a failed cell is worth having; the reference study's
@@ -187,19 +191,18 @@ way.
 ## False negatives, run manifest, runtime
 
 The SNPs of the truth each caller missed, for small calibration datasets
-(the per-sample dashboard reads `results/trio_benchmark/tables/false_negative_snps.tsv`):
+(the per-sample dashboard reads `<results>/trio_benchmark/tables/false_negative_snps.tsv`):
 
 ```bash
-podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build_false_negative_snps.py \
-  --accuracy results/trio_benchmark/tables/accuracy.tsv \
-  --output results/trio_benchmark/tables/false_negative_snps.tsv
+podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build_false_negative_snps.py
 ```
 
 `--filter-mode` is `PASS` (default) or `ALL`; it selects the accuracy rows,
 but the query calls are read from the PASS-only query caches either way, so
 `ALL` lists the same misses as `PASS`. The builder finds the runs under
-`<--project-root>/results` (default `./results`), not under the machine
-configuration's results root.
+the machine configuration's results root (`--config` names another
+configuration, `--results-root` another root), and without `--accuracy` or
+`--output` reads and writes `<results>/trio_benchmark/tables/`.
 
 A consolidated manifest of every managed run bundle -- status, inputs,
 outputs, provenance, resource summary -- linking the canonical tables, and

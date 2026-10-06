@@ -2,56 +2,117 @@
 set -Eeuo pipefail
 
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$project_root"
+# Runs where it is called from -- a study's root -- and takes every input from
+# that study's machine configuration. It used to `cd` here first and name one
+# study's reference, alignments, BEDs and output directory as literal paths,
+# with that study's three samples as the default, so since the repositories
+# split it worked on the toolkit's tree, which holds none of them.
+#
+# The snp_pipeline that reads the configuration is this toolkit's, whatever
+# the working directory's environment imports. Same reasoning as
+# container.sh's own_python.
+export PYTHONPATH="${project_root}/src${PYTHONPATH:+:${PYTHONPATH}}"
+python_command=(uv run --frozen python)
 
-samples=(HG002 HG003 HG004)
-coverages=(30)
-seeds=(42 43 44)
+dataset=""
+output_root=""
+regions_field="confident_bed"
 threads="${GIAB_COVERAGE_THREADS:-2}"
 force=false
 check_only=false
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/prepare_giab_regional_coverage_crams.sh [options]
+Usage: prepare_giab_regional_coverage_crams.sh --dataset NAME --output-dir DIR
+         --coverage X [--coverage X ...] --seed N [--seed N ...] [options]
 
-Generate deterministic GIAB CRAMs restricted to each sample's confident
-autosomal BED. By default, creates the missing 30x matrix for HG002, HG003,
-HG004 and seeds 42, 43, 44.
+Generate deterministic CRAMs restricted to each sample's regions: only the
+reads inside the regions BED are kept (`samtools view -L`), downsampled to the
+target mean coverage measured over that BED. Run it from the study root; every
+input comes from the machine configuration's dataset:
+
+  reference      datasets.NAME.reference -> references.<name>.fasta (and .fai)
+  alignment      datasets.NAME.samples.<ID>.source_alignment
+  regions        datasets.NAME.samples.<ID>.<regions field> (confident_bed)
+
+Outputs are <DIR>/<ID>/<ID>.<label>.seed<N>.regions.cram, with its .crai and a
+.regions.coverage.json record. This is not what snp_pipeline.coverage writes:
+that module downsamples the whole alignment and uses the BED only to measure
+coverage.
 
 Options:
-  --sample-id HG002     Select one sample; repeatable
-  --coverage 30         Select one target coverage; repeatable
-  --seed 42             Select one downsampling seed; repeatable
-  --threads N           Threads for each samtools command (default: 2)
-  --force               Replace complete or partial selected outputs
-  --check-only          Validate inputs and print the execution plan
-  -h, --help            Show this help
+  --dataset NAME         Machine-configuration dataset (required)
+  --output-dir DIR       Where the CRAMs go (required)
+  --coverage X           Target coverage; repeatable (at least one)
+  --seed N               Downsampling seed; repeatable (at least one)
+  --sample-id ID         Select one of the dataset's samples; repeatable
+                         (default: every sample the dataset declares)
+  --regions-field KEY    The sample field naming the regions BED
+                         (default: confident_bed)
+  --config PATH          Machine configuration (default:
+                         config/machine.local.yaml, or SNP_PIPELINE_CONFIG)
+  --threads N            Threads for each samtools command (default: 2)
+  --force                Replace complete or partial selected outputs
+  --check-only           Validate inputs and print the execution plan
+  -h, --help             Show this help
 
-Run from a byobu window on the host:
-  ./scripts/container.sh exec bash -lc \
-    'cd /workspace && ./scripts/prepare_giab_regional_coverage_crams.sh'
+The log is <DIR>/prepare_giab_regional_coverage_crams.log, or under
+GIAB_COVERAGE_LOG_DIR. samtools must be on PATH: run it in the development
+container from the study root, for example
+
+  podman exec snp-pipeline-dev bash -lc \
+    'cd /workspace && ../snp_caller_benchmark/scripts/prepare_giab_regional_coverage_crams.sh ...'
 EOF
 }
 
 selected_samples=()
-selected_coverages=()
-selected_seeds=()
+coverages=()
+seeds=()
+need_value() {
+  [[ $# -ge 2 ]] || {
+    echo "$1 needs a value." >&2
+    exit 2
+  }
+}
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --dataset)
+      need_value "$@"
+      dataset="$2"
+      shift 2
+      ;;
+    --output-dir)
+      need_value "$@"
+      output_root="$2"
+      shift 2
+      ;;
     --sample-id)
+      need_value "$@"
       selected_samples+=("$2")
       shift 2
       ;;
     --coverage)
-      selected_coverages+=("$2")
+      need_value "$@"
+      coverages+=("$2")
       shift 2
       ;;
     --seed)
-      selected_seeds+=("$2")
+      need_value "$@"
+      seeds+=("$2")
+      shift 2
+      ;;
+    --regions-field)
+      need_value "$@"
+      regions_field="$2"
+      shift 2
+      ;;
+    --config)
+      need_value "$@"
+      export SNP_PIPELINE_CONFIG="$2"
       shift 2
       ;;
     --threads)
+      need_value "$@"
       threads="$2"
       shift 2
       ;;
@@ -75,26 +136,14 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ ${#selected_samples[@]} -gt 0 ]]; then
-  samples=("${selected_samples[@]}")
-fi
-if [[ ${#selected_coverages[@]} -gt 0 ]]; then
-  coverages=("${selected_coverages[@]}")
-fi
-if [[ ${#selected_seeds[@]} -gt 0 ]]; then
-  seeds=("${selected_seeds[@]}")
-fi
-
+[[ -n "$dataset" ]] || { echo "--dataset is required." >&2; exit 2; }
+[[ -n "$output_root" ]] || { echo "--output-dir is required." >&2; exit 2; }
+[[ ${#coverages[@]} -gt 0 ]] || { echo "Give at least one --coverage." >&2; exit 2; }
+[[ ${#seeds[@]} -gt 0 ]] || { echo "Give at least one --seed." >&2; exit 2; }
 [[ "$threads" =~ ^[1-9][0-9]*$ ]] || {
   echo "--threads must be a positive integer." >&2
   exit 2
 }
-for sample in "${samples[@]}"; do
-  [[ "$sample" =~ ^HG00[234]$ ]] || {
-    echo "Unsupported GIAB sample: $sample" >&2
-    exit 2
-  }
-done
 for coverage in "${coverages[@]}"; do
   [[ "$coverage" =~ ^[0-9]+([.][0-9]+)?$ ]] || {
     echo "Invalid coverage: $coverage" >&2
@@ -108,13 +157,73 @@ for seed in "${seeds[@]}"; do
   }
 done
 
-reference="source/genome/GCA_000001405.15_GRCh38_no_alt_plus_hs38d1_analysis_set.fna"
-output_root="source/coverage_regions"
-log_dir="${GIAB_COVERAGE_LOG_DIR:-results/giab_coverage_logs}"
-log_path="${log_dir}/prepare_giab_regional_coverage_crams.log"
-lock_path="results/.prepare_giab_regional_coverage_crams.lock"
+# Every input, from the machine configuration: the reference and its index,
+# then one line per selected sample with its alignment and regions BED. A
+# sample the dataset does not declare, or one without the field, is refused
+# there, by the configuration's own error.
+resolved="$("${python_command[@]}" -c '
+import sys
 
-mkdir -p "$log_dir" results
+from snp_pipeline.errors import PipelineError
+from snp_pipeline.project_config import load_machine_config
+
+dataset_name, field, *selected = sys.argv[1:]
+try:
+    machine = load_machine_config()
+    dataset = machine.dataset(dataset_name)
+    reference = machine.reference(dataset.reference)
+    samples = selected or list(dataset.samples)
+    rows = [("reference", str(reference.fasta), str(reference.fai))]
+    for sample_id in samples:
+        fields = dataset.sample(sample_id)
+        missing = [key for key in ("source_alignment", field) if key not in fields]
+        if missing:
+            names = " and ".join(missing)
+            print(
+                f"ERROR [MACHINE_CONFIG_SAMPLE_FIELD_MISSING] datasets.{dataset_name}."
+                f"samples.{sample_id} has no {names}.",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        rows.append(("sample", sample_id, str(fields["source_alignment"]), str(fields[field])))
+except PipelineError as error:
+    print(f"ERROR [{error.code}] {error}", file=sys.stderr)
+    raise SystemExit(error.exit_code)
+for row in rows:
+    if any(any(c in value for c in "\t\n") for value in row):
+        print(f"ERROR a configured path holds a tab or a newline: {row!r}", file=sys.stderr)
+        raise SystemExit(2)
+    print("\t".join(row))
+' "$dataset" "$regions_field" "${selected_samples[@]}")"
+
+reference=""
+reference_index=""
+samples=()
+declare -A input_alignment=()
+declare -A regions_bed_of=()
+while IFS=$'\t' read -r kind first second third; do
+  case "$kind" in
+    reference)
+      reference="$first"
+      reference_index="$second"
+      ;;
+    sample)
+      samples+=("$first")
+      input_alignment["$first"]="$second"
+      regions_bed_of["$first"]="$third"
+      ;;
+  esac
+done <<<"$resolved"
+[[ ${#samples[@]} -gt 0 ]] || {
+  echo "Dataset ${dataset} declares no sample." >&2
+  exit 2
+}
+
+log_dir="${GIAB_COVERAGE_LOG_DIR:-${output_root}}"
+log_path="${log_dir}/prepare_giab_regional_coverage_crams.log"
+lock_path="${output_root}/.prepare_giab_regional_coverage_crams.lock"
+
+mkdir -p "$log_dir" "$output_root"
 exec > >(tee -a "$log_path") 2>&1
 exec 9>"$lock_path"
 if ! flock -n 9; then
@@ -133,34 +242,42 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-for command_name in samtools python; do
-  command -v "$command_name" >/dev/null || {
-    echo "Required command is unavailable: $command_name" >&2
-    exit 1
-  }
-done
-for path in "$reference" "${reference}.fai"; do
+command -v samtools >/dev/null || {
+  echo "Required command is unavailable: samtools" >&2
+  exit 1
+}
+for path in "$reference" "$reference_index"; do
   [[ -s "$path" ]] || {
     echo "Missing or empty reference input: $path" >&2
     exit 1
   }
 done
 
-echo "[$(date -Is)] Samples: ${samples[*]}"
+echo "[$(date -Is)] Dataset: ${dataset}; samples: ${samples[*]}"
 echo "[$(date -Is)] Coverages: ${coverages[*]}x; seeds: ${seeds[*]}"
 echo "[$(date -Is)] Threads: ${threads}; output: ${output_root}"
 df -h "$output_root" | tail -n 1
 
 for sample in "${samples[@]}"; do
-  input_bam="source/samples/${sample}/${sample}.GRCh38.300x_rg.bam"
-  input_index="${input_bam}.bai"
-  regions_bed="source/samples/${sample}/${sample}_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed"
-  for path in "$input_bam" "$input_index" "$regions_bed"; do
+  input_bam="${input_alignment[$sample]}"
+  regions_bed="${regions_bed_of[$sample]}"
+  input_index=""
+  for candidate in "${input_bam}.bai" "${input_bam}.crai" "${input_bam%.*}.bai" "${input_bam%.*}.crai"; do
+    if [[ -s "$candidate" ]]; then
+      input_index="$candidate"
+      break
+    fi
+  done
+  for path in "$input_bam" "$regions_bed"; do
     [[ -s "$path" ]] || {
       echo "Missing or empty input for ${sample}: $path" >&2
       exit 1
     }
   done
+  [[ -n "$input_index" ]] || {
+    echo "Missing index for ${sample}'s alignment: $input_bam" >&2
+    exit 1
+  }
 
   header_samples="$(
     samtools view -H "$input_bam" |
@@ -223,7 +340,7 @@ for sample in "${samples[@]}"; do
       fi
 
       fraction="$(
-        python -c 'import sys
+        "${python_command[@]}" -c 'import sys
 source = float(sys.argv[1])
 target = float(sys.argv[2])
 if not 0 < target <= source:
@@ -231,7 +348,7 @@ if not 0 < target <= source:
 print(f"{target / source:.12f}")' "$source_coverage" "$coverage"
       )"
       sampling_arg="$(
-        python -c 'import sys
+        "${python_command[@]}" -c 'import sys
 seed = int(sys.argv[1])
 fraction = float(sys.argv[2])
 digits = f"{fraction:.12f}".split(".", 1)[1]
@@ -261,7 +378,7 @@ print(f"{seed}.{digits}")' "$seed" "$fraction"
       mv "$temporary_cram" "$output_cram"
       mv "${temporary_cram}.crai" "$output_index"
       temporary_cram=""
-      python -c 'import json, sys
+      "${python_command[@]}" -c 'import json, sys
 from pathlib import Path
 (
     metadata, sample, input_bam, reference, regions_bed, source_coverage,

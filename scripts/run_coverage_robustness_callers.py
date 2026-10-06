@@ -13,7 +13,7 @@ from typing import Iterable
 
 import yaml
 
-from snp_pipeline.coverage import coverage_label
+from snp_pipeline.coverage import coverage_label, planned_coverage_outputs
 from snp_pipeline.project_config import MachineConfig, load_machine_config
 from snp_pipeline.toolkit_scripts import caller_wrapper
 
@@ -207,26 +207,21 @@ def ensure_alignment(
     index = alignment_index_path(alignment)
     if alignment.exists() and index.exists() and not force_alignments:
         return
-    script_args = [
-        "./scripts/prepare_giab_regional_coverage_crams.sh",
-        "--sample-id",
-        sample_id,
-        "--coverage",
-        f"{coverage:g}",
-        "--seed",
-        str(seed),
-        "--threads",
-        str(threads),
-    ]
-    if force_alignments:
-        script_args.append("--force")
+    module_args = alignment_preparation_args(
+        machine=machine,
+        sample_id=sample_id,
+        coverage=coverage,
+        seed=seed,
+        threads=threads,
+        force=force_alignments,
+    )
 
     inside_container = (
         os.environ.get("SNP_PIPELINE_IN_CONTAINER") == "1"
         or Path("/run/.containerenv").exists()
     )
     if inside_container:
-        command = script_args
+        command = [sys.executable, *module_args]
     else:
         command = [
             "podman",
@@ -236,9 +231,87 @@ def ensure_alignment(
             "-lc",
             'cd /workspace && exec "$@"',
             "_",
-            *script_args,
+            "uv",
+            "run",
+            "python",
+            *module_args,
         ]
     subprocess.run(command, check=True)
+
+
+def alignment_preparation_args(
+    *,
+    machine: MachineConfig,
+    sample_id: str,
+    coverage: float,
+    seed: int,
+    threads: int,
+    force: bool,
+) -> list[str]:
+    """`-m snp_pipeline.coverage ...`, writing the alignment the template names.
+
+    This used to call `./scripts/prepare_giab_regional_coverage_crams.sh`
+    relative to the study, which has no such script, and that script keeps
+    only the reads inside a BED (`samtools view -L`) and writes
+    `<sample>.<label>.seed<seed>.regions.cram` elsewhere -- not the file the
+    template names. The module downsamples the whole source alignment, using
+    the confident BED only to measure coverage, which is how the alignments
+    this runner reads were built. Its output name is its own, so a template
+    that names another file is refused rather than prepared beside it.
+    """
+    alignment = alignment_path(machine, sample_id, coverage, seed)
+    output_format = alignment.suffix.lstrip(".")
+    if output_format not in ("bam", "cram"):
+        raise SystemExit(
+            f"Cannot prepare {alignment}: snp_pipeline.coverage writes .bam or .cram."
+        )
+    (planned,) = planned_coverage_outputs(
+        output_dir=alignment.parent,
+        sample_id=sample_id,
+        target_coverages=(coverage,),
+        seeds=(seed,),
+        output_format=output_format,
+    )
+    if Path(planned["output_alignment"]) != alignment:
+        raise SystemExit(
+            f"Cannot prepare {alignment}: snp_pipeline.coverage would write "
+            f"{planned['output_alignment']}. Name the coverage_alignment template "
+            "<dir>/{sample}.{label}.seed{seed}.<bam|cram>, or prepare the "
+            "alignments first and pass --no-prepare-alignments."
+        )
+    dataset = machine.dataset(DATASET)
+    sample = dataset.sample(sample_id)
+    missing = [key for key in ("source_alignment", "confident_bed") if key not in sample]
+    if missing:
+        raise SystemExit(
+            f"Cannot prepare {alignment}: datasets.{DATASET}.samples.{sample_id} "
+            f"has no {' and '.join(missing)}."
+        )
+    args = [
+        "-m",
+        "snp_pipeline.coverage",
+        "--input-cram",
+        str(sample["source_alignment"]),
+        "--reference-fasta",
+        str(machine.reference(dataset.reference).fasta),
+        "--regions-bed",
+        str(sample["confident_bed"]),
+        "--output-dir",
+        str(alignment.parent),
+        "--sample-id",
+        sample_id,
+        "--target-coverage",
+        f"{coverage:g}",
+        "--seed",
+        str(seed),
+        "--threads",
+        str(threads),
+        "--output-format",
+        output_format,
+    ]
+    if force:
+        args.append("--force")
+    return args
 
 
 def validate_selection(values: Iterable[str], allowed: tuple[str, ...], label: str) -> tuple[str, ...]:
