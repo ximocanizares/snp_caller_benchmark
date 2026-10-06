@@ -45,26 +45,55 @@ config). The trio dashboards read `<results>/trio_benchmark/tables/`, so a
 study whose tables they should show sets `tables_directory:
 trio_benchmark/tables`.
 
+The samples are any the machine's dataset declares -- HG001, the Han Chinese
+trio HG005-HG007, as well as the Ashkenazi trio -- and the callers any whose
+runs are there: the tables put the callers the toolkit knows first, in its
+order, and any other after them by name. Two keys are optional:
+
+- `trio` (`child`, `father`, `mother`) says whose child and parents the
+  samples are, and so the `family_role` of every accuracy row; a sample
+  outside it carries `none`. Left out, it is the GIAB Ashkenazi trio
+  (HG002, son of HG003 and HG004).
+- `caller_settings` gives each caller's manifest `params` and `caller_args`
+  for `run_coverage_robustness_callers.py` (below); `run_coverage_benchmarks.py`
+  does not read it.
+
 ## Calling the downsampled matrix
 
-`run_coverage_robustness_callers.py` writes one manifest per sample, caller,
-coverage and seed under `<results>/coverage_<label>.seed<seed>/manifests/<sample>/<caller>.yaml`
-and runs each through its wrapper into
+`run_coverage_robustness_callers.py` calls the downsampled matrix of the same
+run config `run_coverage_benchmarks.py` measures: one manifest per sample,
+caller, downsampled coverage and seed under
+`<results>/coverage_<label>.seed<seed>/manifests/<sample>/<caller>.yaml`, each
+run through its wrapper into
 `<results>/coverage_<label>.seed<seed>/<caller>/<sample>/`. Run it on the host
 from the study root, with the development container up:
 
 ```bash
 uv run python ../snp_caller_benchmark/scripts/run_coverage_robustness_callers.py \
+  --config config/<coverage benchmark>.yaml \
   --no-prepare-alignments --skip-existing-success
 ```
 
-- It reads the machine configuration's dataset `giab_trio` (fixed) and its
-  `coverage_alignment` template; `--config` names another machine
-  configuration.
+- `--config` is the run config, and required: its `dataset` (the machine
+  configuration's dataset whose `coverage_alignment` template and samples it
+  reads), `samples`, `callers`, and `downsampled` coverages and seeds are the
+  matrix. A run config with no downsampled arm has nothing to call
+  (`COVERAGE_ROBUSTNESS_NO_DOWNSAMPLED_ARM`). `--machine-config` names the
+  machine configuration (default `config/machine.local.yaml`); a machine
+  configuration given as `--config` is refused, naming the right flag.
+- Each caller's manifest `params` and `caller_args` come from the run
+  config's `caller_settings`, copied as written, with `{threads}` in an
+  argument replaced by `--threads` (default 4). A run config without the block
+  gets the runner's defaults: freebayes with `--min-alternate-count=2`,
+  deepvariant with `model_type: WGS`, `emit_gvcf: true` and
+  `--num_shards={threads}`, gatk and join_per_sample with none. A caller the
+  common caller interface does not run is refused
+  (`COVERAGE_ROBUSTNESS_CALLER_UNSUPPORTED`; leave it out with `--caller`),
+  and one it runs that has no default needs `caller_settings`
+  (`COVERAGE_ROBUSTNESS_CALLER_SETTINGS_MISSING`).
 - `--sample`, `--caller`, `--coverage` and `--seed` (each repeatable) narrow the
-  matrix, which is otherwise HG002, HG003 and HG004; freebayes, gatk,
-  deepvariant and join_per_sample; 5, 10, 15, 20, 30 and 50x; seeds 42, 43, 44.
-  freebayes runs with `--min-alternate-count=2`.
+  run config's matrix and never reach beyond it: a value it does not list is
+  refused before anything is written (`COVERAGE_ROBUSTNESS_SELECTION_INVALID`).
 - `--manifests-only` writes the manifests and runs no caller, but still tries
   to build every missing alignment unless `--no-prepare-alignments` is given
   too; `--skip-existing-success` skips a cell whose `exit_status.json` says
@@ -214,7 +243,10 @@ podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build
 ```
 
 To have `run_manifest.json` list `runtime.tsv` among its canonical tables, run
-`build_run_manifest.py` once more after the runtime table.
+`build_run_manifest.py` once more after the runtime table. Its `samples` and
+each run's `family_role` are the GIAB Ashkenazi trio's unless
+`--child-sample-id`, `--father-sample-id` and `--mother-sample-id` name
+another trio; a run of a sample outside the trio has no `family_role`.
 
 ## The exact-allele quality table by hand
 
