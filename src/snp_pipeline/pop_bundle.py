@@ -50,9 +50,6 @@ CALLER_PROVENANCE_FIELDS = (
     "container_image_digest",
     "glnexus",
 )
-# Fallback when a run configuration does not name its own output root.
-# Resolved lazily: the results root is this machine's choice, and may be
-# a scratch disk that has nothing to do with the checkout.
 GLOBAL_TABLE_PATHS = {
     "runtime": Path("tables/runtime.tsv"),
     "sample_accuracy": Path("tables/sample_accuracy.tsv"),

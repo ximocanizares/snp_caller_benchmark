@@ -7,7 +7,8 @@
 # location is part of the contract: every relative path below, outputs.root
 # included, resolves against the config file's grandparent, which is the study
 # root only when the file is <study>/config/<name>.yaml. A config elsewhere is
-# refused. Absolute paths are taken as written.
+# refused. The path as given counts, not a symlink's target; a link to another
+# study's config/ is refused. Absolute paths are taken as written.
 #
 #   uv run python <toolkit>/scripts/run_pop_freebayes_population.py --config config/<this file>
 #   (likewise run_pop_gatk_population.py, run_pop_deepvariant_glnexus_population.py,

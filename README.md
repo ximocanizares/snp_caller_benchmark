@@ -63,7 +63,10 @@ rest.
 The run config lives in the study's `config/` directory, and that is part of
 the contract: its relative paths -- the reference, the BED, the sample table,
 `outputs.root` -- resolve against the config's grandparent, the study root. A
-config anywhere else is refused (`IBS_CONFIG_LOCATION_INVALID`). `outputs.root`
+config anywhere else is refused (`IBS_CONFIG_LOCATION_INVALID`). The path as
+given decides, not a symlink's target: a link in `<study>/config/` to a file
+kept elsewhere belongs to that study, and a link to another study's `config/`
+is refused, naming both (`IBS_CONFIG_OTHER_STUDY`). `outputs.root`
 is required: every stage writes under it (`callers/<caller>/`, `truth/`,
 `comparisons/`, `tables/`, `population_structure/`, `cnv_context/`, the
 bundle), and none falls back to a directory of its own.

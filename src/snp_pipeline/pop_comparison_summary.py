@@ -84,9 +84,6 @@ READABLE_POP_QUALITY_FILTER_SUMMARY_SCHEMA_VERSIONS = (
 READABLE_POP_GENOTYPE_QUALITY_SUMMARY_SCHEMA_VERSIONS = (
     POP_GENOTYPE_QUALITY_SUMMARY_SCHEMA_VERSION,
 )
-# Fallback when a run configuration does not name its own output root.
-# Resolved lazily: the results root is this machine's choice, and may be
-# a scratch disk that has nothing to do with the checkout.
 ALLELE_SUMMARY_FIELDNAMES = (
     "schema_version",
     "caller",

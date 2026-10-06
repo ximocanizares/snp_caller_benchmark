@@ -495,12 +495,16 @@ def configured_outputs_root(raw: Mapping[str, Any]) -> Path:
 def population_project_root(config_path: Path) -> Path:
     """The study root a population run config resolves its paths against.
 
-    The config's grandparent: run configs live in <study>/config/. A config
-    anywhere else would resolve its relative paths against whatever directory
-    happens to sit two levels up, so it is refused rather than guessed at.
+    The grandparent of the path as given: run configs live in <study>/config/.
+    The given path, not the file a symlink leads to, because the study that
+    names the config is the one running it; resolving a link into another
+    study's config/ would read that study's inputs and write under its
+    results/. Such a link is refused, naming both studies. A config anywhere
+    but a config/ directory would resolve its relative paths against whatever
+    sits two levels up, so it is refused rather than guessed at.
     """
-    resolved = config_path.resolve()
-    if resolved.parent.name != POPULATION_CONFIG_DIRECTORY:
+    given = config_path.absolute()
+    if given.parent.name != POPULATION_CONFIG_DIRECTORY:
         raise InputValidationError(
             f"Population run config {config_path} is not in a study's "
             f"{POPULATION_CONFIG_DIRECTORY}/ directory. Its relative paths, outputs.root "
@@ -510,7 +514,27 @@ def population_project_root(config_path: Path) -> Path:
             code="IBS_CONFIG_LOCATION_INVALID",
             context={"path": str(config_path), "expected_directory": POPULATION_CONFIG_DIRECTORY},
         )
-    return resolved.parent.parent
+    root = given.parent.parent
+    target = config_path.resolve()
+    target_root = target.parent.parent
+    if (
+        target.parent.name == POPULATION_CONFIG_DIRECTORY
+        and target_root.resolve() != root.resolve()
+    ):
+        raise InputValidationError(
+            f"Population run config {config_path} is a link to {target}, in the config/ "
+            f"directory of another study ({target_root}). Run from {root}, it would read "
+            f"{root}'s inputs with {target_root}'s config; copy the config into "
+            f"{root / POPULATION_CONFIG_DIRECTORY}, or run it from {target_root}.",
+            code="IBS_CONFIG_OTHER_STUDY",
+            context={
+                "path": str(config_path),
+                "target": str(target),
+                "study": str(root),
+                "target_study": str(target_root),
+            },
+        )
+    return root
 
 
 def load_population_config(

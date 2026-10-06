@@ -213,6 +213,69 @@ def test_an_explicit_project_root_needs_no_config_directory(tmp_path: Path) -> N
     assert loaded.project_root == tmp_path / "study"
 
 
+def _study_at(tmp_path: Path, name: str) -> Path:
+    config = _study(tmp_path / name)
+    return config
+
+
+def test_a_config_linked_from_another_study_is_refused_naming_both(tmp_path: Path) -> None:
+    """Resolving the link would take study A as the root and write under its
+    results/ while the run was started from study B."""
+    study_a_config = _study_at(tmp_path, "a")
+    study_b = tmp_path / "b" / "study"
+    (study_b / "config").mkdir(parents=True)
+    link = study_b / "config" / "population_benchmark.yaml"
+    link.symlink_to(study_a_config)
+
+    with pytest.raises(InputValidationError) as raised:
+        load_population_config(link)
+
+    assert raised.value.code == "IBS_CONFIG_OTHER_STUDY"
+    message = str(raised.value)
+    assert str(study_b) in message and str(study_a_config.parent.parent) in message
+
+
+def test_a_config_linked_from_a_shared_directory_belongs_to_the_study_naming_it(
+    tmp_path: Path,
+) -> None:
+    """The root is the given path's, not the link target's: a config kept in a
+    shared directory that is not a study's config/ is the linking study's."""
+    config = _study(tmp_path)
+    shared = tmp_path / "shared" / "population.yaml"
+    shared.parent.mkdir()
+    config.rename(shared)
+    config.symlink_to(shared)
+
+    loaded = load_population_config(config)
+
+    assert loaded.project_root == tmp_path / "study"
+
+
+def test_a_study_reached_through_a_linked_directory_is_still_that_study(
+    tmp_path: Path,
+) -> None:
+    config = _study(tmp_path)
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path / "study", target_is_directory=True)
+
+    loaded = load_population_config(alias / "config" / config.name)
+
+    assert loaded.project_root == alias
+    assert loaded.project_root.resolve() == (tmp_path / "study").resolve()
+
+
+def test_the_location_is_the_given_paths_not_the_link_targets(tmp_path: Path) -> None:
+    config = _study(tmp_path)
+    link = tmp_path / "study" / "population_benchmark.yaml"
+    link.symlink_to(config)
+
+    with pytest.raises(InputValidationError) as raised:
+        load_population_config(link)
+
+    assert raised.value.code == "IBS_CONFIG_LOCATION_INVALID"
+    assert str(link) in str(raised.value)
+
+
 # --- no study default ---------------------------------------------------------------
 
 

@@ -73,9 +73,6 @@ POP_COMPARISON_PARQUET_SCHEMA_VERSION = "ibs-comparison-parquet-v1"
 READABLE_POP_ALLELE_CONCORDANCE_SCHEMA_VERSIONS = (POP_ALLELE_CONCORDANCE_SCHEMA_VERSION,)
 READABLE_POP_GENOTYPE_CONCORDANCE_SCHEMA_VERSIONS = (POP_GENOTYPE_CONCORDANCE_SCHEMA_VERSION,)
 READABLE_POP_ALLELE_FREQUENCY_SCHEMA_VERSIONS = (POP_ALLELE_FREQUENCY_SCHEMA_VERSION,)
-# Fallback when a run configuration does not name its own output root.
-# Resolved lazily: the results root is this machine's choice, and may be
-# a scratch disk that has nothing to do with the checkout.
 PARQUET_PARTITION_COLUMNS = ("caller", "chrom", "variant_type")
 PARQUET_CHUNK_ROWS = 100_000
 CALLER_ALLELE_FIELDNAMES = (

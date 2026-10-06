@@ -65,9 +65,6 @@ READABLE_POP_DISTANCE_METRICS_SCHEMA_VERSIONS = (POP_DISTANCE_METRICS_SCHEMA_VER
 READABLE_POP_DISTANCE_MATRIX_CORRELATION_SCHEMA_VERSIONS = (
     POP_DISTANCE_MATRIX_CORRELATION_SCHEMA_VERSION,
 )
-# Fallback when a run configuration does not name its own output root.
-# Resolved lazily: the results root is this machine's choice, and may be
-# a scratch disk that has nothing to do with the checkout.
 SUPPORTED_UNIVERSES = ("union", "reference")
 VARIANT_SCOPE = "SNP"
 DISTANCE_METRICS = ("kosman_distance",)
