@@ -1609,7 +1609,7 @@ def dashboard_tables_command(experiment_dir: Path) -> str:
     No --coverage: the tables take the experiment's from its experiment.json.
     """
     return (
-        "../snp_caller_benchmark/scripts/build_repeatability_tables.py "
+        "uv run python ../snp_caller_benchmark/scripts/build_repeatability_tables.py "
         f"--runs-dir {experiment_dir / 'runs'} "
         f"--output-dir {experiment_dir / 'tables'}"
     )

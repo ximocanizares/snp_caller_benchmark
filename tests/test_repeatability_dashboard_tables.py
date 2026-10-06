@@ -601,6 +601,10 @@ def test_missing_tables_name_themselves_and_the_command(tmp_path: Path) -> None:
     assert str(tables_dir) in command
     # The coverage is the experiment's own, read from its experiment.json.
     assert "--coverage" not in command
+    # A command to paste: run with the study's interpreter, not as a bare path.
+    assert command.startswith(
+        "uv run python ../snp_caller_benchmark/scripts/build_repeatability_tables.py "
+    )
 
 
 def test_a_sidecar_missing_beside_a_table_counts_as_missing(tmp_path: Path) -> None:

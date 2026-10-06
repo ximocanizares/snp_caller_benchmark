@@ -1756,7 +1756,10 @@ def main(
         )
     )
     parser.add_argument(
-        "--run-config", type=Path, required=True, help="an ssr-benchmark-config-v1 YAML file"
+        "--run-config",
+        type=Path,
+        required=True,
+        help=f"an {CONFIG_SCHEMA_VERSION} YAML file",
     )
     parser.add_argument(
         "--config",

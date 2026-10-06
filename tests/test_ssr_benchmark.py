@@ -1010,3 +1010,12 @@ def test_the_build_manifest_records_the_coverage_benchmark_config(tmp_path: Path
         "sha256": hashlib.sha256(coverage_config.read_bytes()).hexdigest(),
     }
     assert manifest["results_layout"] == config.layout.as_record()
+
+
+def test_the_cli_help_names_the_schema_version_the_loader_takes(capsys) -> None:
+    from snp_pipeline.ssr_benchmark import CONFIG_SCHEMA_VERSION, main as ssr_main
+
+    with pytest.raises(SystemExit):
+        ssr_main(["--help"])
+
+    assert CONFIG_SCHEMA_VERSION in capsys.readouterr().out
