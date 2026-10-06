@@ -21,6 +21,7 @@ from snp_pipeline.pop_caller_provenance import (
     provenance_metadata,
 )
 from snp_pipeline.population import (
+    configured_outputs_root,
     caller_execution_lock,
     caller_run_directory,
     discard_dry_run_manifest,
@@ -53,7 +54,6 @@ from snp_pipeline.resources import (
 from snp_pipeline.toolkit_scripts import caller_wrapper, recorded_command
 
 
-DEFAULT_OUTPUT_DIR = Path("results/ibs_population_benchmark/callers/freebayes")
 # v2, both: the run and each partition record the caller they ran --
 # caller_version, as FreeBayes reports it inside the development container --
 # and the container_image, _id and _digest. A v1 record names neither.
@@ -980,12 +980,7 @@ def _positive_float(value: object, *, field: str, code: str) -> float:
 
 
 def _configured_output_dir(raw: dict[str, Any]) -> Path:
-    outputs = raw.get("outputs")
-    if isinstance(outputs, dict):
-        root = outputs.get("root")
-        if isinstance(root, str) and root.strip():
-            return Path(root) / "callers" / "freebayes"
-    return DEFAULT_OUTPUT_DIR
+    return configured_outputs_root(raw) / "callers" / "freebayes"
 
 
 def _load_reference_order(reference_fai: Path) -> dict[str, int]:

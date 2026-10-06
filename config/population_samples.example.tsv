@@ -1,0 +1,4 @@
+sample_id	population	bam	bam_index	truth_vcf	truth_vcf_index	sex	superpopulation	batch	source_alignment
+SAMPLE01	IBS	data/cohort/bams/SAMPLE01.regions.bam	data/cohort/bams/SAMPLE01.regions.bam.bai	data/cohort/vcfs/SAMPLE01.regions.vcf.gz	data/cohort/vcfs/SAMPLE01.regions.vcf.gz.tbi	female	EUR	pilot	source/cohort/crams/SAMPLE01.final.cram
+SAMPLE02	IBS	data/cohort/bams/SAMPLE02.regions.bam	data/cohort/bams/SAMPLE02.regions.bam.bai	data/cohort/vcfs/SAMPLE02.regions.vcf.gz	data/cohort/vcfs/SAMPLE02.regions.vcf.gz.tbi	male	EUR	pilot	source/cohort/crams/SAMPLE02.final.cram
+SAMPLE03	IBS	data/cohort/bams/SAMPLE03.regions.bam	data/cohort/bams/SAMPLE03.regions.bam.bai	data/cohort/vcfs/SAMPLE03.regions.vcf.gz	data/cohort/vcfs/SAMPLE03.regions.vcf.gz.tbi		EUR	pilot	source/cohort/crams/SAMPLE03.final.cram

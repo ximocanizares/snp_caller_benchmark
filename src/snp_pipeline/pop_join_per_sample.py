@@ -22,6 +22,7 @@ from snp_pipeline.pop_caller_provenance import (
     require_unchanged_checkout,
 )
 from snp_pipeline.population import (
+    configured_outputs_root,
     caller_execution_lock,
     caller_run_directory,
     discard_dry_run_manifest,
@@ -54,7 +55,6 @@ from snp_pipeline.resources import (
 from snp_pipeline.toolkit_scripts import ToolkitScript, caller_wrapper, recorded_command
 
 
-DEFAULT_OUTPUT_ROOT = Path("results/ibs_population_benchmark/callers")
 # v2: the run plans walk/fit/call over a repeat catalog instead of
 # pileup/var-calling, and records which source the model's numbers came from.
 # v3: the run records the caller it ran -- caller_version, the commit of the
@@ -953,9 +953,7 @@ def _positive_float(value: object, *, field: str, code: str) -> float:
 
 
 def _configured_output_dir(raw: dict[str, Any], caller_key: str) -> Path:
-    outputs = raw.get("outputs", {})
-    root = outputs.get("root", DEFAULT_OUTPUT_ROOT.parent.as_posix()) if isinstance(outputs, dict) else DEFAULT_OUTPUT_ROOT.parent.as_posix()
-    return Path(root) / "callers" / caller_key
+    return configured_outputs_root(raw) / "callers" / caller_key
 
 
 def _write_run_manifest(

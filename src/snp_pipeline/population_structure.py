@@ -16,6 +16,7 @@ from snp_pipeline.pop_comparison import (
     READABLE_POP_GENOTYPE_CONCORDANCE_SCHEMA_VERSIONS,
 )
 from snp_pipeline.population import (
+    configured_outputs_root,
     PopDependencyFingerprint,
     PopulationConfig,
     build_pop_derived_artifact_fingerprint,
@@ -33,7 +34,6 @@ from snp_pipeline.pop_reference_tables import (
     _runtime_path,
     _write_header_only_table,
 )
-from snp_pipeline.project_config import results_root
 
 
 # v2: the ordination was retired on 2026-09-19, so the manifest no longer
@@ -68,8 +68,6 @@ READABLE_POP_DISTANCE_MATRIX_CORRELATION_SCHEMA_VERSIONS = (
 # Fallback when a run configuration does not name its own output root.
 # Resolved lazily: the results root is this machine's choice, and may be
 # a scratch disk that has nothing to do with the checkout.
-def default_output_root() -> Path:
-    return results_root("ibs_population_benchmark")
 SUPPORTED_UNIVERSES = ("union", "reference")
 VARIANT_SCOPE = "SNP"
 DISTANCE_METRICS = ("kosman_distance",)
@@ -743,10 +741,7 @@ def _configured_structure_dir(raw: dict[str, Any], allele_universe: str) -> Path
 
 
 def _configured_output_root(raw: dict[str, Any]) -> Path:
-    outputs = raw.get("outputs")
-    if isinstance(outputs, dict) and isinstance(outputs.get("root"), str):
-        return Path(outputs["root"])
-    return default_output_root()
+    return configured_outputs_root(raw)
 
 
 def _write_rows(path: Path, fieldnames: tuple[str, ...], rows: list[dict[str, str]]) -> None:

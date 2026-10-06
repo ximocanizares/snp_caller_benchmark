@@ -1,0 +1,130 @@
+# A study's population (cohort) benchmark: one cohort of samples called jointly
+# by every population caller over one region set, then compared without an
+# absolute truth -- against each sample's reference-callset genotypes and
+# across callers.
+#
+# Example only. A study copies this into ITS OWN config/ directory -- the
+# location is part of the contract: every relative path below, outputs.root
+# included, resolves against the config file's grandparent, which is the study
+# root only when the file is <study>/config/<name>.yaml. A config elsewhere is
+# refused. Absolute paths are taken as written.
+#
+#   uv run python <toolkit>/scripts/run_pop_freebayes_population.py --config config/<this file>
+#   (likewise run_pop_gatk_population.py, run_pop_deepvariant_glnexus_population.py,
+#    run_pop_join_per_sample_population.py, then the reference, comparison,
+#    structure and bundle stages, which all take the same --config)
+#
+# Required: benchmark.id, reference.fasta, reference.fai, regions.bed,
+# inputs.sample_table and outputs.root (any runner), runtime and the block of
+# each caller that is run. Everything else is optional, with the default
+# stated beside it. Keys not listed here are not read; they are copied, with
+# the rest, into the bundle's effective_config.yaml.
+
+benchmark:
+  # Required. Recorded in every manifest and fingerprint.
+  id: example_population_benchmark
+  # Optional; recorded in the bundle manifest only.
+  population: IBS
+  variant_types: ["SNP", "INDEL"]
+
+reference:
+  # Optional; recorded in the bundle manifest only.
+  build: GRCh38
+  # Required: the reference every sample is aligned to, and its index. GATK
+  # also needs its sequence dictionary beside it (reference.dict here;
+  # <fasta>.dict for a name not ending in .fa or .fasta).
+  fasta: source/genomes/reference.fa
+  fai: source/genomes/reference.fa.fai
+  # Required by join_per_sample alone: the tandem-repeat catalog built from
+  # THIS fasta (`pop_var_caller repeat-catalog`). Not portable between
+  # references or machines.
+  repeat_catalog: data/repeat_catalogs/reference.repeats.parquet
+
+regions:
+  # Required: the regions every caller calls in and every comparison counts in.
+  bed: data/intervals/regions.bed
+  # Optional; recorded in the bundle manifest and in the regions fingerprint.
+  label: regions
+
+inputs:
+  # Required: one row per sample, in the cohort's column order of every
+  # multisample VCF. Columns: the toolkit's config/population_samples.example.tsv
+  # and its README ("The sample table").
+  sample_table: config/population_samples.tsv
+
+callers:
+  # Each runner reads only its own block, and refuses to run without it.
+  # A `label` is optional and may only repeat the canonical caller label; it
+  # cannot rename a caller.
+  freebayes:
+    label: freebayes
+    # Extra freebayes arguments (default []).
+    args: []
+    partitioning:
+      # Required, and must be true: freebayes is run one chromosome at a time.
+      enabled: true
+      # Required: chromosome_from_bed is the only strategy.
+      strategy: chromosome_from_bed
+      # Partitions run at once (default 1).
+      jobs: 2
+  gatk:
+    # Canonical label: gatk_<joint_calling>_<strategy>, i.e.
+    # gatk_{combinegvcfs,genomicsdb}_{by_chrom,single_bed}.
+    label: gatk_combinegvcfs_by_chrom
+    # combine_gvcfs (default) or genomicsdb.
+    joint_calling: combine_gvcfs
+    # Extra HaplotypeCaller arguments (default []).
+    args: []
+    partitioning:
+      enabled: true
+      # chromosome_from_bed or single_bed.
+      strategy: chromosome_from_bed
+      jobs: 2
+  deepvariant_glnexus:
+    label: deepvariant_glnexus
+    # DeepVariant --model_type (default WGS) and GLnexus --config (default DeepVariant).
+    model_type: WGS
+    glnexus_config: DeepVariant
+    # Extra DeepVariant arguments (default []).
+    args: []
+    partitioning:
+      enabled: true
+      # single_bed or chromosome_from_bed.
+      strategy: single_bed
+      jobs: 1
+  join_per_sample:
+    label: join_per_sample
+    # Per-stage passthrough arguments (default []): per-sample pileup, cohort
+    # fit, and call. The previous caller's pileup_args/var_calling_args and its
+    # join_per_sample_high_fidelity/low_fidelity blocks are retired.
+    psp_args: []
+    fit_args: []
+    call_args: []
+    pileup_parallelism:
+      # Concurrent per-sample pileups (default enabled, 1 job; capped at the
+      # sample count).
+      enabled: true
+      jobs: 2
+
+outputs:
+  # Required. Root of everything the population stages write:
+  # callers/<caller>/, truth/, comparisons/<caller>/, tables/,
+  # population_structure/, cnv_context/, config/effective_config.yaml and the
+  # bundle's run_manifest.json. The population dashboard reads
+  # results/ibs_population_benchmark unless IBS_DASHBOARD_ROOT names another.
+  root: results/ibs_population_benchmark
+
+runtime:
+  # Required by every caller runner. jobs x threads_per_job must fit
+  # max_total_threads, and jobs x memory_per_job_gb must fit max_memory_gb.
+  # Resource sampling interval (default 1).
+  telemetry_sampling_interval_seconds: 1
+  # Threads per job (default 1).
+  threads_per_job: 1
+  # CPU ceiling (default: the machine's CPU count); also the normalization's
+  # parallelism.
+  max_total_threads: 4
+  # Memory per job (default 1) and the ceiling (default: a usable fraction of
+  # the machine's memory), in GB.
+  memory_per_job_gb: 4
+  max_memory_gb: 8

@@ -21,6 +21,7 @@ from snp_pipeline.pop_caller_provenance import (
 )
 from snp_pipeline.pop_freebayes import FreeBayesPartition, build_chromosome_partitions
 from snp_pipeline.population import (
+    configured_outputs_root,
     caller_execution_lock,
     caller_run_directory,
     discard_dry_run_manifest,
@@ -53,7 +54,6 @@ from snp_pipeline.resources import (
 from snp_pipeline.toolkit_scripts import ToolkitScript, caller_wrapper, recorded_command
 
 
-DEFAULT_OUTPUT_DIR = Path("results/ibs_population_benchmark/callers/deepvariant_glnexus")
 # v2, both: the run and each partition record the callers they ran --
 # caller_version and container_image, _id and _digest for DeepVariant, which
 # runs in its own image, and the same under "glnexus" for GLnexus, which runs
@@ -1208,12 +1208,7 @@ def _positive_float(value: object, *, field: str, code: str) -> float:
 
 
 def _configured_output_dir(raw: dict[str, Any]) -> Path:
-    outputs = raw.get("outputs")
-    if isinstance(outputs, dict):
-        root = outputs.get("root")
-        if isinstance(root, str) and root.strip():
-            return Path(root) / "callers" / "deepvariant_glnexus"
-    return DEFAULT_OUTPUT_DIR
+    return configured_outputs_root(raw) / "callers" / "deepvariant_glnexus"
 
 
 def _budget_payload(budget: DeepVariantGlnexusBudget) -> dict[str, float | int]:

@@ -64,7 +64,6 @@ from snp_pipeline.population import (
     write_dependency_fingerprint,
 )
 
-DEFAULT_OUTPUT_ROOT = Path("results/ibs_population_benchmark")
 # Added to the sidecar's parameters by the writer itself, so they are recomputed
 # rather than carried over.
 _DERIVED_PARAMETERS = frozenset({"artifact_type", "content_sha256", "json_schema_version"})
@@ -440,10 +439,7 @@ def _superseded_entry(
 
 
 def _default_run_dir(config: PopulationConfig, caller: str) -> Path:
-    outputs = config.raw.get("outputs")
-    root = outputs.get("root") if isinstance(outputs, dict) else None
-    base = Path(root) if isinstance(root, str) and root.strip() else DEFAULT_OUTPUT_ROOT
-    return base / "callers" / caller
+    return config.outputs_root / "callers" / caller
 
 
 def _runtime(project_root: Path, path: str | Path) -> Path:

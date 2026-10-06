@@ -49,6 +49,50 @@ There is deliberately no default layout. Reads, references, region files and
 results live in different places on different machines, so the project asks
 rather than guesses; a missing configuration is an error that says what to do.
 
+## Population benchmark
+
+The `pop_*` stages call one cohort jointly with every population caller
+(`scripts/run_pop_freebayes_population.py`, `run_pop_gatk_population.py`,
+`run_pop_deepvariant_glnexus_population.py`,
+`run_pop_join_per_sample_population.py`) and compare the calls with each
+sample's reference-callset genotypes and across callers. Every stage takes the
+study's run config with `--config`; `config/population_benchmark.example.yaml`
+documents every key a stage reads, which are required and the default of the
+rest.
+
+The run config lives in the study's `config/` directory, and that is part of
+the contract: its relative paths -- the reference, the BED, the sample table,
+`outputs.root` -- resolve against the config's grandparent, the study root. A
+config anywhere else is refused (`IBS_CONFIG_LOCATION_INVALID`). `outputs.root`
+is required: every stage writes under it (`callers/<caller>/`, `truth/`,
+`comparisons/`, `tables/`, `population_structure/`, `cnv_context/`, the
+bundle), and none falls back to a directory of its own.
+
+### The sample table
+
+`inputs.sample_table` names a tab-separated file with a header row and one row
+per sample; `config/population_samples.example.tsv` is an example. Rows keep
+their order: it is the sample-column order every multisample VCF is checked
+against. Paths resolve as the run config's do. No toolkit stage writes this
+table: the study builds it from its own inputs.
+
+| Column | Required | Meaning |
+|---|---|---|
+| `sample_id` | yes | Unique. Must equal the `SM` of every read group of `bam`, and the single sample column of `truth_vcf`. |
+| `population` | yes | Population label (e.g. `IBS`). Recorded; no stage filters on it. |
+| `bam` | yes | The sample's alignment (BAM or CRAM) over the run's regions, with read-group IDs unique across the cohort. |
+| `bam_index` | yes | Its index (`.bai` or `.crai`). |
+| `truth_vcf` | yes | The sample's reference-callset genotypes (bgzipped VCF, one sample column) the callers are compared with; its header must declare every BED contig. |
+| `truth_vcf_index` | yes | Its tabix index. |
+| `sex` | no | Recorded; an empty value is accepted. |
+| `superpopulation` | no | Recorded (e.g. `EUR`). |
+| `batch` | no | Recorded: a free label for the sample's batch. |
+| `source_alignment` | no | Recorded: the whole-genome alignment `bam` was cut from, for provenance. |
+
+The required columns must be present and non-empty in every row, and each
+file must exist unless a stage is asked not to validate files. Other columns
+are ignored.
+
 ## Caller repeatability
 
 `scripts/run_repeatability.sh` runs every caller three times on one shared

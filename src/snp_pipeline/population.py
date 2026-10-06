@@ -122,6 +122,11 @@ class PopulationConfig:
     samples: tuple[PopulationSample, ...]
     raw: dict[str, Any]
 
+    @property
+    def outputs_root(self) -> Path:
+        """outputs.root as written: every stage's outputs live under it."""
+        return configured_outputs_root(self.raw)
+
 
 @dataclass(frozen=True)
 class ContigCompatibilityReport:
@@ -453,15 +458,77 @@ class PopDependencyFingerprint:
         return sidecar
 
 
+# The directory a population run config lives in, inside its study. Relative
+# paths in the config -- and outputs.root -- resolve against that directory's
+# parent, the study root.
+POPULATION_CONFIG_DIRECTORY = "config"
+
+
+def configured_outputs_root(raw: Mapping[str, Any]) -> Path:
+    """outputs.root as written, the root every population stage writes under.
+
+    Required, and no stage has a fallback of its own: some used to fall back to
+    results/ibs_population_benchmark under the working directory and others to
+    the machine configuration's results root, so a config without it put one
+    run's stages in two trees. A relative root resolves against the study root
+    where it is used, as every other path of the config does.
+    """
+    outputs = raw.get("outputs")
+    if not isinstance(outputs, Mapping) or "root" not in outputs:
+        raise InputValidationError(
+            "IBS population config is missing required field: outputs.root. It is the root "
+            "every population stage writes under (callers/, truth/, comparisons/, tables/ ...); "
+            "see the toolkit's config/population_benchmark.example.yaml.",
+            code="IBS_CONFIG_FIELD_MISSING",
+            context={"field": "outputs.root"},
+        )
+    root = outputs["root"]
+    if not isinstance(root, str) or not root.strip():
+        raise InputValidationError(
+            "IBS population config field must be a non-empty string: outputs.root",
+            code="IBS_CONFIG_FIELD_INVALID",
+            context={"field": "outputs.root", "value": root},
+        )
+    return Path(root)
+
+
+def population_project_root(config_path: Path) -> Path:
+    """The study root a population run config resolves its paths against.
+
+    The config's grandparent: run configs live in <study>/config/. A config
+    anywhere else would resolve its relative paths against whatever directory
+    happens to sit two levels up, so it is refused rather than guessed at.
+    """
+    resolved = config_path.resolve()
+    if resolved.parent.name != POPULATION_CONFIG_DIRECTORY:
+        raise InputValidationError(
+            f"Population run config {config_path} is not in a study's "
+            f"{POPULATION_CONFIG_DIRECTORY}/ directory. Its relative paths, outputs.root "
+            "included, resolve against the config's grandparent -- the study root when the "
+            f"file is <study>/{POPULATION_CONFIG_DIRECTORY}/<name>.yaml. Move it to "
+            f"<study>/{POPULATION_CONFIG_DIRECTORY}/.",
+            code="IBS_CONFIG_LOCATION_INVALID",
+            context={"path": str(config_path), "expected_directory": POPULATION_CONFIG_DIRECTORY},
+        )
+    return resolved.parent.parent
+
+
 def load_population_config(
     config_path: str | Path,
     *,
     project_root: Path | None = None,
     validate_files: bool = True,
 ) -> PopulationConfig:
-    """Load and validate the IBS population benchmark configuration."""
+    """Load and validate a population benchmark run config.
+
+    The schema is documented by the toolkit's
+    config/population_benchmark.example.yaml, and the sample table's by
+    config/population_samples.example.tsv and the README. Relative paths
+    resolve against ``project_root``, by default the study root the config's
+    location names (`population_project_root`).
+    """
     path = Path(config_path)
-    root = project_root or path.resolve().parent.parent
+    root = project_root or population_project_root(path)
     raw = load_config(path)
 
     try:
@@ -474,6 +541,7 @@ def load_population_config(
             _resolve_project_path(root, str(raw_catalog)) if raw_catalog else None
         )
         sample_table = _resolve_project_path(root, _required_str(raw, ("inputs", "sample_table")))
+        configured_outputs_root(raw)
     except KeyError as exc:
         raise InputValidationError(
             f"IBS population config is missing required field: {'.'.join(exc.args[0])}",

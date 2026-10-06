@@ -21,6 +21,7 @@ from snp_pipeline.pop_caller_provenance import (
 )
 from snp_pipeline.pop_freebayes import FreeBayesPartition, build_chromosome_partitions
 from snp_pipeline.population import (
+    configured_outputs_root,
     caller_execution_lock,
     caller_run_directory,
     discard_dry_run_manifest,
@@ -54,7 +55,6 @@ from snp_pipeline.resources import (
 from snp_pipeline.toolkit_scripts import ToolkitScript, caller_wrapper, recorded_command
 
 
-DEFAULT_OUTPUT_DIR = Path("results/ibs_population_benchmark/callers/gatk_combinegvcfs_by_chrom")
 # v2, both: the run and each partition record the caller they ran --
 # caller_version, as GATK reports it inside the development container -- and
 # the container_image, _id and _digest. A v1 record names neither.
@@ -1302,14 +1302,7 @@ def _positive_float(value: object, *, field: str, code: str) -> float:
 
 
 def _configured_output_dir(raw: dict[str, Any], *, caller_label: str) -> Path:
-    outputs = raw.get("outputs")
-    if isinstance(outputs, dict):
-        root = outputs.get("root")
-        if isinstance(root, str) and root.strip():
-            return Path(root) / "callers" / caller_label
-    if caller_label == "gatk_combinegvcfs_by_chrom":
-        return DEFAULT_OUTPUT_DIR
-    return DEFAULT_OUTPUT_DIR.parent / caller_label
+    return configured_outputs_root(raw) / "callers" / caller_label
 
 
 def _budget_payload(budget: GatkExecutionBudget) -> dict[str, float | int]:

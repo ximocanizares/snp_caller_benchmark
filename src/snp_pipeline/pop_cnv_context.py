@@ -20,7 +20,6 @@ from snp_pipeline.benchmark.stratifications import (
     merge_intervals,
     subtract_intervals,
 )
-from snp_pipeline.project_config import results_root
 from snp_pipeline.errors import InputValidationError
 from snp_pipeline.population import (
     PopDependencyFingerprint,
@@ -44,15 +43,6 @@ DEFAULT_CNV_VCF = Path(
     "data/1000_genomes_snv/"
     "IBS.wgs.mergedSV.v8.20130502.svs.genotypes.GRCh38.variable.vcf.gz"
 )
-# Fallback when a run configuration does not name its own output root.
-# Resolved lazily: the results root is this machine's choice, and may be
-# a scratch disk that has nothing to do with the checkout.
-def default_output_root() -> Path:
-    return results_root("ibs_population_benchmark")
-
-
-def default_output_dir() -> Path:
-    return default_output_root() / "cnv_context"
 
 DEFAULT_FLANK_BP = 500
 CNV_INTERVAL_FIELDNAMES = (
@@ -154,8 +144,8 @@ class CnvRecord:
 def build_pop_cnv_context(
     *,
     project_root: Path,
+    output_dir: Path,
     cnv_vcf: Path = DEFAULT_CNV_VCF,
-    output_dir: Path | None = None,
     evaluable_bed: Path | None = None,
     evaluable_fai: Path | None = None,
     flank_bp: int = DEFAULT_FLANK_BP,
@@ -171,9 +161,7 @@ def build_pop_cnv_context(
     if evaluable_bed is not None and evaluable_fai is not None:
         raise ValueError("Provide either evaluable_bed or evaluable_fai, not both")
     runtime_cnv_vcf = _runtime_path(project_root, cnv_vcf)
-    # Resolved here, not as a default: a module-level call would read the
-    # machine configuration at import and break a fresh checkout.
-    runtime_output_dir = _runtime_path(project_root, output_dir or default_output_dir())
+    runtime_output_dir = _runtime_path(project_root, output_dir)
     runtime_evaluable_bed = None if evaluable_bed is None else _runtime_path(project_root, evaluable_bed)
     runtime_evaluable_fai = None if evaluable_fai is None else _runtime_path(project_root, evaluable_fai)
     if not runtime_cnv_vcf.is_file():
@@ -326,7 +314,7 @@ def build_pop_cnv_context_from_config(
         selected_bed = config.regions_bed
     elif evaluable_scope == "custom_bed":
         selected_bed = evaluable_bed
-    configured_output = output_dir or Path(config.raw.get("outputs", {}).get("root", default_output_root())) / "cnv_context"
+    configured_output = output_dir or config.outputs_root / "cnv_context"
     return build_pop_cnv_context(
         project_root=config.project_root,
         cnv_vcf=cnv_vcf,
@@ -1062,7 +1050,13 @@ class _ExcludedRecord(Exception):
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build IBS CNV-context interval tables.")
-    parser.add_argument("--config", type=Path, default=Path("config/ibs_population_benchmark.example.yaml"))
+    parser.add_argument(
+        "--config",
+        type=Path,
+        required=True,
+        help="The study's population run config, in <study>/config/ (see the toolkit's "
+        "config/population_benchmark.example.yaml).",
+    )
     parser.add_argument("--cnv-vcf", type=Path, default=DEFAULT_CNV_VCF)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument(

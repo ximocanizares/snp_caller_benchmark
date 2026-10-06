@@ -1335,7 +1335,9 @@ def _write_synthetic_config(
         "regions:\n"
         f"  bed: {bed}\n"
         "inputs:\n"
-        f"  sample_table: {samples}\n",
+        f"  sample_table: {samples}\n"
+        "outputs:\n"
+        "  root: results\n",
         encoding="utf-8",
     )
     return config
@@ -1470,7 +1472,9 @@ def _write_atomization_config(
         "regions:\n"
         f"  bed: {bed}\n"
         "inputs:\n"
-        f"  sample_table: {samples}\n",
+        f"  sample_table: {samples}\n"
+        "outputs:\n"
+        "  root: results\n",
         encoding="utf-8",
     )
     return config

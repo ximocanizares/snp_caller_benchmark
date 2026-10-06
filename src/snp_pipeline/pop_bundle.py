@@ -11,10 +11,10 @@ from typing import Any, Iterable
 
 import yaml
 
-from snp_pipeline.project_config import results_root
 from snp_pipeline.errors import InputValidationError
 from snp_pipeline.pop_deepvariant_glnexus import GLNEXUS_STAGE
 from snp_pipeline.population import (
+    configured_outputs_root,
     CANONICAL_POP_CALLERS,
     PopulationConfig,
     canonical_pop_gatk_caller_label,
@@ -53,8 +53,6 @@ CALLER_PROVENANCE_FIELDS = (
 # Fallback when a run configuration does not name its own output root.
 # Resolved lazily: the results root is this machine's choice, and may be
 # a scratch disk that has nothing to do with the checkout.
-def default_output_root() -> Path:
-    return results_root("ibs_population_benchmark")
 GLOBAL_TABLE_PATHS = {
     "runtime": Path("tables/runtime.tsv"),
     "sample_accuracy": Path("tables/sample_accuracy.tsv"),
@@ -494,12 +492,7 @@ def _expected_callers(raw: dict[str, Any]) -> tuple[str, ...]:
 
 
 def _configured_output_root(raw: dict[str, Any]) -> Path:
-    outputs = raw.get("outputs")
-    if isinstance(outputs, dict):
-        root = outputs.get("root")
-        if isinstance(root, str) and root.strip():
-            return Path(root)
-    return default_output_root()
+    return configured_outputs_root(raw)
 
 
 def _artifact_map(project_root: Path, bundle_root: Path, paths: dict[str, Path]) -> dict[str, dict[str, Any]]:
@@ -557,7 +550,13 @@ def _utc_now_iso() -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build the global IBS population benchmark bundle.")
-    parser.add_argument("--config", type=Path, default=Path("config/ibs_population_benchmark.example.yaml"))
+    parser.add_argument(
+        "--config",
+        type=Path,
+        required=True,
+        help="The study's population run config, in <study>/config/ (see the toolkit's "
+        "config/population_benchmark.example.yaml).",
+    )
     parser.add_argument("--output-root", type=Path)
     parser.add_argument("--created-at")
     args = parser.parse_args(argv)

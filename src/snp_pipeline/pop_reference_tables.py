@@ -14,6 +14,7 @@ from typing import Any, Callable, Iterable, Iterator, Sequence
 
 from snp_pipeline.errors import CallerExecutionError, InputValidationError
 from snp_pipeline.population import (
+    configured_outputs_root,
     POP_ATOMIZED_FROM_TAG,
     POP_REALIGNED_FROM_TAG,
     PopDependencyFingerprint,
@@ -40,7 +41,6 @@ POP_REFERENCE_TABLES_SCHEMA_VERSION = "ibs-reference-tables-v1"
 POP_REFERENCE_ALLELES_SCHEMA_VERSION = "ibs-reference-alleles-v1"
 POP_REFERENCE_GENOTYPES_SCHEMA_VERSION = "ibs-reference-genotypes-v1"
 POP_REFERENCE_PYNEI_ADAPTER_SCHEMA_VERSION = "ibs-reference-pynei-adapter-v1"
-DEFAULT_OUTPUT_ROOT = Path("results/ibs_population_benchmark/truth")
 ALLELE_FIELDNAMES = (
     "schema_version",
     "allele_id",
@@ -1720,17 +1720,11 @@ def _bool_text(value: bool) -> str:
 
 
 def _configured_reference_vcf(raw: dict[str, Any]) -> Path:
-    outputs = raw.get("outputs")
-    if isinstance(outputs, dict) and isinstance(outputs.get("root"), str):
-        return Path(outputs["root"]) / "truth" / "truth_reference_cohort.normalized.vcf.gz"
-    return DEFAULT_OUTPUT_ROOT / "truth_reference_cohort.normalized.vcf.gz"
+    return configured_outputs_root(raw) / "truth" / "truth_reference_cohort.normalized.vcf.gz"
 
 
 def _configured_tables_dir(raw: dict[str, Any]) -> Path:
-    outputs = raw.get("outputs")
-    if isinstance(outputs, dict) and isinstance(outputs.get("root"), str):
-        return Path(outputs["root"]) / "truth" / "tables"
-    return DEFAULT_OUTPUT_ROOT / "tables"
+    return configured_outputs_root(raw) / "truth" / "tables"
 
 
 def _runtime_path(project_root: Path, path: Path) -> Path:

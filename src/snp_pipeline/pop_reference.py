@@ -14,6 +14,7 @@ from typing import Any
 from snp_pipeline.benchmark.stratifications import load_bed
 from snp_pipeline.errors import CallerExecutionError, InputValidationError
 from snp_pipeline.population import (
+    configured_outputs_root,
     CanonicalVcfNormalizationResult,
     PopAnalysisBcfCacheResult,
     PopulationConfig,
@@ -30,7 +31,6 @@ from snp_pipeline.population import (
 
 
 POP_REFERENCE_SCHEMA_VERSION = "ibs-reference-callset-v1"
-DEFAULT_OUTPUT_ROOT = Path("results/ibs_population_benchmark/truth")
 
 
 @dataclass(frozen=True)
@@ -461,10 +461,7 @@ def _require_file(path: Path, *, field: str) -> None:
 
 
 def _configured_output_dir(raw: dict[str, Any]) -> Path:
-    outputs = raw.get("outputs")
-    if isinstance(outputs, dict) and isinstance(outputs.get("root"), str):
-        return Path(outputs["root"]) / "truth"
-    return DEFAULT_OUTPUT_ROOT
+    return configured_outputs_root(raw) / "truth"
 
 
 def _runtime_path(project_root: Path, path: Path) -> Path:

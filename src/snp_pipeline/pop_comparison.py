@@ -11,9 +11,9 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence
 from urllib.parse import quote
 
-from snp_pipeline.project_config import results_root
 from snp_pipeline.errors import InputValidationError
 from snp_pipeline.population import (
+    configured_outputs_root,
     PopDependencyFingerprint,
     PopulationConfig,
     build_pop_derived_artifact_fingerprint,
@@ -76,8 +76,6 @@ READABLE_POP_ALLELE_FREQUENCY_SCHEMA_VERSIONS = (POP_ALLELE_FREQUENCY_SCHEMA_VER
 # Fallback when a run configuration does not name its own output root.
 # Resolved lazily: the results root is this machine's choice, and may be
 # a scratch disk that has nothing to do with the checkout.
-def default_output_root() -> Path:
-    return results_root("ibs_population_benchmark")
 PARQUET_PARTITION_COLUMNS = ("caller", "chrom", "variant_type")
 PARQUET_CHUNK_ROWS = 100_000
 CALLER_ALLELE_FIELDNAMES = (
@@ -1676,10 +1674,7 @@ def _configured_comparison_dir(raw: dict[str, Any], caller: str) -> Path:
 
 
 def _configured_output_root(raw: dict[str, Any]) -> Path:
-    outputs = raw.get("outputs")
-    if isinstance(outputs, dict) and isinstance(outputs.get("root"), str):
-        return Path(outputs["root"])
-    return default_output_root()
+    return configured_outputs_root(raw)
 
 
 def _utc_now_iso() -> str:
