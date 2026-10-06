@@ -387,6 +387,107 @@ def test_an_fp_joins_the_fn_at_its_own_position_before_any_fn_whose_locus_holds_
     assert members == {51: [("FN", 51)], 54: [("FN", 54), ("FP", 54)]}
 
 
+def _members(sites):
+    return {site.primary.pos: [(e.decision, e.pos) for e in site.members] for site in sites}
+
+
+def test_an_fp_anchored_before_the_fns_locus_joins_it_by_the_bases_it_alters() -> None:
+    """HG003 chr13:21304153/21304154 reduced: the truth is a long deletion running
+    past the end of the generic locus built at its anchor; the caller called a
+    shorter one there, which hap.py anchored on the base before the locus. The
+    FP's POS is outside the locus, but the bases it deletes are inside it."""
+    truth = fx.deletion(31, 12)  # deletes 32..43, past the locus end
+    called = fx.deletion(30, 6)  # anchored on 30, deletes 31..36
+    explain = fx.called_locus(
+        31, 38, alleles={fx.bases(31, 38): "kept_as_candidate_0", "X": "kept_as_candidate_1"},
+        reads={fx.bases(31, 38): 120, "X": 80}, genotype="0/1",
+    )
+    sites = _classify(
+        [
+            fx.happy_line(called, truth_gt=".", truth_bd=".", query_gt="0/1", query_bd="FP",
+                          bk="lm"),
+            fx.happy_line(truth, truth_gt="0/1", bk="lm"),
+        ],
+        explain,
+        fx.psp_record(31, 38),
+    )
+    site = _only(sites)
+    assert site.site_id == f"{SAMPLE}:chr1:31"
+    assert [(e.decision, e.pos) for e in site.members] == [("FN", 31), ("FP", 30)]
+    assert (site.diagnosis, site.cause) == ("not_called", "allele_not_assembled")
+
+
+@pytest.mark.parametrize(
+    "called",
+    [fx.deletion(100, 2), fx.insertion(100, "CA")],
+    ids=["deletion", "insertion"],
+)
+def test_an_fp_anchored_on_the_base_before_a_tract_joins_the_fn_of_that_tract(called) -> None:
+    """hap.py left-aligns a CA indel in the tract onto R1's last base, outside the
+    tract locus. Its altered bases -- or, for an insertion, the point between the
+    anchor and the tract's first base -- are the tract's."""
+    across = fx.deletion(125, 10)
+    sites = _classify(
+        [
+            fx.happy_line(called, truth_gt=".", truth_bd=".", query_gt="0/1", query_bd="FP",
+                          bk="lm"),
+            fx.happy_line(across, truth_gt="0/1", bk="lm"),
+        ],
+        _tract("0/1"),
+        fx.psp_record(*fx.TRACT, kind="repeat_tract"),
+    )
+    assert _members(sites) == {125: [("FN", 125), ("FP", 100)]}
+    assert _only(sites).cause == "tract_boundary"
+
+
+@pytest.mark.parametrize(
+    ("called", "home"),
+    [
+        # alters 43..48: one base of the first FN's 41..43, two of the second's 47..49
+        (fx.deletion(42, 6), 46),
+        # alters 42..48: two bases of each; the nearer FN POS decides
+        (fx.deletion(41, 7), 40),
+    ],
+    ids=["most_bases_shared", "tie_nearest_position"],
+)
+def test_an_fp_overlapping_two_fns_joins_the_one_it_shares_most_bases_with(called, home) -> None:
+    first, second = fx.deletion(40, 3), fx.deletion(46, 3)
+    explain = fx.called_locus(
+        40, 50, alleles={fx.bases(40, 50): "kept_as_candidate_0", "X": "kept_as_candidate_1"},
+        reads={"X": 80}, genotype="0/1",
+    )
+    sites = _classify(
+        [
+            fx.happy_line(first, truth_gt="0/1", bk="lm"),
+            fx.happy_line(called, truth_gt=".", truth_bd=".", query_gt="0/1", query_bd="FP",
+                          bk="lm"),
+            fx.happy_line(second, truth_gt="0/1", bk="lm"),
+        ],
+        explain,
+        fx.psp_record(40, 50),
+    )
+    other = 40 if home == 46 else 46
+    assert _members(sites) == {home: [("FN", home), ("FP", called[0])], other: [("FN", other)]}
+
+
+def test_an_fp_anchored_in_the_fns_locus_that_alters_bases_past_it_is_a_site_of_its_own() -> None:
+    """A record built at a locus alters only the locus's bases (or inserts at its
+    edges): a deletion past the locus end came from another record."""
+    truth = fx.deletion(31, 2)  # deletes 32..33
+    beyond = fx.deletion(33, 2)  # anchored on the locus's last base, deletes 34..35
+    sites = _classify(
+        [
+            fx.happy_line(truth, truth_gt="0/1", bk="lm"),
+            fx.happy_line(beyond, truth_gt=".", truth_bd=".", query_gt="0/1", query_bd="FP",
+                          bk="lm"),
+        ],
+        _kept(31, 33, truth, genotype="0/0", outcome="not_written"),
+        fx.psp_record(31, 35),
+    )
+    assert _members(sites) == {31: [("FN", 31)], 33: [("FP", 33)]}
+    assert {site.primary.pos: site.cause for site in sites}[33] == "false_allele"
+
+
 # -- the truth allele at its locus ---------------------------------------------------------
 
 
@@ -533,3 +634,29 @@ def test_an_event_with_no_psp_record_outside_bundles_and_satellites_was_not_stor
     site = _only(_classify([fx.happy_line(variant)], fx.quiet(38, 47), fx.psp_record(10, 12)))
     assert (site.diagnosis, site.cause) == ("missing_data", "not_stored")
     assert site.evidence["psp_depth"] == "."
+
+
+# -- schemas -----------------------------------------------------------------------------
+
+# Written when an FP joined an FN by its POS: the same hap.py errors grouped
+# into other sites, so their site_id, a site's members and the site counts are
+# not these tables'.
+POS_JOIN_SCHEMA_VERSIONS = (
+    "jps-indel-error-trace-v1",
+    "jps-indel-error-explain-loci-v1",
+    "jps-indel-error-inspect-psp-v1",
+    "jps-indel-error-summary-v1",
+    "jps-indel-error-cause-summary-v1",
+)
+
+
+def test_tables_grouped_by_altered_bases_do_not_carry_the_pos_join_versions() -> None:
+    current = (
+        trace.ERRORS_SCHEMA_VERSION,
+        trace.EXPLAIN_SCHEMA_VERSION,
+        trace.PSP_SCHEMA_VERSION,
+        trace.SUMMARY_SCHEMA_VERSION,
+        trace.CAUSE_SUMMARY_SCHEMA_VERSION,
+    )
+    assert not set(current) & set(POS_JOIN_SCHEMA_VERSIONS)
+    assert len(set(current)) == len(current)

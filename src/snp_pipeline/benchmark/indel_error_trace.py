@@ -28,6 +28,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from snp_pipeline.errors import InputValidationError
+from snp_pipeline.pop_reference_tables import altered_span
 from snp_pipeline.ssr_genotypes import (
     DELETION,
     INSERTION,
@@ -41,11 +42,16 @@ from snp_pipeline.ssr_genotypes import (
 
 # -- table schemas ---------------------------------------------------------------------
 
-ERRORS_SCHEMA_VERSION = "jps-indel-error-trace-v1"
-EXPLAIN_SCHEMA_VERSION = "jps-indel-error-explain-loci-v1"
-PSP_SCHEMA_VERSION = "jps-indel-error-inspect-psp-v1"
-SUMMARY_SCHEMA_VERSION = "jps-indel-error-summary-v1"
-CAUSE_SUMMARY_SCHEMA_VERSION = "jps-indel-error-cause-summary-v1"
+# v2: an FP joins an FN by the bases it alters, not by its POS (group_sites).
+# No column moves, but every table is keyed by a site or counts sites, and the
+# same hap.py errors now group into other sites: an FP anchored on the base
+# before a locus joins its FN, one anchored on a locus's last base that alters
+# past it no longer does. v1 tables were grouped by the other rule.
+ERRORS_SCHEMA_VERSION = "jps-indel-error-trace-v2"
+EXPLAIN_SCHEMA_VERSION = "jps-indel-error-explain-loci-v2"
+PSP_SCHEMA_VERSION = "jps-indel-error-inspect-psp-v2"
+SUMMARY_SCHEMA_VERSION = "jps-indel-error-summary-v2"
+CAUSE_SUMMARY_SCHEMA_VERSION = "jps-indel-error-cause-summary-v2"
 
 # -- the caller's output layouts this build reads ---------------------------------------
 
@@ -897,6 +903,34 @@ def _site_id(sample_id: str, error: HappyError) -> str:
     return f"{sample_id}:{error.chrom}:{error.pos}"
 
 
+def altered_bases(pos: int, ref: str, alts: Sequence[str]) -> list[tuple[int, int]]:
+    """1-based inclusive spans of the reference each allele alters, anchor trimmed.
+
+    REF and ALT lose their shared prefix (VCF's anchor base) and then their
+    shared suffix, as the ploidy guard reads them (`altered_span`). A deletion
+    or substitution alters its bases; an insertion alters none and is taken as
+    the two bases either side of its point, so it meets a locus it inserts at
+    either edge of. A record with no ALT is taken to alter its REF.
+    """
+    spans = []
+    for alt in alts:
+        span = altered_span(pos, ref, alt)
+        spans.append((span.start - 1, span.start) if span.is_insertion else (span.start, span.end))
+    return spans or [(pos, pos + len(ref) - 1)]
+
+
+def _shared_bases(spans: Sequence[tuple[int, int]], others: Sequence[tuple[int, int]]) -> int:
+    """The most bases one span of ``spans`` shares with one of ``others``."""
+    return max(
+        (
+            min(end, other_end) - max(start, other_start) + 1
+            for start, end in spans
+            for other_start, other_end in others
+        ),
+        default=0,
+    )
+
+
 def group_sites(
     sample_id: str,
     errors: Sequence[HappyError],
@@ -905,46 +939,63 @@ def group_sites(
 ) -> list[TracedSite]:
     """One site per FN; an FP joins the FN it is the other side of.
 
-    An FP is the other side of an FN on the same line or at the same position
-    (hap.py writes a genotype error as both), or inside the built locus the FN's
-    event is in -- one call that hap.py decomposed into records at other
-    positions. An FP that joins no FN is a site of its own.
+    ``errors`` are one sample's: an FP never joins another sample's FN.
+
+    An FP is the other side of the FN at its own position (hap.py writes a
+    genotype error as both), checked first across every FN. Failing that, of
+    an FN whose own altered bases, or whose built locus, the FP's altered bases
+    overlap -- one call hap.py decomposed into records at other positions, or
+    anchored on the base before the locus. Altered bases, not POS: a deletion
+    left-aligned onto the base before a tract alters the tract, and one
+    anchored on a locus's last base alters what lies past it. When two FNs
+    qualify, the FP joins the one whose altered bases it shares most bases
+    with, then whose built locus it does, then the one nearest its POS, then the
+    first. An FP that joins no FN is a site of its own.
     """
     sites: list[TracedSite] = []
+    reaches: list[tuple[list[tuple[int, int]], list[tuple[int, int]]]] = []
     for error in errors:
         if error.decision != "FN":
             continue
         spans = event_spans(error.chrom, error.pos, error.line.ref, error.alleles, placer)
-        sites.append(TracedSite(_site_id(sample_id, error), error, [error], spans))
+        sites.append(TracedSite(_site_id(sample_id, error), error, [error], list(spans)))
+        reaches.append(
+            (
+                altered_bases(error.pos, error.line.ref, error.alleles),
+                [
+                    (locus.start, locus.end)
+                    for locus in loci
+                    if locus.built
+                    and locus.chrom == error.chrom
+                    and _overlaps_any(locus.start, locus.end, spans)
+                ],
+            )
+        )
+    fn_sites = list(zip(sites, reaches, strict=True))
     for error in errors:
         if error.decision != "FP":
             continue
-        # The FN at the FP's own position first, across every site; only then
-        # an FN whose locus holds it, so two FNs in one locus keep their own FPs.
         home = next(
             (
                 site
-                for site in sites
+                for site, _reach in fn_sites
                 if (site.primary.chrom, site.primary.pos) == (error.chrom, error.pos)
             ),
             None,
         )
         if home is None:
-            home = next(
-                (
-                    site
-                    for site in sites
-                    if site.primary.chrom == error.chrom
-                    and any(
-                        locus.built
-                        and locus.chrom == error.chrom
-                        and _overlaps_any(locus.start, locus.end, site.spans)
-                        and locus.start <= error.pos <= locus.end
-                        for locus in loci
-                    )
-                ),
-                None,
-            )
+            altered = altered_bases(error.pos, error.line.ref, error.alleles)
+            ranked = []
+            for site, (fn_altered, fn_loci) in fn_sites:
+                if site.primary.chrom != error.chrom:
+                    continue
+                shared = _shared_bases(altered, fn_altered)
+                in_locus = _shared_bases(altered, fn_loci)
+                if shared > 0 or in_locus > 0:
+                    distance = abs(site.primary.pos - error.pos)
+                    ranked.append(((-shared, -in_locus, distance, site.primary.pos), site))
+            if ranked:
+                home = min(ranked, key=lambda candidate: candidate[0])[1]
         spans = event_spans(error.chrom, error.pos, error.line.ref, error.alleles, placer)
         if home is None:
             sites.append(TracedSite(_site_id(sample_id, error), error, [error], spans))
