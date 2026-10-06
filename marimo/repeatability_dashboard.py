@@ -171,9 +171,7 @@ def _(
             if missing_tables
             else tables_error
         )
-        _command = dashboard_tables_command(
-            experiment_dir, coverage=experiment_coverage
-        )
+        _command = dashboard_tables_command(experiment_dir)
         _callout = mo.callout(
             mo.md(
                 "**No precomputed repeatability tables for this experiment.**  \n"

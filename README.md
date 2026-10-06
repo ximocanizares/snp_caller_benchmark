@@ -113,6 +113,10 @@ SNP_PIPELINE_WORKSPACE_ROOT="$PWD" \
 ```
 
 `--sample` and `--caller` narrow the run config; they cannot add to it.
+`build_repeatability_tables.py --runs-dir <experiment>/runs` (or `--config`
+with the same run config) labels every row with the coverage and seed of the
+runner's `experiment.json` beside the runs, and refuses a `--coverage` that
+contradicts it.
 `--manifests-only` writes the manifests under
 `<results>/repeatability/<coverage>x.seed<seed>/manifests/` and runs nothing.
 

@@ -27,7 +27,7 @@ from snp_pipeline.benchmark.quality import (
     DEFAULT_QUAL_SWEEP_POINTS,
     anchored_qual_sweep_grid,
 )
-from snp_pipeline.errors import ComparisonError
+from snp_pipeline.errors import ComparisonError, InputValidationError
 
 
 REPEATABILITY_SCHEMA_VERSION = "giab-repeatability-v1"
@@ -1603,13 +1603,15 @@ def missing_dashboard_tables(tables_dir: Path) -> list[Path]:
     return missing
 
 
-def dashboard_tables_command(experiment_dir: Path, *, coverage: float = 30.0) -> str:
-    """The command that writes the tables, as a reader can paste it."""
+def dashboard_tables_command(experiment_dir: Path) -> str:
+    """The command that writes the tables, as a reader can paste it.
+
+    No --coverage: the tables take the experiment's from its experiment.json.
+    """
     return (
         "../snp_caller_benchmark/scripts/build_repeatability_tables.py "
         f"--runs-dir {experiment_dir / 'runs'} "
-        f"--output-dir {experiment_dir / 'tables'} "
-        f"--coverage {coverage:g}"
+        f"--output-dir {experiment_dir / 'tables'}"
     )
 
 
@@ -1905,20 +1907,107 @@ def parse_min_qual(value: str) -> tuple[str, float]:
     return caller, parsed
 
 
+# What repeatability_runner writes beside an experiment's runs/: its coverage,
+# seed, samples and callers. The tables are labelled from it.
+EXPERIMENT_METADATA_NAME = "experiment.json"
+
+
+def read_experiment_metadata(experiment_dir: Path) -> dict[str, object]:
+    """The experiment.json of an experiment, with its coverage and seed checked."""
+    path = experiment_dir / EXPERIMENT_METADATA_NAME
+    if not path.is_file():
+        raise InputValidationError(
+            f"No {EXPERIMENT_METADATA_NAME} beside the runs in {experiment_dir}. The "
+            "repeatability runner writes it with the experiment's coverage and seed, which "
+            "label every row; without it the tables cannot say what they measured.",
+            code="REPEATABILITY_EXPERIMENT_METADATA_MISSING",
+            context={"path": str(path)},
+        )
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise InputValidationError(
+            f"Unable to read {path}: {exc}",
+            code="REPEATABILITY_EXPERIMENT_METADATA_INVALID",
+            context={"path": str(path)},
+        ) from exc
+    coverage = payload.get("coverage") if isinstance(payload, dict) else None
+    seed = payload.get("seed") if isinstance(payload, dict) else None
+    if (
+        isinstance(coverage, bool)
+        or not isinstance(coverage, (int, float))
+        or not isfinite(coverage)
+        or coverage <= 0
+        or isinstance(seed, bool)
+        or not isinstance(seed, int)
+    ):
+        raise InputValidationError(
+            f"{path} names no valid coverage and seed (coverage={coverage!r}, seed={seed!r}).",
+            code="REPEATABILITY_EXPERIMENT_METADATA_INVALID",
+            context={"path": str(path)},
+        )
+    return payload
+
+
+def _runs_dir_from_run_config(config_path: Path, machine_config: Path | None) -> Path:
+    """<results>/repeatability/<coverage>x.seed<seed>/runs, as the runner writes it."""
+    # Imported here: repeatability_config imports this module's caller list.
+    from snp_pipeline.project_config import load_machine_config
+    from snp_pipeline.repeatability_config import experiment_directory, load_repeatability_config
+
+    config = load_repeatability_config(config_path)
+    machine = load_machine_config(machine_config)
+    experiment_dir = experiment_directory(machine, config.coverage, config.seed)
+    metadata = read_experiment_metadata(experiment_dir)
+    if float(metadata["coverage"]) != config.coverage or metadata["seed"] != config.seed:
+        raise InputValidationError(
+            f"{experiment_dir / EXPERIMENT_METADATA_NAME} records coverage "
+            f"{metadata['coverage']} and seed {metadata['seed']}, and the run config "
+            f"{config_path} says {config.coverage:g} and {config.seed}: the directory holds "
+            "another experiment.",
+            code="REPEATABILITY_EXPERIMENT_MISMATCH",
+            context={"experiment_dir": str(experiment_dir), "config": str(config_path)},
+        )
+    return experiment_dir / "runs"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build repeatability tables")
-    parser.add_argument(
+    runs = parser.add_mutually_exclusive_group()
+    runs.add_argument(
         "--runs-dir",
         type=Path,
-        default=Path("results/repeatability/30x.seed42/runs"),
+        default=None,
+        help="An experiment's runs/ directory, with the runner's experiment.json beside it.",
+    )
+    runs.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help=(
+            "The study's repeatability run config, instead of --runs-dir: the runs are "
+            "<results>/repeatability/<coverage>x.seed<seed>/runs on this machine."
+        ),
+    )
+    parser.add_argument(
+        "--machine-config",
+        type=Path,
+        default=None,
+        help="Machine data layout, with --config (default: config/machine.local.yaml).",
     )
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("results/repeatability/30x.seed42/tables"),
+        default=None,
+        help="Default: tables/ beside the runs directory.",
     )
     parser.add_argument("--filter-mode", choices=sorted(FILTER_MODES), default="PASS")
-    parser.add_argument("--coverage", type=float, default=30.0)
+    parser.add_argument(
+        "--coverage",
+        type=float,
+        default=None,
+        help="Optional check: refused unless it is the coverage experiment.json records.",
+    )
     parser.add_argument("--min-qual", action="append", type=parse_min_qual, default=[])
     parser.add_argument(
         "--dashboard-tables",
@@ -1944,7 +2033,30 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    calls_by_group, missing = load_repeatability_runs(args.runs_dir)
+    if args.runs_dir is not None:
+        runs_dir = args.runs_dir
+    elif args.config is not None:
+        runs_dir = _runs_dir_from_run_config(args.config, args.machine_config)
+    else:
+        raise InputValidationError(
+            "Name the experiment: --runs-dir <experiment>/runs, or --config <the study's "
+            "repeatability run config>. There is no default experiment.",
+            code="REPEATABILITY_RUNS_UNNAMED",
+        )
+    experiment = read_experiment_metadata(runs_dir.parent)
+    coverage = float(experiment["coverage"])
+    seed = int(experiment["seed"])
+    if args.coverage is not None and args.coverage != coverage:
+        raise InputValidationError(
+            f"--coverage {args.coverage:g} contradicts "
+            f"{runs_dir.parent / EXPERIMENT_METADATA_NAME}, which records {coverage:g}. The rows are labelled with the experiment's own "
+            "coverage; drop --coverage.",
+            code="REPEATABILITY_COVERAGE_MISMATCH",
+            context={"requested": args.coverage, "recorded": coverage},
+        )
+    output_dir = args.output_dir or runs_dir.parent / "tables"
+
+    calls_by_group, missing = load_repeatability_runs(runs_dir)
     if missing:
         raise ComparisonError(
             f"Missing {len(missing)} repeatability VCFs; first missing path: {missing[0]}"
@@ -1960,7 +2072,7 @@ def main(argv: list[str] | None = None) -> int:
             calls_by_replicate,
             caller=caller,
             sample_id=sample_id,
-            coverage=args.coverage,
+            coverage=coverage,
             filter_mode=args.filter_mode,
             min_qual=thresholds[caller],
         )
@@ -1971,7 +2083,7 @@ def main(argv: list[str] | None = None) -> int:
         summaries=summaries,
         pairs=pairs,
         variants=variants,
-        output_dir=args.output_dir,
+        output_dir=output_dir,
     )
     if not args.dashboard_tables:
         return 0
@@ -1987,7 +2099,7 @@ def main(argv: list[str] | None = None) -> int:
                 calls_by_replicate,
                 caller=caller,
                 sample_id=sample_id,
-                coverage=args.coverage,
+                coverage=coverage,
             )
         )
         for filter_mode in DASHBOARD_FILTER_MODES:
@@ -1995,7 +2107,7 @@ def main(argv: list[str] | None = None) -> int:
                 calls_by_replicate,
                 caller=caller,
                 sample_id=sample_id,
-                coverage=args.coverage,
+                coverage=coverage,
                 filter_mode=filter_mode,
                 thresholds=grids[filter_mode][caller],
             )
@@ -2006,7 +2118,7 @@ def main(argv: list[str] | None = None) -> int:
                     calls_by_replicate,
                     caller=caller,
                     sample_id=sample_id,
-                    coverage=args.coverage,
+                    coverage=coverage,
                     filter_mode=filter_mode,
                 )
             )
@@ -2015,11 +2127,12 @@ def main(argv: list[str] | None = None) -> int:
         pairs=swept_pairs,
         details=details,
         histogram=histogram,
-        output_dir=args.output_dir,
+        output_dir=output_dir,
         grids=grids,
         run={
-            "runs_dir": str(args.runs_dir),
-            "coverage": args.coverage,
+            "runs_dir": str(runs_dir),
+            "coverage": coverage,
+            "seed": seed,
             "samples": sorted({sample_id for sample_id, _caller in calls_by_group}),
             "callers": sorted({caller for _sample_id, caller in calls_by_group}),
             "filter_modes": list(DASHBOARD_FILTER_MODES),

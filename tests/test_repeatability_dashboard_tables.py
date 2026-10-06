@@ -49,6 +49,34 @@ FIXTURE_SAMPLES = ("HG002", "HG003", "HG004")
 FIXTURE_CALLERS = REPEATABILITY_CALLERS
 
 
+def write_experiment_json(
+    root: Path,
+    *,
+    coverage: float = 30.0,
+    seed: int = 42,
+    samples: tuple[str, ...] = FIXTURE_SAMPLES,
+    callers: tuple[str, ...] = FIXTURE_CALLERS,
+) -> Path:
+    """The experiment.json repeatability_runner writes for an experiment."""
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "experiment.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": "giab-repeatability-experiment-v1",
+                "coverage": coverage,
+                "seed": seed,
+                "replicates": [1, 2, 3],
+                "samples": list(samples),
+                "callers": list(callers),
+                "shared_alignment_by_sample": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
 def write_repeatability_fixture(
     root: Path,
     *,
@@ -57,8 +85,12 @@ def write_repeatability_fixture(
     sites: int = 140,
     seed: int = 17,
     seed_by_caller: dict[str, int] | None = None,
+    coverage: float = 30.0,
+    sampling_seed: int = 42,
 ) -> Path:
-    """Three replicate VCFs per (sample, caller), with something to measure.
+    """Three replicate VCFs per (sample, caller), with something to measure,
+    and the experiment.json the runner writes beside them, which says the
+    coverage and sampling seed the tables are labelled with.
 
     A fixture that makes the assertions pass by being empty, or by being the
     same callset three times, would let every table below be zeros or ones and
@@ -69,6 +101,8 @@ def write_repeatability_fixture(
     _degenerate`` asserts each of those actually arrived.
     """
     runs_dir = root / "runs"
+    write_experiment_json(root, coverage=coverage, seed=sampling_seed, samples=samples,
+                          callers=callers)
     for sample_id in samples:
         for caller in callers:
             # Per caller, so one caller's callset can be changed while the
@@ -522,6 +556,7 @@ def test_the_qual_histogram_matches_the_figure_it_replaces(
 def test_an_empty_run_is_refused_rather_than_tabulated(tmp_path: Path) -> None:
     runs_dir = write_repeatability_fixture(tmp_path / "full")
     empty_runs = tmp_path / "empty" / "runs"
+    write_experiment_json(empty_runs.parent)
     for sample_id in FIXTURE_SAMPLES:
         for caller in FIXTURE_CALLERS:
             for replicate in (1, 2, 3):
@@ -560,10 +595,12 @@ def test_missing_tables_name_themselves_and_the_command(tmp_path: Path) -> None:
     with pytest.raises(ComparisonError) as excinfo:
         load_repeatability_dashboard_tables(tables_dir)
     assert excinfo.value.code == "REPEATABILITY_TABLES_MISSING"
-    command = dashboard_tables_command(experiment_dir, coverage=30.0)
+    command = dashboard_tables_command(experiment_dir)
     assert "build_repeatability_tables.py" in command
     assert str(experiment_dir / "runs") in command
     assert str(tables_dir) in command
+    # The coverage is the experiment's own, read from its experiment.json.
+    assert "--coverage" not in command
 
 
 def test_a_sidecar_missing_beside_a_table_counts_as_missing(tmp_path: Path) -> None:

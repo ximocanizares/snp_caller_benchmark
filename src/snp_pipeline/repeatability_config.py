@@ -229,6 +229,11 @@ def load_repeatability_config(path: Path | None) -> RepeatabilityConfig:
     )
 
 
+def experiment_directory(machine: MachineConfig, coverage: float, seed: int) -> Path:
+    """Where an experiment's manifests, runs and tables go on this machine."""
+    return machine.results("repeatability", f"{coverage_label(coverage)}.seed{seed}")
+
+
 def alignment_paths(
     machine: MachineConfig, dataset: str, sample_id: str, coverage: float, seed: int
 ) -> tuple[Path, Path]:

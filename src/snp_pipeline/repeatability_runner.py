@@ -12,13 +12,13 @@ import yaml
 
 from snp_pipeline.benchmark.repeatability import REPLICATES
 from snp_pipeline import dev_container
-from snp_pipeline.coverage import coverage_label
 from snp_pipeline.errors import InputValidationError, PipelineError
 from snp_pipeline.project_config import MachineConfig, load_machine_config
 from snp_pipeline.repeatability_config import (
     RepeatabilityConfig,
     alignment_paths,
     build_caller_manifest,
+    experiment_directory,
     load_repeatability_config,
 )
 
@@ -93,7 +93,7 @@ class RepeatabilityJob:
 
 
 def experiment_root(machine: MachineConfig, coverage: float, seed: int) -> Path:
-    return machine.results("repeatability", f"{coverage_label(coverage)}.seed{seed}")
+    return experiment_directory(machine, coverage, seed)
 
 
 def build_repeatability_jobs(
