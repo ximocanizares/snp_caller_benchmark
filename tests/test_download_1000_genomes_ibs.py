@@ -47,7 +47,7 @@ def test_load_cram_records_joins_population_and_both_indexes(tmp_path: Path) -> 
         encoding="utf-8",
     )
 
-    records = load_cram_records(tmp_path)
+    records = load_cram_records(tmp_path, "IBS")
 
     assert records == [
         CramRecord(
@@ -198,7 +198,7 @@ def no_download(monkeypatch) -> list[Path]:
     used to default to a real metadata directory and a real output disk."""
     asked: list[Path] = []
 
-    def records(metadata_dir: Path, population: str = "IBS") -> list[CramRecord]:
+    def records(metadata_dir: Path, population: str) -> list[CramRecord]:
         asked.append(metadata_dir)
         return []
 
@@ -214,8 +214,8 @@ def no_download(monkeypatch) -> list[Path]:
     ("given", "missing"),
     [
         ([], ["--metadata-dir", "--output-dir"]),
-        (["--output-dir", "out"], ["--metadata-dir"]),
-        (["--metadata-dir", "meta"], ["--output-dir"]),
+        (["--output-dir", "out", "--population", "IBS"], ["--metadata-dir"]),
+        (["--metadata-dir", "meta", "--population", "IBS"], ["--output-dir"]),
     ],
 )
 def test_main_has_no_default_location_and_says_what_to_pass(
@@ -255,7 +255,13 @@ def test_main_reads_the_metadata_directory_it_is_given(
 ) -> None:
     metadata = tmp_path / "metadata"
 
-    code = main(["--metadata-dir", str(metadata), "--output-dir", str(tmp_path / "crams")])
+    code = main(
+        [
+            "--metadata-dir", str(metadata),
+            "--output-dir", str(tmp_path / "crams"),
+            "--population", "IBS",
+        ]
+    )
 
     assert code == 0
     assert no_download == [metadata]
@@ -270,3 +276,66 @@ def test_the_usage_line_shows_both_directories_as_required(capsys) -> None:
     assert "--metadata-dir METADATA_DIR" in usage
     assert "--output-dir OUTPUT_DIR" in usage
     assert "[--metadata-dir" not in usage and "[--output-dir" not in usage
+
+
+def test_the_population_is_required_and_has_no_default(
+    tmp_path: Path, capsys, no_download: list[Path]
+) -> None:
+    """It used to be IBS -- one study's population -- with no way to ask for another."""
+    with pytest.raises(SystemExit) as exited:
+        main(["--metadata-dir", str(tmp_path), "--output-dir", str(tmp_path / "crams")])
+
+    assert exited.value.code == 2
+    error = capsys.readouterr().err
+    assert "--population is the population code" in error
+    assert no_download == []
+
+
+def _metadata(tmp_path: Path) -> Path:
+    (tmp_path / "20130606_g1k_3202_samples_ped_population.txt").write_text(
+        "FamilyID SampleID FatherID MotherID Sex Population Superpopulation\n"
+        "F1 HG001 0 0 1 IBS EUR\n"
+        "F2 HG002 0 0 2 GBR EUR\n",
+        encoding="utf-8",
+    )
+    header = "#ENA_FILE_PATH\tMD5SUM\tSAMPLE_NAME\n"
+    (tmp_path / "1000G_2504_high_coverage.sequence.index").write_text(
+        header
+        + "ftp://example.org/HG001.final.cram\t" + "a" * 32 + "\tHG001\n"
+        + "ftp://example.org/HG002.final.cram\t" + "b" * 32 + "\tHG002\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "1000G_698_related_high_coverage.sequence.index").write_text(
+        header, encoding="utf-8"
+    )
+    return tmp_path
+
+
+def test_the_population_given_is_the_one_downloaded_and_a_dry_run_only_lists_it(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    (tmp_path / "metadata").mkdir()
+    metadata = _metadata(tmp_path / "metadata")
+    output = tmp_path / "crams"
+
+    def refuse(*args: object, **kwargs: object) -> Path:
+        raise AssertionError("a dry run downloads nothing")
+
+    monkeypatch.setattr(download_1000_genomes_ibs, "process_record", refuse)
+
+    code = main(
+        [
+            "--metadata-dir", str(metadata),
+            "--output-dir", str(output),
+            "--population", "GBR",
+            "--dry-run",
+        ]
+    )
+
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "Found 1 GBR CRAM files." in out
+    listed = f"HG002\t{'b' * 32}\tftp://example.org/HG002.final.cram\t{output / 'HG002.final.cram'}"
+    assert listed in out
+    assert "HG001" not in out
+    assert not output.exists()

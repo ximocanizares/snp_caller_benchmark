@@ -98,7 +98,7 @@ def read_sequence_index(index_path: Path) -> Iterable[dict[str, str]]:
 
 def load_cram_records(
     metadata_dir: Path,
-    population: str = "IBS",
+    population: str,
 ) -> list[CramRecord]:
     """Join population metadata with the available high-coverage CRAM indexes."""
     population_path = metadata_dir / POPULATION_FILE
@@ -386,15 +386,34 @@ def main(argv: list[str] | None = None) -> int:
         "the directory the CRAM files and their CRAI indexes are written to; "
         "existing files with the expected MD5 are reused"
     )
+    population_help = (
+        "the population code whose samples are downloaded, as the population "
+        "file's Population column spells it (e.g. IBS, GBR)"
+    )
     parser = _ArgumentParser(
-        description="Download, verify, and index all 1000 Genomes IBS CRAM files.",
-        explanations={"--metadata-dir": metadata_help, "--output-dir": output_help},
+        description=(
+            "Download, verify, and index every 1000 Genomes high-coverage CRAM of one "
+            "population."
+        ),
+        explanations={
+            "--metadata-dir": metadata_help,
+            "--output-dir": output_help,
+            "--population": population_help,
+        },
     )
     # Required, with no default: these used to name one machine's directories,
     # which on any other machine read nothing or wrote somewhere nobody chose.
     required = parser.add_argument_group("required arguments")
     required.add_argument("--metadata-dir", type=Path, required=True, help=f"{metadata_help}.")
     required.add_argument("--output-dir", type=Path, required=True, help=f"{output_help}.")
+    # Required too: it used to be IBS, one study's population, with no flag.
+    required.add_argument("--population", required=True, help=f"{population_help}.")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="list each CRAM that would be downloaded, with its MD5 and destination, "
+        "and stop: nothing is downloaded, indexed or written",
+    )
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--retries", type=int, default=3)
     parser.add_argument("--timeout", type=float, default=60.0)
@@ -407,11 +426,16 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--retries must be at least 1")
 
     try:
-        records = load_cram_records(args.metadata_dir)
+        records = load_cram_records(args.metadata_dir, args.population)
     except PipelineError as exc:
         print(_format_pipeline_error(exc), file=sys.stderr)
         return exc.exit_code
-    print(f"Found {len(records)} IBS CRAM files.")
+    print(f"Found {len(records)} {args.population} CRAM files.")
+    if args.dry_run:
+        for record in records:
+            filename = Path(urlparse(record.url).path).name
+            print(f"{record.sample_id}\t{record.md5}\t{record.url}\t{args.output_dir / filename}")
+        return 0
 
     failures: list[tuple[str, Exception]] = []
     for position, record in enumerate(records, start=1):
@@ -436,7 +460,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{len(failures)} CRAM files failed.", file=sys.stderr)
         return 1
 
-    print(f"Downloaded and indexed {len(records)} IBS CRAM files.")
+    print(f"Downloaded and indexed {len(records)} {args.population} CRAM files.")
     return 0
 
 
