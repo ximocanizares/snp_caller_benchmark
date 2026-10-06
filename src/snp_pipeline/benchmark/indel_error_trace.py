@@ -47,11 +47,16 @@ from snp_pipeline.ssr_genotypes import (
 # same hap.py errors now group into other sites: an FP anchored on the base
 # before a locus joins its FN, one anchored on a locus's last base that alters
 # past it no longer does. v1 tables were grouped by the other rule.
-ERRORS_SCHEMA_VERSION = "jps-indel-error-trace-v2"
+# v3, the tables that carry a diagnosis or a cause: a site an FP joined was
+# called, so it is a genotype error even when its FN line carries no query GT,
+# and the cause of one whose truth allele no call matched is `wrong_allele`. In
+# v2 such a site read not_called with a not-called cause. The explain-loci and
+# inspect-psp tables carry neither, and their rows are v2's.
+ERRORS_SCHEMA_VERSION = "jps-indel-error-trace-v3"
 EXPLAIN_SCHEMA_VERSION = "jps-indel-error-explain-loci-v2"
 PSP_SCHEMA_VERSION = "jps-indel-error-inspect-psp-v2"
-SUMMARY_SCHEMA_VERSION = "jps-indel-error-summary-v2"
-CAUSE_SUMMARY_SCHEMA_VERSION = "jps-indel-error-cause-summary-v2"
+SUMMARY_SCHEMA_VERSION = "jps-indel-error-summary-v3"
+CAUSE_SUMMARY_SCHEMA_VERSION = "jps-indel-error-cause-summary-v3"
 
 # -- the caller's output layouts this build reads ---------------------------------------
 
@@ -111,7 +116,8 @@ GENOTYPE_ERROR = "genotype_error"
 DIAGNOSES = (MISSING_DATA, NOT_CALLED, GENOTYPE_ERROR)
 
 # cause -> (diagnosis, label). The diagnosis is the cause's when the site was
-# not called; a site that was called is a genotype error whatever its cause
+# not called; a site that was called -- its FN line carries a query GT, or an
+# FP is among its errors -- is a genotype error whatever its cause
 # (`tract_boundary` is both). The labels follow the categories of the manual
 # trace of 2026-10-05 (test_giab_1000, results/diagnostics/indel_trace_5d2abae4).
 CAUSES: Mapping[str, tuple[str, str]] = {
@@ -150,6 +156,10 @@ CAUSES: Mapping[str, tuple[str, str]] = {
         "allele kept and genotyped, record not written",
     ),
     "false_allele": (GENOTYPE_ERROR, "called an allele the truth does not carry"),
+    "wrong_allele": (
+        GENOTYPE_ERROR,
+        "called at the truth's event an allele that is not the truth's",
+    ),
     "genotype_other": (GENOTYPE_ERROR, "GT wrong: other"),
 }
 UNCLASSIFIED = "unclassified"
@@ -1100,6 +1110,10 @@ def _genotype_cause(
         return "tract_boundary"
     if primary.decision == "FP":
         return "false_allele"
+    if not any(genotype_alleles(primary.call_gt) or ()):
+        # hap.py matched no call to the truth allele, yet an FP of a call at the
+        # event joined the site: the caller called something else there.
+        return "wrong_allele"
     called = (
         facts.call_locus.genotype(evidence.sample_id)
         if facts.call_locus is not None
@@ -1257,9 +1271,13 @@ def classify_sample(
             primary.chrom, primary.pos, primary.line.ref, primary.alleles, placer
         )
         calls = genotype_alleles(primary.call_gt)
-        if primary.decision == "FP" or (calls is not None and any(calls)):
-            # Called, so the diagnosis is the genotype whatever the cause: a
-            # tract-boundary indel can leave a wrong call behind as well as none.
+        if (calls is not None and any(calls)) or any(
+            error.decision == "FP" for error in site.members
+        ):
+            # Called -- hap.py's FN line carries the call, or the call is an FP
+            # that joined the site -- so the diagnosis is the genotype whatever
+            # the cause: a tract-boundary indel can leave a wrong call behind as
+            # well as none.
             site.cause = _genotype_cause(site, facts, evidence, placer)
             site.diagnosis = GENOTYPE_ERROR
         else:

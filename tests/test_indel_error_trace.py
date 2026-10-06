@@ -391,29 +391,44 @@ def _members(sites):
     return {site.primary.pos: [(e.decision, e.pos) for e in site.members] for site in sites}
 
 
-def test_an_fp_anchored_before_the_fns_locus_joins_it_by_the_bases_it_alters() -> None:
+def _chr13_like(*, with_call: bool):
     """HG003 chr13:21304153/21304154 reduced: the truth is a long deletion running
     past the end of the generic locus built at its anchor; the caller called a
-    shorter one there, which hap.py anchored on the base before the locus. The
-    FP's POS is outside the locus, but the bases it deletes are inside it."""
+    shorter one there, which hap.py anchored on the base before the locus."""
     truth = fx.deletion(31, 12)  # deletes 32..43, past the locus end
     called = fx.deletion(30, 6)  # anchored on 30, deletes 31..36
     explain = fx.called_locus(
         31, 38, alleles={fx.bases(31, 38): "kept_as_candidate_0", "X": "kept_as_candidate_1"},
         reads={fx.bases(31, 38): 120, "X": 80}, genotype="0/1",
     )
-    sites = _classify(
-        [
+    lines = [fx.happy_line(truth, truth_gt="0/1", bk="lm")]
+    if with_call:
+        lines.insert(
+            0,
             fx.happy_line(called, truth_gt=".", truth_bd=".", query_gt="0/1", query_bd="FP",
                           bk="lm"),
-            fx.happy_line(truth, truth_gt="0/1", bk="lm"),
-        ],
-        explain,
-        fx.psp_record(31, 38),
-    )
-    site = _only(sites)
+        )
+    return _classify(lines, explain, fx.psp_record(31, 38))
+
+
+def test_an_fp_anchored_before_the_fns_locus_joins_it_by_the_bases_it_alters() -> None:
+    """The FP's POS is outside the locus, but the bases it deletes are inside it."""
+    site = _only(_chr13_like(with_call=True))
     assert site.site_id == f"{SAMPLE}:chr1:31"
     assert [(e.decision, e.pos) for e in site.members] == [("FN", 31), ("FP", 30)]
+
+
+def test_a_site_an_fp_joins_was_called_with_an_allele_that_is_not_the_truths() -> None:
+    """hap.py matched no call to the truth allele, so its FN line carries no query
+    GT; but the caller called at the event, and its FP is the site's."""
+    site = _only(_chr13_like(with_call=True))
+    assert (site.diagnosis, site.cause) == ("genotype_error", "wrong_allele")
+    assert site.evidence["truth_allele_status"] == "."
+
+
+def test_the_same_fn_without_a_call_joining_it_is_still_not_called() -> None:
+    site = _only(_chr13_like(with_call=False))
+    assert [(e.decision, e.pos) for e in site.members] == [("FN", 31)]
     assert (site.diagnosis, site.cause) == ("not_called", "allele_not_assembled")
 
 
@@ -437,7 +452,7 @@ def test_an_fp_anchored_on_the_base_before_a_tract_joins_the_fn_of_that_tract(ca
         fx.psp_record(*fx.TRACT, kind="repeat_tract"),
     )
     assert _members(sites) == {125: [("FN", 125), ("FP", 100)]}
-    assert _only(sites).cause == "tract_boundary"
+    assert (_only(sites).diagnosis, _only(sites).cause) == ("genotype_error", "tract_boundary")
 
 
 @pytest.mark.parametrize(
@@ -660,3 +675,27 @@ def test_tables_grouped_by_altered_bases_do_not_carry_the_pos_join_versions() ->
     )
     assert not set(current) & set(POS_JOIN_SCHEMA_VERSIONS)
     assert len(set(current)) == len(current)
+
+
+# Written when a site's diagnosis followed its first error's line alone: a
+# site an FP joined, whose FN line carries no query GT, read not_called. The
+# tables that carry a diagnosis or a cause are not these; explain-loci and
+# inspect-psp carry neither, and their rows are the same.
+FN_LINE_DIAGNOSIS_SCHEMA_VERSIONS = (
+    "jps-indel-error-trace-v2",
+    "jps-indel-error-summary-v2",
+    "jps-indel-error-cause-summary-v2",
+)
+
+
+def test_tables_with_a_diagnosis_do_not_carry_the_fn_line_diagnosis_versions() -> None:
+    with_diagnosis = (
+        trace.ERRORS_SCHEMA_VERSION,
+        trace.SUMMARY_SCHEMA_VERSION,
+        trace.CAUSE_SUMMARY_SCHEMA_VERSION,
+    )
+    assert not set(with_diagnosis) & set(FN_LINE_DIAGNOSIS_SCHEMA_VERSIONS)
+    assert (trace.EXPLAIN_SCHEMA_VERSION, trace.PSP_SCHEMA_VERSION) == (
+        "jps-indel-error-explain-loci-v2",
+        "jps-indel-error-inspect-psp-v2",
+    )
