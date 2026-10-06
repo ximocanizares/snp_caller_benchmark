@@ -214,7 +214,7 @@ def test_build_false_negative_snps_uses_accuracy_runs(
 
     records = builder.build_false_negative_snp_records(
         accuracy_path=accuracy_path,
-        project_root=tmp_path,
+        results_root=tmp_path / "results",
         filter_mode="PASS",
         bcftools="bcftools",
     )
@@ -290,7 +290,7 @@ def test_build_false_negative_snps_reads_a_full_coverage_run_where_it_was_writte
 
     records = builder.build_false_negative_snp_records(
         accuracy_path=accuracy_path,
-        project_root=tmp_path,
+        results_root=tmp_path / "results",
         filter_mode="PASS",
         bcftools="bcftools",
     )
@@ -359,7 +359,7 @@ def test_another_layout_moves_the_full_coverage_query_cache_it_reads(
 
     records = builder.build_false_negative_snp_records(
         accuracy_path=accuracy_path,
-        project_root=tmp_path,
+        results_root=tmp_path / "results",
         filter_mode="PASS",
         bcftools="bcftools",
     )
@@ -374,7 +374,7 @@ def test_an_accuracy_table_that_records_no_layout_is_refused(tmp_path: Path) -> 
     with pytest.raises(InputValidationError) as raised:
         builder.build_false_negative_snp_records(
             accuracy_path=accuracy_path,
-            project_root=tmp_path,
+            results_root=tmp_path / "results",
             filter_mode="PASS",
             bcftools="bcftools",
         )
@@ -387,7 +387,7 @@ def test_the_cli_refuses_a_table_without_a_layout_by_its_code(tmp_path: Path, ca
     _full_coverage_accuracy(accuracy_path, coverage=300.0, run_id="coverage_hg002_300x_seed42")
 
     code = builder.main(
-        ["--accuracy", str(accuracy_path), "--project-root", str(tmp_path),
+        ["--accuracy", str(accuracy_path), "--results-root", str(tmp_path / "results"),
          "--output", str(tmp_path / "out" / "fn.tsv")]
     )
 
@@ -439,9 +439,89 @@ def test_a_directory_named_run_is_read_through_its_own_truth_cache(
 
     records = builder.build_false_negative_snp_records(
         accuracy_path=accuracy_path,
-        project_root=tmp_path,
+        results_root=tmp_path / "results",
         filter_mode="PASS",
         bcftools="bcftools",
     )
 
     assert [(record.run_id, record.pos) for record in records] == [("cohort_run", 20)]
+
+
+def _configured_results_tree(tmp_path: Path, monkeypatch) -> Path:
+    """A full-coverage run under a results root that is not `./results`."""
+    results = tmp_path / "elsewhere" / "configured_results"
+    tables = results / "trio_benchmark" / "tables"
+    tables.mkdir(parents=True)
+    accuracy_path = tables / "accuracy.tsv"
+    _full_coverage_accuracy(accuracy_path, coverage=300.0, run_id="coverage_hg002_300x_seed42")
+    record_layout(accuracy_path)
+    truth_bcf = results / "analysis_cache" / "truth" / "HG002.analysis_norm.bcf"
+    query_bcf = (
+        results / "analysis_cache" / "selected_100_query" / "HG002" / "freebayes.analysis_norm.bcf"
+    )
+    for path in (truth_bcf, query_bcf):
+        path.parent.mkdir(parents=True)
+        path.write_text("bcf\n", encoding="utf-8")
+
+    def fake_load_normalized_bcf(path: Path, *, bcftools: str):
+        # By the path under the results root, wherever that root is.
+        if path.parts[-3:] == truth_bcf.parts[-3:]:
+            return [
+                NormalizedVariant("chr1", 10, "A", "C", 60),
+                NormalizedVariant("chr1", 20, "G", "T", 50),
+            ]
+        if path.parts[-4:] == query_bcf.parts[-4:]:
+            return [NormalizedVariant("chr1", 10, "A", "C", 40)]
+        raise AssertionError(path)
+
+    monkeypatch.setattr(builder, "load_normalized_bcf", fake_load_normalized_bcf)
+    machine = tmp_path / "machine.yaml"
+    machine.write_text(
+        "machine:\n  id: fn\n"
+        f"roots:\n  source: {tmp_path / 'src'}\n  data: {tmp_path / 'data'}\n"
+        f"  results: {results}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SNP_PIPELINE_CONFIG", str(machine))
+    # The working directory has no results/ at all: the builder used to look
+    # for the runs under `./results` whatever the configuration said.
+    monkeypatch.chdir(tmp_path)
+    return results
+
+
+def test_the_cli_finds_tables_and_runs_under_the_configured_results_root(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    results = _configured_results_tree(tmp_path, monkeypatch)
+
+    assert builder.main([]) == 0
+
+    output = results / "trio_benchmark" / "tables" / "false_negative_snps.tsv"
+    records = load_false_negative_snps_tsv(output)
+    assert [(record.chrom, record.pos) for record in records] == [("chr1", 20)]
+    assert not (tmp_path / "results").exists()
+    assert str(output) in capsys.readouterr().out
+
+
+def test_the_cli_takes_another_results_root_over_the_configured_one(
+    tmp_path: Path, monkeypatch
+) -> None:
+    results = _configured_results_tree(tmp_path, monkeypatch)
+    moved = tmp_path / "moved"
+    results.rename(moved)
+
+    assert builder.main(["--results-root", str(moved)]) == 0
+
+    assert load_false_negative_snps_tsv(
+        moved / "trio_benchmark" / "tables" / "false_negative_snps.tsv"
+    )
+
+
+def test_the_cli_without_a_configuration_says_how_to_make_one(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    monkeypatch.delenv("SNP_PIPELINE_CONFIG", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    assert builder.main([]) != 0
+    assert capsys.readouterr().err.startswith("ERROR [MACHINE_CONFIG_MISSING]")

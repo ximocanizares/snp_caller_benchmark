@@ -13,7 +13,7 @@ not a SNP caller: it stays out of the caller interface and the SNP tables.
 2. Build each sample's HipSTR loci (`build_hipstr_loci.py`).
 3. Run the HipSTR matrix (`run_hipstr_matrix.py`).
 4. Build the SSR benchmark tables (`build_ssr_benchmark_tables.py`).
-5. The SSR dashboard ([dashboards.md](dashboards.md#serving-a-page-without-a-launcher)).
+5. The SSR dashboard, `run_ssr_dashboard.sh` ([dashboards.md](dashboards.md#launchers)).
 
 ## Inputs
 

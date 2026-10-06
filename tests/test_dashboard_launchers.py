@@ -2,8 +2,8 @@
 notebooks.
 
 `run_repeatability_dashboard.sh`, `run_mendelian_dashboard.sh`,
-`run_caller_version_dashboard.sh` and `run_population_dashboard.sh` follow the
-convention of `run_trio_dashboards.sh` (tested in
+`run_caller_version_dashboard.sh`, `run_population_dashboard.sh`,
+`run_ssr_dashboard.sh` and `run_contig_dashboard.sh` follow the convention of `run_trio_dashboards.sh` (tested in
 `test_trio_dashboard_launcher.py`): the dashboards read `results/...` relative
 to their working directory, so what is mounted at /workspace has to be the study
 that holds those results, selected by `SNP_PIPELINE_WORKSPACE_ROOT`, and not the
@@ -45,6 +45,9 @@ class Launcher:
     port: str
     port_variable: str
     notebook: str
+    # The variables the page reads, which the container would not see unless
+    # the launcher passed them on: exact names, or a prefix ending in `_`.
+    forwarded: tuple[str, ...]
 
 
 LAUNCHERS = (
@@ -54,6 +57,7 @@ LAUNCHERS = (
         port="2721",
         port_variable="SNP_PIPELINE_REPEATABILITY_DASHBOARD_PORT",
         notebook="marimo/repeatability_dashboard.py",
+        forwarded=("GIAB_REPEATABILITY_ROOT",),
     ),
     Launcher(
         script="run_mendelian_dashboard.sh",
@@ -61,6 +65,7 @@ LAUNCHERS = (
         port="2720",
         port_variable="SNP_PIPELINE_MENDELIAN_DASHBOARD_PORT",
         notebook="marimo/mendelian_dashboard.py",
+        forwarded=("GIAB_TRIO_BENCHMARK_ROOT",),
     ),
     Launcher(
         script="run_caller_version_dashboard.sh",
@@ -68,6 +73,7 @@ LAUNCHERS = (
         port="2723",
         port_variable="SNP_PIPELINE_CALLER_VERSION_DASHBOARD_PORT",
         notebook="marimo/caller_version_dashboard.py",
+        forwarded=("GIAB_TRIO_BENCHMARK_ROOT",),
     ),
     # The IBS page. Its container name and port are the ones the study's
     # launcher used before the repositories were split, so a machine that still
@@ -78,9 +84,44 @@ LAUNCHERS = (
         port="2722",
         port_variable="SNP_PIPELINE_POPULATION_DASHBOARD_PORT",
         notebook="marimo/population_dashboard.py",
+        forwarded=("IBS_DASHBOARD_",),
+    ),
+    # The two pages that used to be served by hand, on the container names and
+    # ports that hand-run convention used.
+    Launcher(
+        script="run_ssr_dashboard.sh",
+        container="giab-marimo-ssr",
+        port="2724",
+        port_variable="SNP_PIPELINE_SSR_DASHBOARD_PORT",
+        notebook="marimo/ssr_dashboard.py",
+        forwarded=("SSR_DASHBOARD_",),
+    ),
+    Launcher(
+        script="run_contig_dashboard.sh",
+        container="giab-marimo-contig",
+        port="2725",
+        port_variable="SNP_PIPELINE_CONTIG_DASHBOARD_PORT",
+        notebook="marimo/contig_compatibility_dashboard.py",
+        forwarded=("CONTIG_DASHBOARD_",),
     ),
 )
-POPULATION = LAUNCHERS[-1]
+POPULATION = LAUNCHERS[3]
+# Every variable any page reads, so a test starts from an environment that
+# sets none of them whatever the shell running the suite exports.
+PAGE_VARIABLE_PREFIXES = (
+    "IBS_DASHBOARD_",
+    "SSR_DASHBOARD_",
+    "CONTIG_DASHBOARD_",
+    "GIAB_REPEATABILITY_ROOT",
+    "GIAB_TRIO_BENCHMARK_ROOT",
+    "GIAB_SAMPLE_ID",
+)
+
+
+def _example_value(forwarded: str) -> tuple[str, str]:
+    """A variable a page reads, set to a value with a space in it."""
+    name = f"{forwarded}ROOT" if forwarded.endswith("_") else forwarded
+    return name, "baselines/old caller/x"
 
 
 class DashboardLaunchersTest(unittest.TestCase):
@@ -99,7 +140,7 @@ class DashboardLaunchersTest(unittest.TestCase):
             env = {
                 name: value
                 for name, value in os.environ.items()
-                if not name.startswith("IBS_DASHBOARD_")
+                if not name.startswith(PAGE_VARIABLE_PREFIXES)
             }
             env.pop("SNP_PIPELINE_WORKSPACE_ROOT", None)
             env.pop(launcher.port_variable, None)
@@ -218,6 +259,39 @@ class DashboardLaunchersTest(unittest.TestCase):
                 )
                 self.assertEqual(args[args.index("--port") + 1], "39999")
                 self.assertIn("http://example.test:39999", stdout)
+
+    def test_each_launcher_passes_on_the_variables_its_page_reads(self) -> None:
+        # A page reads its results root from its own variable, and the
+        # container sees none of the host's environment: a launcher that does
+        # not pass the variable on serves the configured root while the shell
+        # that started it says otherwise. Another page's variables are not
+        # passed on, nor is anything else.
+        for launcher in LAUNCHERS:
+            with self.subTest(launcher.script):
+                (args,), _ = self._run(launcher, {})
+                self.assertEqual(
+                    self._environment(args), ["GIAB_DASHBOARD_HOST=127.0.0.1"]
+                )
+
+                own = dict(_example_value(name) for name in launcher.forwarded)
+                others = {
+                    name: value
+                    for other in LAUNCHERS
+                    for name, value in (_example_value(n) for n in other.forwarded)
+                    if name not in own
+                }
+                (args,), _ = self._run(
+                    launcher, {**own, **others, "NOT_A_DASHBOARD_SETTING": "1"}
+                )
+                self.assertEqual(
+                    sorted(self._environment(args)),
+                    sorted(
+                        [
+                            "GIAB_DASHBOARD_HOST=127.0.0.1",
+                            *(f"{name}={value}" for name, value in own.items()),
+                        ]
+                    ),
+                )
 
     def test_population_dashboard_hands_its_settings_to_the_page(self) -> None:
         # The IBS page reads its results root and its scale bounds from

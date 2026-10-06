@@ -33,6 +33,7 @@ from statistics import mean
 
 from snp_pipeline.errors import InputValidationError
 from snp_pipeline.reporting.accuracy import CALLER_LABELS
+from snp_pipeline.reporting.dashboard_roots import SSR_ROOT_ENV, ssr_root
 from snp_pipeline.reporting.pop_dashboard_tables import PopDashboardEmptyReason
 from snp_pipeline.ssr_genotypes import (
     ERROR_TYPES,
@@ -47,8 +48,10 @@ from snp_pipeline.ssr_tables import (
     f1_score,
 )
 
-SSR_DASHBOARD_ROOT_ENV = "SSR_DASHBOARD_ROOT"
-DEFAULT_SSR_DASHBOARD_ROOT = Path("results/ssr_benchmark")
+# The build's directory: this variable when set, else
+# <roots.results>/ssr_benchmark, by the rule every page follows
+# (snp_pipeline.reporting.dashboard_roots).
+SSR_DASHBOARD_ROOT_ENV = SSR_ROOT_ENV
 TABLES_SUBDIRECTORY = "tables"
 BUILD_MANIFEST_NAME = "ssr_build_manifest.json"
 READABLE_BUILD_MANIFEST_SCHEMA_VERSIONS = ("ssr-build-manifest-v1",)
@@ -121,8 +124,8 @@ EDGE_FLAG_LABELS = {
 }
 
 
-def ssr_dashboard_root(environ: Mapping[str, str] = os.environ) -> Path:
-    return Path(environ.get(SSR_DASHBOARD_ROOT_ENV, str(DEFAULT_SSR_DASHBOARD_ROOT)))
+def ssr_dashboard_root(environ: Mapping[str, str] | None = None) -> Path:
+    return ssr_root(environ)
 
 
 def tool_label(tool: str) -> str:

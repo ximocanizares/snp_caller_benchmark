@@ -65,7 +65,11 @@ def _():
 
 @app.cell
 def _(Path, os):
-    pop_root = Path(os.environ.get("IBS_DASHBOARD_ROOT", "results/ibs_population_benchmark"))
+    # IBS_DASHBOARD_ROOT when it is set, else
+    # <roots.results>/ibs_population_benchmark.
+    from snp_pipeline.reporting.dashboard_roots import population_root as _population_root
+
+    pop_root = _population_root()
     comparison_tables_root = Path(
         os.environ.get("IBS_DASHBOARD_TABLES_ROOT", str(pop_root / "tables"))
     )

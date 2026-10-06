@@ -33,9 +33,11 @@ if [[ "$workspace_root" != "$project_root" ]]; then
 fi
 
 # The page takes its results root (IBS_DASHBOARD_ROOT, relative to the
-# workspace), its table root and its scale bounds from IBS_DASHBOARD_*
-# variables, and names a retired one that is still exported. The container
-# sees none of this shell's environment, so every one that is set is passed on.
+# workspace; unset, the machine configuration's
+# <roots.results>/ibs_population_benchmark), its table root and its scale
+# bounds from IBS_DASHBOARD_* variables, and names a retired one that is still
+# exported. The container sees none of this shell's environment, so every one
+# that is set is passed on.
 env_args=(-e "GIAB_DASHBOARD_HOST=${dashboard_host}")
 while IFS= read -r name; do
   env_args+=(-e "${name}=${!name}")

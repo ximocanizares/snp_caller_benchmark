@@ -72,10 +72,14 @@ def _(mo):
 
 
 @app.cell
-def _(Path, json, mo, os):
-    repeatability_root = Path(
-        os.environ.get("GIAB_REPEATABILITY_ROOT", "results/repeatability")
+def _(json, mo):
+    # GIAB_REPEATABILITY_ROOT when it is set, else
+    # <roots.results>/repeatability.
+    from snp_pipeline.reporting.dashboard_roots import (
+        repeatability_root as _repeatability_root,
     )
+
+    repeatability_root = _repeatability_root()
     _metadata_paths = sorted(repeatability_root.glob("*/experiment.json"))
     experiment_options = {}
     for _path in _metadata_paths:

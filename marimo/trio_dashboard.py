@@ -157,7 +157,6 @@ def _(CALLER_LABELS, mo, os):
 def _(
     ComparisonError,
     InputValidationError,
-    Path,
     genotype_quality_histogram_path,
     load_accuracy_tsv,
     load_false_negative_snps_tsv,
@@ -168,13 +167,16 @@ def _(
     recorded_results_layout,
     report_callers,
 ):
+    # Every table is read from one directory: GIAB_TRIO_BENCHMARK_ROOT's
+    # tables/ when it is set, else <roots.results>/trio_benchmark/tables.
+    from snp_pipeline.reporting.dashboard_roots import trio_tables_root
+
+    tables_root = trio_tables_root()
     # Prefer the table that carries the previous caller binary as its own
     # series; fall back to the plain one where that build has not been run.
-    from snp_pipeline.project_config import results_root
-
-    accuracy_path = results_root("trio_benchmark", "tables", "accuracy_with_baseline.tsv")
+    accuracy_path = tables_root / "accuracy_with_baseline.tsv"
     if not accuracy_path.is_file():
-        accuracy_path = results_root("trio_benchmark", "tables", "accuracy.tsv")
+        accuracy_path = tables_root / "accuracy.tsv"
     # Where the rows' runs are is the study's results layout, which the
     # table's writer recorded beside it; the runtime and Ti/Tv panels read the
     # runs through it. A table that records none costs those two panels only.
@@ -185,16 +187,12 @@ def _(
             results_layout = recorded_results_layout(accuracy_path)
         except InputValidationError as _layout_error:
             results_layout_problem = str(_layout_error)
-    quality_path = results_root("trio_benchmark", "tables", "quality.tsv")
+    quality_path = tables_root / "quality.tsv"
     # The genotype panels read this one. It replaces the VCF walk they used to
     # do in a cell; there is no fallback to that walk, because reopening the
     # VCFs is the behaviour being removed.
-    genotype_histogram_path = genotype_quality_histogram_path(
-        results_root("trio_benchmark", "tables")
-    )
-    false_negative_snps_path = Path(
-        "results/trio_benchmark/tables/false_negative_snps.tsv"
-    )
+    genotype_histogram_path = genotype_quality_histogram_path(tables_root)
+    false_negative_snps_path = tables_root / "false_negative_snps.tsv"
     fixed_sample_id = os.environ.get("GIAB_SAMPLE_ID")
     accuracy_records = (
         [

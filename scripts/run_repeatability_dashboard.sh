@@ -30,12 +30,21 @@ if [[ "$workspace_root" != "$project_root" ]]; then
   notebook_root="$toolkit_mount"
 fi
 
+# The page reads its experiments from GIAB_REPEATABILITY_ROOT when it is set
+# (relative to the workspace), else from the machine configuration's
+# <roots.results>/repeatability. The container sees none of this shell's
+# environment, so the variable is passed on when it is set.
+env_args=(-e "GIAB_DASHBOARD_HOST=${dashboard_host}")
+while IFS= read -r name; do
+  env_args+=(-e "${name}=${!name}")
+done < <(compgen -e | grep -E '^GIAB_REPEATABILITY_ROOT$' || true)
+
 podman rm -f "$container_name" >/dev/null 2>&1 || true
 
 podman run -d \
   --name "$container_name" \
   --network host \
-  -e "GIAB_DASHBOARD_HOST=${dashboard_host}" \
+  "${env_args[@]}" \
   "${mount_args[@]}" \
   -w /workspace \
   "$image" \

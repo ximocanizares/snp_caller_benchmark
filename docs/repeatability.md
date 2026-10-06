@@ -112,9 +112,9 @@ SNP_PIPELINE_WORKSPACE_ROOT="$PWD" ../snp_caller_benchmark/scripts/run_repeatabi
 
 The page, on port 2721, selects the experiment's coverage and seed, the
 sample and the VCF `FILTER` mode, with an independent minimum QUAL per caller.
-It reads the tables above under `results/repeatability` (the page takes
-another root from `GIAB_REPEATABILITY_ROOT`, which the launcher does not pass
-on; see [dashboards.md](dashboards.md#serving-a-page-without-a-launcher)) and
+It reads the tables above under `<results>/repeatability` (the page takes
+another root from `GIAB_REPEATABILITY_ROOT`, which the launcher passes on;
+see [dashboards.md](dashboards.md#where-each-page-reads)) and
 opens no VCF, so a threshold selects a
 precomputed row rather than re-deriving SNP/INDEL Jaccard, genotype
 concordance and 1/3, 2/3 or 3/3 variant presence. Without the tables it says

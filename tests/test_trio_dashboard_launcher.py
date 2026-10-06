@@ -15,6 +15,7 @@ import subprocess
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 
 LAUNCHER = Path(__file__).resolve().parents[1] / "scripts" / "run_trio_dashboards.sh"
@@ -133,6 +134,48 @@ class TrioDashboardLauncherTest(unittest.TestCase):
         ports = [args[args.index("--port") + 1] for args in invocations]
         self.assertEqual(names, ["giab-marimo-trio", "giab-marimo-summary"])
         self.assertEqual(ports, ["2718", "2719"])
+
+    @staticmethod
+    def _environment(args: list[str]) -> list[str]:
+        return sorted(
+            args[index + 1]
+            for index, value in enumerate(args[: args.index("marimo")])
+            if value in ("-e", "--env")
+        )
+
+    def test_both_pages_get_the_variables_they_read(self) -> None:
+        # The pages read their tables root from GIAB_TRIO_BENCHMARK_ROOT, and
+        # the per-sample page its sample from GIAB_SAMPLE_ID. A container sees
+        # none of the host's environment, so each one that is set is passed
+        # on, to both containers, and nothing else is.
+        with patch.dict(os.environ):
+            for name in ("GIAB_TRIO_BENCHMARK_ROOT", "GIAB_SAMPLE_ID"):
+                os.environ.pop(name, None)
+            for args in self._dashboard_invocations(self._run({})):
+                self.assertEqual(
+                    self._environment(args), ["GIAB_DASHBOARD_HOST=127.0.0.1"]
+                )
+
+            invocations = self._dashboard_invocations(
+                self._run(
+                    {
+                        "GIAB_TRIO_BENCHMARK_ROOT": "baselines/old caller/trio_benchmark",
+                        "GIAB_SAMPLE_ID": "SAMPLE_A",
+                        "GIAB_REPEATABILITY_ROOT": "not this page's",
+                        "SSR_DASHBOARD_ROOT": "nor this",
+                    }
+                )
+            )
+        self.assertEqual(len(invocations), 2)
+        for args in invocations:
+            self.assertEqual(
+                self._environment(args),
+                [
+                    "GIAB_DASHBOARD_HOST=127.0.0.1",
+                    "GIAB_SAMPLE_ID=SAMPLE_A",
+                    "GIAB_TRIO_BENCHMARK_ROOT=baselines/old caller/trio_benchmark",
+                ],
+            )
 
 
 if __name__ == "__main__":
