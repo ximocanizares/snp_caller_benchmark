@@ -9,21 +9,28 @@
 #   - the dataset's reference: its fasta, fai and, for join_per_sample only,
 #     its repeat_catalog;
 #   - each sample's confident_bed (the regions called, and the confident
-#     regions) and, when declared, its truth_vcf (with <truth_vcf>.tbi);
+#     regions) and its truth_vcf (with <truth_vcf>.tbi), both required;
 #   - the dataset's coverage_alignment template, filled with {sample}, {label}
 #     (the coverage label, e.g. 30x) and {seed}: the one downsampled alignment
 #     all replicates of all callers of a sample share. When it is missing, the
 #     runner draws it from the sample's source_alignment over its confident_bed.
 #
 # Nothing has a default: a missing value, or a key not listed here, is an error.
+# The run config is checked against the machine configuration -- every sample
+# in the dataset, with both fields, and a repeat catalog for join_per_sample --
+# before the container is asked anything or a file is written.
 #
 #   SNP_PIPELINE_WORKSPACE_ROOT="$PWD" \
 #     <toolkit>/scripts/run_repeatability.sh --config config/<this file>
 #
 # Manifests and runs go under <results>/repeatability/<coverage>x.seed<seed>/
 # (--output-root overrides it), as manifests/<sample>/<caller>/replicate_<n>.yaml
-# and runs/<sample>/<caller>/replicate_<n>/. Each replicate's run id is
-# repeatability_<coverage>x_<sample lowercase>_<caller>_r<n>.
+# and runs/<sample>/<caller>/replicate_<n>/, beside experiment.json (coverage,
+# seed, samples, callers) and experiment.provenance.json (this file's path and
+# sha256, the dataset, the machine). Each replicate's run id is
+# repeatability_<coverage>x_<sample lowercase>_<caller>_r<n>. The tables:
+#
+#   <toolkit>/scripts/build_repeatability_tables.py --config config/<this file>
 
 schema_version: repeatability-config-v1
 

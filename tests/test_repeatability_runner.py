@@ -301,6 +301,7 @@ datasets:
     samples:
       HG002:
         confident_bed: ${source}/HG002.bed
+        truth_vcf: ${source}/HG002.truth.vcf.gz
         source_alignment: ${source}/HG002.src.bam
     templates:
       coverage_alignment: ${source}/coverage/{sample}/{sample}.{label}.seed{seed}.bam
@@ -315,7 +316,7 @@ def study(tmp_path: Path, monkeypatch) -> Path:
     (root / "config").mkdir(parents=True)
     (root / "config" / "machine.local.yaml").write_text(STUDY_CONFIG, encoding="utf-8")
     run_config(root / "config", samples=["HG002"])
-    for name in ("ref.fa", "ref.fa.fai", "HG002.bed", "HG002.src.bam"):
+    for name in ("ref.fa", "ref.fa.fai", "HG002.bed", "HG002.truth.vcf.gz", "HG002.src.bam"):
         (root / "source" / name).parent.mkdir(parents=True, exist_ok=True)
         (root / "source" / name).touch()
     (root / "data").mkdir()
@@ -640,3 +641,78 @@ def test_the_command_line_only_narrows_the_run_config(
         _main("--manifests-only", "--no-prepare-alignments", "--sample", "HG003")
     assert raised.value.code == "REPEATABILITY_SELECTION_UNKNOWN"
     assert "HG003" in str(raised.value)
+
+
+def test_a_sample_outside_the_dataset_stops_the_run_before_podman_or_any_write(
+    study: Path, monkeypatch, launched
+) -> None:
+    """Not a missing alignment, and not after the container was asked or the
+    first sample's manifests were written: the run config is checked against
+    the machine first."""
+    _with_alignment(study)
+    run_config(study / "config", samples=["HG002", "HG003"])
+    podman = _podman(monkeypatch, Podman(workspace=study, forbidden=True))
+
+    with pytest.raises(InputValidationError) as raised:
+        _main()
+
+    assert raised.value.code == "REPEATABILITY_SAMPLE_NOT_IN_DATASET"
+    assert "HG003 is not in dataset giab_trio" in str(raised.value)
+    assert podman.calls == [] and launched == []
+    assert not (study / "results").exists()
+
+
+def test_the_run_config_is_recorded_beside_experiment_json(
+    study: Path, monkeypatch, launched
+) -> None:
+    import hashlib
+
+    _with_alignment(study)
+    _podman(monkeypatch, Podman(workspace=study, forbidden=True))
+
+    assert _main("--manifests-only", "--no-prepare-alignments") == 0
+
+    experiment = study / "results" / "repeatability" / "30x.seed42"
+    sidecar = json.loads((experiment / "experiment.provenance.json").read_text())
+    config = study / "config" / "repeatability.yaml"
+    assert sidecar["run_config"]["path"] == "config/repeatability.yaml"
+    assert sidecar["run_config"]["sha256"] == hashlib.sha256(config.read_bytes()).hexdigest()
+    assert sidecar["run_config"]["schema_version"] == "repeatability-config-v1"
+    assert sidecar["dataset"] == "giab_trio"
+    assert sidecar["experiment_metadata"] == "experiment.json"
+    # experiment.json itself says what it always said, and nothing more.
+    assert set(json.loads((experiment / "experiment.json").read_text())) == {
+        "schema_version",
+        "coverage",
+        "seed",
+        "replicates",
+        "samples",
+        "callers",
+        "shared_alignment_by_sample",
+    }
+
+
+@pytest.mark.parametrize(("option", "value"), [("--coverage", "30"), ("--seed", "42")])
+def test_coverage_and_seed_options_say_they_moved(
+    study: Path, monkeypatch, launched, option: str, value: str
+) -> None:
+    _podman(monkeypatch, Podman(workspace=study, forbidden=True))
+
+    with pytest.raises(InputValidationError) as raised:
+        _main("--manifests-only", option, value)
+
+    assert raised.value.code == "REPEATABILITY_OPTION_MOVED"
+    assert "run config" in str(raised.value)
+    assert not (study / "results").exists()
+
+
+def test_a_machine_configuration_given_as_the_run_config_is_told_where_it_goes(
+    study: Path, monkeypatch, launched
+) -> None:
+    _podman(monkeypatch, Podman(workspace=study, forbidden=True))
+
+    with pytest.raises(InputValidationError) as raised:
+        main(["--config", "config/machine.local.yaml", "--manifests-only"])
+
+    assert raised.value.code == "REPEATABILITY_CONFIG_IS_MACHINE_CONFIG"
+    assert "--machine-config" in str(raised.value)

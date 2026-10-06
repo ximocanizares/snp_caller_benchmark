@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import subprocess
 import sys
@@ -15,11 +16,14 @@ from snp_pipeline import dev_container
 from snp_pipeline.errors import InputValidationError, PipelineError
 from snp_pipeline.project_config import MachineConfig, load_machine_config
 from snp_pipeline.repeatability_config import (
+    CONFIG_SCHEMA_VERSION,
+    EXAMPLE_CONFIG_NAME,
     RepeatabilityConfig,
     alignment_paths,
     build_caller_manifest,
     experiment_directory,
     load_repeatability_config,
+    validate_against_machine,
 )
 
 
@@ -108,9 +112,11 @@ def build_repeatability_jobs(
     """Write every replicate's manifest under ``root`` and return its job.
 
     ``samples`` and ``callers`` narrow the run config's own lists; by default
-    the whole experiment is written.
+    the whole experiment is written. Every manifest is built before the first
+    is written, so a sample or caller the machine cannot serve leaves no
+    partial experiment behind.
     """
-    jobs: list[RepeatabilityJob] = []
+    planned: list[tuple[RepeatabilityJob, dict[str, object]]] = []
     for sample_id in config.samples if samples is None else samples:
         for caller in config.callers if callers is None else callers:
             for replicate in REPLICATES:
@@ -132,26 +138,26 @@ def build_repeatability_jobs(
                     replicate=replicate,
                     force=force,
                 )
-                manifest_path.parent.mkdir(parents=True, exist_ok=True)
-                # Keys sorted, as every manifest this runner has written: the
-                # ones copied from a base manifest went through a sorting
-                # round trip, and a run reused from before reads the same file.
-                manifest_path.write_text(
-                    yaml.safe_dump(manifest, sort_keys=True),
-                    encoding="utf-8",
+                job = RepeatabilityJob(
+                    sample_id=sample_id,
+                    caller=caller,
+                    replicate=replicate,
+                    coverage=config.coverage,
+                    seed=config.seed,
+                    manifest_path=manifest_path,
+                    output_dir=output_dir,
                 )
-                jobs.append(
-                    RepeatabilityJob(
-                        sample_id=sample_id,
-                        caller=caller,
-                        replicate=replicate,
-                        coverage=config.coverage,
-                        seed=config.seed,
-                        manifest_path=manifest_path,
-                        output_dir=output_dir,
-                    )
-                )
-    return jobs
+                planned.append((job, manifest))
+    for job, manifest in planned:
+        job.manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        # Keys sorted, as every manifest this runner has written: the ones
+        # copied from a base manifest went through a sorting round trip, and a
+        # run reused from before reads the same file.
+        job.manifest_path.write_text(
+            yaml.safe_dump(manifest, sort_keys=True),
+            encoding="utf-8",
+        )
+    return [job for job, _manifest in planned]
 
 
 def run_caller_invocation(
@@ -401,6 +407,46 @@ def write_experiment_metadata(
     )
 
 
+# Beside experiment.json, which keeps exactly the bytes it always had: which
+# run config described the experiment, as it read when the manifests were
+# written, and on which machine.
+EXPERIMENT_PROVENANCE_NAME = "experiment.provenance.json"
+EXPERIMENT_PROVENANCE_SCHEMA_VERSION = "giab-repeatability-experiment-provenance-v1"
+
+
+def write_experiment_provenance(
+    *, root: Path, config: RepeatabilityConfig, machine: MachineConfig
+) -> Path:
+    config_bytes = config.path.read_bytes()
+    payload = {
+        "schema_version": EXPERIMENT_PROVENANCE_SCHEMA_VERSION,
+        "experiment_metadata": "experiment.json",
+        "run_config": {
+            "path": str(config.path),
+            "absolute_path": str(config.path.absolute()),
+            "sha256": hashlib.sha256(config_bytes).hexdigest(),
+            "schema_version": CONFIG_SCHEMA_VERSION,
+        },
+        "dataset": config.dataset,
+        "machine_config": str(machine.path),
+        "machine_id": machine.machine_id,
+    }
+    path = root / EXPERIMENT_PROVENANCE_NAME
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def _refuse_moved_options(args: argparse.Namespace, config_name: str) -> None:
+    for option, key in (("coverage", "coverage"), ("seed", "seed")):
+        if getattr(args, option) is not None:
+            raise InputValidationError(
+                f"--{option} moved into the repeatability run config: set `{key}:` in "
+                f"the file --config names (see the toolkit's config/{config_name}).",
+                code="REPEATABILITY_OPTION_MOVED",
+                context={"option": f"--{option}", "key": key},
+            )
+
+
 def _narrowed(
     requested: list[str] | None, declared: tuple[str, ...], *, what: str, config: Path
 ) -> tuple[str, ...]:
@@ -460,13 +506,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-prepare-alignments", action="store_true")
     parser.add_argument("--manifests-only", action="store_true")
     parser.add_argument("--force", action="store_true")
+    # Accepted only to say where they went: the run config owns them now.
+    parser.add_argument("--coverage", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--seed", default=None, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
+    _refuse_moved_options(args, EXAMPLE_CONFIG_NAME)
     config = load_repeatability_config(args.config)
     samples = _narrowed(args.sample, config.samples, what="sample", config=config.path)
     callers = _narrowed(args.caller, config.callers, what="caller", config=config.path)
     machine = load_machine_config(args.machine_config)
     machine.require_existing()
+    # The run config against this machine, before the container is asked
+    # anything, an alignment is drawn or a file is written.
+    validate_against_machine(config, machine=machine, samples=samples, callers=callers)
     root = args.output_root or experiment_root(machine, config.coverage, config.seed)
     workspace = Path.cwd()
     container_callers = [caller for caller in callers if caller not in HOST_CALLERS]
@@ -517,6 +570,7 @@ def main(argv: list[str] | None = None) -> int:
         callers=callers,
         alignments=alignments,
     )
+    write_experiment_provenance(root=root, config=config, machine=machine)
     if args.manifests_only:
         for job in jobs:
             where = "host" if job.runs_on_host else f"container {args.container_name}"

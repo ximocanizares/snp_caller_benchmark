@@ -21,6 +21,7 @@ from snp_pipeline.repeatability_config import (
     EXAMPLE_CONFIG_NAME,
     build_caller_manifest,
     load_repeatability_config,
+    validate_against_machine,
 )
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "config" / EXAMPLE_CONFIG_NAME
@@ -266,4 +267,135 @@ def test_a_sample_the_dataset_does_not_declare_is_named(tmp_path: Path, machine)
             config, machine=machine, sample_id="NA12878", caller="gatk", replicate=1, force=False
         )
 
-    assert raised.value.code == "MACHINE_CONFIG_SAMPLE_UNKNOWN"
+    assert raised.value.code == "REPEATABILITY_SAMPLE_NOT_IN_DATASET"
+
+
+# --- nested keys, and what a wrong file is told ------------------------------------
+
+
+@pytest.mark.parametrize("key", ["threads", "memory_gb"])
+def test_every_resource_is_required(tmp_path: Path, key: str) -> None:
+    raw = _raw()
+    del raw["resources"][key]
+
+    with pytest.raises(InputValidationError) as raised:
+        load_repeatability_config(_write(tmp_path, raw))
+
+    assert f"resources.{key}" in str(raised.value)
+
+
+def test_an_unknown_resource_is_refused(tmp_path: Path) -> None:
+    raw = _raw()
+    raw["resources"]["cpus"] = 4
+
+    with pytest.raises(InputValidationError) as raised:
+        load_repeatability_config(_write(tmp_path, raw))
+
+    assert "resources has unknown key(s) cpus" in str(raised.value)
+
+
+@pytest.mark.parametrize("key", ["params", "caller_args"])
+def test_every_caller_setting_is_required(tmp_path: Path, key: str) -> None:
+    raw = _raw()
+    del raw["caller_settings"]["gatk"][key]
+
+    with pytest.raises(InputValidationError) as raised:
+        load_repeatability_config(_write(tmp_path, raw))
+
+    assert f"caller_settings.gatk.{key}" in str(raised.value)
+
+
+def test_an_unknown_caller_setting_is_refused(tmp_path: Path) -> None:
+    raw = _raw()
+    raw["caller_settings"]["gatk"]["args"] = []
+
+    with pytest.raises(InputValidationError) as raised:
+        load_repeatability_config(_write(tmp_path, raw))
+
+    assert "caller_settings.gatk has unknown key(s) args" in str(raised.value)
+
+
+def test_an_unknown_top_level_key_is_named_as_the_configurations(tmp_path: Path) -> None:
+    raw = _raw()
+    raw["coverages"] = [30]
+
+    with pytest.raises(InputValidationError) as raised:
+        load_repeatability_config(_write(tmp_path, raw))
+
+    message = str(raised.value)
+    assert "the configuration has unknown key(s) coverages" in message
+    assert ":  has" not in message
+
+
+def test_a_machine_configuration_is_told_where_it_goes(tmp_path: Path, machine) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        load_repeatability_config(machine.path)
+
+    assert raised.value.code == "REPEATABILITY_CONFIG_IS_MACHINE_CONFIG"
+    assert "--machine-config" in str(raised.value)
+
+
+# --- the run config against the machine, before anything runs ------------------
+
+
+def test_a_sample_outside_the_dataset_is_named_as_such(tmp_path: Path, machine) -> None:
+    config = _config(tmp_path, samples=["HG002", "NA12878"])
+
+    with pytest.raises(InputValidationError) as raised:
+        validate_against_machine(config, machine=machine)
+
+    assert raised.value.code == "REPEATABILITY_SAMPLE_NOT_IN_DATASET"
+    assert "NA12878 is not in dataset giab_trio" in str(raised.value)
+
+
+@pytest.mark.parametrize("field", ["confident_bed", "truth_vcf"])
+def test_a_sample_needs_its_regions_and_truth(tmp_path: Path, machine, field: str) -> None:
+    text = machine.path.read_text(encoding="utf-8")
+    line = f"        {field}: ${{source}}/HG003."
+    kept = "".join(
+        row for row in text.splitlines(keepends=True) if not row.startswith(line)
+    )
+    bare = tmp_path / "bare.yaml"
+    bare.write_text(kept, encoding="utf-8")
+
+    with pytest.raises(InputValidationError) as raised:
+        validate_against_machine(_config(tmp_path), machine=load_machine_config(bare))
+
+    assert raised.value.code == "REPEATABILITY_SAMPLE_FIELD_MISSING"
+    assert f"samples.HG003.{field}" in str(raised.value)
+
+
+def test_join_per_sample_needs_the_repeat_catalog_before_anything_runs(
+    tmp_path: Path, machine
+) -> None:
+    text = machine.path.read_text(encoding="utf-8").replace(
+        "    repeat_catalog: ${data}/ref.repeats.parquet\n", ""
+    )
+    bare = tmp_path / "bare.yaml"
+    bare.write_text(text, encoding="utf-8")
+    without = load_machine_config(bare)
+
+    with pytest.raises(InputValidationError) as raised:
+        validate_against_machine(_config(tmp_path), machine=without)
+    assert raised.value.code == "REPEATABILITY_REPEAT_CATALOG_MISSING"
+
+    # Not a caller that does not segment against one.
+    validate_against_machine(_config(tmp_path), machine=without, callers=("gatk",))
+
+
+def test_the_alignment_template_is_required(tmp_path: Path, machine) -> None:
+    text = machine.path.read_text(encoding="utf-8")
+    bare = tmp_path / "bare.yaml"
+    bare.write_text(
+        "".join(r for r in text.splitlines(keepends=True) if "coverage_alignment" not in r),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(InputValidationError) as raised:
+        validate_against_machine(_config(tmp_path), machine=load_machine_config(bare))
+
+    assert raised.value.code == "MACHINE_CONFIG_TEMPLATE_UNKNOWN"
+
+
+def test_the_example_matches_the_fixture_machine(tmp_path: Path, machine) -> None:
+    assert validate_against_machine(_config(tmp_path), machine=machine) is None

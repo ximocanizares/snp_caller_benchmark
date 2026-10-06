@@ -45,6 +45,10 @@ TOP_LEVEL_KEYS = (
     "caller_settings",
 )
 RESOURCE_KEYS = ("threads", "memory_gb")
+# Keys that mark a machine configuration, which a run config never has.
+MACHINE_CONFIG_KEYS = frozenset({"machine", "roots", "references", "datasets"})
+# The per-sample fields of the machine's dataset a manifest names.
+SAMPLE_FIELDS = ("confident_bed", "truth_vcf")
 CALLER_SETTING_KEYS = ("params", "caller_args")
 # The machine dataset's template for the shared downsampled alignment.
 ALIGNMENT_TEMPLATE = "coverage_alignment"
@@ -87,12 +91,14 @@ def _invalid(path: Path, field: str, message: str) -> InputValidationError:
 
 def _mapping(value: object, *, path: Path, field: str, keys: Sequence[str]) -> Mapping:
     if not isinstance(value, dict):
-        raise _invalid(path, field, f"must be a mapping of {', '.join(keys)}.")
+        raise _invalid(
+            path, field or "the configuration", f"must be a mapping of {', '.join(keys)}."
+        )
     unknown = sorted(set(map(str, value)) - set(keys))
     if unknown:
         raise _invalid(
             path,
-            field,
+            field or "the configuration",
             f"has unknown key(s) {', '.join(unknown)}; expected only {', '.join(keys)}.",
         )
     for key in keys:
@@ -154,6 +160,19 @@ def load_repeatability_config(path: Path | None) -> RepeatabilityConfig:
             code="REPEATABILITY_CONFIG_INVALID",
             context={"path": str(path)},
         ) from exc
+    if (
+        isinstance(raw, dict)
+        and "schema_version" not in raw
+        and MACHINE_CONFIG_KEYS & set(map(str, raw))
+    ):
+        raise InputValidationError(
+            f"{path} looks like a machine configuration (it has "
+            f"{', '.join(sorted(MACHINE_CONFIG_KEYS & set(map(str, raw))))}), not a "
+            "repeatability run config: pass it as --machine-config, and the run config "
+            f"(made from the toolkit's config/{EXAMPLE_CONFIG_NAME}) as --config.",
+            code="REPEATABILITY_CONFIG_IS_MACHINE_CONFIG",
+            context={"path": str(path)},
+        )
     raw = _mapping(raw, path=path, field="", keys=TOP_LEVEL_KEYS)
 
     version = raw["schema_version"]
@@ -256,6 +275,53 @@ def replicate_run_id(
     )
 
 
+def validate_against_machine(
+    config: RepeatabilityConfig,
+    *,
+    machine: MachineConfig,
+    samples: Sequence[str] | None = None,
+    callers: Sequence[str] | None = None,
+) -> None:
+    """Refuse a run config this machine cannot run, before anything is run or written.
+
+    The dataset and its reference must exist, with the alignment template;
+    every sample must be in the dataset and declare its confident_bed and
+    truth_vcf; and the reference must have a repeat catalog if join_per_sample
+    runs. ``samples`` and ``callers`` narrow the check to what is selected.
+    """
+    dataset = machine.dataset(config.dataset)
+    reference = machine.reference(dataset.reference)
+    if ALIGNMENT_TEMPLATE not in dataset.templates:
+        dataset.template(ALIGNMENT_TEMPLATE)  # raises, naming the dataset's templates
+    for sample_id in config.samples if samples is None else samples:
+        if sample_id not in dataset.samples:
+            raise InputValidationError(
+                f"Sample {sample_id} is not in dataset {config.dataset} of {machine.path}, "
+                f"which the run config {config.path} names. The dataset has: "
+                f"{', '.join(sorted(dataset.samples)) or '(none)'}.",
+                code="REPEATABILITY_SAMPLE_NOT_IN_DATASET",
+                context={"dataset": config.dataset, "sample_id": sample_id},
+            )
+        for field in SAMPLE_FIELDS:
+            if field not in dataset.samples[sample_id]:
+                raise InputValidationError(
+                    f"{machine.path}: datasets.{config.dataset}.samples.{sample_id}.{field} "
+                    "is not declared; every repeatability manifest names it.",
+                    code="REPEATABILITY_SAMPLE_FIELD_MISSING",
+                    context={"dataset": config.dataset, "sample_id": sample_id, "field": field},
+                )
+    selected = config.callers if callers is None else callers
+    needs_catalog = sorted(set(selected) & REPEAT_CATALOG_CALLERS)
+    if needs_catalog and reference.repeat_catalog is None:
+        raise InputValidationError(
+            f"{', '.join(needs_catalog)} segments against a repeat catalog, and "
+            f"{machine.path} declares none: set references.{reference.name}.repeat_catalog "
+            "(build it with `pop_var_caller repeat-catalog`).",
+            code="REPEATABILITY_REPEAT_CATALOG_MISSING",
+            context={"callers": needs_catalog, "reference": reference.name},
+        )
+
+
 def build_caller_manifest(
     config: RepeatabilityConfig,
     *,
@@ -266,34 +332,20 @@ def build_caller_manifest(
     force: bool,
 ) -> dict[str, object]:
     """One replicate's caller manifest (common caller interface)."""
+    validate_against_machine(config, machine=machine, samples=(sample_id,), callers=(caller,))
     dataset = machine.dataset(config.dataset)
     sample = dataset.sample(sample_id)
     reference = machine.reference(dataset.reference)
-    if "confident_bed" not in sample:
-        raise InputValidationError(
-            f"{machine.path}: datasets.{config.dataset}.samples.{sample_id}.confident_bed is "
-            "not declared. The repeatability callers run over it.",
-            code="REPEATABILITY_SAMPLE_FIELD_MISSING",
-            context={"dataset": config.dataset, "sample_id": sample_id, "field": "confident_bed"},
-        )
     alignment, alignment_index = alignment_paths(
         machine, config.dataset, sample_id, config.coverage, config.seed
     )
-    truth = sample.get("truth_vcf")
+    truth = sample["truth_vcf"]
     inputs: dict[str, object] = {
         "reference_build": config.reference_build,
         "reference_fasta": str(reference.fasta),
         "reference_fasta_fai": str(reference.fai),
     }
     if caller in REPEAT_CATALOG_CALLERS:
-        if reference.repeat_catalog is None:
-            raise InputValidationError(
-                f"{caller} segments against a repeat catalog, and {machine.path} declares "
-                f"none: set references.{reference.name}.repeat_catalog (build it with "
-                "`pop_var_caller repeat-catalog`).",
-                code="REPEATABILITY_REPEAT_CATALOG_MISSING",
-                context={"caller": caller, "reference": reference.name},
-            )
         inputs["repeat_catalog"] = str(reference.repeat_catalog)
     inputs.update(
         {
@@ -302,8 +354,8 @@ def build_caller_manifest(
             "reads_bam": str(alignment),
             "reads_bam_bai": str(alignment_index),
             "intervals_bed": str(sample["confident_bed"]),
-            "truth_vcf": str(truth) if truth is not None else None,
-            "truth_vcf_tbi": f"{truth}.tbi" if truth is not None else None,
+            "truth_vcf": str(truth),
+            "truth_vcf_tbi": f"{truth}.tbi",
             "confident_bed": str(sample["confident_bed"]),
         }
     )
