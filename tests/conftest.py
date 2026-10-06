@@ -243,6 +243,41 @@ def no_record_names_a_removed_scratch_path(
     )
 
 
+_TOOLKIT_ROOT = Path(__file__).resolve().parents[1]
+# What tools leave beside a checkout on their own; not something a test wrote.
+_TOOL_DIRECTORIES = frozenset({".pytest_cache", ".ruff_cache", ".venv", "__pycache__"})
+
+
+def _toolkit_tree_state() -> set[str]:
+    """The checkout's top-level entries, and everything under a results/ in it."""
+    state = {path.name for path in _TOOLKIT_ROOT.iterdir()} - _TOOL_DIRECTORIES
+    results = _TOOLKIT_ROOT / "results"
+    if results.is_dir():
+        state |= {
+            f"{path.relative_to(_TOOLKIT_ROOT)}@{path.stat().st_mtime_ns}"
+            for path in results.rglob("*")
+        }
+    return state
+
+
+@pytest.fixture(autouse=True)
+def the_toolkit_tree_is_not_written() -> Iterator[None]:
+    """Fail any test that writes into this checkout instead of a temporary directory.
+
+    The suite runs on an empty tree, and a test that creates ``results/`` or
+    ``data/`` here -- a managed run's ``results/.caller_execution.lock``, taken
+    in whatever the working directory is -- leaves the toolkit holding a study's
+    files. Only the top level is compared, plus a ``results/`` should one exist.
+    """
+    before = _toolkit_tree_state()
+    yield
+    after = _toolkit_tree_state()
+    assert after == before, (
+        "the test wrote into the toolkit checkout instead of a temporary directory: "
+        f"new {sorted(after - before)}, gone {sorted(before - after)}"
+    )
+
+
 def _records_naming(root: Path, removed: Sequence[Path]) -> Iterator[tuple[Path, Path]]:
     """Yield each file under ``root`` that spells one of the removed directories."""
     needles = [(directory, str(directory).encode("utf-8")) for directory in removed]
