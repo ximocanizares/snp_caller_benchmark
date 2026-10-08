@@ -60,7 +60,11 @@ from snp_pipeline.toolkit_scripts import ToolkitScript, caller_wrapper, recorded
 # v3: the run records the caller it ran -- caller_version, the commit of the
 # checkout the container mounts; caller_tree_dirty; caller_checkout -- and the
 # container_image, _id and _digest it ran in. A v2 manifest names neither.
-RUN_SCHEMA_VERSION = "ibs-pop-var-caller-population-run-v3"
+# v4: the run follows the caller's current command line -- pileup per sample,
+# an optional estimate-contamination over the cohort, and var-calling -- with
+# pileup_args, contamination_args and var_calling_args, and records whether
+# contamination was estimated. No repeat catalog and no parameter fit.
+RUN_SCHEMA_VERSION = "ibs-pop-var-caller-population-run-v4"
 # Run once, in the checkout, before any stage. `rustup show active-toolchain`
 # names, and on the rustups that do so installs, the toolchain
 # rust-toolchain.toml pins; where it does not, the build installs it through
@@ -80,6 +84,26 @@ POP_VAR_CALLER_TOOLCHAIN_PREPARATION_TIMEOUT_SECONDS = 3600
 # `low` being its no-BAQ/no-complexity-filter ablation — and the rewritten
 # caller expresses neither.
 SUPPORTED_CALLERS = ("pop_var_caller",)
+# The args fields of the retired walk/fit/call pipeline, and what replaced each.
+# The cohort-wide stages, in the order they run.
+COHORT_STAGES = ("estimate-contamination", "var-calling")
+RETIRED_ARGS_FIELDS = {
+    "psp_args": "pileup_args",
+    "fit_args": "contamination_args",
+    "call_args": "var_calling_args",
+}
+
+
+@dataclass(frozen=True)
+class PopVarCallerSettings:
+    """What a run config says about the caller's three stages."""
+
+    pileup_args: list[str]
+    contamination_args: list[str]
+    var_calling_args: list[str]
+    # Explicit in every config: var-calling takes contamination as 0 for every
+    # sample unless it is handed an estimate.
+    estimate_contamination: bool
 
 
 @dataclass(frozen=True)
@@ -172,11 +196,7 @@ def _run_pop_var_caller_population(
         expected=caller_key,
         field=f"callers.{caller_key}.label",
     )
-    # `pileup_args` / `var_calling_args` named flags of the previous caller's
-    # CLI, which no longer exists. Passthrough is now per new stage.
-    psp_args = _args(caller_config, field="psp_args")
-    fit_args = _args(caller_config, field="fit_args")
-    call_args = _args(caller_config, field="call_args")
+    settings = _caller_settings(caller_config)
     budget = _execution_budget(config.raw, caller_config, sample_count=len(config.samples))
     telemetry_interval = telemetry_sampling_interval_seconds(config.raw)
     # Before anything is written or called: a run that cannot name the caller
@@ -208,9 +228,10 @@ def _run_pop_var_caller_population(
         config=config,
         caller_key=caller_key,
         output_dir=run_output_dir,
-        psp_args=psp_args,
-        fit_args=fit_args,
-        call_args=call_args,
+        pileup_args=settings.pileup_args,
+        contamination_args=settings.contamination_args,
+        var_calling_args=settings.var_calling_args,
+        estimate_contamination=settings.estimate_contamination,
         threads=budget.threads_per_job,
     )
     _write_text(run_output_dir / "command.sh", "\n".join(_shell_join(stage.recorded) for stage in stages) + "\n")
@@ -236,7 +257,7 @@ def _run_pop_var_caller_population(
 
     final_vcf = run_output_dir / "raw.vcf.gz"
     final_index = Path(f"{final_vcf}.tbi")
-    final_stage_reused = any(stage.stage == "call-from-psps" and stage.skipped for stage in results)
+    final_stage_reused = any(stage.stage == "var-calling" and stage.skipped for stage in results)
     if not dry_run:
         validate_pop_multisample_vcf_output(config, final_vcf)
     normalization = write_canonical_normalized_vcf(
@@ -258,9 +279,7 @@ def _run_pop_var_caller_population(
         final_vcf=final_vcf,
         normalization=normalization,
         dry_run=dry_run,
-        psp_args=psp_args,
-        fit_args=fit_args,
-        call_args=call_args,
+        settings=settings,
         budget=budget,
         telemetry_interval=telemetry_interval,
         stages=results,
@@ -346,16 +365,17 @@ def _build_stages(
     config: PopulationConfig,
     caller_key: str,
     output_dir: Path,
-    psp_args: list[str],
-    fit_args: list[str],
-    call_args: list[str],
+    pileup_args: list[str],
+    contamination_args: list[str],
+    var_calling_args: list[str],
+    estimate_contamination: bool,
     threads: int,
 ) -> list[_PlannedStage]:
-    """Plan the cohort's three stages: walk, fit, call.
+    """Plan the cohort's stages: pileup, then estimate-contamination, then var-calling.
 
-    The walk is one stage per sample and runs in parallel. The fit and the call
-    are cohort-wide and run once, in that order, because the call scores with
-    what the fit wrote.
+    pileup is one stage per sample and runs in parallel. The contamination
+    estimate, when the config asks for one, and the call are cohort-wide and run
+    once, in that order, because the call reads what the estimate wrote.
     """
     stages: list[_PlannedStage] = []
     psp_dir = output_dir / "intermediate" / "psp"
@@ -365,51 +385,55 @@ def _build_stages(
         psp_paths.append(psp_path)
         stages.append(
             _PlannedStage(
-                stage="generate-psps",
+                stage="pileup",
                 sample_id=sample.sample_id,
                 output_path=psp_path,
                 command=tuple(
-                    _build_generate_psps_command(
+                    _build_pileup_command(
                         config=config,
                         sample=sample,
-                        psp_dir=psp_dir,
-                        args=psp_args,
+                        psp_path=psp_path,
+                        threads=threads,
+                        args=pileup_args,
                     )
                 ),
             )
         )
 
-    parameters_path = output_dir / "intermediate" / "parameters.toml"
-    stages.append(
-        _PlannedStage(
-            stage="estimate-parameters",
-            sample_id=None,
-            output_path=parameters_path,
-            command=tuple(
-                _build_estimate_parameters_command(
-                    config=config,
-                    psp_dir=psp_dir,
-                    parameters_path=parameters_path,
-                    args=fit_args,
-                )
-            ),
+    contamination_path: Path | None = None
+    if estimate_contamination:
+        contamination_path = output_dir / "intermediate" / "contamination.toml"
+        stages.append(
+            _PlannedStage(
+                stage="estimate-contamination",
+                sample_id=None,
+                output_path=contamination_path,
+                command=tuple(
+                    _build_estimate_contamination_command(
+                        config=config,
+                        psp_paths=psp_paths,
+                        output_path=contamination_path,
+                        threads=threads,
+                        args=contamination_args,
+                    )
+                ),
+            )
         )
-    )
 
     final_vcf = output_dir / "raw.vcf.gz"
     stages.append(
         _PlannedStage(
-            stage="call-from-psps",
+            stage="var-calling",
             sample_id=None,
             output_path=final_vcf,
             command=tuple(
-                _build_call_from_psps_command(
+                _build_var_calling_command(
                     config=config,
                     output_vcf=final_vcf,
                     psp_paths=psp_paths,
-                    parameters_path=parameters_path,
+                    contamination_path=contamination_path,
                     threads=threads,
-                    args=call_args,
+                    args=var_calling_args,
                 )
             ),
             index_output=True,
@@ -421,118 +445,89 @@ def _build_stages(
         output_dir / "config" / "mode.json",
         {
             "caller_key": caller_key,
-            "psp_args": psp_args,
-            "fit_args": fit_args,
-            "call_args": call_args,
-            "parameter_source": "cohort_fit",
+            "pileup_args": pileup_args,
+            "contamination_args": contamination_args,
+            "var_calling_args": var_calling_args,
+            "estimate_contamination": estimate_contamination,
         },
     )
     return stages
 
 
-def _require_catalog(config: PopulationConfig) -> Path:
-    if config.repeat_catalog is None:
-        raise InputValidationError(
-            "pop_var_caller requires reference.repeat_catalog. Build it with "
-            "`pop_var_caller repeat-catalog --reference <reference>`; a catalog "
-            "built under different repeat criteria changes every call.",
-            code="CALLER_INPUT_MISSING",
-            context={"caller": "pop_var_caller", "field": "reference.repeat_catalog"},
-        )
-    return config.repeat_catalog
-
-
-def _build_generate_psps_command(
+def _build_pileup_command(
     *,
     config: PopulationConfig,
     sample: PopulationSample,
-    psp_dir: Path,
+    psp_path: Path,
+    threads: int,
     args: list[str],
 ) -> list[str]:
-    """Walk one sample's reads into a psp.
-
-    One invocation per sample, because that is what lets the cohort be spread
-    over cores; the caller itself offers no thread knob here.
-    """
+    """Walk one sample's reads, over the cohort's regions, into its psp."""
     command = [
         str(caller_wrapper("pop_var_caller").path),
-        "generate-psps",
+        "pileup",
         "--reference",
         _container_path(config, config.reference_fasta),
-        "--catalog",
-        _container_path(config, _require_catalog(config)),
-        "--alignment",
-        _container_path(config, sample.bam),
-        "--output-dir",
-        _container_path(config, psp_dir),
+        "--output",
+        _container_path(config, psp_path),
+        "--threads",
+        str(threads),
         "--regions",
         _container_path(config, config.regions_bed),
-        "--force",
+        *args,
     ]
-    return [*command, *args]
+    # pileup's alignments are positional, after every option.
+    return [*command, _container_path(config, sample.bam)]
 
 
-def _build_estimate_parameters_command(
+def _build_estimate_contamination_command(
     *,
     config: PopulationConfig,
-    psp_dir: Path,
-    parameters_path: Path,
+    psp_paths: list[Path],
+    output_path: Path,
+    threads: int,
     args: list[str],
 ) -> list[str]:
-    """Fit the cohort's parameters from the census in each psp's trailer.
-
-    This is a real cohort fit: allele frequencies and homozygote excess are
-    estimated across the panel, which is what makes the numbers mean something
-    here and not in a single-sample run.
-    """
+    """Estimate each sample's contamination from the whole cohort's psps."""
     command = [
         str(caller_wrapper("pop_var_caller").path),
-        "estimate-parameters",
+        "estimate-contamination",
         "--reference",
         _container_path(config, config.reference_fasta),
-        "--catalog",
-        _container_path(config, _require_catalog(config)),
-        "--psp",
-        _container_path(config, psp_dir),
         "--output",
-        _container_path(config, parameters_path),
-        "--force",
+        _container_path(config, output_path),
+        "--threads",
+        str(threads),
+        *args,
     ]
-    return [*command, *args]
+    return [*command, *(_container_path(config, path) for path in psp_paths)]
 
 
-def _build_call_from_psps_command(
+def _build_var_calling_command(
     *,
     config: PopulationConfig,
     output_vcf: Path,
     psp_paths: list[Path],
-    parameters_path: Path,
+    contamination_path: Path | None,
     threads: int,
     args: list[str],
 ) -> list[str]:
-    """Call the cohort from stored evidence.
-
-    There is no --regions here: each psp records the ground its walk covered,
-    the cohort is refused unless every file agrees, and that agreed ground is
-    what gets called.
-    """
+    """Call the cohort from its psps, over the same regions pileup walked."""
     command = [
         str(caller_wrapper("pop_var_caller").path),
-        "call-from-psps",
+        "var-calling",
         "--reference",
         _container_path(config, config.reference_fasta),
-        "--catalog",
-        _container_path(config, _require_catalog(config)),
-        "--parameters",
-        _container_path(config, parameters_path),
         "--output",
         _container_path(config, output_vcf),
         "--threads",
         str(threads),
+        "--regions",
+        _container_path(config, config.regions_bed),
     ]
-    for path in psp_paths:
-        command.extend(["--psp", _container_path(config, path)])
-    return [*command, *args]
+    if contamination_path is not None:
+        command.extend(["--contamination-estimates", _container_path(config, contamination_path)])
+    return [*command, *args, *(_container_path(config, path) for path in psp_paths)]
 
 
 def _run_stages(
@@ -545,18 +540,17 @@ def _run_stages(
     budget: PopVarCallerExecutionBudget,
     provenance: CallerProvenance,
 ) -> list[PopVarCallerStageResult]:
-    pileup_stages = [stage for stage in stages if stage.stage == "generate-psps"]
-    # The fit and the call are cohort-wide and ordered: the call scores with
-    # what the fit wrote, so they never overlap and never run in parallel.
-    cohort_stages = [
-        stage
-        for stage in stages
-        if stage.stage in ("estimate-parameters", "call-from-psps")
-    ]
-    if [stage.stage for stage in cohort_stages] != ["estimate-parameters", "call-from-psps"]:
+    pileup_stages = [stage for stage in stages if stage.stage == "pileup"]
+    # The estimate and the call are cohort-wide and ordered: the call reads
+    # what the estimate wrote, so they never overlap and never run in parallel.
+    cohort_stages = [stage for stage in stages if stage.stage in COHORT_STAGES]
+    if [stage.stage for stage in cohort_stages] not in (
+        ["estimate-contamination", "var-calling"],
+        ["var-calling"],
+    ):
         raise AssertionError(
-            "pop_var_caller population run must plan exactly one fit followed "
-            "by one cohort call."
+            "pop_var_caller population run must plan one cohort call, after at most "
+            "one contamination estimate."
         )
 
     results_by_sample: dict[str | None, PopVarCallerStageResult] = {}
@@ -601,8 +595,8 @@ def _run_stages(
             raise
 
     ordered_results = [results_by_sample[stage.sample_id] for stage in pileup_stages]
-    # Every cohort stage runs, in planned order: the call scores with what the
-    # fit wrote, so neither may be skipped nor reordered.
+    # Every cohort stage runs, in planned order: the call reads what the
+    # estimate wrote, so neither may be skipped nor reordered.
     for stage in cohort_stages:
         ordered_results.append(
             _run_stage(
@@ -739,39 +733,22 @@ def _stage_input_paths(
         config.regions_bed,
         caller_wrapper("pop_var_caller"),
     )
-    if stage.stage == "generate-psps":
+    if stage.stage == "pileup":
         sample = _sample_by_id(config, stage.sample_id)
         return (*common, sample.bam, sample.bam_index)
-    if stage.stage in ("estimate-parameters", "call-from-psps"):
-        return (*common, *_command_input_paths_after_options(stage.command))
+    if stage.stage in COHORT_STAGES:
+        return (*common, *_cohort_stage_input_paths(stage.command))
     return common
 
 
-def _command_input_paths_after_options(command: tuple[str, ...]) -> tuple[Path, ...]:
-    options_with_values = {
-        "--reference",
-        "--output",
-        "--output-dir",
-        "--regions",
-        "--threads",
-        "--catalog",
-        "--parameters",
-        "--psp",
-        "--alignment",
-    }
-    paths: list[Path] = []
-    index = 0
-    while index < len(command):
-        value = command[index]
-        if value in options_with_values:
-            index += 2
-            continue
-        if value.startswith("-"):
-            index += 1
-            continue
-        if value.endswith(".psp"):
-            paths.append(Path(value.removeprefix("/workspace/")))
-        index += 1
+def _cohort_stage_input_paths(command: tuple[str, ...]) -> tuple[Path, ...]:
+    """The psps a cohort stage reads, and the contamination estimate var-calling is handed."""
+    paths = [
+        Path(value.removeprefix("/workspace/")) for value in command if value.endswith(".psp")
+    ]
+    if "--contamination-estimates" in command:
+        estimate = command[command.index("--contamination-estimates") + 1]
+        paths.append(Path(estimate.removeprefix("/workspace/")))
     return tuple(paths)
 
 
@@ -817,6 +794,33 @@ def _caller_config(raw: dict[str, Any], caller_key: str) -> dict[str, Any]:
             context={"caller_key": caller_key},
         )
     return callers[caller_key]
+
+
+def _caller_settings(caller_config: dict[str, Any]) -> PopVarCallerSettings:
+    retired = [field for field in RETIRED_ARGS_FIELDS if field in caller_config]
+    if retired:
+        replacements = ", ".join(f"{field} -> {RETIRED_ARGS_FIELDS[field]}" for field in retired)
+        raise InputValidationError(
+            f"pop_var_caller {', '.join(retired)} belong to the caller's retired "
+            f"walk/fit/call pipeline; its current stages take {replacements}.",
+            code="IBS_POP_VAR_CALLER_ARGS_RETIRED",
+            context={"fields": retired},
+        )
+    estimate = caller_config.get("estimate_contamination")
+    if type(estimate) is not bool:
+        raise InputValidationError(
+            "pop_var_caller estimate_contamination must be stated, true or false: "
+            "var-calling takes every sample's contamination as 0 unless it is "
+            "handed an estimate.",
+            code="IBS_POP_VAR_CALLER_CONTAMINATION_UNSTATED",
+            context={"field": "estimate_contamination", "value": estimate},
+        )
+    return PopVarCallerSettings(
+        pileup_args=_args(caller_config, field="pileup_args"),
+        contamination_args=_args(caller_config, field="contamination_args"),
+        var_calling_args=_args(caller_config, field="var_calling_args"),
+        estimate_contamination=estimate,
+    )
 
 
 def _args(caller_config: dict[str, Any], *, field: str) -> list[str]:
@@ -964,9 +968,7 @@ def _write_run_manifest(
     final_vcf: Path,
     normalization: CanonicalVcfNormalizationResult,
     dry_run: bool,
-    psp_args: list[str],
-    fit_args: list[str],
-    call_args: list[str],
+    settings: PopVarCallerSettings,
     budget: PopVarCallerExecutionBudget,
     telemetry_interval: float,
     stages: Iterable[PopVarCallerStageResult],
@@ -989,10 +991,10 @@ def _write_run_manifest(
         "sample_table": _project_path(config, config.sample_table),
         "sample_count": len(config.samples),
         "samples": [sample.sample_id for sample in config.samples],
-        "psp_args": psp_args,
-        "fit_args": fit_args,
-        "call_args": call_args,
-        "parameter_source": "cohort_fit",
+        "pileup_args": settings.pileup_args,
+        "contamination_args": settings.contamination_args,
+        "var_calling_args": settings.var_calling_args,
+        "estimate_contamination": settings.estimate_contamination,
         "threads": budget.threads_per_job,
         "psp_parallelism": {
             "strategy": "per_sample_pileup",

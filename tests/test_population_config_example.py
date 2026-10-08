@@ -64,7 +64,6 @@ def _study(tmp_path: Path, raw: dict | None = None) -> Path:
     _touch(study / raw["reference"]["fai"], FAI)
     # GATK's sequence dictionary, beside the FASTA (reference.dict for reference.fa).
     _touch((study / raw["reference"]["fasta"]).with_suffix(".dict"))
-    _touch(study / raw["reference"]["repeat_catalog"])
     _touch(study / raw["regions"]["bed"], BED)
     with EXAMPLE_SAMPLES.open(encoding="utf-8", newline="") as handle:
         for row in csv.DictReader(handle, delimiter="\t"):
@@ -78,7 +77,8 @@ def test_the_example_config_and_sample_table_load(tmp_path: Path) -> None:
 
     assert config.project_root == tmp_path / "study"
     assert config.benchmark_id == _raw()["benchmark"]["id"]
-    assert config.repeat_catalog is not None
+    # pop_var_caller reads only the reference: the example names no catalog.
+    assert config.repeat_catalog is None
     assert len(config.samples) >= 2
     assert all(sample.population for sample in config.samples)
     assert config.outputs_root == Path(_raw()["outputs"]["root"])
@@ -108,7 +108,11 @@ def test_the_example_names_no_retired_caller_key() -> None:
 
     assert "pop_var_caller_high_fidelity" not in callers
     assert "pop_var_caller_low_fidelity" not in callers
-    assert not {"pileup_args", "var_calling_args"} & set(callers["pop_var_caller"])
+    assert not {"psp_args", "fit_args", "call_args"} & set(callers["pop_var_caller"])
+    assert {"pileup_args", "contamination_args", "var_calling_args"} <= set(
+        callers["pop_var_caller"]
+    )
+    assert type(callers["pop_var_caller"]["estimate_contamination"]) is bool
 
 
 @pytest.mark.parametrize("caller", ["freebayes", "gatk", "deepvariant_glnexus", "pop_var_caller"])

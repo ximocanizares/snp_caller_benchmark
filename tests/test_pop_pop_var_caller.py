@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 from types import SimpleNamespace
 import json
+import shlex
 from pathlib import Path
 
 import pytest
@@ -24,55 +25,10 @@ CALLER = CallerProvenance(
 )
 
 
-def test_pop_var_caller_dry_run_plans_walk_fit_call(tmp_path: Path) -> None:
-    config_path = _write_population_config(tmp_path)
+def _dry_run(tmp_path: Path, **config_fields) -> tuple[Path, list[str]]:
+    config_path = _write_population_config(tmp_path, **config_fields)
     config = load_population_config(config_path, project_root=tmp_path)
     output_dir = tmp_path / "results" / "callers" / "pop_var_caller"
-
-    result = run_pop_var_caller_population(
-        config,
-        caller_key="pop_var_caller",
-        output_dir=output_dir,
-        dry_run=True,
-        validate_inputs=False,
-    )
-
-    assert result.dry_run is True
-    assert result.normalized_vcf == output_dir / "normalized.vcf.gz"
-
-    command = (output_dir / "command.sh").read_text(encoding="utf-8")
-    assert "generate-psps" in command
-    assert "estimate-parameters" in command
-    assert "call-from-psps" in command
-    # The catalog is mandatory, and the cohort's own fit supplies the model's
-    # numbers rather than the compiled defaults.
-    assert "--catalog" in command
-    assert "--parameters" in command
-    assert "--defaults" not in command
-    # Retired with the previous caller's CLI, which had flags for them.
-    assert "--no-baq" not in command
-    assert "--no-complexity-filter" not in command
-    assert "pileup" not in command
-    assert "var-calling" not in command
-
-    manifest = json.loads((output_dir / "run_manifest.json").read_text(encoding="utf-8"))
-    assert manifest["caller"] == "pop_var_caller"
-    assert manifest["caller_engine"] == "pop_var_caller"
-    assert manifest["parameter_source"] == "cohort_fit"
-    assert manifest["sample_count"] == 2
-    assert (output_dir / "normalized.vcf.gz").exists()
-
-    runtime = (output_dir / "runtime.tsv").read_text(encoding="utf-8")
-    assert "pop_var_caller\tpop_var_caller\tgenerate-psps\tS1" in runtime
-
-
-def test_call_from_psps_carries_no_regions(tmp_path: Path) -> None:
-    """A psp records the ground its walk covered and the cohort is refused
-    unless every file agrees, so the calling stage must not restate regions."""
-    config_path = _write_population_config(tmp_path)
-    config = load_population_config(config_path, project_root=tmp_path)
-    output_dir = tmp_path / "results" / "callers" / "pop_var_caller"
-
     run_pop_var_caller_population(
         config,
         caller_key="pop_var_caller",
@@ -80,30 +36,149 @@ def test_call_from_psps_carries_no_regions(tmp_path: Path) -> None:
         dry_run=True,
         validate_inputs=False,
     )
+    lines = (output_dir / "command.sh").read_text(encoding="utf-8").splitlines()
+    return output_dir, lines
 
-    call_line = next(
-        line
-        for line in (output_dir / "command.sh").read_text(encoding="utf-8").splitlines()
-        if "call-from-psps" in line
+
+def _line(lines: list[str], subcommand: str) -> list[str]:
+    [words] = [shlex.split(line) for line in lines if shlex.split(line)[1] == subcommand]
+    return words
+
+
+def test_pop_var_caller_dry_run_plans_pileup_then_var_calling(tmp_path: Path) -> None:
+    output_dir, lines = _dry_run(tmp_path)
+
+    assert [shlex.split(line)[1] for line in lines] == ["pileup", "pileup", "var-calling"]
+    s1 = "/workspace/results/callers/pop_var_caller/intermediate/psp/S1.psp"
+    s2 = "/workspace/results/callers/pop_var_caller/intermediate/psp/S2.psp"
+    pileup = shlex.split(lines[0])
+    assert pileup[pileup.index("--output") + 1] == s1
+    # The alignment is positional, after every option.
+    assert pileup[-1] == "/workspace/S1.bam"
+    var_calling = _line(lines, "var-calling")
+    # Every sample's psp, positionally, called over the cohort's regions.
+    assert var_calling[-2:] == [s1, s2]
+    assert "--regions" in pileup and "--regions" in var_calling
+    assert var_calling[var_calling.index("--threads") + 1] == "2"
+    assert "--contamination-estimates" not in var_calling
+    for retired in ("generate-psps", "estimate-parameters", "call-from-psps", "--catalog",
+                    "--parameters", "--defaults"):
+        assert all(retired not in line for line in lines)
+
+    manifest = json.loads((output_dir / "run_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["caller"] == "pop_var_caller"
+    assert manifest["caller_engine"] == "pop_var_caller"
+    assert manifest["schema_version"] == "ibs-pop-var-caller-population-run-v4"
+    assert manifest["estimate_contamination"] is False
+    assert manifest["sample_count"] == 2
+    assert (output_dir / "normalized.vcf.gz").exists()
+
+    runtime = (output_dir / "runtime.tsv").read_text(encoding="utf-8")
+    assert "pop_var_caller\tpop_var_caller\tpileup\tS1" in runtime
+
+
+def test_contamination_is_estimated_from_the_cohort_and_handed_to_var_calling(
+    tmp_path: Path,
+) -> None:
+    output_dir, lines = _dry_run(
+        tmp_path,
+        caller_fields=(
+            "    estimate_contamination: true\n"
+            "    pileup_args: [--no-baq]\n"
+            "    contamination_args: [--min-depth, '12']\n"
+            "    var_calling_args: [--min-qual, '0']\n"
+        ),
     )
-    assert "--regions" not in call_line
+
+    assert [shlex.split(line)[1] for line in lines] == [
+        "pileup", "pileup", "estimate-contamination", "var-calling",
+    ]
+    toml = "/workspace/results/callers/pop_var_caller/intermediate/contamination.toml"
+    estimate = _line(lines, "estimate-contamination")
+    assert estimate[estimate.index("--output") + 1] == toml
+    assert estimate[-2:][0].endswith("S1.psp") and estimate[-1].endswith("S2.psp")
+    assert "--min-depth" in estimate and "--regions" not in estimate
+    var_calling = _line(lines, "var-calling")
+    assert var_calling[var_calling.index("--contamination-estimates") + 1] == toml
+    assert "--min-qual" in var_calling and "--no-baq" not in var_calling
+    assert all("--no-baq" in shlex.split(line) for line in lines if shlex.split(line)[1] == "pileup")
+
+    manifest = json.loads((output_dir / "run_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["estimate_contamination"] is True
+    assert manifest["pileup_args"] == ["--no-baq"]
+    assert manifest["contamination_args"] == ["--min-depth", "12"]
+    assert manifest["var_calling_args"] == ["--min-qual", "0"]
 
 
-def test_pop_var_caller_requires_a_repeat_catalog(tmp_path: Path) -> None:
-    config_path = _write_population_config(tmp_path)
-    config = load_population_config(config_path, project_root=tmp_path)
-    stripped = dataclasses.replace(config, repeat_catalog=None)
-
+def test_whether_to_estimate_contamination_must_be_stated(tmp_path: Path) -> None:
     with pytest.raises(InputValidationError) as raised:
-        run_pop_var_caller_population(
-            stripped,
-            caller_key="pop_var_caller",
-            output_dir=tmp_path / "out",
-            dry_run=True,
-            validate_inputs=False,
+        _dry_run(tmp_path, caller_fields="    pileup_args: []\n")
+
+    assert raised.value.code == "IBS_POP_VAR_CALLER_CONTAMINATION_UNSTATED"
+    assert "estimate_contamination" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("retired", "replacement"),
+    [("psp_args", "pileup_args"), ("fit_args", "contamination_args"), ("call_args", "var_calling_args")],
+)
+def test_an_args_field_of_the_retired_pipeline_is_refused(
+    tmp_path: Path, retired: str, replacement: str
+) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        _dry_run(
+            tmp_path,
+            caller_fields=f"    estimate_contamination: false\n    {retired}: []\n",
         )
 
-    assert raised.value.code == "CALLER_INPUT_MISSING"
+    assert raised.value.code == "IBS_POP_VAR_CALLER_ARGS_RETIRED"
+    assert retired in str(raised.value) and replacement in str(raised.value)
+
+
+def test_pop_var_caller_needs_no_repeat_catalog(tmp_path: Path) -> None:
+    config_path = _write_population_config(tmp_path)
+    config = load_population_config(config_path, project_root=tmp_path)
+
+    run_pop_var_caller_population(
+        dataclasses.replace(config, repeat_catalog=None),
+        caller_key="pop_var_caller",
+        output_dir=tmp_path / "out",
+        dry_run=True,
+        validate_inputs=False,
+    )
+
+
+def test_the_cohort_stages_are_fingerprinted_on_the_files_they_read(tmp_path: Path) -> None:
+    """A changed psp or contamination estimate must invalidate the stages that read it."""
+    config_path = _write_population_config(
+        tmp_path, caller_fields="    estimate_contamination: true\n"
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+    output_dir = tmp_path / "out"
+    stages = pop_pop_var_caller._build_stages(
+        config=config,
+        caller_key="pop_var_caller",
+        output_dir=output_dir,
+        pileup_args=[],
+        contamination_args=[],
+        var_calling_args=[],
+        estimate_contamination=True,
+        threads=2,
+    )
+    by_stage = {stage.stage: stage for stage in stages if stage.sample_id is None}
+    # Inputs are recorded relative to the project root, as every other input is.
+    psps = {Path("out") / "intermediate" / "psp" / f"{s}.psp" for s in ("S1", "S2")}
+
+    estimate_inputs = set(
+        pop_pop_var_caller._stage_input_paths(config=config, stage=by_stage["estimate-contamination"])
+    )
+    call_inputs = set(
+        pop_pop_var_caller._stage_input_paths(config=config, stage=by_stage["var-calling"])
+    )
+
+    assert psps <= estimate_inputs
+    assert psps <= call_inputs
+    assert Path("out") / "intermediate" / "contamination.toml" in call_inputs
 
 
 def test_pop_var_caller_rejects_psp_parallelism_over_thread_budget(tmp_path: Path) -> None:
@@ -177,6 +252,7 @@ def _write_population_config(
         "      enabled: true\n"
         "      jobs: 2\n"
     ),
+    caller_fields: str = "    estimate_contamination: false\n",
     runtime_extra: str = (
         "  threads_per_job: 2\n"
         "  max_total_threads: 4\n"
@@ -223,9 +299,7 @@ def _write_population_config(
         "  pop_var_caller:\n"
         "    label: pop_var_caller\n"
         "    mode: cohort\n"
-        "    psp_args: []\n"
-        "    fit_args: []\n"
-        "    call_args: []\n"
+        f"{caller_fields}"
         f"{high_fidelity_extra}"
         f"{low_fidelity_extra}"
         "outputs:\n"
@@ -248,24 +322,24 @@ def test_pop_var_caller_is_a_canonical_pop_caller() -> None:
 
 
 def test_every_cohort_stage_is_executed(monkeypatch) -> None:
-    """The run plans a fit and a cohort call. Running only the first leaves no
-    VCF, and the failure surfaces far downstream as a missing output rather
-    than as the skipped stage it is."""
+    """The run plans a contamination estimate and a cohort call. Running only the
+    first leaves no VCF, and the failure surfaces far downstream as a missing
+    output rather than as the skipped stage it is."""
     planned = [
         pop_pop_var_caller._PlannedStage(
-            stage="generate-psps", sample_id="S1", output_path=Path("s1.psp"), command=("x",)
+            stage="pileup", sample_id="S1", output_path=Path("s1.psp"), command=("x",)
         ),
         pop_pop_var_caller._PlannedStage(
-            stage="generate-psps", sample_id="S2", output_path=Path("s2.psp"), command=("x",)
+            stage="pileup", sample_id="S2", output_path=Path("s2.psp"), command=("x",)
         ),
         pop_pop_var_caller._PlannedStage(
-            stage="estimate-parameters",
+            stage="estimate-contamination",
             sample_id=None,
-            output_path=Path("parameters.toml"),
+            output_path=Path("contamination.toml"),
             command=("x",),
         ),
         pop_pop_var_caller._PlannedStage(
-            stage="call-from-psps",
+            stage="var-calling",
             sample_id=None,
             output_path=Path("raw.vcf.gz"),
             command=("x",),
@@ -305,11 +379,11 @@ def test_every_cohort_stage_is_executed(monkeypatch) -> None:
         provenance=CALLER,
     )
 
-    assert executed.count("generate-psps") == 2
-    assert executed.count("estimate-parameters") == 1
-    assert executed.count("call-from-psps") == 1
-    # The call scores with what the fit wrote, so order is part of the contract.
-    assert executed.index("estimate-parameters") < executed.index("call-from-psps")
+    assert executed.count("pileup") == 2
+    assert executed.count("estimate-contamination") == 1
+    assert executed.count("var-calling") == 1
+    # The call reads what the estimate wrote, so order is part of the contract.
+    assert executed.index("estimate-contamination") < executed.index("var-calling")
 
 
 def test_a_reused_stage_reports_what_it_cost_when_it_ran(tmp_path: Path, monkeypatch) -> None:
@@ -330,10 +404,10 @@ def test_a_reused_stage_reports_what_it_cost_when_it_ran(tmp_path: Path, monkeyp
     output_path = tmp_path / "s1.psp"
     output_path.write_text("psp\n", encoding="ascii")
     stage = pop_pop_var_caller._PlannedStage(
-        stage="generate-psps",
+        stage="pileup",
         sample_id="S1",
         output_path=output_path,
-        command=("pop_var_caller", "generate-psps"),
+        command=("pop_var_caller", "pileup"),
     )
     config = SimpleNamespace(project_root=tmp_path)
     monkeypatch.setattr(pop_pop_var_caller, "_stage_input_paths", lambda **_: ())
@@ -373,7 +447,7 @@ def test_a_reused_stage_reports_what_it_cost_when_it_ran(tmp_path: Path, monkeyp
 def test_an_unknown_runtime_is_written_as_a_blank_cell(tmp_path: Path) -> None:
     """Blank, not zero. A consumer that sees 0.0 cannot tell it from a fast stage."""
     result = pop_pop_var_caller.PopVarCallerStageResult(
-        stage="generate-psps",
+        stage="pileup",
         sample_id="S1",
         output_path=tmp_path / "s1.psp",
         runtime_seconds=None,
@@ -407,14 +481,14 @@ def test_the_failing_walk_is_what_the_run_reports_whatever_order_walks_finish_in
 
     planned = [
         pop_pop_var_caller._PlannedStage(
-            stage="generate-psps", sample_id=sample, output_path=Path(f"{sample}.psp"), command=("x",)
+            stage="pileup", sample_id=sample, output_path=Path(f"{sample}.psp"), command=("x",)
         )
         for sample in ("S1", "S2")
     ] + [
         pop_pop_var_caller._PlannedStage(
             stage=stage, sample_id=None, output_path=Path(stage), command=("x",)
         )
-        for stage in ("estimate-parameters", "call-from-psps")
+        for stage in ("estimate-contamination", "var-calling")
     ]
 
     def walk(*, stage, **_):

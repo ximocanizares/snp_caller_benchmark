@@ -301,13 +301,14 @@ def _stage_names(executed: list[dict[str, Any]]) -> list[str]:
     for stage in executed:
         command = stage["command"]
         name = next(word for word in command if word in POP_VAR_CALLER_STAGES)
-        if name == "generate-psps":
-            name = f"{name}:{Path(command[command.index('--alignment') + 1]).stem}"
+        if name == "pileup":
+            # pileup's alignment is its last, positional, argument.
+            name = f"{name}:{Path(command[-1]).stem}"
         names.append(name)
     return names
 
 
-POP_VAR_CALLER_STAGES = ("generate-psps", "estimate-parameters", "call-from-psps")
+POP_VAR_CALLER_STAGES = ("pileup", "estimate-contamination", "var-calling")
 
 
 def test_a_stage_built_after_the_checkout_changed_is_never_reused(
@@ -328,7 +329,7 @@ def test_a_stage_built_after_the_checkout_changed_is_never_reused(
     edits: list[tuple[str, ...]] = []
 
     def edit_during_the_first_walk(command: tuple[str, ...]) -> None:
-        if not edits and "generate-psps" in command and "/workspace/S1.bam" in command:
+        if not edits and "pileup" in command and "/workspace/S1.bam" in command:
             edits.append(command)
             fake_podman.dirty = True
 
@@ -344,7 +345,7 @@ def test_a_stage_built_after_the_checkout_changed_is_never_reused(
     _run("pop_var_caller", config, output_dir)
 
     rerun = _stage_names(executed)
-    for stage in ("generate-psps:S1", "estimate-parameters", "call-from-psps"):
+    for stage in ("pileup:S1", "estimate-contamination", "var-calling"):
         assert stage in rerun, f"{stage} was reused although it was built from a dirty tree"
     manifest = json.loads((output_dir / "run_manifest.json").read_text(encoding="utf-8"))
     assert manifest["caller_tree_dirty"] is False
@@ -353,15 +354,15 @@ def test_a_stage_built_after_the_checkout_changed_is_never_reused(
 def test_a_checkout_that_moves_and_moves_back_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
 ) -> None:
-    """A to B during the fit, back to A during the call: the end of the run
-    sees the commit it started from, but the fit was built from B."""
+    """A to B during the contamination estimate, back to A during the call: the end
+    of the run sees the commit it started from, but the estimate was built from B."""
     config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
     output_dir = tmp_path / "results" / "callers" / "pop_var_caller"
 
     def move_and_move_back(command: tuple[str, ...]) -> None:
-        if "estimate-parameters" in command:
+        if "estimate-contamination" in command:
             fake_podman.commit = "b" * 40
-        if "call-from-psps" in command:
+        if "var-calling" in command:
             fake_podman.commit = FAKE_COMMIT
 
     executed = _install_fake_callers(monkeypatch, pop_pop_var_caller, on_stage=move_and_move_back)
@@ -370,8 +371,8 @@ def test_a_checkout_that_moves_and_moves_back_is_refused(
         _run("pop_var_caller", config, output_dir)
 
     assert raised.value.code == "POP_VAR_CALLER_CHECKOUT_CHANGED_DURING_RUN"
-    # Refused after the fit, so the call never ran on what B fitted.
-    assert "call-from-psps" not in _stage_names(executed)
+    # Refused after the estimate, so the call never ran on what B estimated.
+    assert "var-calling" not in _stage_names(executed)
     assert not (output_dir / "run_manifest.json").exists()
 
 
@@ -391,7 +392,7 @@ def test_a_walk_refused_by_the_check_leaves_no_sidecar_from_an_earlier_run(
     armed: list[bool] = []
 
     def back_to_a_during_the_first_walk(command: tuple[str, ...]) -> None:
-        if armed and "generate-psps" in command and "/workspace/S1.bam" in command:
+        if armed and "pileup" in command and "/workspace/S1.bam" in command:
             armed.clear()
             fake_podman.commit = FAKE_COMMIT
 
@@ -408,7 +409,7 @@ def test_a_walk_refused_by_the_check_leaves_no_sidecar_from_an_earlier_run(
 
     executed.clear()
     _run("pop_var_caller", config, output_dir)
-    assert "generate-psps:S1" in _stage_names(executed), (
+    assert "pileup:S1" in _stage_names(executed), (
         "S1, built from B, was reused under run 0's sidecar for A"
     )
 
@@ -443,7 +444,7 @@ def test_a_stage_started_on_a_changed_checkout_is_refused_before_it_runs(
         _run("pop_var_caller", config, output_dir)
 
     assert raised.value.code == "POP_VAR_CALLER_CHECKOUT_CHANGED_DURING_RUN"
-    assert _stage_names(executed) == ["generate-psps:S1"], "S2 ran on the edited tree"
+    assert _stage_names(executed) == ["pileup:S1"], "S2 ran on the edited tree"
 
 
 def test_queued_walks_are_not_started_once_one_walk_fails(
@@ -879,9 +880,6 @@ def _outputs_of(command: tuple[str, ...], root: Path) -> list[Path]:
     if arguments[0].endswith("run_deepvariant.sh"):
         # Positional: input dir, output dir, model, reference, reads, vcf, gvcf.
         return [resolve(arguments[2]) / arguments[7]]
-    if "generate-psps" in arguments:
-        sample = Path(option("--alignment")).stem
-        return [resolve(option("--output-dir")) / f"{sample}.psp"]
     for name in ("--output-vcf", "--output", "-O", "--genomicsdb-workspace-path"):
         if name in arguments:
             return [resolve(option(name))]
@@ -961,9 +959,7 @@ def _write_population_config(tmp_path: Path) -> Path:
         "  pop_var_caller:\n"
         "    label: pop_var_caller\n"
         "    mode: cohort\n"
-        "    psp_args: []\n"
-        "    fit_args: []\n"
-        "    call_args: []\n"
+        "    estimate_contamination: true\n"
         "    pileup_parallelism:\n"
         "      enabled: true\n"
         "      jobs: 2\n"

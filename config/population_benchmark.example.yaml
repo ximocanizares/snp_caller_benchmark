@@ -36,10 +36,6 @@ reference:
   # <fasta>.dict for a name not ending in .fa or .fasta).
   fasta: source/genomes/reference.fa
   fai: source/genomes/reference.fa.fai
-  # Required by pop_var_caller alone: the tandem-repeat catalog built from
-  # THIS fasta (`pop_var_caller repeat-catalog`). Not portable between
-  # references or machines.
-  repeat_catalog: data/repeat_catalogs/reference.repeats.parquet
 
 regions:
   # Required: the regions every caller calls in and every comparison counts in.
@@ -95,12 +91,16 @@ callers:
       jobs: 1
   pop_var_caller:
     label: pop_var_caller
-    # Per-stage passthrough arguments (default []): per-sample pileup, cohort
-    # fit, and call. The previous caller's pileup_args/var_calling_args and its
-    # pop_var_caller_high_fidelity/low_fidelity blocks are retired.
-    psp_args: []
-    fit_args: []
-    call_args: []
+    # Required: whether estimate-contamination runs over the cohort's psps
+    # and its estimates are handed to var-calling. Without them var-calling
+    # takes every sample's contamination as 0.
+    estimate_contamination: false
+    # Per-stage passthrough arguments (default []): per-sample pileup, the
+    # cohort's contamination estimate, and the cohort call. The retired
+    # pipeline's psp_args/fit_args/call_args are refused.
+    pileup_args: []
+    contamination_args: []
+    var_calling_args: []
     pileup_parallelism:
       # Concurrent per-sample pileups (default enabled, 1 job; capped at the
       # sample count).

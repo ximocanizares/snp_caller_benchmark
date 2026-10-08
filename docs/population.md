@@ -10,8 +10,7 @@ callset) and across callers. The `pop_*` modules are this machinery.
 1. The run config and the sample table (below), and the inputs they name:
    per-sample regional alignments and reference-callset VCFs
    ([input_preparation.md](input_preparation.md#1000-genomes-cohort-inputs)),
-   the reference, the BED, and for pop_var_caller the repeat catalog
-   ([callers.md](callers.md#the-repeat-catalog)).
+   the reference and the BED.
 2. Validate the inputs.
 3. Run each population caller.
 4. Build the reference callset and its tables.
@@ -114,6 +113,13 @@ stage whose inputs and parameters are unchanged and reruns one whose are not;
 same way: freebayes, GATK and DeepVariant + GLnexus concatenate the partitions
 and normalize again on every run that is not a dry run, while pop_var_caller
 reuses them when its last stage was reused. `--output-dir` overrides the run directory.
+
+pop_var_caller's stages follow the caller's current command line: `pileup`
+per sample, in parallel over `pileup_parallelism.jobs`; then, if
+`estimate_contamination` is true, `estimate-contamination` over the cohort's
+psps; then `var-calling` over all of them, restricted to the run config's BED
+like `pileup`. `estimate_contamination` must be stated. `pileup_args`,
+`contamination_args` and `var_calling_args` pass arguments to each stage.
 
 `--dry-run` plans without calling: it writes a placeholder for every output
 and a run manifest that says `dry_run`, which the dashboard skips. It takes
