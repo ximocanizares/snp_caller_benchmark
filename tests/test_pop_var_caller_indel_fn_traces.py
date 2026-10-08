@@ -698,3 +698,38 @@ def test_a_loci_directory_outside_the_data_root_is_refused_before_the_container(
     assert error.startswith("ERROR [TRACE_LOCI_DIRECTORY_INVALID]")
     assert study.prepared == []  # type: ignore[attr-defined]
     assert not (tmp_path / "out").exists()
+
+
+class _HelpRunner:
+    """A container whose pop_var_caller answers --help with ``text``."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.calls: list[list[str]] = []
+
+    def run(self, argv, *, what: str) -> str:  # noqa: ARG002 - the runner's signature
+        self.calls.append(list(argv))
+        return self.text
+
+
+def test_a_caller_without_call_from_psps_and_inspect_psp_is_refused() -> None:
+    """The caller's current branch has neither: the trace is parked, and says so."""
+    runner = _HelpRunner(
+        "Usage: pop_var_caller <COMMAND>\n\nCommands:\n"
+        "  pileup         Stage 1\n  psp-to-pileup  Stream a .psp\n  var-calling    Call\n"
+    )
+
+    with pytest.raises(InputValidationError) as raised:
+        jt.require_trace_subcommands(runner)
+
+    assert runner.calls == [[jt.CONTAINER_BINARY, "--help"]]
+    assert raised.value.code == "TRACE_CALLER_CLI_UNSUPPORTED"
+    assert "call-from-psps, inspect-psp" in str(raised.value)
+
+
+def test_a_caller_with_both_subcommands_is_traced() -> None:
+    runner = _HelpRunner(
+        "Commands:\n  generate-psps   Walk\n  call-from-psps  Call\n  inspect-psp     Read\n"
+    )
+
+    jt.require_trace_subcommands(runner)

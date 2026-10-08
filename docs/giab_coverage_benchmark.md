@@ -27,7 +27,6 @@ From the machine configuration (`config/machine.local.yaml`):
 | --- | --- |
 | `datasets.<dataset>.reference` | the reference name below |
 | `references.<name>.fasta` (and `fai`) | every caller and hap.py |
-| `references.<name>.repeat_catalog` | pop_var_caller |
 | `references.<name>.vcfeval_sdf` | hap.py's vcfeval engine; built on the first hap.py run if missing |
 | `datasets.<dataset>.samples.<sample>.confident_bed` | the regions called, and the regions hap.py evaluates in |
 | `datasets.<dataset>.samples.<sample>.truth_vcf` | the truth hap.py compares with (tabix-indexed) |

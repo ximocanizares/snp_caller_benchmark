@@ -363,22 +363,12 @@ def build_caller_command(manifest: dict[str, Any], output_dir: Path) -> list[str
         return [*command, *caller_args]
 
     if caller == "pop_var_caller":
-        # The caller walks reads into per-sample psp files, fits the cohort's
-        # parameters from them, and calls from the stored evidence. The psp
-        # directory is the unit here, not a single file: generate-psps names
-        # each file after the sample whose reads it walked.
-        repeat_catalog = inputs.get("repeat_catalog")
-        if not isinstance(repeat_catalog, str) or not repeat_catalog.strip():
-            raise InputValidationError(
-                "pop_var_caller requires inputs.repeat_catalog. Build it with "
-                "`pop_var_caller repeat-catalog --reference <reference>`; a catalog "
-                "built under different repeat criteria changes every call.",
-                code="CALLER_INPUT_MISSING",
-                context={"caller": "pop_var_caller", "field": "inputs.repeat_catalog"},
-            )
-
-        output_vcf = _workspace_path(str(output_dir / "raw.vcf.gz"))
-        psp_dir = _workspace_path(str(output_dir / "intermediate"))
+        # One sample, two stages: pileup walks its reads into a psp named after
+        # the sample, and var-calling calls that psp (run_pop_var_caller.sh
+        # run-pipeline). The caller needs nothing beyond the reference: no
+        # repeat catalog and no cohort fit.
+        sample_id = str(manifest["run"]["sample_id"])
+        psp = _workspace_path(str(output_dir / "intermediate" / f"{sample_id}.psp"))
         command = [
             str(caller_wrapper("pop_var_caller").path),
             "run-pipeline",
@@ -386,32 +376,20 @@ def build_caller_command(manifest: dict[str, Any], output_dir: Path) -> list[str
             ref_path,
             "--alignment",
             bam_path,
-            "--psp-dir",
-            psp_dir,
+            "--psp",
+            psp,
             "--output-vcf",
-            output_vcf,
-            "--catalog",
-            _workspace_path(repeat_catalog),
+            _workspace_path(str(output_dir / "raw.vcf.gz")),
             "--threads",
             str(threads),
         ]
-
-        # The model's numbers come from a cohort fit when this run belongs to a
-        # cohort walked over one shared ground, and otherwise from the binary's
-        # defaults. Fitting on a single sample is not a third option: there are
-        # no allele frequencies or homozygote excess to estimate from one
-        # individual, so a lone run states `--defaults` rather than dressing up
-        # a fit it could not make.
-        parameters_file = inputs.get("parameters_file")
-        if isinstance(parameters_file, str) and parameters_file.strip():
-            command.extend(["--parameters", _workspace_path(parameters_file)])
-        else:
-            command.append("--defaults")
 
         intervals_bed = inputs.get("intervals_bed")
         if isinstance(intervals_bed, str) and intervals_bed.strip():
             command.extend(["--regions", _workspace_path(intervals_bed)])
 
+        # caller_args are the wrapper's: `--pileup-arg <arg>` feeds pileup,
+        # anything else var-calling.
         return [*command, *caller_args]
 
     raise InputValidationError(

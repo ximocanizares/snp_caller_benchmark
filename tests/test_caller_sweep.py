@@ -419,7 +419,6 @@ def test_a_selection_that_names_nothing_in_the_plan_is_refused(
         ("gatk", {"declared_sample": "S9"}, "declares sample_id 'S9', expected 'S1'"),
         ("gatk", {"truth_vcf": "truth/absent.vcf.gz"}, "truth_vcf does not exist"),
         ("freebayes", {"reference_fasta_fai": None}, "names no reference_fasta_fai"),
-        ("pop_var_caller", {"repeat_catalog": None}, "names no repeat_catalog"),
         ("deepvariant", {"model_type": None}, "names no params.model_type"),
     ],
 )
@@ -435,6 +434,15 @@ def test_a_manifest_that_does_not_hold_up_stops_the_sweep_before_any_run(
     assert caller_sweep.main(study.args()) != 0
     assert message in capsys.readouterr().err
     assert study.calls() == []
+
+
+def test_a_pop_var_caller_manifest_needs_no_repeat_catalog(
+    study: Study, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The current pop_var_caller reads only the reference: no catalog is asked for."""
+    study.add("pop_var_caller", "S1", repeat_catalog=None)
+
+    assert caller_sweep.main(study.args("--print-commands")) == 0, capsys.readouterr().err
 
 
 def test_a_manifest_value_the_plan_expects_otherwise_is_refused(

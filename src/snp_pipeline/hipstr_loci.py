@@ -65,6 +65,7 @@ from snp_pipeline.dev_container import (
     require_workspace_mount,
 )
 from snp_pipeline.errors import CallerExecutionError, InputValidationError, PipelineError
+from snp_pipeline.pop_var_caller_cli import require_subcommands
 from snp_pipeline.project_config import POP_VAR_CALLER_REPO_CONTAINER_PATH, load_machine_config
 
 # v2: the straddles_bed_boundary exclusion, bed_coverage and reference_check.
@@ -1579,6 +1580,20 @@ def main(argv: list[str] | None = None) -> int:
             ),
             what="ask pop_var_caller its version",
         ).strip()
+        require_subcommands(
+            _run(
+                in_container(
+                    [settings.container_binary, "--help"],
+                    container=settings.container_name,
+                    workdir=settings.container_workspace,
+                    engine=args.engine,
+                ),
+                what="ask pop_var_caller its subcommands",
+            ),
+            ("type-regions",),
+            workflow="The HipSTR loci build",
+            code="HIPSTR_LOCI_CALLER_CLI_UNSUPPORTED",
+        )
         binary_mtime = datetime.fromtimestamp(host_binary.stat().st_mtime, UTC)
         pop_var_caller = {
             **_repository_state(repository),

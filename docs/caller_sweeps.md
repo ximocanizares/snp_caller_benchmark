@@ -26,7 +26,7 @@ writing the plan; the executor owns *how*:
   `caller` and `sample_id`, hold every `expect.<key>` value, and name inputs that
   exist. Per caller: gatk needs a sequence dictionary beside the reference
   (`<fasta without suffix>.dict`), freebayes a `reference_fasta_fai`,
-  pop_var_caller a `repeat_catalog`, deepvariant a `params.model_type` and
+  deepvariant a `params.model_type` and
   every input inside the study after symlinks (its container sees only the
   study, at `/input`). One bad run stops the sweep before anything has run.
 - **Carrying on.** A failed run is logged with where to look

@@ -5,6 +5,11 @@ and at each downsampled coverage, so its length genotypes can be compared locus
 by locus with those of the small-variant callers and with the truth. HipSTR is
 not a SNP caller: it stays out of the caller interface and the SNP tables.
 
+**Parked.** The loci build runs pop_var_caller's `type-regions`, which the
+caller's current branch does not have. The build asks the binary's `--help`
+first and refuses (`HIPSTR_LOCI_CALLER_CLI_UNSUPPORTED`) until it is adapted to
+the caller's SSR pipeline (`ssr-catalog`, `ssr-pileup`, `ssr-call`).
+
 ## Order of the steps
 
 1. The GIAB coverage benchmark's runs and its coverage run config

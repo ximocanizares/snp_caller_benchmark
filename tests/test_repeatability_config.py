@@ -230,9 +230,8 @@ def test_a_manifest_names_the_machines_inputs_at_the_configured_coverage(
     }
 
 
-def test_only_pop_var_caller_is_handed_the_repeat_catalog(tmp_path: Path, machine) -> None:
+def test_no_caller_is_handed_a_repeat_catalog(tmp_path: Path, machine) -> None:
     config = _config(tmp_path)
-    reference = machine.reference("grch38_giab")
 
     built = {
         caller: build_caller_manifest(
@@ -241,38 +240,55 @@ def test_only_pop_var_caller_is_handed_the_repeat_catalog(tmp_path: Path, machin
         for caller in config.callers
     }
 
-    assert built["pop_var_caller"]["inputs"]["repeat_catalog"] == str(reference.repeat_catalog)
-    assert all(
-        "repeat_catalog" not in built[c]["inputs"] for c in ("freebayes", "gatk", "deepvariant")
-    )
+    assert all("repeat_catalog" not in manifest["inputs"] for manifest in built.values())
     assert built["freebayes"]["caller_args"] == ["--min-alternate-count=2"]
     assert built["deepvariant"]["params"]["model_type"] == "WGS"
     assert built["deepvariant"]["params"]["emit_gvcf"] is True
     assert all(m["runtime"]["existing_output_policy"] == "replace" for m in built.values())
 
 
-def test_pop_var_caller_without_a_repeat_catalog_names_what_to_declare(
+def test_pop_var_caller_runs_on_a_machine_that_declares_no_repeat_catalog(
     tmp_path: Path, machine
 ) -> None:
+    """The current pop_var_caller reads only the reference."""
     text = machine.path.read_text(encoding="utf-8").replace(
         "    repeat_catalog: ${data}/ref.repeats.parquet\n", ""
     )
     bare = tmp_path / "bare.yaml"
     bare.write_text(text, encoding="utf-8")
-    config = _config(tmp_path)
+    without = load_machine_config(bare)
 
-    with pytest.raises(InputValidationError) as raised:
-        build_caller_manifest(
-            config,
-            machine=load_machine_config(bare),
-            sample_id="HG002",
-            caller="pop_var_caller",
-            replicate=1,
-            force=False,
-        )
+    validate_against_machine(_config(tmp_path), machine=without)
+    manifest = build_caller_manifest(
+        _config(tmp_path),
+        machine=without,
+        sample_id="HG002",
+        caller="pop_var_caller",
+        replicate=1,
+        force=False,
+    )
+    assert "repeat_catalog" not in manifest["inputs"]
 
-    assert raised.value.code == "REPEATABILITY_REPEAT_CATALOG_MISSING"
-    assert "references.grch38_giab.repeat_catalog" in str(raised.value)
+
+def test_a_cram_alignment_is_indexed_by_its_crai(tmp_path: Path, machine) -> None:
+    text = machine.path.read_text(encoding="utf-8").replace(
+        ".seed{seed}.bam", ".seed{seed}.cram"
+    )
+    cram_machine = tmp_path / "cram.yaml"
+    cram_machine.write_text(text, encoding="utf-8")
+
+    manifest = build_caller_manifest(
+        _config(tmp_path),
+        machine=load_machine_config(cram_machine),
+        sample_id="HG002",
+        caller="gatk",
+        replicate=1,
+        force=False,
+    )
+
+    reads = manifest["inputs"]["reads_bam"]
+    assert reads.endswith(".cram")
+    assert manifest["inputs"]["reads_bam_bai"] == f"{reads}.crai"
 
 
 def test_a_sample_the_dataset_does_not_declare_is_named(tmp_path: Path, machine) -> None:
@@ -379,24 +395,6 @@ def test_a_sample_needs_its_regions_and_truth(tmp_path: Path, machine, field: st
 
     assert raised.value.code == "REPEATABILITY_SAMPLE_FIELD_MISSING"
     assert f"samples.HG003.{field}" in str(raised.value)
-
-
-def test_pop_var_caller_needs_the_repeat_catalog_before_anything_runs(
-    tmp_path: Path, machine
-) -> None:
-    text = machine.path.read_text(encoding="utf-8").replace(
-        "    repeat_catalog: ${data}/ref.repeats.parquet\n", ""
-    )
-    bare = tmp_path / "bare.yaml"
-    bare.write_text(text, encoding="utf-8")
-    without = load_machine_config(bare)
-
-    with pytest.raises(InputValidationError) as raised:
-        validate_against_machine(_config(tmp_path), machine=without)
-    assert raised.value.code == "REPEATABILITY_REPEAT_CATALOG_MISSING"
-
-    # Not a caller that does not segment against one.
-    validate_against_machine(_config(tmp_path), machine=without, callers=("gatk",))
 
 
 def test_the_alignment_template_is_required(tmp_path: Path, machine) -> None:

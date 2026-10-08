@@ -4,6 +4,12 @@ Why pop_var_caller got an INDEL wrong, for every hap.py INDEL FN and PASS FP
 of one run: the builder re-runs the caller on the run's own inputs with its
 per-locus explanation switched on, and classifies each error site.
 
+**Parked.** The trace re-runs `call-from-psps --explain-loci` and reads the
+evidence with `inspect-psp`, and the caller's current branch has neither. It
+asks the binary's `--help` first and refuses (`TRACE_CALLER_CLI_UNSUPPORTED`)
+until it is adapted to the caller's current command line. It also reads the
+typed regions of the HipSTR loci build, which is parked too.
+
 ## Inputs
 
 - A benchmarked run of pop_var_caller: an accuracy table whose sidecar

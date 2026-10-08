@@ -161,7 +161,36 @@ def test_manifest_paths_come_from_the_machine_configuration(machine) -> None:
     assert inputs["reads_bam_bai"] == f"{inputs['reads_bam']}.bai"
     assert inputs["intervals_bed"] == f"{root}/HG003.bed"
     assert inputs["truth_vcf"] == f"{root}/HG003.truth.vcf.gz"
-    assert inputs["repeat_catalog"] == f"{machine.data_root}/ref.repeats.parquet"
+    # No caller the matrix runs reads a repeat catalog; none is named.
+    assert "repeat_catalog" not in inputs
+
+
+@pytest.mark.parametrize("caller", ["freebayes", "gatk", "deepvariant", "pop_var_caller"])
+def test_a_cram_coverage_alignment_is_indexed_by_its_crai(
+    machine, tmp_path: Path, caller: str
+) -> None:
+    from snp_pipeline.project_config import load_machine_config
+
+    cram_machine = tmp_path / "cram.yaml"
+    cram_machine.write_text(
+        machine.path.read_text().replace(".seed{seed}.bam", ".seed{seed}.cram")
+    )
+    manifest = RUNNER.build_manifest(
+        machine=load_machine_config(cram_machine),
+        dataset="giab_trio",
+        sample_id="HG003",
+        caller=caller,
+        coverage=30,
+        seed=43,
+        force=False,
+        threads=2,
+        settings=RUNNER.DEFAULT_CALLER_SETTINGS[caller],
+    )
+
+    inputs = manifest["inputs"]
+    assert inputs["reads_bam"].endswith("HG003.30x.seed43.cram")
+    assert inputs["reads_bam_bai"] == f"{inputs['reads_bam']}.crai"
+    assert "repeat_catalog" not in inputs
 
 
 def test_results_live_under_the_configured_root(machine) -> None:

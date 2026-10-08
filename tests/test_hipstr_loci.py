@@ -970,6 +970,9 @@ if args[:1] == ["exec"]:
     if command[1:] == ["--version"]:
         print("pop_var_caller 0.1.0")
         sys.exit(0)
+    if command[1:] == ["--help"]:
+        print(behaviour.get("help", "Usage: pop_var_caller <COMMAND>\n\nCommands:\n  type-regions  Type a reference's regions\n"))
+        sys.exit(0)
     if command[1] == "type-regions":
         output = Path(command[command.index("--output") + 1])
         output.write_text(Path(behaviour["tsv_file"]).read_text())
@@ -1153,6 +1156,31 @@ def test_the_build_writes_the_loci_and_lists_what_it_excluded(
         (directory / "HG002.typed_regions.tsv").read_bytes()
     ).hexdigest()
     assert not list(directory.glob("*.staging"))
+
+
+@needs_git
+def test_a_pop_var_caller_without_type_regions_is_refused_before_anything_is_typed(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """The caller's current branch has no type-regions: the build is parked, and says so."""
+    import json
+
+    project = build_loci_project(tmp_path)
+    set_type_regions_output(project, with_ac_locus=True)
+    behaviour = json.loads(project["behaviour"].read_text())
+    behaviour["help"] = (
+        "Usage: pop_var_caller <COMMAND>\n\nCommands:\n"
+        "  pileup       Stage 1\n  var-calling  Call\n  ssr-catalog  SSR Stage 0\n"
+    )
+    project["behaviour"].write_text(json.dumps(behaviour))
+    monkeypatch.chdir(project["study"])
+
+    assert run_loci_main(project) == InputValidationError.default_exit_code
+
+    err = capsys.readouterr().err
+    assert "HIPSTR_LOCI_CALLER_CLI_UNSUPPORTED" in err
+    assert "type-regions" in err
+    assert not (project["study"] / "data" / "hipstr_loci").exists()
 
 
 @needs_git

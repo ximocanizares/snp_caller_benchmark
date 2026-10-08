@@ -27,7 +27,7 @@ from typing import Any
 import yaml
 
 from snp_pipeline import caller_interface
-from snp_pipeline.coverage import coverage_label
+from snp_pipeline.coverage import alignment_index_path, coverage_label
 from snp_pipeline.errors import InputValidationError
 from snp_pipeline.project_config import MachineConfig
 
@@ -52,8 +52,6 @@ SAMPLE_FIELDS = ("confident_bed", "truth_vcf")
 CALLER_SETTING_KEYS = ("params", "caller_args")
 # The machine dataset's template for the shared downsampled alignment.
 ALIGNMENT_TEMPLATE = "coverage_alignment"
-# The only caller that segments against a tandem-repeat catalog.
-REPEAT_CATALOG_CALLERS = frozenset({"pop_var_caller"})
 # What a replicate's run records, whatever the study: every output checksummed,
 # so replicates are compared byte for byte, and resource use sampled each second.
 REPLICATE_TELEMETRY_INTERVAL_SECONDS = 1
@@ -266,7 +264,7 @@ def alignment_paths(
         label=coverage_label(coverage),
         seed=seed,
     )
-    return alignment, Path(f"{alignment}.bai")
+    return alignment, alignment_index_path(alignment)
 
 
 def replicate_run_id(
@@ -283,17 +281,15 @@ def validate_against_machine(
     *,
     machine: MachineConfig,
     samples: Sequence[str] | None = None,
-    callers: Sequence[str] | None = None,
 ) -> None:
     """Refuse a run config this machine cannot run, before anything is run or written.
 
     The dataset and its reference must exist, with the alignment template;
     every sample must be in the dataset and declare its confident_bed and
-    truth_vcf; and the reference must have a repeat catalog if pop_var_caller
-    runs. ``samples`` and ``callers`` narrow the check to what is selected.
+    truth_vcf. ``samples`` narrows the check to the selected samples.
     """
     dataset = machine.dataset(config.dataset)
-    reference = machine.reference(dataset.reference)
+    machine.reference(dataset.reference)  # raises if the dataset's reference is undeclared
     if ALIGNMENT_TEMPLATE not in dataset.templates:
         dataset.template(ALIGNMENT_TEMPLATE)  # raises, naming the dataset's templates
     for sample_id in config.samples if samples is None else samples:
@@ -313,16 +309,6 @@ def validate_against_machine(
                     code="REPEATABILITY_SAMPLE_FIELD_MISSING",
                     context={"dataset": config.dataset, "sample_id": sample_id, "field": field},
                 )
-    selected = config.callers if callers is None else callers
-    needs_catalog = sorted(set(selected) & REPEAT_CATALOG_CALLERS)
-    if needs_catalog and reference.repeat_catalog is None:
-        raise InputValidationError(
-            f"{', '.join(needs_catalog)} segments against a repeat catalog, and "
-            f"{machine.path} declares none: set references.{reference.name}.repeat_catalog "
-            "(build it with `pop_var_caller repeat-catalog`).",
-            code="REPEATABILITY_REPEAT_CATALOG_MISSING",
-            context={"callers": needs_catalog, "reference": reference.name},
-        )
 
 
 def build_caller_manifest(
@@ -335,7 +321,7 @@ def build_caller_manifest(
     force: bool,
 ) -> dict[str, object]:
     """One replicate's caller manifest (common caller interface)."""
-    validate_against_machine(config, machine=machine, samples=(sample_id,), callers=(caller,))
+    validate_against_machine(config, machine=machine, samples=(sample_id,))
     dataset = machine.dataset(config.dataset)
     sample = dataset.sample(sample_id)
     reference = machine.reference(dataset.reference)
@@ -348,8 +334,6 @@ def build_caller_manifest(
         "reference_fasta": str(reference.fasta),
         "reference_fasta_fai": str(reference.fai),
     }
-    if caller in REPEAT_CATALOG_CALLERS:
-        inputs["repeat_catalog"] = str(reference.repeat_catalog)
     inputs.update(
         {
             # The common caller manifest keeps its historical reads_bam field

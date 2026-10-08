@@ -59,6 +59,7 @@ from snp_pipeline.dev_container import (
 )
 from snp_pipeline.errors import CallerExecutionError, InputValidationError, PipelineError
 from snp_pipeline.hipstr_loci import toolkit_revision
+from snp_pipeline.pop_var_caller_cli import require_subcommands
 from snp_pipeline.project_config import POP_VAR_CALLER_REPO_CONTAINER_PATH, load_machine_config
 from snp_pipeline.ssr_benchmark import (
     FastaReference,
@@ -73,6 +74,8 @@ CALLER = "pop_var_caller"
 CONTAINER_NAME = "snp-pipeline-dev"
 CONTAINER_WORKSPACE = "/workspace"
 CONTAINER_BINARY = f"{POP_VAR_CALLER_REPO_CONTAINER_PATH}/target/release/pop_var_caller"
+# The subcommands the trace re-runs a call and reads its evidence with.
+TRACE_SUBCOMMANDS = ("call-from-psps", "inspect-psp")
 CONTAINER_TEMP_PREFIX = "/tmp/pop-var-caller-indel-trace."
 RUN_PIPELINE_WRAPPER = "run_pop_var_caller.sh"
 DEFAULT_OUTPUT_DIRECTORY = Path("results") / "diagnostics" / "pop_var_caller_indel_errors"
@@ -518,6 +521,16 @@ class CallerCheckout:
     provenance: Mapping[str, object] = field(default_factory=dict)
 
 
+def require_trace_subcommands(runner: PodmanRunner) -> None:
+    """Refuse a checked-out pop_var_caller that cannot re-run or inspect a call."""
+    require_subcommands(
+        runner.run([CONTAINER_BINARY, "--help"], what="ask pop_var_caller its subcommands"),
+        TRACE_SUBCOMMANDS,
+        workflow="The INDEL error trace",
+        code="TRACE_CALLER_CLI_UNSUPPORTED",
+    )
+
+
 def prepare_caller(
     *, runner: PodmanRunner, workspace: Path, reader: Callable[..., str] | None = None
 ) -> CallerCheckout:
@@ -551,6 +564,7 @@ def prepare_caller(
             binary=str(binary),
         )
     version = runner.run([CONTAINER_BINARY, "--version"], what="ask pop_var_caller its version")
+    require_trace_subcommands(runner)
     return CallerCheckout(
         commit=str(state["commit"]),
         tracked_files_clean=bool(state["tracked_files_clean"]),

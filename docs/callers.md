@@ -46,7 +46,7 @@ What each caller needs beyond the example's inputs:
 | --- | --- |
 | freebayes, gatk | none; `inputs.intervals_bed` restricts the regions |
 | deepvariant | `params.model_type` (e.g. `WGS`); the example's `null` is refused (`CALLER_PARAMETER_MISSING`) |
-| pop_var_caller | `inputs.repeat_catalog` (`CALLER_INPUT_MISSING` without it), and optionally `inputs.parameters_file`, a cohort fit; without one the binary's defaults are used |
+| pop_var_caller | none; `inputs.intervals_bed` restricts both of its stages. `caller_args` go to `var-calling`, except `--pileup-arg <arg>`, which passes one argument to `pileup` |
 
 The output directory receives the bundle: `raw.vcf.gz`, `normalized.vcf.gz`,
 `run_metadata.json`, `effective_config.yaml`, `command.sh`, `stdout.log`,
@@ -132,15 +132,34 @@ commit recorded as each run's `caller_version` is the checkout's.
 ../snp_caller_benchmark/scripts/run_pop_var_caller.sh --help
 ```
 
-Besides managed mode the wrapper has a `run-pipeline` mode (one sample:
-psps, then `call-from-psps`) and a `cohort-fit` mode, and passes anything else
-to `pop_var_caller` unchanged (raw mode, run in the checkout's directory, so
-give it `/workspace/...` paths).
+The toolkit follows the checkout's current branch and its command line, whose
+calling pipeline has two stages: `pileup` walks one sample's reads into a
+`.psp`, and `var-calling` calls `.psp` files into a VCF. A managed run is the
+wrapper's `run-pipeline` mode, which runs both over the same regions:
 
-The no-DUST and no-BAQ ablations (`pop_var_caller_no_dust`,
-`pop_var_caller_no_dust_no_baq`) were retired on 2026-09-15: the rewritten
-caller exposes no flag that disables BAQ or the complexity filter. Results
-written under those labels stay readable; the dashboards still name them.
+```bash
+../snp_caller_benchmark/scripts/run_pop_var_caller.sh run-pipeline \
+  --reference /workspace/<ref.fa> --alignment /workspace/<sample.cram> \
+  --psp /workspace/<dir>/intermediate/<sample>.psp \
+  --output-vcf /workspace/<dir>/raw.vcf.gz --threads 8 --regions /workspace/<regions.bed>
+```
+
+`--pileup-arg <arg>` passes one argument to `pileup`; any other argument goes to
+`var-calling`. The options of the retired walk/fit/call pipeline (`--catalog`,
+`--parameters`, `--defaults`, `--psp-dir`) are refused. Anything that is not a
+wrapper mode goes to `pop_var_caller` unchanged (raw mode, run in the
+checkout's directory, so give it `/workspace/...` paths).
+
+`pileup` requires an alignment whose header says `@HD SO:coordinate` and
+carries an `M5` on every `@SQ`, and the reference's `.fai` must list the same
+contigs in the same order. Without `--pileup-arg`/`caller_args` the caller runs
+with its own defaults (BAQ and the DUST filter on, `--min-qual 30`).
+
+The HipSTR loci build (`type-regions`) and the INDEL error trace
+(`call-from-psps --explain-loci`, `inspect-psp`) use subcommands the current
+branch does not have. Both ask the binary's `--help` first and refuse
+(`HIPSTR_LOCI_CALLER_CLI_UNSUPPORTED`, `TRACE_CALLER_CLI_UNSUPPORTED`) before
+running anything.
 
 ### GLnexus
 
@@ -153,24 +172,14 @@ Used by the population DeepVariant + GLnexus runner, inside the container:
 
 ## The repeat catalog
 
-pop_var_caller segments the genome against a tandem-repeat catalog built from
-the exact reference it calls against. Build one per reference, once (under two
-minutes for GRCh38 at the default `--threads 1`, plus the first release build
-of pop_var_caller), and declare it as `references.<name>.repeat_catalog` in
-the machine configuration. It binds to that reference's contig digests and is
-not portable between machines with different references; keep it under the
-study's `data/`.
+No caller needs one. The current pop_var_caller calls SNPs and INDELs from
+the reference alone, and has no `repeat-catalog` subcommand. Its SSR pipeline
+builds its own catalog with `ssr-catalog`, which the toolkit does not run.
 
-```bash
-mkdir -p data/repeat_catalogs    # create the output directory first
-../snp_caller_benchmark/scripts/run_pop_var_caller.sh repeat-catalog \
-  --reference /workspace/source/genomes/<reference>.fa \
-  --output /workspace/data/repeat_catalogs/<reference>.repeats.parquet
-```
-
-Raw mode runs in the checkout's directory, hence the `/workspace/` paths.
-`--threads` scans several contigs at once at the cost of memory (one whole
-contig per thread); `--force` replaces an existing catalog.
+`references.<name>.repeat_catalog` stays an optional key of the machine
+configuration, read only by the HipSTR loci build ([ssr_hipstr.md](ssr_hipstr.md)).
+That build is parked: it needs pop_var_caller's `type-regions`, which the
+current branch does not have.
 
 ## Checking contig compatibility
 

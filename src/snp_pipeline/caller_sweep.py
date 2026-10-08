@@ -366,9 +366,6 @@ def validate_run(run: PlannedRun, project_root: Path) -> None:
         # as an empty VCF, not as an error.
         if not inputs.get("reference_fasta_fai"):
             fail(f"{run.manifest} names no reference_fasta_fai; CRAM decoding needs it")
-    elif run.caller == "pop_var_caller":
-        if not inputs.get("repeat_catalog"):
-            fail(f"{run.manifest} names no repeat_catalog; pop_var_caller requires one")
     elif run.caller == "deepvariant":
         if not _manifest_value(manifest, "params.model_type"):
             fail(f"{run.manifest} names no params.model_type; DeepVariant requires one")

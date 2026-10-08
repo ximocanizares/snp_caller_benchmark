@@ -18,15 +18,14 @@ Where the inputs are comes from the machine configuration:
 | Key | Used for |
 | --- | --- |
 | `datasets.<dataset>.reference` -> `references.<name>.fasta`, `fai` | every caller |
-| `references.<name>.repeat_catalog` | pop_var_caller (required only when it runs) |
 | `datasets.<dataset>.samples.<sample>.confident_bed` | the regions called, and the confident regions |
 | `datasets.<dataset>.samples.<sample>.truth_vcf` (with `.tbi`) | required by the manifests |
 | `datasets.<dataset>.templates.coverage_alignment` | the one shared alignment per sample, `{sample}`, `{label}` (e.g. `30x`), `{seed}` |
 | `datasets.<dataset>.samples.<sample>.source_alignment` | what that alignment is drawn from, over the `confident_bed`, when it is missing |
 
 The run config is checked against the machine configuration -- every sample
-in the dataset with both fields, a repeat catalog for pop_var_caller -- before
-the container is asked anything or a file is written.
+in the dataset with both fields -- before the container is asked anything or a
+file is written.
 
 ## Run
 

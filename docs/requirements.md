@@ -22,7 +22,6 @@ comes from, where it runs, and how it is pinned.
 | DeepVariant | `docker.io/google/deepvariant:1.10.0` | host podman | tag; pull it first: `podman pull docker.io/google/deepvariant:1.10.0` |
 | HipSTR | `quay.io/biocontainers/hipstr:0.7--hcf09f9e_1` | host podman | digest, in the HipSTR run config ([ssr_hipstr.md](ssr_hipstr.md)) |
 | pop_var_caller | a checkout of `github.com/JoseBlanca/pop_var_caller`, declared as `container.pop_var_caller_repo` | container, `cargo run --release` | the checkout's commit, recorded by every run; needs an x86-64-v3 CPU |
-| Repeat catalog | `pop_var_caller repeat-catalog` ([callers.md](callers.md#the-repeat-catalog)) | container | bound to its exact reference; not portable |
 | wget | host | host | `download_ftp_files.sh` and `download_1000_genomes_ibs` (the image has none) |
 | md5sum | host | host | `download_ftp_files.sh` |
 

@@ -10,7 +10,7 @@ study and is documented there.
 | --- | --- |
 | External programs, images, versions; where the datasets come from | [requirements.md](requirements.md) |
 | The development container | [container.md](container.md) |
-| The caller interface: manifests, wrappers, the repeat catalog | [callers.md](callers.md) |
+| The caller interface: manifests and wrappers | [callers.md](callers.md) |
 | Downloading reference data and the 1000 Genomes CRAMs | [downloads.md](downloads.md) |
 | Preparing inputs: regions, coverage subsamples, regional CRAMs and VCFs | [input_preparation.md](input_preparation.md) |
 | GIAB coverage benchmark: calling the coverage matrix, hap.py, accuracy tables | [giab_coverage_benchmark.md](giab_coverage_benchmark.md) |

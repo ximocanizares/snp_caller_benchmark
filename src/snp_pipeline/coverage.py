@@ -24,6 +24,12 @@ class CoverageMeasurement:
         return self.depth_sum / self.covered_bases
 
 
+def alignment_index_path(alignment: Path) -> Path:
+    """The index samtools writes beside ``alignment``: ``.crai`` for CRAM, ``.bai`` for BAM."""
+    suffix = ".crai" if alignment.suffix == ".cram" else ".bai"
+    return Path(f"{alignment}{suffix}")
+
+
 def parse_bedcov_output(text: str) -> CoverageMeasurement:
     """Calculate length-weighted mean coverage from samtools bedcov output."""
     covered_bases = 0
@@ -156,7 +162,6 @@ def planned_coverage_outputs(
             context={"output_format": output_format},
         )
 
-    index_suffix = ".crai" if output_format == "cram" else ".bai"
     records: list[dict[str, object]] = []
     for seed in normalized_seeds:
         for target in targets:
@@ -174,7 +179,7 @@ def planned_coverage_outputs(
                     "downsampling_seed": seed,
                     "output_format": output_format,
                     "output_alignment": output_alignment,
-                    "output_index": Path(f"{output_alignment}{index_suffix}"),
+                    "output_index": alignment_index_path(output_alignment),
                     "metadata_path": output_dir / metadata_name,
                 }
             )

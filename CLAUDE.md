@@ -198,10 +198,8 @@ Known environment drift, worth checking before a real run:
 
 - A fresh machine needs the dev container built
   (`SNP_PIPELINE_WORKSPACE_ROOT=<study> ./scripts/container.sh up`,
-  Python 3.13.12 + OpenJDK 21 + Rust) and a repeat catalog per reference
-  (`pop_var_caller repeat-catalog`, ~6 min each). The catalog binds to its
-  exact reference and is **not** portable between machines with different
-  ones, so it is built locally and lives under `data/`.
+  Python 3.13.12 + OpenJDK 21 + Rust). pop_var_caller's first run in it
+  compiles the mounted checkout in release mode.
 - `tests/test_happy_integration.py` is skipped unless `HAPPY_BIN` points at a
   real hap.py install.
 

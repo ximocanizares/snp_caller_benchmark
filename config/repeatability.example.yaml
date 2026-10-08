@@ -6,8 +6,7 @@
 # manifest names comes from the machine configuration (config/machine.local.yaml),
 # as it does for run_coverage_robustness_callers.py:
 #
-#   - the dataset's reference: its fasta, fai and, for pop_var_caller only,
-#     its repeat_catalog;
+#   - the dataset's reference: its fasta and fai;
 #   - each sample's confident_bed (the regions called, and the confident
 #     regions) and its truth_vcf (with <truth_vcf>.tbi), both required;
 #   - the dataset's coverage_alignment template, filled with {sample}, {label}
@@ -17,8 +16,8 @@
 #
 # Nothing has a default: a missing value, or a key not listed here, is an error.
 # The run config is checked against the machine configuration -- every sample
-# in the dataset, with both fields, and a repeat catalog for pop_var_caller --
-# before the container is asked anything or a file is written.
+# in the dataset, with both fields -- before the container is asked anything or
+# a file is written.
 #
 #   SNP_PIPELINE_WORKSPACE_ROOT="$PWD" \
 #     <toolkit>/scripts/run_repeatability.sh --config config/<this file>

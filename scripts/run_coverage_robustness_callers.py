@@ -30,7 +30,11 @@ from snp_pipeline.benchmark.coverage_benchmark_config import (
     load_coverage_benchmark_config,
     resolve_coverage_benchmark_plan,
 )
-from snp_pipeline.coverage import coverage_label, planned_coverage_outputs
+from snp_pipeline.coverage import (
+    alignment_index_path,
+    coverage_label,
+    planned_coverage_outputs,
+)
 from snp_pipeline.errors import InputValidationError, PipelineError
 from snp_pipeline.project_config import MachineConfig, load_machine_config
 from snp_pipeline.toolkit_scripts import caller_wrapper
@@ -60,10 +64,6 @@ THREADS_PLACEHOLDER = "{threads}"
 # Nothing here names a location: two machines keep their reads, references and
 # regions in different places, and a constant in this file is a merge conflict
 # at best and a silently wrong layout at worst.
-
-
-def alignment_index_path(alignment: Path) -> Path:
-    return Path(f"{alignment}.bai")
 
 
 def alignment_path(
@@ -121,7 +121,6 @@ def build_manifest(
             "reference_build": "GRCh38",
             "reference_fasta": str(reference.fasta),
             "reference_fasta_fai": str(reference.fai),
-            "repeat_catalog": str(reference.repeat_catalog),
             # The common caller manifest retains its historical reads_bam field
             # names, but the caller interface accepts BAM or CRAM alignments.
             "reads_bam": str(reads_alignment),

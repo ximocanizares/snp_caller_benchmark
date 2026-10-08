@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from snp_pipeline.coverage import (
     DEFAULT_DOWNSAMPLING_SEEDS,
     DEFAULT_TARGET_COVERAGES,
+    alignment_index_path,
     coverage_label,
     parse_bedcov_output,
     planned_coverage_outputs,
@@ -253,3 +256,8 @@ def test_multi_seed_preparation_accepts_a_one_shot_target_iterable(
 
     assert len(records) == 4
     assert {record["target_coverage"] for record in records} == {10, 20}
+
+
+def test_an_alignment_is_indexed_by_the_index_its_format_takes() -> None:
+    assert alignment_index_path(Path("x/s.30x.seed42.cram")) == Path("x/s.30x.seed42.cram.crai")
+    assert alignment_index_path(Path("x/s.30x.seed42.bam")) == Path("x/s.30x.seed42.bam.bai")

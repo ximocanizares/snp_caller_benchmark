@@ -519,7 +519,7 @@ def main(argv: list[str] | None = None) -> int:
     machine.require_existing()
     # The run config against this machine, before the container is asked
     # anything, an alignment is drawn or a file is written.
-    validate_against_machine(config, machine=machine, samples=samples, callers=callers)
+    validate_against_machine(config, machine=machine, samples=samples)
     root = args.output_root or experiment_root(machine, config.coverage, config.seed)
     workspace = Path.cwd()
     container_callers = [caller for caller in callers if caller not in HOST_CALLERS]

@@ -592,79 +592,56 @@ class CallerInterfaceTests(unittest.TestCase):
         self.assertIn("--regions", command)
         self.assertIn("/input/config/intervals/sl4ch00.bed", command)
 
-    def test_build_command_for_pop_var_caller_runs_psp_pipeline(self) -> None:
+    def test_build_command_for_pop_var_caller_runs_pileup_then_var_calling(self) -> None:
         manifest = self._base_manifest("pop_var_caller")
         manifest["caller_args"] = []
-        manifest["inputs"]["repeat_catalog"] = "data/repeat_catalogs/ref.repeats.parquet"
         output_dir = Path("results/run/pop_var_caller/NA12878")
 
         command = build_caller_command(manifest, output_dir)
 
         self.assertEqual(command[0], str(caller_wrapper("pop_var_caller").path))
-        self.assertIn("run-pipeline", command)
-        self.assertIn("--reference", command)
-        self.assertIn("/workspace/source/reference/ref.fa", command)
-        self.assertIn("--alignment", command)
-        self.assertIn("/workspace/source/bam/sample.bam", command)
-        # The psp directory replaces the old single psp file: generate-psps names
-        # each file after the sample it walked.
-        self.assertIn("--psp-dir", command)
-        self.assertIn(
-            "/workspace/results/run/pop_var_caller/NA12878/intermediate",
-            command,
-        )
-        self.assertIn("--output-vcf", command)
-        self.assertIn(
-            "/workspace/results/run/pop_var_caller/NA12878/raw.vcf.gz",
-            command,
-        )
-        # The repeat catalog is mandatory for this caller and must be explicit:
-        # a catalog built under different repeat criteria changes every call.
-        self.assertIn("--catalog", command)
-        self.assertIn(
-            "/workspace/data/repeat_catalogs/ref.repeats.parquet",
-            command,
-        )
-        self.assertIn("--threads", command)
-        self.assertIn("8", command)
-        self.assertNotIn("--psp", command)
-        # No cohort to fit: the run says so explicitly rather than implying a
-        # fit it never made.
-        self.assertIn("--defaults", command)
-        self.assertNotIn("--parameters", command)
-
-    def test_build_command_for_pop_var_caller_uses_cohort_parameters(self) -> None:
-        manifest = self._base_manifest("pop_var_caller")
-        manifest["caller_args"] = []
-        manifest["inputs"]["repeat_catalog"] = "data/repeat_catalogs/ref.repeats.parquet"
-        manifest["inputs"]["parameters_file"] = (
-            "results/trio_common_100/pop_var_caller/cohort/parameters.json"
+        self.assertEqual(
+            command[1:],
+            [
+                "run-pipeline",
+                "--reference",
+                "/workspace/source/reference/ref.fa",
+                "--alignment",
+                "/workspace/source/bam/sample.bam",
+                # pileup writes one sample's evidence to one file, named after
+                # the sample; var-calling reads it back.
+                "--psp",
+                "/workspace/results/run/pop_var_caller/NA12878/intermediate/NA12878.psp",
+                "--output-vcf",
+                "/workspace/results/run/pop_var_caller/NA12878/raw.vcf.gz",
+                "--threads",
+                "8",
+            ],
         )
 
-        command = build_caller_command(
-            manifest,
-            Path("results/trio_common_100/pop_var_caller/NA12878"),
-        )
-
-        self.assertIn("--parameters", command)
-        self.assertIn(
-            "/workspace/results/trio_common_100/pop_var_caller/cohort/parameters.json",
-            command,
-        )
-        self.assertNotIn("--defaults", command)
-
-    def test_build_command_for_pop_var_caller_requires_repeat_catalog(self) -> None:
+    def test_pop_var_caller_needs_no_repeat_catalog_or_parameters(self) -> None:
+        """The current caller takes neither: its SNP and INDEL path reads only the FASTA."""
         manifest = self._base_manifest("pop_var_caller")
         manifest["caller_args"] = []
         manifest["inputs"].pop("repeat_catalog", None)
 
-        with self.assertRaises(InputValidationError) as raised:
-            build_caller_command(
-                manifest,
-                Path("results/run/pop_var_caller/NA12878"),
-            )
+        command = build_caller_command(manifest, Path("results/run/pop_var_caller/NA12878"))
 
-        self.assertEqual(raised.exception.code, "CALLER_INPUT_MISSING")
+        for retired in ("--catalog", "--parameters", "--defaults", "--psp-dir"):
+            self.assertNotIn(retired, command)
+
+    def test_build_command_for_pop_var_caller_restricts_both_stages_to_the_regions(self) -> None:
+        manifest = self._base_manifest("pop_var_caller")
+        manifest["caller_args"] = ["--pileup-arg", "--no-baq", "--min-qual", "0"]
+        manifest["inputs"]["intervals_bed"] = "config/intervals/regions.bed"
+
+        command = build_caller_command(manifest, Path("results/run/pop_var_caller/NA12878"))
+
+        regions = command.index("--regions")
+        self.assertEqual(command[regions + 1], "/workspace/config/intervals/regions.bed")
+        # caller_args are the wrapper's: --pileup-arg feeds pileup, the rest
+        # var-calling.
+        self.assertEqual(command[-4:], ["--pileup-arg", "--no-baq", "--min-qual", "0"])
 
     def test_ensure_output_bundle_creates_required_artifacts(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

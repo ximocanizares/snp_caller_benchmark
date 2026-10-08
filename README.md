@@ -116,9 +116,7 @@ private: the machine needs read access to clone it.
    ```
 
 8. **Start the development container** from the study root
-   ([docs/container.md](docs/container.md)), and build the repeat catalog of
-   each reference pop_var_caller calls against
-   ([docs/callers.md](docs/callers.md#the-repeat-catalog)):
+   ([docs/container.md](docs/container.md)):
 
    ```bash
    SNP_PIPELINE_WORKSPACE_ROOT="$PWD" ../snp_caller_benchmark/scripts/container.sh up
