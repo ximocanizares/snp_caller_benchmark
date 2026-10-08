@@ -1,12 +1,12 @@
 """How a caller is named on screen, kept apart from how it is named on disk.
 
-The caller this project was built around is now called ``pop_var_caller``.
-Everything that *identifies* it still says ``join_per_sample``: run
-directories, the ``caller`` column of every canonical table, manifests,
-fingerprints, CLI flags and configuration keys. Those are what archived results
-are found and joined by, so they do not change. What changes is the label a
-reader sees, and this module is the one place it comes from -- for the
-dashboards, and for the figures and label-only columns ``reporting`` draws.
+A caller is identified by its key: run directories, the ``caller`` column of
+every canonical table, manifests, fingerprints, CLI flags and configuration
+keys all say ``freebayes`` or ``pop_var_caller``. What a reader sees is its
+label (``FreeBayes``), and this module is the one place that label comes from,
+for the dashboards and for the figures and label-only columns ``reporting``
+draws. ``pop_var_caller`` is its own label; its variants
+(``pop_var_caller_high_fidelity``...) read as ``pop_var_caller`` qualified.
 
 Nothing here reads or writes a file. A dashboard maps at display time: a table
 keeps its keys, and only what is drawn or shown reads as a label.
@@ -19,8 +19,8 @@ from collections.abc import Iterable, Mapping
 POP_VAR_CALLER_LABEL = "pop_var_caller"
 
 # The caller's identifier, and the prefix its configured variants share
-# (``join_per_sample_no_dust_no_baq``, ``join_per_sample_high_fidelity``...).
-POP_VAR_CALLER_KEY = "join_per_sample"
+# (``pop_var_caller_no_dust_no_baq``, ``pop_var_caller_high_fidelity``...).
+POP_VAR_CALLER_KEY = "pop_var_caller"
 _POP_VAR_CALLER_VARIANT_PREFIX = f"{POP_VAR_CALLER_KEY}_"
 
 # A series replayed from an archived bundle of the caller before a rewrite.
@@ -33,9 +33,9 @@ CALLER_LABELS = {
     "gatk": "GATK",
     "deepvariant": "DeepVariant",
     POP_VAR_CALLER_KEY: POP_VAR_CALLER_LABEL,
-    "join_per_sample_no_dust": f"{POP_VAR_CALLER_LABEL} (no DUST)",
-    "join_per_sample_no_dust_no_baq": f"{POP_VAR_CALLER_LABEL} (no DUST, no BAQ)",
-    "join_per_sample_previous": f"{POP_VAR_CALLER_LABEL} (previous)",
+    "pop_var_caller_no_dust": f"{POP_VAR_CALLER_LABEL} (no DUST)",
+    "pop_var_caller_no_dust_no_baq": f"{POP_VAR_CALLER_LABEL} (no DUST, no BAQ)",
+    "pop_var_caller_previous": f"{POP_VAR_CALLER_LABEL} (previous)",
     # HipSTR is an STR genotyper drawn only on the SSR dashboard.
     "hipstr": "HipSTR",
     # 1000 Genomes IBS cohort callsets (``population.CANONICAL_POP_CALLERS``).
@@ -44,8 +44,8 @@ CALLER_LABELS = {
     "gatk_combinegvcfs_single_bed": "GATK CombineGVCFs single BED",
     "gatk_genomicsdb_by_chrom": "GATK GenomicsDB by chrom",
     "gatk_genomicsdb_single_bed": "GATK GenomicsDB single BED",
-    "join_per_sample_high_fidelity": f"{POP_VAR_CALLER_LABEL} high",
-    "join_per_sample_low_fidelity": f"{POP_VAR_CALLER_LABEL} low",
+    "pop_var_caller_high_fidelity": f"{POP_VAR_CALLER_LABEL} high",
+    "pop_var_caller_low_fidelity": f"{POP_VAR_CALLER_LABEL} low",
 }
 
 # Columns whose value is a caller key and which a page shows as the caller:
@@ -57,7 +57,7 @@ CALLER_NAME_COLUMNS = ("caller", "caller_engine", "tool", "callset", "source")
 
 # Columns a page shows *because* they hold the identifier -- the canonical key
 # beside its label, the directory a run sits in, a run id or caller-overlap id
-# built from keys. They keep ``join_per_sample`` on screen, as file paths do:
+# built from keys. They keep ``pop_var_caller`` on screen, as file paths do:
 # relabelling them would show a name that no directory, flag or table on disk
 # carries, under a header that promises the identifier.
 CALLER_IDENTIFIER_COLUMNS = frozenset(
@@ -74,7 +74,7 @@ CALLER_IDENTIFIER_COLUMNS = frozenset(
 def caller_label(caller: object) -> object:
     """The on-screen name of ``caller``; anything that is not a caller key, unchanged.
 
-    A ``join_per_sample_<variant>`` key the mapping does not list still reads
+    A ``pop_var_caller_<variant>`` key the mapping does not list still reads
     as ``pop_var_caller (<variant>)`` rather than as its key, and a
     ``<caller>_previous`` series as ``<label> (previous)``. Non-strings, empty
     strings and values that are already labels pass through, so a column can

@@ -26,7 +26,7 @@ BUDGET_MODULES = (
     "pop_gatk",
     "pop_freebayes",
     "pop_deepvariant_glnexus",
-    "pop_join_per_sample",
+    "pop_pop_var_caller",
 )
 
 _STUB = """#!/usr/bin/env bash

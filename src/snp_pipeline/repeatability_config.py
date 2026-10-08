@@ -5,7 +5,7 @@ Two files answer two questions, as for the coverage benchmark. The run config
 -- says what is run: the dataset, its samples, the callers, the one coverage
 and seed every replicate shares, and the params and arguments each caller is
 handed. It names no path to data. The machine configuration says where things
-are: the dataset's reference (with its repeat catalog, for join_per_sample),
+are: the dataset's reference (with its repeat catalog, for pop_var_caller),
 each sample's ``confident_bed`` and ``truth_vcf``, and the dataset's
 ``coverage_alignment`` template.
 
@@ -53,7 +53,7 @@ CALLER_SETTING_KEYS = ("params", "caller_args")
 # The machine dataset's template for the shared downsampled alignment.
 ALIGNMENT_TEMPLATE = "coverage_alignment"
 # The only caller that segments against a tandem-repeat catalog.
-REPEAT_CATALOG_CALLERS = frozenset({"join_per_sample"})
+REPEAT_CATALOG_CALLERS = frozenset({"pop_var_caller"})
 # What a replicate's run records, whatever the study: every output checksummed,
 # so replicates are compared byte for byte, and resource use sampled each second.
 REPLICATE_TELEMETRY_INTERVAL_SECONDS = 1
@@ -289,7 +289,7 @@ def validate_against_machine(
 
     The dataset and its reference must exist, with the alignment template;
     every sample must be in the dataset and declare its confident_bed and
-    truth_vcf; and the reference must have a repeat catalog if join_per_sample
+    truth_vcf; and the reference must have a repeat catalog if pop_var_caller
     runs. ``samples`` and ``callers`` narrow the check to what is selected.
     """
     dataset = machine.dataset(config.dataset)

@@ -34,7 +34,7 @@ from test_marimo_smoke import (  # noqa: E402
 )
 
 NOTEBOOK = Path(__file__).resolve().parents[1] / "marimo" / "trio_summary_dashboard.py"
-CALLERS = ("freebayes", "gatk", "deepvariant", "join_per_sample")
+CALLERS = ("freebayes", "gatk", "deepvariant", "pop_var_caller")
 # The page names each caller by its label; the tables it reads, and the TSVs
 # it exports, by the key above.
 CALLER_LABELS_SHOWN = tuple(caller_label(caller) for caller in CALLERS)
@@ -578,7 +578,7 @@ def _write_qual_extremes(results_root: Path) -> None:
     path = results_root / "trio_benchmark" / "tables" / "quality.tsv"
     records = load_quality_tsv(path)
     extra = []
-    for caller in ("join_per_sample", "deepvariant", "freebayes", "gatk"):
+    for caller in ("pop_var_caller", "deepvariant", "freebayes", "gatk"):
         for index, qual in enumerate([0.0, 2e-4, 5e-4] + [50.0 + index for index in range(100)]
                                      + [400.0, 450.0, 5_000.0, 9_000.0]):
             extra.append(

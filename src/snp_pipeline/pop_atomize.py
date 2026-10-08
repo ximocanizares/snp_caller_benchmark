@@ -39,7 +39,7 @@ reach the branch and do not end a stretch.
 
 Measured on the study's pilot callsets, against one bcftools process per
 record: the stream as bcftools runs it differs on 544 of FreeBayes' 13,397
-atomized rows, 42 of join_per_sample's and 2 of DeepVariant + GLnexus', and the
+atomized rows, 42 of pop_var_caller's and 2 of DeepVariant + GLnexus', and the
 stretches differ on none, for any callset. The boundaries are 20, 5, 2, 0 and 0
 records out of 11,987 / 1,854 / 1,812 / 1,838 / 17,385.
 

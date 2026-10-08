@@ -102,7 +102,7 @@ INPUTS = {
     "repeat_catalog": "ref/genome.repeats.parquet",
 }
 SAMPLES = ("S1", "S2")
-CALLERS = ("freebayes", "gatk", "join_per_sample", "deepvariant")
+CALLERS = ("freebayes", "gatk", "pop_var_caller", "deepvariant")
 COLUMNS = ("caller", "sample_id", "manifest", "output_dir", "log", "cell", "expect.run.run_id")
 
 
@@ -419,7 +419,7 @@ def test_a_selection_that_names_nothing_in_the_plan_is_refused(
         ("gatk", {"declared_sample": "S9"}, "declares sample_id 'S9', expected 'S1'"),
         ("gatk", {"truth_vcf": "truth/absent.vcf.gz"}, "truth_vcf does not exist"),
         ("freebayes", {"reference_fasta_fai": None}, "names no reference_fasta_fai"),
-        ("join_per_sample", {"repeat_catalog": None}, "names no repeat_catalog"),
+        ("pop_var_caller", {"repeat_catalog": None}, "names no repeat_catalog"),
         ("deepvariant", {"model_type": None}, "names no params.model_type"),
     ],
 )
@@ -539,7 +539,7 @@ def test_each_selected_caller_wrapper_is_asked_for_on_its_own_side(study: Study)
         [
             ("podman", "run_freebayes.sh"),
             ("podman", "run_gatk.sh"),
-            ("podman", "run_join_per_sample.sh"),
+            ("podman", "run_pop_var_caller.sh"),
             ("host-python", "run_deepvariant.sh"),
         ]
     )

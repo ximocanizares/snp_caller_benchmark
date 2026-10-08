@@ -29,7 +29,7 @@ def caller_table(
 
     The caller columns are labelled through the table's format mapping, which
     marimo applies to what it draws and not to what its download button writes:
-    the page reads ``pop_var_caller`` and the downloaded file ``join_per_sample``.
+    the page reads ``FreeBayes`` and the downloaded file ``freebayes``.
     ``format_mapping`` adds to that, for the page's own columns.
     """
     shown = display_rows(rows)

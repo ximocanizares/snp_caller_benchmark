@@ -44,7 +44,7 @@ from snp_pipeline.reporting.trio_summary_tables import (
 )
 
 SAMPLES = (("HG002", "child"), ("HG003", "father"), ("HG004", "mother"))
-CALLERS = ("freebayes", "gatk", "deepvariant", "join_per_sample")
+CALLERS = ("freebayes", "gatk", "deepvariant", "pop_var_caller")
 # The run that called the trio over one shared BED: its Mendelian rows, and the
 # hap.py accuracy of the same calls over the same BED in its own tables.
 TRIO_RUN = "trio_common_100"
@@ -69,7 +69,7 @@ def _pareto_accuracy_records(
 ) -> list[AccuracyRecord]:
     """The trio run's accuracy at 300x: F1 distinct from the sweep's, per caller."""
     records = []
-    for index, caller in enumerate((*CALLERS, "join_per_sample_no_dust")):
+    for index, caller in enumerate((*CALLERS, "pop_var_caller_no_dust")):
         for sample_id, role in SAMPLES:
             for variant_type in ("SNP", "INDEL"):
                 for filter_mode in ("PASS", "ALL"):
@@ -154,7 +154,7 @@ def _write_inputs(
     accuracy.append(
         AccuracyRecord(
             run_id="coverage_hg002_10x",
-            caller="join_per_sample_no_dust",
+            caller="pop_var_caller_no_dust",
             sample_id="HG002",
             family_role="child",
             variant_type="SNP",
@@ -202,7 +202,7 @@ def _write_inputs(
         quality.append(
             QualityRecord(
                 run_id="coverage_hg002_10x_seed42",
-                caller="join_per_sample_no_dust",
+                caller="pop_var_caller_no_dust",
                 sample_id="HG002",
                 coverage=10.0,
                 variant_type="SNP",
@@ -356,7 +356,7 @@ def test_the_accuracy_trend_table_is_every_selection_of_the_page(built: Path) ->
                 _approx_rows(caller_output_trend_rows(selected, callers=TRIO_SUMMARY_CALLERS))
             )
     assert not any(
-        row["caller"] == "join_per_sample_no_dust" for row in tables.rows("accuracy_trend")
+        row["caller"] == "pop_var_caller_no_dust" for row in tables.rows("accuracy_trend")
     )
 
 

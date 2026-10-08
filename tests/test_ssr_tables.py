@@ -92,7 +92,7 @@ def test_every_table_is_versioned_and_starts_with_its_version_column() -> None:
 
 
 def test_the_tool_order_puts_the_two_str_aware_tools_first() -> None:
-    assert TOOL_ORDER[:2] == ("hipstr", "join_per_sample")
+    assert TOOL_ORDER[:2] == ("hipstr", "pop_var_caller")
 
 
 # -- writing -----------------------------------------------------------------------------
@@ -172,14 +172,14 @@ def test_truth_concordance_counts_matches_errors_and_no_calls_per_period_class()
         ("HG002", DINUCLEOTIDE.locus_id): called(0, 0),
     }
     calls = [
-        call("join_per_sample", called(0, 0), HOMOPOLYMER),  # allele dropout
-        call("join_per_sample", called(0, 0), DINUCLEOTIDE),  # exact
+        call("pop_var_caller", called(0, 0), HOMOPOLYMER),  # allele dropout
+        call("pop_var_caller", called(0, 0), DINUCLEOTIDE),  # exact
         call("hipstr", called(-1, 0), HOMOPOLYMER),  # exact
         call("hipstr", NO, DINUCLEOTIDE),  # no call
     ]
     rows = summarize_truth_concordance(truth=truth, calls=calls, loci_by_sample=LOCI)
 
-    pop_all = all_set(rows, sample_id="HG002", tool="join_per_sample", period_class="ALL")[0]
+    pop_all = all_set(rows, sample_id="HG002", tool="pop_var_caller", period_class="ALL")[0]
     assert (pop_all["loci"], pop_all["evaluable"], pop_all["evaluated"]) == (2, 2, 2)
     assert (pop_all["exact_matches"], pop_all["allele_dropout"]) == (1, 1)
     assert (pop_all["alleles_matched_1"], pop_all["alleles_matched_2"]) == (1, 1)
@@ -323,20 +323,20 @@ def test_tools_are_compared_pairwise_within_one_cell_in_tool_order() -> None:
     calls = [
         call("gatk", called(0, 0), HOMOPOLYMER),
         call("hipstr", called(0, 0), HOMOPOLYMER),
-        call("join_per_sample", called(-1, 0, extends_beyond_locus=True), HOMOPOLYMER),
+        call("pop_var_caller", called(-1, 0, extends_beyond_locus=True), HOMOPOLYMER),
     ]
     rows = summarize_tool_concordance(calls, loci_by_sample={"HG002": (HOMOPOLYMER,)})
     pairs = {(row["tool_a"], row["tool_b"]) for row in all_set(rows, period_class="ALL")}
-    assert pairs == {("hipstr", "join_per_sample"), ("hipstr", "gatk"), ("join_per_sample", "gatk")}
+    assert pairs == {("hipstr", "pop_var_caller"), ("hipstr", "gatk"), ("pop_var_caller", "gatk")}
     hipstr_gatk = all_set(
         rows, tool_a="hipstr", tool_b="gatk", period_class="ALL", sample_id="HG002"
     )
     assert (hipstr_gatk[0]["both_called"], hipstr_gatk[0]["agree"]) == (1, 1)
     hipstr_pop = all_set(
-        rows, tool_a="hipstr", tool_b="join_per_sample", period_class="ALL", sample_id="HG002"
+        rows, tool_a="hipstr", tool_b="pop_var_caller", period_class="ALL", sample_id="HG002"
     )
     assert hipstr_pop[0]["agreement_rate"] == "0.000000"
-    clean = by(rows, locus_set="unflagged", tool_a="hipstr", tool_b="join_per_sample",
+    clean = by(rows, locus_set="unflagged", tool_a="hipstr", tool_b="pop_var_caller",
                period_class="ALL", sample_id="HG002")[0]
     assert (clean["flagged_loci"], clean["both_called"]) == (1, 0)
 
@@ -487,7 +487,7 @@ def test_a_stratum_whose_truth_was_all_missed_has_an_f1_of_zero_not_a_blank() ->
         sample_id="HG002",
         coverage=300.0,
         seed=42,
-        caller="join_per_sample",
+        caller="pop_var_caller",
     )
     missed = by(rows, variant_type="INDEL", stratum="ssr_locus_homopolymer")[0]
     assert (missed["precision"], missed["recall"], missed["f1"]) == ("", "0.000000", "0.000000")

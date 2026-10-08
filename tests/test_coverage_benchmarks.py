@@ -69,7 +69,7 @@ def fixture_plan(
             path=Path("coverage_benchmark.yaml"),
             dataset="giab_trio",
             samples=samples,
-            callers=("freebayes", "gatk", "deepvariant", "join_per_sample"),
+            callers=("freebayes", "gatk", "deepvariant", "pop_var_caller"),
             region_stratum=region_stratum,
             downsampled_coverages=(5.0, 10.0, 15.0, 20.0, 30.0, 50.0),
             seeds=(42, 43, 44),
@@ -214,21 +214,21 @@ def test_full_coverage_uses_the_layout_s_paths() -> None:
     ) == Path("results/hg002_full/gatk/HG002/normalized.vcf.gz")
     assert plan.query_vcf(
         "HG003",
-        "join_per_sample_no_dust_no_baq",
+        "pop_var_caller_no_dust_no_baq",
         300.0,
         44,
     ) == Path(
         "results/hg003_full_no_dust_no_baq/"
-        "join_per_sample/HG003/normalized.vcf.gz"
+        "pop_var_caller/HG003/normalized.vcf.gz"
     )
     assert plan.happy_summary(
         "HG004",
-        "join_per_sample_no_dust_no_baq",
+        "pop_var_caller_no_dust_no_baq",
         300.0,
         42,
     ) == Path(
         "results/hg004_full_no_dust_no_baq/"
-        "benchmark/join_per_sample_no_dust_no_baq.summary.csv"
+        "benchmark/pop_var_caller_no_dust_no_baq.summary.csv"
     )
     assert plan.analysis_bcf_path(
         "HG002",
@@ -693,7 +693,7 @@ def test_quality_table_uses_analysis_bcf_caches(
         assert coverage_benchmarks.cache_key(materialized_path) in metadata["outputs"]
 
 
-_FIXTURE_CALLERS = ("deepvariant", "gatk", "freebayes", "join_per_sample")
+_FIXTURE_CALLERS = ("deepvariant", "gatk", "freebayes", "pop_var_caller")
 _FIXTURE_COVERAGES = (30.0, 300.0)
 # Three samples, because `sample_id` is one of the eight dimensions the
 # histogram's rows are keyed by and a one-sample fixture cannot tell a column
@@ -713,7 +713,7 @@ _FIXTURE_GQ_SHAPES = {
     "deepvariant": (38.0, 8.0, "native"),
     "gatk": (88.0, 14.0, "native"),
     "freebayes": (75.0, 30.0, "estimated_from_GL"),
-    "join_per_sample": (70.0, 25.0, "native"),
+    "pop_var_caller": (70.0, 25.0, "native"),
 }
 
 
@@ -882,7 +882,7 @@ def test_genotype_quality_histogram_fixture_is_not_degenerate(
     assert medians["deepvariant"] < medians["gatk"]
     # A tenth, not a fifth. Per-integer total variation is biased upward at
     # small counts, and the closest pair here -- FreeBayes and
-    # join_per_sample, which the study also measures within 1.3 points of each
+    # pop_var_caller, which the study also measures within 1.3 points of each
     # other in GQ 50-99 -- reads 0.157 over this fixture's 2,400 draws per
     # caller against 0.1089 between the shapes they are drawn from. A floor of
     # 0.2 held on 800 draws and not on 2,400, so it was a property of the draw
@@ -1453,8 +1453,8 @@ def test_any_giab_sample_and_caller_reach_the_accuracy_table_with_the_trio_s_rol
 
 def test_the_caller_overlap_table_has_a_column_per_run_config_caller() -> None:
     assert coverage_benchmarks.caller_overlap_fieldnames(
-        ["octopus", "join_per_sample", "freebayes"]
-    ) == (*coverage_benchmarks.CALLER_OVERLAP_BASE_FIELDNAMES, "freebayes", "join_per_sample",
+        ["octopus", "pop_var_caller", "freebayes"]
+    ) == (*coverage_benchmarks.CALLER_OVERLAP_BASE_FIELDNAMES, "freebayes", "pop_var_caller",
           "octopus")
 
 

@@ -434,19 +434,19 @@ def test_an_accuracy_trend_point_sums_the_trio_per_replicate_and_averages_replic
 def test_accuracy_trend_rows_follow_the_caller_order_and_the_coverage_axis() -> None:
     records = [
         accuracy(caller, "HG002", coverage=coverage)
-        for caller in ("join_per_sample", "gatk")
+        for caller in ("pop_var_caller", "gatk")
         for coverage in (300.0, 5.0, 30.0)
     ]
 
-    rows = accuracy_trend_rows(records, callers=("gatk", "join_per_sample"))
+    rows = accuracy_trend_rows(records, callers=("gatk", "pop_var_caller"))
 
     assert [(row["caller"], row["coverage"]) for row in rows] == [
         ("gatk", "5x"),
         ("gatk", "30x"),
         ("gatk", "300x"),
-        ("join_per_sample", "5x"),
-        ("join_per_sample", "30x"),
-        ("join_per_sample", "300x"),
+        ("pop_var_caller", "5x"),
+        ("pop_var_caller", "30x"),
+        ("pop_var_caller", "300x"),
     ]
 
 

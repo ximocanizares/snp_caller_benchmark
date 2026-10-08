@@ -106,7 +106,7 @@ GENOTYPE_FIELDNAMES = (
 #
 # v1 summed over every allele at one (chrom, pos). Measured over the study's six
 # callsets when the atomize pass was one stream: freebayes 20 coordinates / 55
-# allele rows / 134 sample cells, join_per_sample 13 / 40 / 78,
+# allele rows / 134 sample cells, pop_var_caller 13 / 40 / 78,
 # deepvariant_glnexus 2 / 6 / 17, both GATK arms and the 1000 Genomes truth
 # reference 0 / 0 / 0, every one at zero before atomization. With each record
 # atomized alone, v1 still found 6, 1 and 1, every one of them the shape above;

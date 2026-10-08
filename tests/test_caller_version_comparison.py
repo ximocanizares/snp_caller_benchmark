@@ -34,7 +34,7 @@ def _accuracy_row(**overrides: str) -> dict[str, str]:
     row = {
         "schema_version": "giab-trio-accuracy-v2",
         "run_id": RUN_ID,
-        "caller": "join_per_sample",
+        "caller": "pop_var_caller",
         "sample_id": "HG002",
         "variant_type": "SNP",
         "filter_mode": "PASS",
@@ -80,7 +80,7 @@ def _write_bundle(
         json.dumps(
             {
                 "run_id": run_id,
-                "caller": "join_per_sample",
+                "caller": "pop_var_caller",
                 "sample_id": sample_id,
                 "caller_version": version,
             }
@@ -92,8 +92,8 @@ def test_rows_carry_the_caller_version_that_produced_them() -> None:
     rows = build_comparison_rows(
         current_rows=[_accuracy_row()],
         baseline_rows=[_accuracy_row(recall="0.4", f1="0.55")],
-        current_versions=_versions(join_per_sample="6bc8b807"),
-        baseline_versions=_versions(join_per_sample="62a0a715"),
+        current_versions=_versions(pop_var_caller="6bc8b807"),
+        baseline_versions=_versions(pop_var_caller="62a0a715"),
     )
 
     assert len(rows) == 2
@@ -109,14 +109,14 @@ def test_baseline_keeps_only_runs_whose_version_changed() -> None:
     rows = build_comparison_rows(
         current_rows=[_accuracy_row(caller="gatk"), _accuracy_row()],
         baseline_rows=[_accuracy_row(caller="gatk"), _accuracy_row()],
-        current_versions=_versions(gatk="4.6.2.0", join_per_sample="6bc8b807"),
-        baseline_versions=_versions(gatk="4.6.2.0", join_per_sample="62a0a715"),
+        current_versions=_versions(gatk="4.6.2.0", pop_var_caller="6bc8b807"),
+        baseline_versions=_versions(gatk="4.6.2.0", pop_var_caller="62a0a715"),
     )
 
     pairs = [(r["caller"], r["version_role"]) for r in rows]
     assert ("gatk", "current") in pairs
     assert ("gatk", "baseline") not in pairs
-    assert ("join_per_sample", "baseline") in pairs
+    assert ("pop_var_caller", "baseline") in pairs
 
 
 def test_unknown_run_version_is_recorded_not_guessed() -> None:
@@ -133,10 +133,10 @@ def test_unknown_run_version_is_recorded_not_guessed() -> None:
 def test_a_row_resolves_to_the_bundle_the_benchmark_read() -> None:
     """The coverage of the row picks the layout, as it did for the query VCF;
     the run id only supplies the seed."""
-    assert bundle_of(_accuracy_row()) == "coverage_5x.seed42/join_per_sample/HG002"
+    assert bundle_of(_accuracy_row()) == "coverage_5x.seed42/pop_var_caller/HG002"
     assert (
         bundle_of(_accuracy_row(run_id="coverage_hg002_300x_seed42", coverage="300.0"))
-        == "hg002_selected_100/join_per_sample/HG002"
+        == "hg002_selected_100/pop_var_caller/HG002"
     )
 
 
@@ -145,13 +145,13 @@ def test_the_ablation_label_resolves_to_both_of_its_spellings() -> None:
     selected_100 family puts it on the experiment directory and keeps the caller
     directory plain. `run_paths` encodes that pairing for the benchmark, and the
     comparison reads it from there."""
-    label = "join_per_sample_no_dust_no_baq"
+    label = "pop_var_caller_no_dust_no_baq"
     assert bundle_of(_accuracy_row(caller=label)) == f"coverage_5x.seed42/{label}/HG002"
     assert (
         bundle_of(
             _accuracy_row(caller=label, run_id="coverage_hg002_300x_seed42", coverage="300.0")
         )
-        == "hg002_selected_100_no_dust_no_baq/join_per_sample/HG002"
+        == "hg002_selected_100_no_dust_no_baq/pop_var_caller/HG002"
     )
 
 
@@ -159,8 +159,8 @@ def test_versions_are_keyed_by_the_label_the_tables_use(tmp_path: Path) -> None:
     """A run directory names the caller *configuration*; run_metadata.json only
     names the engine. Two configurations of one engine can be different
     binaries, so keying on the engine would lose one of them."""
-    label = "join_per_sample_no_dust_no_baq"
-    _write_bundle(tmp_path, "coverage_5x.seed42/join_per_sample/HG002", "6bc8b807")
+    label = "pop_var_caller_no_dust_no_baq"
+    _write_bundle(tmp_path, "coverage_5x.seed42/pop_var_caller/HG002", "6bc8b807")
     _write_bundle(tmp_path, f"coverage_5x.seed42/{label}/HG002", "62a0a715")
     rows = [_accuracy_row(), _accuracy_row(caller=label)]
 
@@ -174,8 +174,8 @@ def test_one_label_may_span_several_revisions_across_runs(tmp_path: Path) -> Non
     selected_100 family were run months apart, by different binaries, under one
     caller name. Pinning the version to the bundle keeps both instead of forcing
     a choice that would misattribute half the rows."""
-    _write_bundle(tmp_path, "coverage_5x.seed42/join_per_sample/HG002", "62a0a715")
-    _write_bundle(tmp_path, "hg002_selected_100/join_per_sample/HG002", "0a89532f")
+    _write_bundle(tmp_path, "coverage_5x.seed42/pop_var_caller/HG002", "62a0a715")
+    _write_bundle(tmp_path, "hg002_selected_100/pop_var_caller/HG002", "0a89532f")
     downsampled = _accuracy_row()
     full = _accuracy_row(run_id="coverage_hg002_300x_seed42", coverage="300.0")
 
@@ -187,13 +187,13 @@ def test_one_label_may_span_several_revisions_across_runs(tmp_path: Path) -> Non
 
 def test_a_bundle_of_another_sample_is_not_the_rows_bundle(tmp_path: Path) -> None:
     _write_bundle(
-        tmp_path, "coverage_5x.seed42/join_per_sample/HG002", "62a0a715", sample_id="HG003"
+        tmp_path, "coverage_5x.seed42/pop_var_caller/HG002", "62a0a715", sample_id="HG003"
     )
 
     versions = collect_run_versions(tmp_path, [_accuracy_row()], layout=LAYOUT)
 
     assert versions.resolve(_accuracy_row()) == (
-        "coverage_5x.seed42/join_per_sample/HG002",
+        "coverage_5x.seed42/pop_var_caller/HG002",
         "unknown",
         "sample_mismatch",
     )
@@ -209,7 +209,7 @@ def test_rows_left_out_are_accounted_for_by_reason() -> None:
     accounting = account_rows(
         current_rows=[_accuracy_row(caller="gatk"), _accuracy_row()],
         baseline_rows=[_accuracy_row(caller="gatk"), _accuracy_row()],
-        current_versions=_versions(gatk="4.6.2.0", join_per_sample="6bc8b807"),
+        current_versions=_versions(gatk="4.6.2.0", pop_var_caller="6bc8b807"),
         baseline_versions=RunVersions(
             layout=LAYOUT,
             versions={bundle_of(_accuracy_row()): "6bc8b807"},
@@ -227,12 +227,12 @@ def test_rows_left_out_are_accounted_for_by_reason() -> None:
             "bundles": ["coverage_5x.seed42/gatk/HG002"],
         }
     ]
-    assert accounting["baseline_rows_same_version_as_current"] == {"join_per_sample": 1}
+    assert accounting["baseline_rows_same_version_as_current"] == {"pop_var_caller": 1}
 
 
 def test_baseline_rows_are_relabelled_as_their_own_series() -> None:
     """The prepared dashboards draw one series per caller label, so the previous
-    binary has to arrive as a label of its own. Reusing `join_per_sample` would
+    binary has to arrive as a label of its own. Reusing `pop_var_caller` would
     put two binaries in one line."""
     from snp_pipeline.reporting.caller_version_comparison import (
         BASELINE_CALLER_SUFFIX,
@@ -242,13 +242,13 @@ def test_baseline_rows_are_relabelled_as_their_own_series() -> None:
     rows = accuracy_rows_with_baseline(
         current_rows=[_accuracy_row()],
         baseline_rows=[_accuracy_row(recall="0.4")],
-        current_versions=_versions(join_per_sample="6bc8b807"),
-        baseline_versions=_versions(join_per_sample="62a0a715"),
+        current_versions=_versions(pop_var_caller="6bc8b807"),
+        baseline_versions=_versions(pop_var_caller="62a0a715"),
     )
 
     labels = [r["caller"] for r in rows]
-    assert "join_per_sample" in labels
-    assert f"join_per_sample{BASELINE_CALLER_SUFFIX}" in labels
+    assert "pop_var_caller" in labels
+    assert f"pop_var_caller{BASELINE_CALLER_SUFFIX}" in labels
     relabelled = next(r for r in rows if r["caller"].endswith(BASELINE_CALLER_SUFFIX))
     assert relabelled["recall"] == "0.4"
     # The row keeps the accuracy schema so the existing loaders accept it.
@@ -258,8 +258,8 @@ def test_baseline_rows_are_relabelled_as_their_own_series() -> None:
 def test_registered_series_name_the_previous_binary() -> None:
     from snp_pipeline.reporting.accuracy import CALLER_COLORS, CALLER_LABELS
 
-    assert "join_per_sample_previous" in CALLER_COLORS
-    assert "previous" in CALLER_LABELS["join_per_sample_previous"].lower()
+    assert "pop_var_caller_previous" in CALLER_COLORS
+    assert "previous" in CALLER_LABELS["pop_var_caller_previous"].lower()
 
 
 def test_previous_version_series_is_a_registered_caller() -> None:
@@ -269,8 +269,8 @@ def test_previous_version_series_is_a_registered_caller() -> None:
     from snp_pipeline.benchmark.accuracy import CALLER_ORDER
     from snp_pipeline.benchmark.mendelian import MENDELIAN_CALLER_ORDER
 
-    assert "join_per_sample_previous" in CALLER_ORDER
-    assert "join_per_sample_previous" in MENDELIAN_CALLER_ORDER
+    assert "pop_var_caller_previous" in CALLER_ORDER
+    assert "pop_var_caller_previous" in MENDELIAN_CALLER_ORDER
 
 
 # -- The full-coverage arm ----------------------------------------------------
@@ -307,7 +307,7 @@ def _bundle(root: Path, relative: str, *, run_id: str, sample_id: str, version: 
         json.dumps(
             {
                 "run_id": run_id,
-                "caller": "join_per_sample",
+                "caller": "pop_var_caller",
                 "sample_id": sample_id,
                 "caller_version": version,
             }
@@ -334,21 +334,21 @@ def _read_tsv(path: Path) -> list[dict[str, str]]:
 
 def _trio_tree(tmp_path: Path) -> dict[str, Path]:
     """A current tree and a baseline archive, each with one full-coverage and
-    one downsampled join_per_sample bundle for HG004, laid out as the benchmark
+    one downsampled pop_var_caller bundle for HG004, laid out as the benchmark
     writes them."""
     current, baseline = tmp_path / "current", tmp_path / "baseline"
     for root, version in ((current, CURRENT_REVISION), (baseline, BASELINE_REVISION)):
         _bundle(
             root,
-            "hg004_selected_100/join_per_sample/HG004",
+            "hg004_selected_100/pop_var_caller/HG004",
             run_id="hg004_selected_100",
             sample_id="HG004",
             version=version,
         )
         _bundle(
             root,
-            "coverage_5x.seed42/join_per_sample/HG004",
-            run_id=f"{DOWNSAMPLED_RUN_ID}_join_per_sample",
+            "coverage_5x.seed42/pop_var_caller/HG004",
+            run_id=f"{DOWNSAMPLED_RUN_ID}_pop_var_caller",
             sample_id="HG004",
             version=version,
         )
@@ -417,7 +417,7 @@ def test_full_coverage_baseline_row_is_kept_as_the_previous_series(
     ) == [("300.0", BASELINE_REVISION), ("5.0", BASELINE_REVISION)]
 
     merged = _read_tsv(tmp_path / "out" / "accuracy_with_baseline.tsv")
-    assert sorted(r["coverage"] for r in merged if r["caller"] == "join_per_sample_previous") == [
+    assert sorted(r["coverage"] for r in merged if r["caller"] == "pop_var_caller_previous") == [
         "300.0",
         "5.0",
     ]
@@ -428,7 +428,7 @@ def test_unresolved_rows_are_counted_with_a_reason_not_dropped_silently(
 ) -> None:
     roots = _trio_tree(tmp_path)
     # The baseline archive lost its full-coverage bundle.
-    (roots["baseline"] / "hg004_selected_100/join_per_sample/HG004/run_metadata.json").unlink()
+    (roots["baseline"] / "hg004_selected_100/pop_var_caller/HG004/run_metadata.json").unlink()
 
     _run_builder(tmp_path, monkeypatch, roots)
 
@@ -439,11 +439,11 @@ def test_unresolved_rows_are_counted_with_a_reason_not_dropped_silently(
     assert unresolved["current"] == []
     assert unresolved["baseline"] == [
         {
-            "caller": "join_per_sample",
+            "caller": "pop_var_caller",
             "reason": "run_metadata_missing",
             "rows": 1,
             "bundle_count": 1,
-            "bundles": ["hg004_selected_100/join_per_sample/HG004"],
+            "bundles": ["hg004_selected_100/pop_var_caller/HG004"],
         }
     ]
     accuracy_sidecar = json.loads(
@@ -461,8 +461,8 @@ def test_a_full_coverage_row_of_another_layout_is_unaddressable(tmp_path: Path) 
     neither mints nor files. Read through that layout it names no bundle --
     as `RunPaths` refuses it -- rather than one the layout does not describe;
     the table records its own layout, through which it resolves."""
-    _write_bundle(tmp_path, "hg002_selected_100/join_per_sample/HG002", "62a0a715")
-    _write_bundle(tmp_path, "trio_common_100/join_per_sample/HG002", "0a89532f")
+    _write_bundle(tmp_path, "hg002_selected_100/pop_var_caller/HG002", "62a0a715")
+    _write_bundle(tmp_path, "trio_common_100/pop_var_caller/HG002", "0a89532f")
     row = _accuracy_row(run_id="trio_common_100", coverage="300.0")
 
     assert RunVersions(layout=LAYOUT).resolve(row) == (None, "unknown", "run_unaddressable")
@@ -477,12 +477,12 @@ def test_a_full_coverage_row_of_another_layout_is_unaddressable(tmp_path: Path) 
 
 
 def test_a_selected_100_run_id_resolves_to_the_selected_100_layout() -> None:
-    label = "join_per_sample_no_dust_no_baq"
+    label = "pop_var_caller_no_dust_no_baq"
     row = _accuracy_row(
         caller=label, run_id="hg002_selected_100_no_dust_no_baq", coverage="300.0"
     )
 
-    assert bundle_of(row) == "hg002_selected_100_no_dust_no_baq/join_per_sample/HG002"
+    assert bundle_of(row) == "hg002_selected_100_no_dust_no_baq/pop_var_caller/HG002"
 
 
 @pytest.mark.parametrize(
@@ -504,12 +504,12 @@ def test_a_coverage_run_id_the_writer_would_not_mint_is_unaddressable(
 def test_a_bundle_recording_another_run_is_not_the_rows_bundle(tmp_path: Path) -> None:
     _write_bundle(
         tmp_path,
-        "coverage_5x.seed42/join_per_sample/HG002",
+        "coverage_5x.seed42/pop_var_caller/HG002",
         "62a0a715",
-        run_id="coverage_hg002_5x_seed43_join_per_sample",
+        run_id="coverage_hg002_5x_seed43_pop_var_caller",
     )
     _write_bundle(
-        tmp_path, "hg002_selected_100/join_per_sample/HG002", "62a0a715", run_id="trio_common_100"
+        tmp_path, "hg002_selected_100/pop_var_caller/HG002", "62a0a715", run_id="trio_common_100"
     )
     downsampled = _accuracy_row()
     full = _accuracy_row(run_id="coverage_hg002_300x_seed42", coverage="300.0")
@@ -523,7 +523,7 @@ def test_a_bundle_recording_another_run_is_not_the_rows_bundle(tmp_path: Path) -
 def test_a_bundle_whose_version_is_the_unknown_marker_is_unresolved(tmp_path: Path) -> None:
     """Otherwise the row would look resolved to `unknown`, and a baseline row
     would then be left out as if it had no bundle -- without being counted."""
-    _write_bundle(tmp_path, "coverage_5x.seed42/join_per_sample/HG002", "unknown")
+    _write_bundle(tmp_path, "coverage_5x.seed42/pop_var_caller/HG002", "unknown")
 
     versions = collect_run_versions(tmp_path, [_accuracy_row()], layout=LAYOUT)
 
@@ -545,14 +545,14 @@ def test_merged_table_holds_no_previous_series_for_an_unchanged_binary() -> None
     rows = accuracy_rows_with_baseline(
         current_rows=[_accuracy_row(caller="gatk"), _accuracy_row()],
         baseline_rows=[_accuracy_row(caller="gatk"), _accuracy_row()],
-        current_versions=_versions(gatk="4.6.2.0", join_per_sample="6bc8b807"),
-        baseline_versions=_versions(gatk="4.6.2.0", join_per_sample="62a0a715"),
+        current_versions=_versions(gatk="4.6.2.0", pop_var_caller="6bc8b807"),
+        baseline_versions=_versions(gatk="4.6.2.0", pop_var_caller="62a0a715"),
     )
 
     assert sorted(r["caller"] for r in rows) == [
         "gatk",
-        "join_per_sample",
-        "join_per_sample_previous",
+        "pop_var_caller",
+        "pop_var_caller_previous",
     ]
 
 
@@ -562,11 +562,11 @@ def test_merged_table_holds_no_previous_series_for_an_unresolved_baseline() -> N
     rows = accuracy_rows_with_baseline(
         current_rows=[_accuracy_row()],
         baseline_rows=[_accuracy_row()],
-        current_versions=_versions(join_per_sample="6bc8b807"),
+        current_versions=_versions(pop_var_caller="6bc8b807"),
         baseline_versions=RunVersions(layout=LAYOUT),
     )
 
-    assert [r["caller"] for r in rows] == ["join_per_sample"]
+    assert [r["caller"] for r in rows] == ["pop_var_caller"]
 
 
 def test_a_previous_series_spanning_two_binaries_is_refused() -> None:
@@ -593,7 +593,7 @@ def test_a_previous_series_spanning_two_binaries_is_refused() -> None:
         )
 
     assert raised.value.code == "BASELINE_SERIES_MIXES_VERSIONS"
-    assert "join_per_sample_previous" in str(raised.value)
+    assert "pop_var_caller_previous" in str(raised.value)
 
 
 def test_a_previous_series_of_one_binary_is_accepted() -> None:
@@ -615,7 +615,7 @@ def test_a_previous_series_of_one_binary_is_accepted() -> None:
         ),
     )
 
-    assert [r["caller"] for r in rows].count("join_per_sample_previous") == 2
+    assert [r["caller"] for r in rows].count("pop_var_caller_previous") == 2
 
 
 def test_a_caller_the_archive_never_held_is_reported_once_not_per_bundle(
@@ -637,7 +637,7 @@ def test_a_caller_the_archive_never_held_is_reported_once_not_per_bundle(
     _write_accuracy(tmp_path / "current.tsv", rows)
     _write_accuracy(tmp_path / "baseline.tsv", rows)
     # A gap inside a caller the archive does hold stays a missing bundle.
-    (roots["baseline"] / "coverage_5x.seed42/join_per_sample/HG004/run_metadata.json").unlink()
+    (roots["baseline"] / "coverage_5x.seed42/pop_var_caller/HG004/run_metadata.json").unlink()
 
     _run_builder(tmp_path, monkeypatch, roots)
 
@@ -647,11 +647,11 @@ def test_a_caller_the_archive_never_held_is_reported_once_not_per_bundle(
     assert sidecar["unresolved_rows"]["baseline"] == [
         {"caller": "gatk", "reason": "caller_not_archived", "rows": 2, "bundle_count": 2},
         {
-            "caller": "join_per_sample",
+            "caller": "pop_var_caller",
             "reason": "run_metadata_missing",
             "rows": 1,
             "bundle_count": 1,
-            "bundles": ["coverage_5x.seed42/join_per_sample/HG004"],
+            "bundles": ["coverage_5x.seed42/pop_var_caller/HG004"],
         },
     ]
 
@@ -677,12 +677,12 @@ def test_another_layout_locates_another_study_s_bundles(tmp_path: Path) -> None:
     downsampled = _accuracy_row(
         run_id="coverage_na12878_5x_seed42", sample_id="NA12878", coverage="5.0"
     )
-    _write_bundle(tmp_path, "deep_arm/join_per_sample/NA12878", "aaaa1111", sample_id="NA12878")
+    _write_bundle(tmp_path, "deep_arm/pop_var_caller/NA12878", "aaaa1111", sample_id="NA12878")
     _write_bundle(
-        tmp_path, "coverage_5x.seed42/join_per_sample/NA12878", "bbbb2222", sample_id="NA12878"
+        tmp_path, "coverage_5x.seed42/pop_var_caller/NA12878", "bbbb2222", sample_id="NA12878"
     )
 
-    assert bundle_of(full, SHARED) == "deep_arm/join_per_sample/NA12878"
+    assert bundle_of(full, SHARED) == "deep_arm/pop_var_caller/NA12878"
     versions = collect_run_versions(tmp_path, [full, downsampled], layout=SHARED)
     assert versions.version_of(full) == "aaaa1111"
     assert versions.version_of(downsampled) == "bbbb2222"
@@ -691,7 +691,7 @@ def test_another_layout_locates_another_study_s_bundles(tmp_path: Path) -> None:
     assert bundle_of(
         _accuracy_row(run_id="coverage_na12878_300x_seed42", sample_id="NA12878", coverage="300.0"),
         SHARED,
-    ) == "coverage_300x.seed42/join_per_sample/NA12878"
+    ) == "coverage_300x.seed42/pop_var_caller/NA12878"
 
 
 def test_the_builder_takes_the_layout_from_the_current_table_and_records_it(
@@ -797,12 +797,12 @@ COHORT = ResultsLayout(
 def test_a_directory_named_row_resolves_to_its_run_s_bundle(tmp_path: Path) -> None:
     """The run id the writer gave the rows is the name the bundle records, so
     the row and its bundle agree without a coverage label to translate."""
-    _write_bundle(tmp_path, "cohort_run/join_per_sample/HG002", "0a89532f")
+    _write_bundle(tmp_path, "cohort_run/pop_var_caller/HG002", "0a89532f")
     _write_bundle(tmp_path, "cohort_run/gatk/HG003", "4.6.2.0", sample_id="HG003")
     row = _accuracy_row(run_id="cohort_run", coverage="300.0")
     other = _accuracy_row(run_id="cohort_run", coverage="300.0", caller="gatk", sample_id="HG003")
 
-    assert bundle_of(row, COHORT) == "cohort_run/join_per_sample/HG002"
+    assert bundle_of(row, COHORT) == "cohort_run/pop_var_caller/HG002"
     assert bundle_of(other, COHORT) == "cohort_run/gatk/HG003"
     versions = collect_run_versions(tmp_path, [row, other], layout=COHORT)
     assert versions.version_of(row) == "0a89532f"
@@ -832,7 +832,7 @@ def test_both_resolvers_agree_on_which_full_coverage_rows_they_refuse() -> None:
         with pytest.raises(InputValidationError) as by_paths:
             RunPaths.for_run_id(
                 run_id=run_id, sample_id="HG002", coverage=300.0, layout=layout,
-                caller="join_per_sample",
+                caller="pop_var_caller",
             )
         with pytest.raises(InputValidationError) as by_bundle:
             bundle_of(row, layout)

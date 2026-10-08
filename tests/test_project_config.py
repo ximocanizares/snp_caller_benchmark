@@ -230,14 +230,14 @@ def test_a_machine_without_a_container_section_mounts_nothing_extra(tmp_path: Pa
 def test_container_mounts_follow_the_declared_roots(tmp_path: Path) -> None:
     root = tmp_path / "giab"
     root.mkdir()
-    join_repo = tmp_path / "join"
-    join_repo.mkdir()
+    pop_var_caller_repo = tmp_path / "join"
+    pop_var_caller_repo.mkdir()
     config = load_machine_config(
         _container_config(
             tmp_path,
             f"""
 container:
-  join_repo: {join_repo}
+  pop_var_caller_repo: {pop_var_caller_repo}
   data_mounts:
     giab:
       root: {root}
@@ -264,7 +264,7 @@ container:
             str(root / "absolute_output"),
             "rw",
         ),
-        ("container.join_repo", join_repo, "/opt/join_per_sample_vcfs", "rw"),
+        ("container.pop_var_caller_repo", pop_var_caller_repo, "/opt/pop_var_caller", "rw"),
     ]
 
 
@@ -281,7 +281,7 @@ def test_container_roots_resolve_against_the_base_and_expand_placeholders(
 roots:
   data: data
 container:
-  join_repo: ../join
+  pop_var_caller_repo: ../join
   data_mounts:
     cohort:
       root: ${data}/cohort
@@ -301,7 +301,7 @@ def test_a_configured_container_root_that_is_absent_is_named(tmp_path: Path) -> 
             tmp_path,
             f"""
 container:
-  join_repo: {tmp_path / "no_join"}
+  pop_var_caller_repo: {tmp_path / "no_pop_var_caller"}
   data_mounts:
     cohort:
       root: {tmp_path / "no_disk"}
@@ -314,7 +314,7 @@ container:
 
     assert raised.value.code == "MACHINE_CONFIG_MOUNT_MISSING"
     assert "container.data_mounts.cohort.root" in str(raised.value)
-    assert "container.join_repo" in str(raised.value)
+    assert "container.pop_var_caller_repo" in str(raised.value)
     assert str(tmp_path / "no_disk") in str(raised.value)
 
 
@@ -346,7 +346,7 @@ container:
 @pytest.mark.parametrize(
     "body",
     [
-        "container:\n  join_rep: /x\n",
+        "container:\n  pop_var_caller_rep: /x\n",
         "container:\n  data_mounts:\n    giab:\n      roots: /x\n",
         "container:\n  data_mounts:\n    giab:\n      root: /x\n      writable: out\n",
         "container: [1]\n",
@@ -387,7 +387,7 @@ def test_container_mounts_cli_reports_errors_without_a_traceback(
     from snp_pipeline.project_config import main
 
     config = _container_config(
-        tmp_path, f"container:\n  join_repo: {tmp_path / 'absent'}\n"
+        tmp_path, f"container:\n  pop_var_caller_repo: {tmp_path / 'absent'}\n"
     )
     monkeypatch.chdir(tmp_path)
 
@@ -396,7 +396,7 @@ def test_container_mounts_cli_reports_errors_without_a_traceback(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "MACHINE_CONFIG_MOUNT_MISSING" in captured.err
-    assert "container.join_repo" in captured.err
+    assert "container.pop_var_caller_repo" in captured.err
 
 
 def test_the_example_declares_a_parseable_container_section() -> None:
@@ -404,7 +404,7 @@ def test_the_example_declares_a_parseable_container_section() -> None:
 
     config = load_machine_config(example)
 
-    assert config.join_repo == Path("../join_per_sample_vcfs")
+    assert config.pop_var_caller_repo == Path("../pop_var_caller")
     assert sorted(config.data_mounts) == ["cohort", "giab"]
     assert config.data_mounts["giab"].writable == (Path("coverage_regions"),)
 
@@ -469,8 +469,8 @@ def test_a_writable_entry_must_be_a_non_empty_string(tmp_path: Path, entry: str)
 @pytest.mark.parametrize(
     "body",
     [
-        "container:\n  join_repo: 7\n",
-        "container:\n  join_repo: {a: b}\n",
+        "container:\n  pop_var_caller_repo: 7\n",
+        "container:\n  pop_var_caller_repo: {a: b}\n",
         "container:\n  data_mounts:\n    giab:\n      root: [x]\n",
     ],
 )
@@ -487,7 +487,9 @@ def test_check_validates_the_container_section_too(
     """--check must not pass on a configuration that `up` refuses."""
     from snp_pipeline.project_config import main
 
-    config = _container_config(tmp_path, f"container:\n  join_repo: {tmp_path / 'absent'}\n")
+    config = _container_config(
+        tmp_path, f"container:\n  pop_var_caller_repo: {tmp_path / 'absent'}\n"
+    )
     monkeypatch.chdir(tmp_path)
 
     assert main(["--config", str(config), "--check"]) == 2
@@ -575,11 +577,13 @@ def test_a_mount_path_the_helper_cannot_pass_on_is_refused(
 ) -> None:
     """Tabs and newlines would split the helper's lines; a colon would split
     podman's --volume host:container:mode."""
-    join_repo = tmp_path / f"join{character}repo"
-    join_repo.mkdir()
+    pop_var_caller_repo = tmp_path / f"join{character}repo"
+    pop_var_caller_repo.mkdir()
     config = tmp_path / "machine.local.yaml"
     config.write_text(
-        "machine:\n  id: test-box\ncontainer:\n  join_repo: " + json.dumps(str(join_repo)) + "\n",
+        "machine:\n  id: test-box\ncontainer:\n  pop_var_caller_repo: "
+        + json.dumps(str(pop_var_caller_repo))
+        + "\n",
         encoding="utf-8",
     )
 
@@ -587,7 +591,7 @@ def test_a_mount_path_the_helper_cannot_pass_on_is_refused(
         load_machine_config(config).container_mounts(base=tmp_path)
 
     assert raised.value.code == "MACHINE_CONFIG_INVALID"
-    assert "container.join_repo" in str(raised.value)
+    assert "container.pop_var_caller_repo" in str(raised.value)
 
 
 @pytest.mark.parametrize(
@@ -619,19 +623,19 @@ def test_overlapping_container_destinations_are_refused(tmp_path: Path, roots) -
 
 @pytest.mark.parametrize(
     "destination",
-    ["/opt", "/", "/workspace", "/workspace/data", "/snp_caller_benchmark", "/opt/join_per_sample_vcfs"],
+    ["/opt", "/", "/workspace", "/workspace/data", "/snp_caller_benchmark", "/opt/pop_var_caller"],
 )
 def test_a_data_root_may_not_shadow_what_the_container_needs(
     tmp_path: Path, destination: str
 ) -> None:
     """A data root is mounted at its own path; at /opt it would hide the
     image's /opt/snp-pipeline-venv, at /workspace the study."""
-    join_repo = tmp_path / "join"
-    join_repo.mkdir()
+    pop_var_caller_repo = tmp_path / "join"
+    pop_var_caller_repo.mkdir()
     config = load_machine_config(
         _container_config(
             tmp_path,
-            f"container:\n  join_repo: {join_repo}\n"
+            f"container:\n  pop_var_caller_repo: {pop_var_caller_repo}\n"
             f"  data_mounts:\n    disk:\n      root: {destination}\n",
         )
     )

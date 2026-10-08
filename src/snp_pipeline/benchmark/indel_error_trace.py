@@ -1,4 +1,4 @@
-"""Why join_per_sample got an INDEL wrong: hap.py's errors, traced through the caller.
+"""Why pop_var_caller got an INDEL wrong: hap.py's errors, traced through the caller.
 
 hap.py says which INDELs a run missed (FN) or called that the truth lacks
 (FP). Two outputs of the caller say why, and this module reads both:
@@ -14,7 +14,7 @@ The pure part is here: reading those two files (refusing a column layout this
 build does not know), reading hap.py's per-variant VCF, grouping errors into
 sites, and classifying each site into a ``diagnosis`` and a finer ``cause``.
 Running the caller, and checking that its re-run is the run being explained,
-is `snp_pipeline.join_per_sample_indel_trace`.
+is `snp_pipeline.pop_var_caller_indel_trace`.
 
 Coordinates: both caller outputs are 1-based with both ends included, as a VCF
 is; hap.py's POS is 1-based; the typed regions and `Placement` are 0-based.
@@ -52,11 +52,11 @@ from snp_pipeline.ssr_genotypes import (
 # and the cause of one whose truth allele no call matched is `wrong_allele`. In
 # v2 such a site read not_called with a not-called cause. The explain-loci and
 # inspect-psp tables carry neither, and their rows are v2's.
-ERRORS_SCHEMA_VERSION = "jps-indel-error-trace-v3"
-EXPLAIN_SCHEMA_VERSION = "jps-indel-error-explain-loci-v2"
-PSP_SCHEMA_VERSION = "jps-indel-error-inspect-psp-v2"
-SUMMARY_SCHEMA_VERSION = "jps-indel-error-summary-v3"
-CAUSE_SUMMARY_SCHEMA_VERSION = "jps-indel-error-cause-summary-v3"
+ERRORS_SCHEMA_VERSION = "pop-var-caller-indel-error-trace-v3"
+EXPLAIN_SCHEMA_VERSION = "pop-var-caller-indel-error-explain-loci-v2"
+PSP_SCHEMA_VERSION = "pop-var-caller-indel-error-inspect-psp-v2"
+SUMMARY_SCHEMA_VERSION = "pop-var-caller-indel-error-summary-v3"
+CAUSE_SUMMARY_SCHEMA_VERSION = "pop-var-caller-indel-error-cause-summary-v3"
 
 # -- the caller's output layouts this build reads ---------------------------------------
 

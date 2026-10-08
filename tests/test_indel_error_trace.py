@@ -1,4 +1,4 @@
-"""Reading --explain-loci and inspect-psp, and classifying join_per_sample's INDEL
+"""Reading --explain-loci and inspect-psp, and classifying pop_var_caller's INDEL
 errors from them: each cause the manual trace of 2026-10-05 found, on a small
 reference whose typed regions hold a generic stretch, a CA tract, a repeat
 bundle and a satellite."""
@@ -330,7 +330,7 @@ def test_the_summary_counts_sites_fn_and_fp_per_stratum_and_diagnosis_zeros_incl
 
 def test_error_rows_carry_one_row_per_hap_py_error_with_the_sites_classification() -> None:
     sites = _homalt_called_het(depth=90)
-    run = trace.RunLabel("cell", "run", SAMPLE, 100.0, 1, "join_per_sample", "abc", "STRATUM")
+    run = trace.RunLabel("cell", "run", SAMPLE, 100.0, 1, "pop_var_caller", "abc", "STRATUM")
     rows = trace.error_rows(run, sites)
     assert [row["decision"] for row in rows] == ["FN", "FP"]
     assert {row["cause"] for row in rows} == {"homalt_called_het_ref_reads"}
@@ -682,11 +682,11 @@ def test_an_event_with_no_psp_record_outside_bundles_and_satellites_was_not_stor
 # into other sites, so their site_id, a site's members and the site counts are
 # not these tables'.
 POS_JOIN_SCHEMA_VERSIONS = (
-    "jps-indel-error-trace-v1",
-    "jps-indel-error-explain-loci-v1",
-    "jps-indel-error-inspect-psp-v1",
-    "jps-indel-error-summary-v1",
-    "jps-indel-error-cause-summary-v1",
+    "pop-var-caller-indel-error-trace-v1",
+    "pop-var-caller-indel-error-explain-loci-v1",
+    "pop-var-caller-indel-error-inspect-psp-v1",
+    "pop-var-caller-indel-error-summary-v1",
+    "pop-var-caller-indel-error-cause-summary-v1",
 )
 
 
@@ -707,9 +707,9 @@ def test_tables_grouped_by_altered_bases_do_not_carry_the_pos_join_versions() ->
 # tables that carry a diagnosis or a cause are not these; explain-loci and
 # inspect-psp carry neither, and their rows are the same.
 FN_LINE_DIAGNOSIS_SCHEMA_VERSIONS = (
-    "jps-indel-error-trace-v2",
-    "jps-indel-error-summary-v2",
-    "jps-indel-error-cause-summary-v2",
+    "pop-var-caller-indel-error-trace-v2",
+    "pop-var-caller-indel-error-summary-v2",
+    "pop-var-caller-indel-error-cause-summary-v2",
 )
 
 
@@ -721,6 +721,6 @@ def test_tables_with_a_diagnosis_do_not_carry_the_fn_line_diagnosis_versions() -
     )
     assert not set(with_diagnosis) & set(FN_LINE_DIAGNOSIS_SCHEMA_VERSIONS)
     assert (trace.EXPLAIN_SCHEMA_VERSION, trace.PSP_SCHEMA_VERSION) == (
-        "jps-indel-error-explain-loci-v2",
-        "jps-indel-error-inspect-psp-v2",
+        "pop-var-caller-indel-error-explain-loci-v2",
+        "pop-var-caller-indel-error-inspect-psp-v2",
     )

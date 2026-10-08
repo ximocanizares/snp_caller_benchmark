@@ -21,7 +21,7 @@ STAGE_MODULES = (
     "pop_gatk.py",
     "pop_freebayes.py",
     "pop_deepvariant_glnexus.py",
-    "pop_join_per_sample.py",
+    "pop_pop_var_caller.py",
     "pop_reference.py",
     "population.py",
 )
@@ -97,7 +97,7 @@ from snp_pipeline import (  # noqa: E402
     pop_deepvariant_glnexus,
     pop_freebayes,
     pop_gatk,
-    pop_join_per_sample,
+    pop_pop_var_caller,
 )
 from snp_pipeline.pop_caller_provenance import CallerProvenance  # noqa: E402
 
@@ -108,7 +108,7 @@ CALLER = CallerProvenance(
     container_image="localhost/snp-pipeline:test",
     container_image_id="0" * 64,
     container_image_digest="sha256:" + "d" * 64,
-    caller_checkout="/path/to/join_per_sample_vcfs",
+    caller_checkout="/path/to/pop_var_caller",
     caller_tree_dirty=False,
 )
 ANOTHER_CALLER = replace(CALLER, caller_version="b" * 40)
@@ -201,24 +201,24 @@ def _deepvariant_stage(tmp_path: Path, monkeypatch):
     )
 
 
-def _join_per_sample_stage(tmp_path: Path, monkeypatch):
+def _pop_var_caller_stage(tmp_path: Path, monkeypatch):
     output_path = tmp_path / "s1.psp"
-    stage = pop_join_per_sample._PlannedStage(
+    stage = pop_pop_var_caller._PlannedStage(
         stage="generate-psps",
         sample_id="S1",
         output_path=output_path,
         command=("pop_var_caller", "generate-psps"),
     )
-    monkeypatch.setattr(pop_join_per_sample, "_stage_input_paths", lambda **_: ())
-    monkeypatch.setattr(pop_join_per_sample, "_run_checked", lambda *a, **k: None)
+    monkeypatch.setattr(pop_pop_var_caller, "_stage_input_paths", lambda **_: ())
+    monkeypatch.setattr(pop_pop_var_caller, "_run_checked", lambda *a, **k: None)
     # These are about cost and reuse; the checkout check is tested with a run.
-    monkeypatch.setattr(pop_join_per_sample, "require_unchanged_checkout", lambda *a, **k: None)
+    monkeypatch.setattr(pop_pop_var_caller, "require_unchanged_checkout", lambda *a, **k: None)
     monkeypatch.setattr(
-        pop_join_per_sample,
+        pop_pop_var_caller,
         "run_command_with_resource_telemetry",
         _telemetry(output_path),
     )
-    return lambda caller=CALLER: pop_join_per_sample._run_stage(
+    return lambda caller=CALLER: pop_pop_var_caller._run_stage(
         config=SimpleNamespace(project_root=tmp_path),
         output_dir=tmp_path,
         stage=stage,
@@ -287,7 +287,7 @@ STAGE_RUNNERS = {
     "gatk": _gatk_stage,
     "deepvariant_glnexus": _deepvariant_stage,
     "freebayes": _freebayes_partition,
-    "join_per_sample": _join_per_sample_stage,
+    "pop_var_caller": _pop_var_caller_stage,
 }
 
 
@@ -371,7 +371,7 @@ STAGE_MODULES_BY_CALLER = {
     "gatk": pop_gatk,
     "deepvariant_glnexus": pop_deepvariant_glnexus,
     "freebayes": pop_freebayes,
-    "join_per_sample": pop_join_per_sample,
+    "pop_var_caller": pop_pop_var_caller,
 }
 
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-from snp_pipeline.pop_join_per_sample import main
+from snp_pipeline.pop_pop_var_caller import main
 
 
 if __name__ == "__main__":

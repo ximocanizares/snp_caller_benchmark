@@ -1,4 +1,4 @@
-"""The join_per_sample INDEL error traces: re-run the run's own calls with
+"""The pop_var_caller INDEL error traces: re-run the run's own calls with
 --explain-loci, refuse a re-run that is not the run, and find every run through
 the results layout its accuracy table records.
 
@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 import indel_trace_fixtures as fx
-from snp_pipeline import join_per_sample_indel_trace as jt
+from snp_pipeline import pop_var_caller_indel_trace as jt
 from snp_pipeline.benchmark.accuracy import AccuracyRecord, write_accuracy_tsv
 from snp_pipeline.benchmark.run_paths import ResultsLayout
 from snp_pipeline.errors import InputValidationError
@@ -89,12 +89,12 @@ class Study:
     @property
     def run_dir(self) -> Path:
         directory = self.layout.run_directory_name(SAMPLE)
-        return self.results / directory / "join_per_sample" / SAMPLE
+        return self.results / directory / "pop_var_caller" / SAMPLE
 
     @property
     def happy_prefix(self) -> Path:
         directory = self.layout.run_directory_name(SAMPLE)
-        return self.results / directory / "benchmark" / SAMPLE / "join_per_sample"
+        return self.results / directory / "benchmark" / SAMPLE / "pop_var_caller"
 
     def container(self, path: Path) -> str:
         return f"/workspace/{path.relative_to(self.root).as_posix()}"
@@ -119,7 +119,7 @@ def write_study(
     write_accuracy_tsv(
         [
             AccuracyRecord(
-                run_id=study.run_id, caller="join_per_sample", sample_id=SAMPLE,
+                run_id=study.run_id, caller="pop_var_caller", sample_id=SAMPLE,
                 family_role="child", variant_type="INDEL", region_stratum="FIXTURE",
                 filter_mode="PASS", coverage=100.0, replicate=1, truth_tp=9, query_tp=9,
                 fp=1, fn=2,
@@ -137,7 +137,7 @@ def write_study(
     psp_dir.mkdir(parents=True)
     (psp_dir / f"{SAMPLE}.psp").write_bytes(b"psp")
     executed = [
-        "./scripts/run_join_per_sample.sh", "run-pipeline",
+        "./scripts/run_pop_var_caller.sh", "run-pipeline",
         "--reference", "/workspace/source/ref.fa",
         "--alignment", "/workspace/source/HG002.cram",
         "--psp-dir", study.container(psp_dir),
@@ -154,7 +154,7 @@ def write_study(
             {
                 "run_id": "deep_arm",
                 "sample_id": SAMPLE,
-                "caller": "join_per_sample",
+                "caller": "pop_var_caller",
                 "caller_version": COMMIT,
                 "executed_command": executed,
                 "inputs": {
@@ -239,7 +239,7 @@ class StubRunner:
         self.removed: list[str] = []
 
     def make_directory(self) -> str:
-        return "/tmp/jps-indel-trace.test"
+        return "/tmp/pop-var-caller-indel-trace.test"
 
     def write_text(self, path: str, text: str) -> None:
         self.files[path] = text
@@ -288,7 +288,7 @@ def _trace(study: Study, runner: StubRunner, *, caller=CALLER, selection=None):
 def test_the_rerun_is_the_runs_call_from_psps_with_explain_loci_added() -> None:
     arguments = jt.parse_run_pipeline_command(
         [
-            "./scripts/run_join_per_sample.sh", "run-pipeline", "--reference", "/w/ref.fa",
+            "./scripts/run_pop_var_caller.sh", "run-pipeline", "--reference", "/w/ref.fa",
             "--alignment", "/w/a.cram", "--psp-dir", "/w/psp", "--output-vcf", "/w/raw.vcf.gz",
             "--catalog", "/w/cat.parquet", "--threads", "4", "--defaults", "--regions",
             "/w/r.bed", "--max-cohort-locus-span", "60",
@@ -395,7 +395,7 @@ def test_a_run_is_traced_from_its_own_psps_and_arguments(tmp_path: Path) -> None
     assert call[call.index("--threads") + 1] == "8" and "--defaults" in call
     assert inspect[inspect.index("--psp") + 1] == f"{psp_dir}/{SAMPLE}.psp"
     assert runner.files[call[-2]].startswith("chr1\t")
-    assert runner.removed == ["/tmp/jps-indel-trace.test"]
+    assert runner.removed == ["/tmp/pop-var-caller-indel-trace.test"]
 
     assert result.cell == "coverage_100x.seed7"
     causes = {(row["decision"], row["pos"]): row["cause"] for row in result.tables["errors"]}
@@ -440,7 +440,7 @@ def test_a_rerun_that_is_not_the_run_is_refused(tmp_path: Path) -> None:
     with pytest.raises(InputValidationError) as caught:
         _trace(study, runner)
     assert caught.value.code == "TRACE_RERUN_DIFFERS"
-    assert runner.removed == ["/tmp/jps-indel-trace.test"]
+    assert runner.removed == ["/tmp/pop-var-caller-indel-trace.test"]
 
 
 def test_a_caller_at_another_commit_than_the_runs_is_refused(tmp_path: Path) -> None:
@@ -466,7 +466,7 @@ def test_errors_that_are_not_the_ones_the_accuracy_table_reports_are_refused(
     study = write_study(tmp_path)
     (row,) = [
         AccuracyRecord(
-            run_id=RUN_ID, caller="join_per_sample", sample_id=SAMPLE, family_role="child",
+            run_id=RUN_ID, caller="pop_var_caller", sample_id=SAMPLE, family_role="child",
             variant_type="INDEL", region_stratum="FIXTURE", filter_mode="PASS", coverage=100.0,
             replicate=1, truth_tp=9, query_tp=9, fp=1, fn=3,
         )
@@ -484,7 +484,7 @@ def test_a_sample_without_errors_is_not_rerun(tmp_path: Path) -> None:
                                                  query_bd="TP")]))
     (row,) = [
         AccuracyRecord(
-            run_id=RUN_ID, caller="join_per_sample", sample_id=SAMPLE, family_role="child",
+            run_id=RUN_ID, caller="pop_var_caller", sample_id=SAMPLE, family_role="child",
             variant_type="INDEL", region_stratum="FIXTURE", filter_mode="PASS", coverage=100.0,
             replicate=1, truth_tp=9, query_tp=9, fp=0, fn=0,
         )
@@ -518,10 +518,10 @@ def test_the_trace_reads_a_directory_named_run_where_its_layout_puts_it(tmp_path
     assert result.cell == "cohort_run"
     call = runner.calls[0]
     assert call[call.index("--psp") + 1] == (
-        "/workspace/results/cohort_run/join_per_sample/HG002/intermediate"
+        "/workspace/results/cohort_run/pop_var_caller/HG002/intermediate"
     )
     assert result.provenance["samples"][SAMPLE]["happy_vcf"] == str(
-        study.results / "cohort_run" / "benchmark" / SAMPLE / "join_per_sample.vcf.gz"
+        study.results / "cohort_run" / "benchmark" / SAMPLE / "pop_var_caller.vcf.gz"
     )
 
 
@@ -546,7 +546,7 @@ def test_an_accuracy_table_without_a_layout_is_refused_by_its_code(
 def test_the_builder_has_no_psp_to_pileup_path_left() -> None:
     root = Path(__file__).resolve().parents[1]
     sources = [
-        root / "scripts" / "build_join_per_sample_indel_fn_traces.py",
+        root / "scripts" / "build_pop_var_caller_indel_fn_traces.py",
         Path(jt.__file__),
     ]
     for source in sources:
@@ -652,7 +652,7 @@ def test_the_typed_regions_can_be_named_by_their_directory_under_the_data_root(
 
     assert code == 0, capsys.readouterr().err
     sidecar = json.loads(
-        (output / "join_per_sample_indel_error_summary.tsv.metadata.json").read_text("utf-8")
+        (output / "pop_var_caller_indel_error_summary.tsv.metadata.json").read_text("utf-8")
     )
     assert sidecar["loci_directory"] == "typed_elsewhere"
     typed = study.data / "typed_elsewhere" / SAMPLE / f"{SAMPLE}.typed_regions.tsv"

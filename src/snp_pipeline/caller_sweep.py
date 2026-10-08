@@ -4,7 +4,7 @@ A study's launcher says *what* runs, as a plan: one row per run, naming the
 caller, the sample, the manifest, the output directory and the log. This
 module says *how*, which is the same for every study on a machine like this:
 
-* **Two sides.** freebayes, gatk and join_per_sample run inside the
+* **Two sides.** freebayes, gatk and pop_var_caller run inside the
   development container, through ``podman exec``, and the development image's
   identity is measured on the host and passed in with ``--env``, because podman
   is not installed in there (these are the variables run_caller's
@@ -366,9 +366,9 @@ def validate_run(run: PlannedRun, project_root: Path) -> None:
         # as an empty VCF, not as an error.
         if not inputs.get("reference_fasta_fai"):
             fail(f"{run.manifest} names no reference_fasta_fai; CRAM decoding needs it")
-    elif run.caller == "join_per_sample":
+    elif run.caller == "pop_var_caller":
         if not inputs.get("repeat_catalog"):
-            fail(f"{run.manifest} names no repeat_catalog; join_per_sample requires one")
+            fail(f"{run.manifest} names no repeat_catalog; pop_var_caller requires one")
     elif run.caller == "deepvariant":
         if not _manifest_value(manifest, "params.model_type"):
             fail(f"{run.manifest} names no params.model_type; DeepVariant requires one")

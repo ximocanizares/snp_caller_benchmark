@@ -70,7 +70,7 @@ POP_CALLER_ENGINE_LABELS = {
     "freebayes": "freebayes",
     "gatk": "gatk",
     "deepvariant_glnexus": "deepvariant_glnexus",
-    "join_per_sample": "join_per_sample",
+    "pop_var_caller": "pop_var_caller",
 }
 CANONICAL_POP_CALLERS = (
     "freebayes",
@@ -79,13 +79,13 @@ CANONICAL_POP_CALLERS = (
     "gatk_genomicsdb_by_chrom",
     "gatk_genomicsdb_single_bed",
     "deepvariant_glnexus",
-    "join_per_sample",
+    "pop_var_caller",
     # The fidelity pair named configurations of the previous caller, `low`
     # being its no-BAQ/no-complexity-filter ablation. The rewritten caller
     # exposes neither flag, so new runs use the unqualified arm above. These
     # stay listed so archived results keep parsing.
-    "join_per_sample_high_fidelity",
-    "join_per_sample_low_fidelity",
+    "pop_var_caller_high_fidelity",
+    "pop_var_caller_low_fidelity",
 )
 POP_AUTOSOMAL_CONTIG_MIN = 1
 POP_AUTOSOMAL_CONTIG_MAX = 22
@@ -115,7 +115,7 @@ class PopulationConfig:
     reference_fai: Path
     regions_bed: Path
     # Tandem-repeat catalog the caller segments against. Optional in the
-    # schema because only join_per_sample needs one; required by that
+    # schema because only pop_var_caller needs one; required by that
     # caller's own runner, which refuses to imply it.
     repeat_catalog: Path | None
     sample_table: Path
@@ -279,7 +279,7 @@ POP_SOURCE_RECORD_TAGS = (POP_REALIGNED_FROM_TAG, POP_ATOMIZED_FROM_TAG)
 # What a reader loses, stated rather than waved at: the bcftools and htslib
 # versions that performed these passes are no longer in the header of a callset
 # whose raw VCF was not assembled by `bcftools concat` -- measured on the
-# study's published callsets, that is join_per_sample, and only that one; the
+# study's published callsets, that is pop_var_caller, and only that one; the
 # other four keep a ##bcftools_concatVersion line, whose paths outlive the run.
 # The commands themselves are in the stage manifest, against paths that last,
 # and the version reaches the downstream project in the bundle manifest, which
@@ -1315,7 +1315,7 @@ def caller_execution_lock(project_root: Path) -> Iterator[None]:
     coverage sweep waits on it. A population run holds it from before it
     measures its caller until its manifest is written, and a dry run while it
     plans, so neither interleaves with another run's window before it writes,
-    and join_per_sample's toolchain preparation never races a GIAB run's
+    and pop_var_caller's toolchain preparation never races a GIAB run's
     `cargo run` in the same container. A run started while another holds it
     says so and waits.
     """

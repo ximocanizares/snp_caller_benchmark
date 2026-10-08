@@ -78,7 +78,7 @@ DEFAULT_MAX_GENOTYPE_ROWS = 500_000
 # DeepVariant), so every SSR figure also gives each tool its own marker.
 SSR_TOOL_MARKERS = {
     "hipstr": "D",
-    "join_per_sample": "o",
+    "pop_var_caller": "o",
     "freebayes": "s",
     "gatk": "^",
     "deepvariant": "v",

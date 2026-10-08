@@ -304,7 +304,7 @@ def _records_naming(root: Path, removed: Sequence[Path]) -> Iterator[tuple[Path,
 # either being installed, the way every podman call already goes through
 # dev_container's replaceable reader.
 
-JOIN_CHECKOUT_MOUNT = "/opt/join_per_sample_vcfs"
+POP_VAR_CALLER_CHECKOUT_MOUNT = "/opt/pop_var_caller"
 FAKE_CONTAINER = "snp-pipeline-dev"
 FAKE_COMMIT = "a" * 40
 FAKE_IMAGE = "localhost/snp-pipeline:py3.13.12"
@@ -327,13 +327,13 @@ PROVENANCE_ENVIRONMENT = (
     "SNP_PIPELINE_CONTAINER_IMAGE_DIGEST",
     "SNP_PIPELINE_CALLER_VERSION",
     "SNP_PIPELINE_CALLER_IMAGE_ID",
-    "SNP_PIPELINE_JOIN_REPO",
-    "SNP_PIPELINE_JOIN_REPO_DIR",
+    "SNP_PIPELINE_POP_VAR_CALLER_REPO",
+    "SNP_PIPELINE_POP_VAR_CALLER_REPO_DIR",
 )
 
 
-def is_join_preparation(command: Sequence[str]) -> bool:
-    """The one-off toolchain install and build a join_per_sample run starts with."""
+def is_pop_var_caller_preparation(command: Sequence[str]) -> bool:
+    """The one-off toolchain install and build a pop_var_caller run starts with."""
     return (
         len(command) >= 3
         and list(command[-3:-1]) == ["bash", "-lc"]
@@ -356,7 +356,7 @@ class FakePodman:
         self.running = True
         self.commit = FAKE_COMMIT
         self.dirty = False
-        self.mounts = {"/workspace": str(workspace), JOIN_CHECKOUT_MOUNT: str(checkout)}
+        self.mounts = {"/workspace": str(workspace), POP_VAR_CALLER_CHECKOUT_MOUNT: str(checkout)}
         self.glnexus_help = FAKE_GLNEXUS_HELP
         self.versions = {
             "freebayes": "version:  v1.3.6",
@@ -370,8 +370,8 @@ class FakePodman:
             "container_image_digest": "sha256:" + "e" * 64,
         }
         self.calls: list[list[str]] = []
-        # What the join toolchain preparation fails with, as podman reports it.
-        self.join_preparation_error: str | None = None
+        # What the pop_var_caller toolchain preparation fails with, as podman reports it.
+        self.pop_var_caller_preparation_error: str | None = None
 
     def __call__(self, command: Sequence[str], *, what: str, timeout: float | None = None) -> str:
         command = list(command)
@@ -405,12 +405,12 @@ class FakePodman:
                 return "2026-10-01T10:00:00+02:00\n"
         if command[-3:] == ["bash", "-c", "glnexus_cli --help 2>&1"]:
             return self.glnexus_help
-        if is_join_preparation(command):
-            if self.join_preparation_error is not None:
+        if is_pop_var_caller_preparation(command):
+            if self.pop_var_caller_preparation_error is not None:
                 from snp_pipeline.errors import InputValidationError
 
                 raise InputValidationError(
-                    f"Unable to {what}: {self.join_preparation_error}",
+                    f"Unable to {what}: {self.pop_var_caller_preparation_error}",
                     code="DEVELOPMENT_CONTAINER_UNAVAILABLE",
                 )
             return ""

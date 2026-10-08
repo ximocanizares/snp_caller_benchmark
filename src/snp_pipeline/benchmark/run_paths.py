@@ -93,11 +93,11 @@ TRUTH_CACHE_DIRECTORY = Path("analysis_cache") / "truth"
 
 # The one caller arm whose results directory spells the variant on the
 # experiment and not on the caller: `<run directory>_no_dust_no_baq/
-# join_per_sample/` at full coverage, against `join_per_sample_no_dust_no_baq/`
+# pop_var_caller/` at full coverage, against `pop_var_caller_no_dust_no_baq/`
 # inside a coverage run. hap.py outputs keep the full label in both.
-_VARIANT_CALLER = "join_per_sample_no_dust_no_baq"
+_VARIANT_CALLER = "pop_var_caller_no_dust_no_baq"
 _VARIANT_SUFFIX = "_no_dust_no_baq"
-_VARIANT_BASE_CALLER = "join_per_sample"
+_VARIANT_BASE_CALLER = "pop_var_caller"
 
 
 def _layout_error(where: str, key: str, message: str) -> InputValidationError:

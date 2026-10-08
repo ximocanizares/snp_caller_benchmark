@@ -17,11 +17,11 @@ comes from, where it runs, and how it is pinned.
 | GATK | image, from the GATK GitHub release | container | 4.6.2.0 (`GATK_VERSION`), no checksum |
 | GLnexus | image, `glnexus_cli` from the GLnexus GitHub release | container | 1.4.1 (`GLNEXUS_VERSION`), no checksum |
 | OpenJDK | image apt | container | 21 (for GATK) |
-| Rust toolchain | image, rustup | container | the join_per_sample_vcfs checkout's `rust-toolchain.toml` (1.98.0), installed on first use |
+| Rust toolchain | image, rustup | container | the pop_var_caller checkout's `rust-toolchain.toml` (1.98.0), installed on first use |
 | hap.py and RTG vcfeval | `docker.io/jmcdani20/hap.py:v0.3.12` | host podman | tag only |
 | DeepVariant | `docker.io/google/deepvariant:1.10.0` | host podman | tag; pull it first: `podman pull docker.io/google/deepvariant:1.10.0` |
 | HipSTR | `quay.io/biocontainers/hipstr:0.7--hcf09f9e_1` | host podman | digest, in the HipSTR run config ([ssr_hipstr.md](ssr_hipstr.md)) |
-| pop_var_caller (join_per_sample) | a checkout of `github.com/JoseBlanca/pop_var_caller` (the `join_per_sample_vcfs` repository), declared as `container.join_repo` | container, `cargo run --release` | the checkout's commit, recorded by every run; needs an x86-64-v3 CPU |
+| pop_var_caller | a checkout of `github.com/JoseBlanca/pop_var_caller`, declared as `container.pop_var_caller_repo` | container, `cargo run --release` | the checkout's commit, recorded by every run; needs an x86-64-v3 CPU |
 | Repeat catalog | `pop_var_caller repeat-catalog` ([callers.md](callers.md#the-repeat-catalog)) | container | bound to its exact reference; not portable |
 | wget | host | host | `download_ftp_files.sh` and `download_1000_genomes_ibs` (the image has none) |
 | md5sum | host | host | `download_ftp_files.sh` |

@@ -243,10 +243,10 @@ def _write_population_config(
         "    label: gatk_combinegvcfs_by_chrom\n"
         "  deepvariant_glnexus:\n"
         "    label: deepvariant_glnexus\n"
-        "  join_per_sample_high_fidelity:\n"
-        "    label: join_per_sample_high_fidelity\n"
-        "  join_per_sample_low_fidelity:\n"
-        "    label: join_per_sample_low_fidelity\n"
+        "  pop_var_caller_high_fidelity:\n"
+        "    label: pop_var_caller_high_fidelity\n"
+        "  pop_var_caller_low_fidelity:\n"
+        "    label: pop_var_caller_low_fidelity\n"
         "outputs:\n"
         "  root: results/ibs_population_benchmark\n",
         encoding="utf-8",

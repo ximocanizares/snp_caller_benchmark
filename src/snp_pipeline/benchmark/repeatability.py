@@ -41,7 +41,7 @@ REPEATABILITY_CALLERS = (
     "freebayes",
     "gatk",
     "deepvariant",
-    "join_per_sample",
+    "pop_var_caller",
 )
 REPLICATES = (1, 2, 3)
 VARIANT_TYPES = ("SNP", "INDEL", "ALL")

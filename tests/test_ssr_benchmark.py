@@ -80,7 +80,7 @@ def config_mapping(**overrides) -> dict:
         },
         "full_coverage": {"coverage": 300, "seed": 42},
         "downsampled": {"coverages": [5], "seeds": [42]},
-        "tools": {"str_genotyper": "hipstr", "small_variant_callers": ["join_per_sample", "gatk"]},
+        "tools": {"str_genotyper": "hipstr", "small_variant_callers": ["pop_var_caller", "gatk"]},
         "loci": {"directory": "hipstr_loci"},
         "genotypes": {"pass_filters": ["PASS", "."]},
         "outputs": {"directory": "ssr_benchmark"},
@@ -100,7 +100,7 @@ def coverage_benchmark_mapping(**full_coverage) -> dict:
         "schema_version": "coverage-benchmark-config-v1",
         "dataset": "giab_trio",
         "samples": [SAMPLE],
-        "callers": ["join_per_sample", "gatk"],
+        "callers": ["pop_var_caller", "gatk"],
         "region_stratum": "FIXTURE_REGIONS",
         "downsampled": {"coverages": [5], "seeds": [42]},
         "full_coverage": {
@@ -128,7 +128,7 @@ def test_the_run_config_is_read_with_every_value_stated(tmp_path: Path) -> None:
     config = load_ssr_benchmark_config(write_config(tmp_path / "c.yaml", config_mapping()))
     assert config.samples == (SAMPLE,)
     assert config.cells == ((300.0, 42), (5.0, 42))
-    assert config.tools == ("hipstr", "join_per_sample", "gatk")
+    assert config.tools == ("hipstr", "pop_var_caller", "gatk")
     assert config.pass_filters == frozenset({"PASS", "."})
     assert config.truth_confident_bed_field == "truth_confident_bed"
     assert config.tables_directory == Path("ssr_benchmark/tables")
@@ -204,11 +204,11 @@ def test_another_layout_moves_the_full_coverage_runs_the_build_reads(
     root = machine.results_root / "deep_arm"
     assert {run.tool: run.run_dir for run in full} == {
         "hipstr": root / "hipstr" / SAMPLE,
-        "join_per_sample": root / "join_per_sample" / SAMPLE,
+        "pop_var_caller": root / "pop_var_caller" / SAMPLE,
         "gatk": root / "gatk" / SAMPLE,
     }
     assert {run.tool: run.happy_prefix for run in full if run.tool != "hipstr"} == {
-        "join_per_sample": root / "benchmark" / SAMPLE / "join_per_sample",
+        "pop_var_caller": root / "benchmark" / SAMPLE / "pop_var_caller",
         "gatk": root / "benchmark" / SAMPLE / "gatk",
     }
 
@@ -584,7 +584,7 @@ def write_study(tmp_path: Path, **config_overrides) -> Study:
                 "inputs": {"hipstr_regions": {"path": str(regions), "sha256": sha256(regions)}},
             },
         )
-        for caller in ("join_per_sample", "gatk"):
+        for caller in ("pop_var_caller", "gatk"):
             run = cell_root / caller / SAMPLE
             records = CALLER_RECORDS[(coverage, seed)]
             write_gz(run / "raw.vcf.gz", vcf_text(records))
@@ -853,7 +853,7 @@ def test_a_hap_py_run_older_than_the_vcf_it_is_said_to_have_read_is_refused(
 def test_a_caller_run_over_another_bed_is_refused(tmp_path: Path) -> None:
     study = write_study(tmp_path)
     edit_json(
-        study.run_dir("join_per_sample", 300.0) / "run_metadata.json",
+        study.run_dir("pop_var_caller", 300.0) / "run_metadata.json",
         lambda payload: payload["inputs"]["intervals_bed"].update(path="other.bed"),
     )
     with pytest.raises(InputValidationError) as error:

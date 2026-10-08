@@ -157,7 +157,7 @@ def test_confusion_counts_plot_shows_only_fn_and_fp_per_caller() -> None:
     records = [
         make_record("freebayes", 1, 773, 19, 8),
         make_record("gatk", 1, 773, 13, 8),
-        make_record("join_per_sample", 1, 764, 18, 17),
+        make_record("pop_var_caller", 1, 764, 18, 17),
     ]
     rows = summarize_confusion_counts(records)
 

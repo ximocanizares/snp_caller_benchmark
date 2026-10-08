@@ -81,12 +81,12 @@ def test_accuracy_record_accepts_a_caller_the_toolkit_does_not_list() -> None:
 
 
 def test_known_callers_keep_their_order_and_others_follow_by_name() -> None:
-    callers = ["zeta_caller", "join_per_sample", "alpha_caller", "freebayes", "gatk"]
+    callers = ["zeta_caller", "pop_var_caller", "alpha_caller", "freebayes", "gatk"]
 
     assert ordered_callers(callers) == (
         "freebayes",
         "gatk",
-        "join_per_sample",
+        "pop_var_caller",
         "alpha_caller",
         "zeta_caller",
     )

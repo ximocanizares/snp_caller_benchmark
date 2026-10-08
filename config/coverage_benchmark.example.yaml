@@ -37,8 +37,8 @@ samples: [HG002, HG003, HG004]
 # Callers whose runs are benchmarked, any of them. The tables put the callers
 # the toolkit knows first, in its order, and any other after them by name.
 # run_coverage_robustness_callers.py calls only those the common caller
-# interface runs (freebayes, gatk, deepvariant, join_per_sample).
-callers: [freebayes, gatk, deepvariant, join_per_sample]
+# interface runs (freebayes, gatk, deepvariant, pop_var_caller).
+callers: [freebayes, gatk, deepvariant, pop_var_caller]
 # Optional. Whose child and parents the samples are: the family_role every
 # accuracy row carries (child, father, mother; none for a sample outside the
 # trio). Left out, the GIAB Ashkenazi trio below; the Han Chinese one is
@@ -116,7 +116,7 @@ caller_settings:
       min_base_quality: null
       min_mapping_quality: null
     caller_args: ["--num_shards={threads}"]
-  join_per_sample:
+  pop_var_caller:
     params:
       model_type: null
       emit_gvcf: false

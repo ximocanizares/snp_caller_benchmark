@@ -12,7 +12,7 @@
 #
 #   uv run python <toolkit>/scripts/run_pop_freebayes_population.py --config config/<this file>
 #   (likewise run_pop_gatk_population.py, run_pop_deepvariant_glnexus_population.py,
-#    run_pop_join_per_sample_population.py, then the reference, comparison,
+#    run_pop_pop_var_caller_population.py, then the reference, comparison,
 #    structure and bundle stages, which all take the same --config)
 #
 # Required: benchmark.id, reference.fasta, reference.fai, regions.bed,
@@ -36,7 +36,7 @@ reference:
   # <fasta>.dict for a name not ending in .fa or .fasta).
   fasta: source/genomes/reference.fa
   fai: source/genomes/reference.fa.fai
-  # Required by join_per_sample alone: the tandem-repeat catalog built from
+  # Required by pop_var_caller alone: the tandem-repeat catalog built from
   # THIS fasta (`pop_var_caller repeat-catalog`). Not portable between
   # references or machines.
   repeat_catalog: data/repeat_catalogs/reference.repeats.parquet
@@ -93,11 +93,11 @@ callers:
       # single_bed or chromosome_from_bed.
       strategy: single_bed
       jobs: 1
-  join_per_sample:
-    label: join_per_sample
+  pop_var_caller:
+    label: pop_var_caller
     # Per-stage passthrough arguments (default []): per-sample pileup, cohort
     # fit, and call. The previous caller's pileup_args/var_calling_args and its
-    # join_per_sample_high_fidelity/low_fidelity blocks are retired.
+    # pop_var_caller_high_fidelity/low_fidelity blocks are retired.
     psp_args: []
     fit_args: []
     call_args: []

@@ -20,7 +20,7 @@ study and is documented there.
 | Caller repeatability | [repeatability.md](repeatability.md) |
 | SSR genotyping with HipSTR and the SSR benchmark | [ssr_hipstr.md](ssr_hipstr.md) |
 | Comparing two versions of a caller | [caller_version_comparison.md](caller_version_comparison.md) |
-| Tracing join_per_sample's INDEL errors | [indel_error_trace.md](indel_error_trace.md) |
+| Tracing pop_var_caller's INDEL errors | [indel_error_trace.md](indel_error_trace.md) |
 | Population (cohort) benchmark, its rebuild order, and renormalization | [population.md](population.md) |
 | Regional imputation input bundle | [regional_imputation_inputs.md](regional_imputation_inputs.md) |
 | Dashboards, HTML exports and the export audit | [dashboards.md](dashboards.md) |
@@ -57,7 +57,7 @@ podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/<scri
 
 Each workflow says which form its steps take. Stages that start callers run on
 the host: the caller wrappers hand freebayes, GATK, GLnexus and
-join_per_sample to the container with `podman exec` and start DeepVariant and
+pop_var_caller to the container with `podman exec` and start DeepVariant and
 HipSTR with `podman run` of their own images, and the container has no podman.
 Pure table builders run in either place; the commands below show the form the
 reference study uses. Most `scripts/<name>.py` are thin entry points over a

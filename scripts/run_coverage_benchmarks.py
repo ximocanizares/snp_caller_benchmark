@@ -96,7 +96,7 @@ from snp_pipeline.reporting.quality import quality_sweep
 # The callers are the run config's, any it names: hap.py reads their VCFs
 # whatever made them. The tables order them as `benchmark.accuracy` does, the
 # known callers first; the caller-overlap table has one column per run-config
-# caller, in that order. (A run config naming join_per_sample_no_dust_no_baq
+# caller, in that order. (A run config naming pop_var_caller_no_dust_no_baq
 # would benchmark that label's archived runs, made by the caller before its
 # 2026-09-15 rewrite; the rewritten caller has no flag to disable BAQ or the
 # complexity filter, so no new runs of that arm exist.)

@@ -54,7 +54,7 @@ def built_tables(tmp_path: Path, **kwargs) -> Path:
 
 def test_every_ssr_tool_has_its_own_colour_label_and_marker() -> None:
     assert CALLER_LABELS["hipstr"] == "HipSTR"
-    assert CALLER_LABELS["join_per_sample"] == "pop_var_caller"
+    assert CALLER_LABELS["pop_var_caller"] == "pop_var_caller"
     colours = [CALLER_COLORS[tool].lower() for tool in TOOL_ORDER]
     assert len(set(colours)) == len(colours)
     markers = [SSR_TOOL_MARKERS[tool] for tool in TOOL_ORDER]
@@ -270,7 +270,7 @@ def test_a_coverage_series_is_the_mean_over_seeds_with_its_range() -> None:
 
 
 def pair_row(
-    seed, coverage, agree, both, *, rate="", locus_set="all", pair=("hipstr", "join_per_sample")
+    seed, coverage, agree, both, *, rate="", locus_set="all", pair=("hipstr", "pop_var_caller")
 ):
     return {"sample_id": "ALL", "coverage": str(coverage), "seed": str(seed), "tool_a": pair[0],
             "tool_b": pair[1], "period_class": "ALL", "locus_set": locus_set,
@@ -286,8 +286,8 @@ def test_the_concordance_matrix_pools_seeds_and_leaves_absent_pairs_empty() -> N
     matrix = tool_concordance_matrix(
         rows, sample_id="ALL", coverage=5.0, period_class="ALL", locus_set="all"
     )
-    assert matrix.tools == ("hipstr", "join_per_sample")
-    cell = matrix.cell("join_per_sample", "hipstr")
+    assert matrix.tools == ("hipstr", "pop_var_caller")
+    cell = matrix.cell("pop_var_caller", "hipstr")
     assert (cell.agree, cell.both_called, cell.seeds) == (16, 20, 2)
     assert cell.rate == pytest.approx(0.8)
     assert matrix.cell("hipstr", "hipstr") is None
@@ -301,7 +301,7 @@ def test_a_pair_series_is_the_seed_mean_of_each_pairs_agreement_rate() -> None:
         pair_row(42, 5.0, 0, 0, pair=("gatk", "deepvariant")),
     ]
     series = pair_agreement_series(rows, sample_id="ALL", period_class="ALL", locus_set="all")
-    points = series[("hipstr", "join_per_sample")]
+    points = series[("hipstr", "pop_var_caller")]
     assert [point.coverage for point in points] == [5.0, 300.0]
     assert points[0].mean == pytest.approx(0.7)
     assert series[("gatk", "deepvariant")] == []

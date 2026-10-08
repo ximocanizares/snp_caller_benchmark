@@ -91,11 +91,11 @@ one-off download or extraction writes, say -- from a required argument, and
 leaving it out fails naming what to pass. A default relative to the workspace,
 such as `results/<experiment>/...` or `data/...`, is fine: it resolves inside
 the study that runs it (`SNP_PIPELINE_WORKSPACE_ROOT`, or the working
-directory), never against the toolkit's own tree. The join_per_sample_vcfs
-checkout is `container.join_repo`; host-side stages that record its commit
-take it from what the container mounts at /opt/join_per_sample_vcfs, refuse
-to run when it mounts nothing there, and only check `SNP_PIPELINE_JOIN_REPO`
-against it.
+directory), never against the toolkit's own tree. The pop_var_caller
+checkout is `container.pop_var_caller_repo`; host-side stages that record its
+commit take it from what the container mounts at /opt/pop_var_caller, refuse
+to run when it mounts nothing there, and only check
+`SNP_PIPELINE_POP_VAR_CALLER_REPO` against it.
 
 `test_no_machine_paths.py` guards the rule across the tracked source (`src/`,
 `scripts/`, `marimo/`, `config/*.example.yaml`; a walk of the same paths
@@ -170,9 +170,9 @@ SNP_PIPELINE_WORKSPACE_ROOT=<study> ./scripts/container.sh up
 
 Besides the study and this toolkit (at `/<its directory name>`), `up` mounts
 only what the study's `config/machine.local.yaml` declares in its optional
-`container` section (see `config/machine.example.yaml`): `join_repo`, the
-join_per_sample_vcfs checkout, at /opt/join_per_sample_vcfs; and
-`data_mounts`, data disks read-only at their own paths with the `writable`
+`container` section (see `config/machine.example.yaml`):
+`pop_var_caller_repo`, the pop_var_caller checkout, at /opt/pop_var_caller;
+and `data_mounts`, data disks read-only at their own paths with the `writable`
 outputs inside them. Nothing is mounted by default; a declared path that is
 absent is an error naming its key, and `--check` validates the section too.
 `up` reads it with the study's `.venv`, and reuses an existing container

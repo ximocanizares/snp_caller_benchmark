@@ -147,7 +147,7 @@ def _(Path, caller_label, csv, io, json):
 
     def short_label(value: str) -> str:
         # The label every dashboard shows, from the one mapping they share: a
-        # caller is `pop_var_caller` on screen and `join_per_sample` on disk.
+        # caller is `FreeBayes` on screen and `freebayes` on disk.
         return caller_label(value)
 
     def caller_color(value: str) -> str:
@@ -157,8 +157,8 @@ def _(Path, caller_label, csv, io, json):
             "gatk_combinegvcfs_by_chrom": "#7B3294",
             "gatk_combinegvcfs_single_bed": "#7B3294",
             "gatk_genomicsdb_single_bed": "#9E77B9",
-            "join_per_sample_high_fidelity": "#009E73",
-            "join_per_sample_low_fidelity": "#E69F00",
+            "pop_var_caller_high_fidelity": "#009E73",
+            "pop_var_caller_low_fidelity": "#E69F00",
         }
         return colors.get(value, "#6b7280")
 
@@ -169,8 +169,8 @@ def _(Path, caller_label, csv, io, json):
             "gatk_combinegvcfs_by_chrom": "#8c564b",
             "gatk_combinegvcfs_single_bed": "#6a3d9a",
             "gatk_genomicsdb_single_bed": "#00a6d6",
-            "join_per_sample_high_fidelity": "#33a02c",
-            "join_per_sample_low_fidelity": "#ff7f00",
+            "pop_var_caller_high_fidelity": "#33a02c",
+            "pop_var_caller_low_fidelity": "#ff7f00",
         }
         return colors.get(value, "#111827")
 

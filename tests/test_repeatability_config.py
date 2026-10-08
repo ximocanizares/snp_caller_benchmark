@@ -42,7 +42,7 @@ def test_the_example_is_a_valid_run_config() -> None:
 
     assert config.dataset == "giab_trio"
     assert config.samples == ("HG002", "HG003", "HG004")
-    assert config.callers == ("freebayes", "gatk", "deepvariant", "join_per_sample")
+    assert config.callers == ("freebayes", "gatk", "deepvariant", "pop_var_caller")
     assert config.coverage == 30.0
     assert config.seed == 42
     assert config.reference_build == "GRCh38"
@@ -230,7 +230,7 @@ def test_a_manifest_names_the_machines_inputs_at_the_configured_coverage(
     }
 
 
-def test_only_join_per_sample_is_handed_the_repeat_catalog(tmp_path: Path, machine) -> None:
+def test_only_pop_var_caller_is_handed_the_repeat_catalog(tmp_path: Path, machine) -> None:
     config = _config(tmp_path)
     reference = machine.reference("grch38_giab")
 
@@ -241,7 +241,7 @@ def test_only_join_per_sample_is_handed_the_repeat_catalog(tmp_path: Path, machi
         for caller in config.callers
     }
 
-    assert built["join_per_sample"]["inputs"]["repeat_catalog"] == str(reference.repeat_catalog)
+    assert built["pop_var_caller"]["inputs"]["repeat_catalog"] == str(reference.repeat_catalog)
     assert all(
         "repeat_catalog" not in built[c]["inputs"] for c in ("freebayes", "gatk", "deepvariant")
     )
@@ -251,7 +251,7 @@ def test_only_join_per_sample_is_handed_the_repeat_catalog(tmp_path: Path, machi
     assert all(m["runtime"]["existing_output_policy"] == "replace" for m in built.values())
 
 
-def test_join_per_sample_without_a_repeat_catalog_names_what_to_declare(
+def test_pop_var_caller_without_a_repeat_catalog_names_what_to_declare(
     tmp_path: Path, machine
 ) -> None:
     text = machine.path.read_text(encoding="utf-8").replace(
@@ -266,7 +266,7 @@ def test_join_per_sample_without_a_repeat_catalog_names_what_to_declare(
             config,
             machine=load_machine_config(bare),
             sample_id="HG002",
-            caller="join_per_sample",
+            caller="pop_var_caller",
             replicate=1,
             force=False,
         )
@@ -381,7 +381,7 @@ def test_a_sample_needs_its_regions_and_truth(tmp_path: Path, machine, field: st
     assert f"samples.HG003.{field}" in str(raised.value)
 
 
-def test_join_per_sample_needs_the_repeat_catalog_before_anything_runs(
+def test_pop_var_caller_needs_the_repeat_catalog_before_anything_runs(
     tmp_path: Path, machine
 ) -> None:
     text = machine.path.read_text(encoding="utf-8").replace(

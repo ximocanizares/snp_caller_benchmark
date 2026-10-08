@@ -1,7 +1,7 @@
 # snp-caller-benchmark
 
 A toolkit for benchmarking germline SNP/INDEL callers — FreeBayes, GATK,
-DeepVariant + GLnexus and `join_per_sample` — against truth callsets and
+DeepVariant + GLnexus and `pop_var_caller` — against truth callsets and
 against each other.
 
 This repository holds the **tooling**: caller adapters behind one I/O
@@ -117,7 +117,7 @@ private: the machine needs read access to clone it.
 
 8. **Start the development container** from the study root
    ([docs/container.md](docs/container.md)), and build the repeat catalog of
-   each reference join_per_sample calls against
+   each reference pop_var_caller calls against
    ([docs/callers.md](docs/callers.md#the-repeat-catalog)):
 
    ```bash

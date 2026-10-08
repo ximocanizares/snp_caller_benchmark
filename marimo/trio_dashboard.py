@@ -75,8 +75,8 @@ def _():
         "freebayes",
         "gatk",
         "deepvariant",
-        "join_per_sample",
-        "join_per_sample_previous",
+        "pop_var_caller",
+        "pop_var_caller_previous",
     }
 
     return (
@@ -146,7 +146,7 @@ def _(CALLER_LABELS, mo, os):
     mo.md(f"""
     # GIAB caller benchmark
 
-    Comparison of FreeBayes, GATK, DeepVariant, and {CALLER_LABELS["join_per_sample"]}
+    Comparison of FreeBayes, GATK, DeepVariant, and {CALLER_LABELS["pop_var_caller"]}
     with both DUST and BAQ disabled and no additional QUAL filter.
     Every section shows **SNP and INDEL simultaneously**.
 
@@ -451,7 +451,7 @@ def _(CALLER_LABELS, CALLER_ORDER, mo, selected_quality_records):
     )
     # Laid out from the dictionary's own elements rather than rendered as the
     # dictionary: `mo.ui.dictionary` shows each key beside its element, so the
-    # page read `"join_per_sample"` next to a control already labelled
+    # page read `"pop_var_caller"` next to a control already labelled
     # "pop_var_caller minimum SNP QUAL". The elements are the dictionary's, so
     # moving one still updates `snp_quality_selector.value`, keyed by caller.
     _threshold_controls = (
@@ -869,7 +869,7 @@ def _(CALLER_LABELS, mo):
     the maximum RSS observed at the telemetry interval recorded for each run.
     CPU percentages can exceed 100% when several cores are active.
 
-    For {CALLER_LABELS["join_per_sample_no_dust_no_baq"]}, wall time includes pileup,
+    For {CALLER_LABELS["pop_var_caller_no_dust_no_baq"]}, wall time includes pileup,
     variant calling, and the Rust release compilation performed by its wrapper.
     """)
     return
@@ -898,8 +898,8 @@ def _(RunPaths, load_runtime_rows, results_layout, selected_records):
                 "freebayes",
                 "gatk",
                 "deepvariant",
-                "join_per_sample",
-                "join_per_sample_no_dust_no_baq",
+                "pop_var_caller",
+                "pop_var_caller_no_dust_no_baq",
             )
         }
         runtime_rows = load_runtime_rows(_runtime_paths)
@@ -1334,8 +1334,8 @@ def _(RunPaths, load_titv_rows, results_layout, selected_records):
                 "freebayes",
                 "gatk",
                 "deepvariant",
-                "join_per_sample",
-                "join_per_sample_no_dust_no_baq",
+                "pop_var_caller",
+                "pop_var_caller_no_dust_no_baq",
             )
         }
         titv_rows = load_titv_rows(_extended_paths)

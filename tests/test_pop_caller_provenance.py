@@ -20,7 +20,7 @@ from conftest import (
     FAKE_IMAGE,
     FAKE_IMAGE_DIGEST,
     FAKE_IMAGE_ID,
-    JOIN_CHECKOUT_MOUNT,
+    POP_VAR_CALLER_CHECKOUT_MOUNT,
     FakePodman,
 )
 from snp_pipeline import dev_container
@@ -39,10 +39,10 @@ HANDED_IN_IMAGE = {
 }
 
 
-def test_join_per_sample_is_the_commit_of_the_checkout_the_container_mounts(
+def test_pop_var_caller_is_the_commit_of_the_checkout_the_container_mounts(
     tmp_path: Path, fake_podman: FakePodman
 ) -> None:
-    provenance = measure_caller_provenance("join_per_sample", workspace=tmp_path)
+    provenance = measure_caller_provenance("pop_var_caller", workspace=tmp_path)
 
     assert provenance.to_metadata() == {
         "caller_version": FAKE_COMMIT,
@@ -60,7 +60,7 @@ def test_a_dirty_checkout_is_recorded_and_makes_nothing_reusable(
 ) -> None:
     fake_podman.dirty = True
 
-    provenance = measure_caller_provenance("join_per_sample", workspace=tmp_path)
+    provenance = measure_caller_provenance("pop_var_caller", workspace=tmp_path)
 
     assert provenance.caller_version == FAKE_COMMIT
     assert provenance.caller_tree_dirty is True
@@ -70,42 +70,44 @@ def test_a_dirty_checkout_is_recorded_and_makes_nothing_reusable(
 def test_no_checkout_mounted_is_refused_with_its_remedy(
     tmp_path: Path, fake_podman: FakePodman
 ) -> None:
-    del fake_podman.mounts[JOIN_CHECKOUT_MOUNT]
+    del fake_podman.mounts[POP_VAR_CALLER_CHECKOUT_MOUNT]
 
     with pytest.raises(InputValidationError) as raised:
-        measure_caller_provenance("join_per_sample", workspace=tmp_path)
+        measure_caller_provenance("pop_var_caller", workspace=tmp_path)
 
-    assert raised.value.code == "JOIN_CHECKOUT_NOT_MOUNTED"
-    assert "container.join_repo" in str(raised.value)
+    assert raised.value.code == "POP_VAR_CALLER_CHECKOUT_NOT_MOUNTED"
+    assert "container.pop_var_caller_repo" in str(raised.value)
     assert "scripts/container.sh" in str(raised.value)
 
 
-def test_the_join_mount_point_is_the_one_the_wrapper_runs_cargo_in(
+def test_the_pop_var_caller_mount_point_is_the_one_the_wrapper_runs_cargo_in(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
 ) -> None:
-    """run_join_per_sample.sh cds into $SNP_PIPELINE_JOIN_REPO_DIR, so that is
+    """run_pop_var_caller.sh cds into $SNP_PIPELINE_POP_VAR_CALLER_REPO_DIR, so that is
     the mount whose source was built, as run_caller.sh reads it too."""
-    fake_podman.mounts["/opt/other_checkout"] = fake_podman.mounts.pop(JOIN_CHECKOUT_MOUNT)
-    monkeypatch.setenv("SNP_PIPELINE_JOIN_REPO_DIR", "/opt/other_checkout")
+    fake_podman.mounts["/opt/other_checkout"] = fake_podman.mounts.pop(
+        POP_VAR_CALLER_CHECKOUT_MOUNT
+    )
+    monkeypatch.setenv("SNP_PIPELINE_POP_VAR_CALLER_REPO_DIR", "/opt/other_checkout")
 
-    provenance = measure_caller_provenance("join_per_sample", workspace=tmp_path)
+    provenance = measure_caller_provenance("pop_var_caller", workspace=tmp_path)
 
     assert provenance.caller_checkout == str(fake_podman.checkout)
 
 
-def test_snp_pipeline_join_repo_is_checked_against_the_mount_never_used(
+def test_snp_pipeline_pop_var_caller_repo_is_checked_against_the_mount_never_used(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
 ) -> None:
     elsewhere = tmp_path / "another_checkout"
     elsewhere.mkdir()
-    monkeypatch.setenv("SNP_PIPELINE_JOIN_REPO", str(elsewhere))
+    monkeypatch.setenv("SNP_PIPELINE_POP_VAR_CALLER_REPO", str(elsewhere))
 
     with pytest.raises(InputValidationError) as raised:
-        measure_caller_provenance("join_per_sample", workspace=tmp_path)
-    assert raised.value.code == "JOIN_CHECKOUT_MISMATCH"
+        measure_caller_provenance("pop_var_caller", workspace=tmp_path)
+    assert raised.value.code == "POP_VAR_CALLER_CHECKOUT_MISMATCH"
 
-    monkeypatch.setenv("SNP_PIPELINE_JOIN_REPO", str(fake_podman.checkout))
-    provenance = measure_caller_provenance("join_per_sample", workspace=tmp_path)
+    monkeypatch.setenv("SNP_PIPELINE_POP_VAR_CALLER_REPO", str(fake_podman.checkout))
+    provenance = measure_caller_provenance("pop_var_caller", workspace=tmp_path)
     assert provenance.caller_checkout == str(fake_podman.checkout)
 
 
@@ -195,7 +197,7 @@ def test_a_checkout_git_cannot_read_is_a_caller_version_failure(
     monkeypatch.setattr(dev_container, "run_podman", no_git)
 
     with pytest.raises(InputValidationError) as raised:
-        measure_caller_provenance("join_per_sample", workspace=tmp_path)
+        measure_caller_provenance("pop_var_caller", workspace=tmp_path)
 
     assert raised.value.code == "CALLER_VERSION_UNAVAILABLE"
 
@@ -207,7 +209,7 @@ def test_inside_the_container_the_image_must_be_handed_in(
     monkeypatch.setenv("SNP_PIPELINE_IN_CONTAINER", "1")
 
     with pytest.raises(InputValidationError) as raised:
-        measure_caller_provenance("join_per_sample", workspace=tmp_path)
+        measure_caller_provenance("pop_var_caller", workspace=tmp_path)
 
     assert raised.value.code == "POP_CONTAINER_IMAGE_UNKNOWN"
     for variable in HANDED_IN_IMAGE:
@@ -222,14 +224,14 @@ def test_inside_the_container_the_handed_in_image_and_the_mounted_checkout_are_r
     for variable, value in HANDED_IN_IMAGE.items():
         monkeypatch.setenv(variable, value)
     # Inside the container the checkout is read where it is mounted.
-    fake_podman.checkout = Path(JOIN_CHECKOUT_MOUNT)
+    fake_podman.checkout = Path(POP_VAR_CALLER_CHECKOUT_MOUNT)
 
-    provenance = measure_caller_provenance("join_per_sample", workspace=tmp_path)
+    provenance = measure_caller_provenance("pop_var_caller", workspace=tmp_path)
 
     assert provenance.to_metadata() == {
         "caller_version": FAKE_COMMIT,
         "caller_tree_dirty": False,
-        "caller_checkout": JOIN_CHECKOUT_MOUNT,
+        "caller_checkout": POP_VAR_CALLER_CHECKOUT_MOUNT,
         "container_image": HANDED_IN_IMAGE["SNP_PIPELINE_CONTAINER_IMAGE"],
         "container_image_id": HANDED_IN_IMAGE["SNP_PIPELINE_CONTAINER_IMAGE_ID"],
         "container_image_digest": HANDED_IN_IMAGE["SNP_PIPELINE_CONTAINER_IMAGE_DIGEST"],
@@ -299,19 +301,19 @@ def test_a_dry_run_records_every_field_as_unmeasured() -> None:
 def test_a_checkout_that_moved_since_it_was_measured_is_refused(
     tmp_path: Path, fake_podman: FakePodman
 ) -> None:
-    provenance = measure_caller_provenance("join_per_sample", workspace=tmp_path)
+    provenance = measure_caller_provenance("pop_var_caller", workspace=tmp_path)
 
     require_unchanged_checkout(provenance)
 
     fake_podman.dirty = True
     with pytest.raises(PipelineError) as raised:
         require_unchanged_checkout(provenance)
-    assert raised.value.code == "JOIN_CHECKOUT_CHANGED_DURING_RUN"
+    assert raised.value.code == "POP_VAR_CALLER_CHECKOUT_CHANGED_DURING_RUN"
 
     fake_podman.dirty = False
     fake_podman.commit = "b" * 40
     with pytest.raises(PipelineError) as raised:
         require_unchanged_checkout(provenance)
-    assert raised.value.code == "JOIN_CHECKOUT_CHANGED_DURING_RUN"
+    assert raised.value.code == "POP_VAR_CALLER_CHECKOUT_CHANGED_DURING_RUN"
     assert FAKE_COMMIT in str(raised.value)
     assert "b" * 40 in str(raised.value)

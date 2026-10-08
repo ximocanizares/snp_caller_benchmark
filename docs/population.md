@@ -10,7 +10,7 @@ callset) and across callers. The `pop_*` modules are this machinery.
 1. The run config and the sample table (below), and the inputs they name:
    per-sample regional alignments and reference-callset VCFs
    ([input_preparation.md](input_preparation.md#1000-genomes-cohort-inputs)),
-   the reference, the BED, and for join_per_sample the repeat catalog
+   the reference, the BED, and for pop_var_caller the repeat catalog
    ([callers.md](callers.md#the-repeat-catalog)).
 2. Validate the inputs.
 3. Run each population caller.
@@ -27,7 +27,7 @@ Every stage but the block-decomposition audit takes the run config with
 its required `--output-dir` explicitly. The caller runners run on the host,
 from the study root: they hand each *caller* stage to a wrapper that execs it
 into the development container (DeepVariant alone is started with `podman
-run` of its own image), and record which container image and join_per_sample
+run` of its own image), and record which container image and pop_var_caller
 checkout ran. Everything else a runner does runs with the **host's** tools:
 input validation (`samtools view -H`), concatenating, reordering and indexing
 the partitions, output validation (bcftools, tabix) and the canonical
@@ -100,7 +100,7 @@ From the study root, on the host, with the development container up:
 uv run python ../snp_caller_benchmark/scripts/run_pop_freebayes_population.py --config config/<population>.yaml
 uv run python ../snp_caller_benchmark/scripts/run_pop_gatk_population.py --config config/<population>.yaml
 uv run python ../snp_caller_benchmark/scripts/run_pop_deepvariant_glnexus_population.py --config config/<population>.yaml
-uv run python ../snp_caller_benchmark/scripts/run_pop_join_per_sample_population.py --config config/<population>.yaml
+uv run python ../snp_caller_benchmark/scripts/run_pop_pop_var_caller_population.py --config config/<population>.yaml
 ```
 
 Each reads only its own `callers.<key>` block and the `runtime` budget, and
@@ -108,11 +108,11 @@ writes `<outputs.root>/callers/<label>/`: the stages' outputs, `raw.vcf.gz`,
 `normalized.vcf.gz`, a `run_manifest.json` with its fingerprint sidecar, and
 runtime records. The labels are `freebayes`, `gatk_<joint calling>_<strategy>`
 (e.g. `gatk_combinegvcfs_by_chrom`), `deepvariant_glnexus` and
-`join_per_sample`. Every caller stage is fingerprinted: a rerun reuses a
+`pop_var_caller`. Every caller stage is fingerprinted: a rerun reuses a
 stage whose inputs and parameters are unchanged and reruns one whose are not;
 `--force` reruns everything. What follows the caller stages is not reused the
 same way: freebayes, GATK and DeepVariant + GLnexus concatenate the partitions
-and normalize again on every run that is not a dry run, while join_per_sample
+and normalize again on every run that is not a dry run, while pop_var_caller
 reuses them when its last stage was reused. `--output-dir` overrides the run directory.
 
 `--dry-run` plans without calling: it writes a placeholder for every output
@@ -131,7 +131,7 @@ ROOT=<outputs.root>
 TK=../snp_caller_benchmark/scripts
 podman exec snp-pipeline-dev uv run python $TK/build_pop_reference_callset.py --config $CFG
 podman exec snp-pipeline-dev uv run python $TK/build_pop_reference_tables.py --config $CFG
-for caller in freebayes gatk_combinegvcfs_by_chrom deepvariant_glnexus join_per_sample; do
+for caller in freebayes gatk_combinegvcfs_by_chrom deepvariant_glnexus pop_var_caller; do
   podman exec snp-pipeline-dev uv run python $TK/build_pop_caller_comparison.py --config $CFG \
     --caller "$caller" \
     --caller-vcf "$ROOT/callers/$caller/normalized.vcf.gz"
@@ -140,7 +140,7 @@ podman exec snp-pipeline-dev uv run python $TK/build_pop_comparison_summary.py -
   --comparison-dir $ROOT/comparisons/freebayes \
   --comparison-dir $ROOT/comparisons/gatk_combinegvcfs_by_chrom \
   --comparison-dir $ROOT/comparisons/deepvariant_glnexus \
-  --comparison-dir $ROOT/comparisons/join_per_sample
+  --comparison-dir $ROOT/comparisons/pop_var_caller
 podman exec snp-pipeline-dev uv run python $TK/build_population_structure.py --config $CFG \
   --allele-universe union
 podman exec snp-pipeline-dev uv run python $TK/build_population_structure.py --config $CFG \
@@ -228,7 +228,7 @@ sub-second part when the files were copied) would be called again.
 in the container:
 
 ```bash
-for caller in freebayes gatk_combinegvcfs_by_chrom deepvariant_glnexus join_per_sample; do
+for caller in freebayes gatk_combinegvcfs_by_chrom deepvariant_glnexus pop_var_caller; do
   podman exec snp-pipeline-dev uv run python \
     ../snp_caller_benchmark/scripts/renormalize_pop_caller_run.py \
     --config config/<population>.yaml \

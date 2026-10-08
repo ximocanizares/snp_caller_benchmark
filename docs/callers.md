@@ -28,9 +28,9 @@ $EDITOR config/manifests/manifest.local.yaml   # caller, inputs, run identifiers
 
 Run it on the host, from the study root, with the development container up
 ([container.md](container.md)): `run_caller.sh` measures the container's image
-and the join_per_sample checkout it mounts, then runs
+and the pop_var_caller checkout it mounts, then runs
 `python -m snp_pipeline.run_caller` inside it. `--caller` is `freebayes`,
-`gatk` or `join_per_sample`; `--caller-arg` (repeatable) adds a
+`gatk` or `pop_var_caller`; `--caller-arg` (repeatable) adds a
 caller-specific argument. DeepVariant is the exception: it is started with
 `podman run`, which the container cannot do, so its managed mode runs the
 runner on the host with the study's environment -- use `run_deepvariant.sh
@@ -46,7 +46,7 @@ What each caller needs beyond the example's inputs:
 | --- | --- |
 | freebayes, gatk | none; `inputs.intervals_bed` restricts the regions |
 | deepvariant | `params.model_type` (e.g. `WGS`); the example's `null` is refused (`CALLER_PARAMETER_MISSING`) |
-| join_per_sample | `inputs.repeat_catalog` (`CALLER_INPUT_MISSING` without it), and optionally `inputs.parameters_file`, a cohort fit; without one the binary's defaults are used |
+| pop_var_caller | `inputs.repeat_catalog` (`CALLER_INPUT_MISSING` without it), and optionally `inputs.parameters_file`, a cohort fit; without one the binary's defaults are used |
 
 The output directory receives the bundle: `raw.vcf.gz`, `normalized.vcf.gz`,
 `run_metadata.json`, `effective_config.yaml`, `command.sh`, `stdout.log`,
@@ -72,8 +72,8 @@ Each wrapper's managed mode is the same call:
   --output-dir results/example_run/gatk/<sample>
 ../snp_caller_benchmark/scripts/run_deepvariant.sh --manifest config/manifests/manifest.local.yaml \
   --output-dir results/example_run/deepvariant/<sample>
-../snp_caller_benchmark/scripts/run_join_per_sample.sh --manifest config/manifests/manifest.local.yaml \
-  --output-dir results/example_run/join_per_sample/<sample>
+../snp_caller_benchmark/scripts/run_pop_var_caller.sh --manifest config/manifests/manifest.local.yaml \
+  --output-dir results/example_run/pop_var_caller/<sample>
 ```
 
 Managed runs started from the same study root are serialized by
@@ -120,16 +120,16 @@ container is capped at `DEEPVARIANT_MEMORY_GB` (default 8) and `DEEPVARIANT_CPUS
   --num_shards=1
 ```
 
-### join_per_sample (pop_var_caller)
+### pop_var_caller
 
-Built and run from the join_per_sample_vcfs checkout the container mounts at
-`/opt/join_per_sample_vcfs`; its host location is `container.join_repo` in the
-machine configuration, with no default. The first run compiles it in release
+Built and run from the pop_var_caller checkout the container mounts at
+`/opt/pop_var_caller`; its host location is `container.pop_var_caller_repo` in
+the machine configuration, with no default. The first run compiles it in release
 mode, and a source change in the checkout is picked up by the next run. The
 commit recorded as each run's `caller_version` is the checkout's.
 
 ```bash
-../snp_caller_benchmark/scripts/run_join_per_sample.sh --help
+../snp_caller_benchmark/scripts/run_pop_var_caller.sh --help
 ```
 
 Besides managed mode the wrapper has a `run-pipeline` mode (one sample:
@@ -137,8 +137,8 @@ psps, then `call-from-psps`) and a `cohort-fit` mode, and passes anything else
 to `pop_var_caller` unchanged (raw mode, run in the checkout's directory, so
 give it `/workspace/...` paths).
 
-The no-DUST and no-BAQ ablations (`join_per_sample_no_dust`,
-`join_per_sample_no_dust_no_baq`) were retired on 2026-09-15: the rewritten
+The no-DUST and no-BAQ ablations (`pop_var_caller_no_dust`,
+`pop_var_caller_no_dust_no_baq`) were retired on 2026-09-15: the rewritten
 caller exposes no flag that disables BAQ or the complexity filter. Results
 written under those labels stay readable; the dashboards still name them.
 
@@ -153,7 +153,7 @@ Used by the population DeepVariant + GLnexus runner, inside the container:
 
 ## The repeat catalog
 
-join_per_sample segments the genome against a tandem-repeat catalog built from
+pop_var_caller segments the genome against a tandem-repeat catalog built from
 the exact reference it calls against. Build one per reference, once (under two
 minutes for GRCh38 at the default `--threads 1`, plus the first release build
 of pop_var_caller), and declare it as `references.<name>.repeat_catalog` in
@@ -163,7 +163,7 @@ study's `data/`.
 
 ```bash
 mkdir -p data/repeat_catalogs    # create the output directory first
-../snp_caller_benchmark/scripts/run_join_per_sample.sh repeat-catalog \
+../snp_caller_benchmark/scripts/run_pop_var_caller.sh repeat-catalog \
   --reference /workspace/source/genomes/<reference>.fa \
   --output /workspace/data/repeat_catalogs/<reference>.repeats.parquet
 ```

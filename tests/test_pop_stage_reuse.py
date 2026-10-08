@@ -43,7 +43,7 @@ CASES = {
         "deepvariant_glnexus",
         {"deepvariant_strategy": "chromosome_from_bed"},
     ),
-    "join_per_sample": ("join_per_sample", {}),
+    "pop_var_caller": ("pop_var_caller", {}),
 }
 GATK_LABELS = {
     ("combine_gvcfs", "chromosome_from_bed"): "gatk_combinegvcfs_by_chrom",
@@ -63,7 +63,7 @@ def _config(
     text = path.read_text(encoding="utf-8")
     gatk = text.index("  gatk:\n")
     deepvariant = text.index("  deepvariant_glnexus:\n")
-    join = text.index("  join_per_sample:\n")
+    join = text.index("  pop_var_caller:\n")
     gatk_block = (
         text[gatk:deepvariant]
         .replace("strategy: chromosome_from_bed", f"strategy: {gatk_strategy}")

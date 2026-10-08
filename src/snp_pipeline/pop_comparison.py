@@ -736,7 +736,7 @@ def _merge_caller_quality(rows: Sequence[dict[str, str]]) -> dict[str, str]:
     merged row whose quality rests on any estimate publishes none and says why.
 
     A caller that emits GQ is not affected: bcftools copies GQ to every split
-    row unchanged, which is why join_per_sample's cells at that site do not
+    row unchanged, which is why pop_var_caller's cells at that site do not
     move. The rule keys on gq_source for exactly that reason.
     """
     weakest = min(rows, key=lambda row: _quality_rank(row["gq"]))

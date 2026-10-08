@@ -22,7 +22,7 @@ from snp_pipeline import (
     pop_deepvariant_glnexus,
     pop_freebayes,
     pop_gatk,
-    pop_join_per_sample,
+    pop_pop_var_caller,
 )
 from snp_pipeline.errors import InputValidationError
 from snp_pipeline.population import (
@@ -106,12 +106,12 @@ def test_the_population_doc_documents_every_sample_table_column() -> None:
 def test_the_example_names_no_retired_caller_key() -> None:
     callers = _raw()["callers"]
 
-    assert "join_per_sample_high_fidelity" not in callers
-    assert "join_per_sample_low_fidelity" not in callers
-    assert not {"pileup_args", "var_calling_args"} & set(callers["join_per_sample"])
+    assert "pop_var_caller_high_fidelity" not in callers
+    assert "pop_var_caller_low_fidelity" not in callers
+    assert not {"pileup_args", "var_calling_args"} & set(callers["pop_var_caller"])
 
 
-@pytest.mark.parametrize("caller", ["freebayes", "gatk", "deepvariant_glnexus", "join_per_sample"])
+@pytest.mark.parametrize("caller", ["freebayes", "gatk", "deepvariant_glnexus", "pop_var_caller"])
 def test_every_runner_plans_from_the_example(tmp_path: Path, caller: str) -> None:
     """Each runner reads its own block and the runtime budget; a dry run under
     the configured outputs.root shows the example satisfies all of them."""
@@ -122,9 +122,9 @@ def test_every_runner_plans_from_the_example(tmp_path: Path, caller: str) -> Non
         "deepvariant_glnexus": pop_deepvariant_glnexus.run_deepvariant_glnexus_population,
     }
     options = {"output_dir": None, "dry_run": True, "validate_inputs": False}
-    if caller == "join_per_sample":
-        result = pop_join_per_sample.run_join_per_sample_population(
-            config, caller_key="join_per_sample", **options
+    if caller == "pop_var_caller":
+        result = pop_pop_var_caller.run_pop_var_caller_population(
+            config, caller_key="pop_var_caller", **options
         )
     else:
         result = runners[caller](config, **options)
@@ -166,7 +166,7 @@ def test_outputs_root_must_be_a_non_empty_string(tmp_path: Path) -> None:
         lambda raw: pop_freebayes._configured_output_dir(raw),
         lambda raw: pop_gatk._configured_output_dir(raw, caller_label="gatk_genomicsdb_by_chrom"),
         lambda raw: pop_deepvariant_glnexus._configured_output_dir(raw),
-        lambda raw: pop_join_per_sample._configured_output_dir(raw, "join_per_sample"),
+        lambda raw: pop_pop_var_caller._configured_output_dir(raw, "pop_var_caller"),
         lambda raw: pop_bundle._configured_output_root(raw),
     ],
 )

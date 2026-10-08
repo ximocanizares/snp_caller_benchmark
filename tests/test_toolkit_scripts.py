@@ -59,7 +59,7 @@ POPULATION_WRAPPERS = {
     "freebayes": ("run_freebayes.sh",),
     "gatk": ("run_gatk.sh",),
     "deepvariant_glnexus": ("run_deepvariant.sh", "run_glnexus.sh"),
-    "join_per_sample": ("run_join_per_sample.sh",),
+    "pop_var_caller": ("run_pop_var_caller.sh",),
 }
 
 
@@ -90,7 +90,7 @@ def _decoy_scripts(study: Path) -> None:
     scripts = study / "scripts"
     scripts.mkdir(exist_ok=True)
     for name in ("run_freebayes.sh", "run_gatk.sh", "run_deepvariant.sh",
-                 "run_join_per_sample.sh", "run_glnexus.sh", "run_caller.sh"):
+                 "run_pop_var_caller.sh", "run_glnexus.sh", "run_caller.sh"):
         decoy = scripts / name
         decoy.write_text("#!/usr/bin/env bash\necho decoy >&2\nexit 99\n", encoding="utf-8")
         decoy.chmod(0o755)
@@ -101,7 +101,7 @@ def _symlinked_scripts(study: Path) -> None:
     scripts = study / "scripts"
     scripts.mkdir(exist_ok=True)
     for name in ("run_freebayes.sh", "run_gatk.sh", "run_deepvariant.sh",
-                 "run_join_per_sample.sh", "run_glnexus.sh"):
+                 "run_pop_var_caller.sh", "run_glnexus.sh"):
         (scripts / name).symlink_to(TOOLKIT / "scripts" / name)
 
 
@@ -267,7 +267,7 @@ def test_the_command_line_fails_naming_a_script_it_lacks(
 
 
 _RELATIVE_WRAPPER = re.compile(
-    r"""["']\./scripts/run_(caller|freebayes|gatk|deepvariant|join_per_sample|glnexus)\.sh"""
+    r"""["']\./scripts/run_(caller|freebayes|gatk|deepvariant|pop_var_caller|glnexus)\.sh"""
 )
 
 
@@ -571,7 +571,7 @@ def _copied_toolkit(root: Path) -> Path:
     """The toolkit's scripts as another checkout of the same commit holds them."""
     (root / "scripts").mkdir(parents=True)
     for name in ("run_freebayes.sh", "run_gatk.sh", "run_deepvariant.sh",
-                 "run_join_per_sample.sh", "run_glnexus.sh", "run_caller.sh"):
+                 "run_pop_var_caller.sh", "run_glnexus.sh", "run_caller.sh"):
         copy = root / "scripts" / name
         copy.write_bytes((TOOLKIT / "scripts" / name).read_bytes())
         copy.chmod(0o755)
@@ -616,7 +616,7 @@ def test_a_wrapper_fingerprint_follows_content_not_size_or_mtime(
     [
         ("freebayes", "run_freebayes.sh"),
         ("gatk", "run_gatk.sh"),
-        ("join_per_sample", "run_join_per_sample.sh"),
+        ("pop_var_caller", "run_pop_var_caller.sh"),
     ],
 )
 def test_identical_wrappers_reuse_a_stage_and_an_edited_one_rebuilds_it(

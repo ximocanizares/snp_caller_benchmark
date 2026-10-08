@@ -1,12 +1,12 @@
-# Tracing join_per_sample's INDEL errors
+# Tracing pop_var_caller's INDEL errors
 
-Why join_per_sample got an INDEL wrong, for every hap.py INDEL FN and PASS FP
+Why pop_var_caller got an INDEL wrong, for every hap.py INDEL FN and PASS FP
 of one run: the builder re-runs the caller on the run's own inputs with its
 per-locus explanation switched on, and classifies each error site.
 
 ## Inputs
 
-- A benchmarked run of join_per_sample: an accuracy table whose sidecar
+- A benchmarked run of pop_var_caller: an accuracy table whose sidecar
   records the results layout ([giab_coverage_benchmark.md](giab_coverage_benchmark.md#the-results-layout)),
   and the run's bundles and hap.py outputs under it.
 - The samples' typed regions, built by the HipSTR loci build over the run's
@@ -17,17 +17,17 @@ per-locus explanation switched on, and classifies each error site.
   for a run over a BED no SSR benchmark types.
 - The machine configuration (`--config`).
 - The development container, running, mounting the working directory (the
-  study root) at `/workspace`, and mounting the join_per_sample_vcfs checkout
+  study root) at `/workspace`, and mounting the pop_var_caller checkout
   at the commit the run recorded as its `caller_version`, with no uncommitted
   changes and with `target/release/pop_var_caller` already built
-  (`TRACE_CALLER_NOT_BUILT` otherwise; any join_per_sample run builds it).
+  (`TRACE_CALLER_NOT_BUILT` otherwise; any pop_var_caller run builds it).
 
 ## Run
 
 From the study root, on the host:
 
 ```bash
-uv run python ../snp_caller_benchmark/scripts/build_join_per_sample_indel_fn_traces.py \
+uv run python ../snp_caller_benchmark/scripts/build_pop_var_caller_indel_fn_traces.py \
   --accuracy results/trio_benchmark/tables/accuracy.tsv \
   --coverage 300 --seed 42 \
   --ssr-run-config config/<ssr benchmark>.yaml
@@ -39,7 +39,7 @@ by `--run-id <run_id>`, with its own accuracy table and, when no SSR benchmark
 types its BED, `--loci-directory`:
 
 ```bash
-uv run python ../snp_caller_benchmark/scripts/build_join_per_sample_indel_fn_traces.py \
+uv run python ../snp_caller_benchmark/scripts/build_pop_var_caller_indel_fn_traces.py \
   --accuracy results/<run_id>/tables/accuracy.tsv \
   --run-id <run_id> \
   --loci-directory <loci directory>
@@ -66,12 +66,12 @@ caller's temporary files go to the container's `/tmp` and are removed.
 
 ## Outputs
 
-Under `results/diagnostics/join_per_sample_indel_errors/<cell>/` (the cell is
+Under `results/diagnostics/pop_var_caller_indel_errors/<cell>/` (the cell is
 e.g. `coverage_300x.seed42`, or the run id), or `--output-dir`:
-`join_per_sample_indel_errors.tsv` (one row per error),
-`join_per_sample_indel_error_explain_loci.tsv`,
-`join_per_sample_indel_error_inspect_psp.tsv`,
-`join_per_sample_indel_error_summary.tsv` and
-`join_per_sample_indel_error_cause_summary.tsv`, each with a `.metadata.json`
+`pop_var_caller_indel_errors.tsv` (one row per error),
+`pop_var_caller_indel_error_explain_loci.tsv`,
+`pop_var_caller_indel_error_inspect_psp.tsv`,
+`pop_var_caller_indel_error_summary.tsv` and
+`pop_var_caller_indel_error_cause_summary.tsv`, each with a `.metadata.json`
 sidecar hashing every input it was built from. `--container` and `--engine`
 name the development container and the container engine.

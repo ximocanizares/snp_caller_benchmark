@@ -113,7 +113,7 @@ def checkout_state(repository: Path, *, run: Reader | None = None) -> dict[str, 
 
     Untracked files do not count, as with ``git describe --dirty`` and the
     image label scripts/container.sh writes. The development container builds
-    join_per_sample from the checkout it mounts, so this is how a stage names
+    pop_var_caller from the checkout it mounts, so this is how a stage names
     the caller it ran; the reader keeps each stage's own error code.
     """
     read = _reader(run)

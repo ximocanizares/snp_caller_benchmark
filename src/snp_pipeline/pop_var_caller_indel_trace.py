@@ -1,4 +1,4 @@
-"""Trace join_per_sample's INDEL errors in one benchmark run back through the caller.
+"""Trace pop_var_caller's INDEL errors in one benchmark run back through the caller.
 
 For each sample of a run -- a cell of the coverage benchmark, or a run of its
 own such as the trio_common_100 cohort -- this:
@@ -21,7 +21,7 @@ own such as the trio_common_100 cohort -- this:
 Nothing is written until every sample has been read, re-run and checked.
 
 The caller runs in the development container, through ``podman exec``, from
-the checkout it mounts at /opt/join_per_sample_vcfs; that checkout must be at
+the checkout it mounts at /opt/pop_var_caller; that checkout must be at
 the commit the run recorded. Its temporary files go to the container's /tmp
 and are removed afterwards.
 """
@@ -59,7 +59,7 @@ from snp_pipeline.dev_container import (
 )
 from snp_pipeline.errors import CallerExecutionError, InputValidationError, PipelineError
 from snp_pipeline.hipstr_loci import toolkit_revision
-from snp_pipeline.project_config import JOIN_REPO_CONTAINER_PATH, load_machine_config
+from snp_pipeline.project_config import POP_VAR_CALLER_REPO_CONTAINER_PATH, load_machine_config
 from snp_pipeline.ssr_benchmark import (
     FastaReference,
     InputLedger,
@@ -69,21 +69,21 @@ from snp_pipeline.ssr_benchmark import (
 )
 from snp_pipeline.ssr_genotypes import EventPlacer, StratumIndex
 
-CALLER = "join_per_sample"
+CALLER = "pop_var_caller"
 CONTAINER_NAME = "snp-pipeline-dev"
 CONTAINER_WORKSPACE = "/workspace"
-CONTAINER_BINARY = f"{JOIN_REPO_CONTAINER_PATH}/target/release/pop_var_caller"
-CONTAINER_TEMP_PREFIX = "/tmp/jps-indel-trace."
-RUN_PIPELINE_WRAPPER = "run_join_per_sample.sh"
-DEFAULT_OUTPUT_DIRECTORY = Path("results") / "diagnostics" / "join_per_sample_indel_errors"
+CONTAINER_BINARY = f"{POP_VAR_CALLER_REPO_CONTAINER_PATH}/target/release/pop_var_caller"
+CONTAINER_TEMP_PREFIX = "/tmp/pop-var-caller-indel-trace."
+RUN_PIPELINE_WRAPPER = "run_pop_var_caller.sh"
+DEFAULT_OUTPUT_DIRECTORY = Path("results") / "diagnostics" / "pop_var_caller_indel_errors"
 STDERR_KEPT_CHARACTERS = 2000
 
 TABLE_FILES = {
-    "errors": "join_per_sample_indel_errors.tsv",
-    "explain": "join_per_sample_indel_error_explain_loci.tsv",
-    "psp": "join_per_sample_indel_error_inspect_psp.tsv",
-    "summary": "join_per_sample_indel_error_summary.tsv",
-    "cause_summary": "join_per_sample_indel_error_cause_summary.tsv",
+    "errors": "pop_var_caller_indel_errors.tsv",
+    "explain": "pop_var_caller_indel_error_explain_loci.tsv",
+    "psp": "pop_var_caller_indel_error_inspect_psp.tsv",
+    "summary": "pop_var_caller_indel_error_summary.tsv",
+    "cause_summary": "pop_var_caller_indel_error_cause_summary.tsv",
 }
 TABLE_SCHEMAS = {
     "errors": (trace.ERRORS_SCHEMA_VERSION, trace.ERRORS_COLUMNS),
@@ -103,7 +103,7 @@ def _invalid(message: str, code: str, **context: object) -> InputValidationError
 
 @dataclass(frozen=True)
 class RunPipelineArguments:
-    """What ``run_join_per_sample.sh run-pipeline`` was given, as that script reads it."""
+    """What ``run_pop_var_caller.sh run-pipeline`` was given, as that script reads it."""
 
     reference: str
     catalog: str
@@ -127,7 +127,7 @@ _VALUE_OPTIONS = {
 
 
 def parse_run_pipeline_command(command: Sequence[str]) -> RunPipelineArguments:
-    """Read a run's executed command the way scripts/run_join_per_sample.sh does.
+    """Read a run's executed command the way scripts/run_pop_var_caller.sh does.
 
     The wrapper's own options go to generate-psps and call-from-psps; anything
     else it hands to call-from-psps unchanged, and so does the re-run.
@@ -531,12 +531,13 @@ def prepare_caller(
         container_workspace=CONTAINER_WORKSPACE,
         consequence="every psp and reference the re-run is handed would name a missing file",
     )
-    repository = mount_source(mounts, JOIN_REPO_CONTAINER_PATH)  # type: ignore[arg-type]
+    repository = mount_source(mounts, POP_VAR_CALLER_REPO_CONTAINER_PATH)  # type: ignore[arg-type]
     if repository is None:
         raise _invalid(
-            f"Container {runner.container} mounts nothing at {JOIN_REPO_CONTAINER_PATH}, so "
-            "there is no pop_var_caller checkout to re-run the calls with. Declare "
-            "container.join_repo in config/machine.local.yaml and recreate the container.",
+            f"Container {runner.container} mounts nothing at "
+            f"{POP_VAR_CALLER_REPO_CONTAINER_PATH}, so there is no pop_var_caller checkout to "
+            "re-run the calls with. Declare container.pop_var_caller_repo in "
+            "config/machine.local.yaml and recreate the container.",
             "TRACE_CALLER_NOT_MOUNTED",
             container=runner.container,
         )
@@ -930,10 +931,10 @@ def write_tables(
         lines += ["\t".join(str(row[column]) for column in columns) for row in rows]
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         metadata = {
-            "artifact_type": f"join_per_sample_indel_error_{name}_table",
+            "artifact_type": f"pop_var_caller_indel_error_{name}_table",
             "schema_version": schema_version,
             "row_count": len(rows),
-            "generator": "snp_pipeline.join_per_sample_indel_trace",
+            "generator": "snp_pipeline.pop_var_caller_indel_trace",
             "generated_at_utc": generated,
             "command": list(command),
             RESULTS_LAYOUT_KEY: result.layout.as_record(),
@@ -963,7 +964,7 @@ def data_relative_directory(value: str) -> Path:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Trace join_per_sample's hap.py INDEL errors in one run through the caller: "
+            "Trace pop_var_caller's hap.py INDEL errors in one run through the caller: "
             "re-run call-from-psps with --explain-loci on the run's own psps and "
             "arguments, run inspect-psp, and classify each error site. Run from the "
             "study root, on the host; the caller runs in the development container."

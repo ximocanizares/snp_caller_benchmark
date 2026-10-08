@@ -303,7 +303,7 @@ def collect_run_versions(
     a row resolves to exactly one bundle or to a reason it could not. The
     revision is pinned to the bundle rather than to the caller label because
     one label legitimately spans several binaries: this project's own archive
-    holds `join_per_sample` runs of the coverage matrix and of the
+    holds `pop_var_caller` runs of the coverage matrix and of the
     full-coverage arm made months apart.
     """
     results_root = Path(results_root)
@@ -492,7 +492,7 @@ def write_comparison_table(
 
 # The prepared dashboards draw one series per caller label. The previous binary
 # therefore arrives as a label of its own rather than as a second version of
-# `join_per_sample`: one line cannot stand for two binaries any more than one
+# `pop_var_caller`: one line cannot stand for two binaries any more than one
 # table row can.
 BASELINE_CALLER_SUFFIX = "_previous"
 

@@ -7,10 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from snp_pipeline import pop_join_per_sample
+from snp_pipeline import pop_pop_var_caller
 from snp_pipeline.errors import InputValidationError
 from snp_pipeline.pop_caller_provenance import CallerProvenance
-from snp_pipeline.pop_join_per_sample import run_join_per_sample_population
+from snp_pipeline.pop_pop_var_caller import run_pop_var_caller_population
 from snp_pipeline.population import load_population_config
 
 # The caller the internal stage tests run under; a run measures it.
@@ -19,19 +19,19 @@ CALLER = CallerProvenance(
     container_image="localhost/snp-pipeline:test",
     container_image_id="0" * 64,
     container_image_digest="sha256:" + "d" * 64,
-    caller_checkout="/path/to/join_per_sample_vcfs",
+    caller_checkout="/path/to/pop_var_caller",
     caller_tree_dirty=False,
 )
 
 
-def test_join_per_sample_dry_run_plans_walk_fit_call(tmp_path: Path) -> None:
+def test_pop_var_caller_dry_run_plans_walk_fit_call(tmp_path: Path) -> None:
     config_path = _write_population_config(tmp_path)
     config = load_population_config(config_path, project_root=tmp_path)
-    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
+    output_dir = tmp_path / "results" / "callers" / "pop_var_caller"
 
-    result = run_join_per_sample_population(
+    result = run_pop_var_caller_population(
         config,
-        caller_key="join_per_sample",
+        caller_key="pop_var_caller",
         output_dir=output_dir,
         dry_run=True,
         validate_inputs=False,
@@ -56,14 +56,14 @@ def test_join_per_sample_dry_run_plans_walk_fit_call(tmp_path: Path) -> None:
     assert "var-calling" not in command
 
     manifest = json.loads((output_dir / "run_manifest.json").read_text(encoding="utf-8"))
-    assert manifest["caller"] == "join_per_sample"
-    assert manifest["caller_engine"] == "join_per_sample"
+    assert manifest["caller"] == "pop_var_caller"
+    assert manifest["caller_engine"] == "pop_var_caller"
     assert manifest["parameter_source"] == "cohort_fit"
     assert manifest["sample_count"] == 2
     assert (output_dir / "normalized.vcf.gz").exists()
 
     runtime = (output_dir / "runtime.tsv").read_text(encoding="utf-8")
-    assert "join_per_sample\tjoin_per_sample\tgenerate-psps\tS1" in runtime
+    assert "pop_var_caller\tpop_var_caller\tgenerate-psps\tS1" in runtime
 
 
 def test_call_from_psps_carries_no_regions(tmp_path: Path) -> None:
@@ -71,11 +71,11 @@ def test_call_from_psps_carries_no_regions(tmp_path: Path) -> None:
     unless every file agrees, so the calling stage must not restate regions."""
     config_path = _write_population_config(tmp_path)
     config = load_population_config(config_path, project_root=tmp_path)
-    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
+    output_dir = tmp_path / "results" / "callers" / "pop_var_caller"
 
-    run_join_per_sample_population(
+    run_pop_var_caller_population(
         config,
-        caller_key="join_per_sample",
+        caller_key="pop_var_caller",
         output_dir=output_dir,
         dry_run=True,
         validate_inputs=False,
@@ -89,15 +89,15 @@ def test_call_from_psps_carries_no_regions(tmp_path: Path) -> None:
     assert "--regions" not in call_line
 
 
-def test_join_per_sample_requires_a_repeat_catalog(tmp_path: Path) -> None:
+def test_pop_var_caller_requires_a_repeat_catalog(tmp_path: Path) -> None:
     config_path = _write_population_config(tmp_path)
     config = load_population_config(config_path, project_root=tmp_path)
     stripped = dataclasses.replace(config, repeat_catalog=None)
 
     with pytest.raises(InputValidationError) as raised:
-        run_join_per_sample_population(
+        run_pop_var_caller_population(
             stripped,
-            caller_key="join_per_sample",
+            caller_key="pop_var_caller",
             output_dir=tmp_path / "out",
             dry_run=True,
             validate_inputs=False,
@@ -106,7 +106,7 @@ def test_join_per_sample_requires_a_repeat_catalog(tmp_path: Path) -> None:
     assert raised.value.code == "CALLER_INPUT_MISSING"
 
 
-def test_join_per_sample_rejects_psp_parallelism_over_thread_budget(tmp_path: Path) -> None:
+def test_pop_var_caller_rejects_psp_parallelism_over_thread_budget(tmp_path: Path) -> None:
     config_path = _write_population_config(
         tmp_path,
         high_fidelity_extra=(
@@ -124,15 +124,15 @@ def test_join_per_sample_rejects_psp_parallelism_over_thread_budget(tmp_path: Pa
     config = load_population_config(config_path, project_root=tmp_path)
 
     with pytest.raises(InputValidationError) as exc_info:
-        run_join_per_sample_population(
+        run_pop_var_caller_population(
             config,
-            caller_key="join_per_sample",
-            output_dir=tmp_path / "results" / "callers" / "join_per_sample",
+            caller_key="pop_var_caller",
+            output_dir=tmp_path / "results" / "callers" / "pop_var_caller",
             dry_run=True,
             validate_inputs=False,
         )
 
-    assert exc_info.value.code == "IBS_JOIN_PER_SAMPLE_THREAD_BUDGET_EXCEEDED"
+    assert exc_info.value.code == "IBS_POP_VAR_CALLER_THREAD_BUDGET_EXCEEDED"
 
 
 def test_cli_skip_input_validation_disables_sample_file_checks(
@@ -145,15 +145,15 @@ def test_cli_skip_input_validation_disables_sample_file_checks(
         observed["validate_files"] = validate_files
         raise RuntimeError("stop after config load")
 
-    monkeypatch.setattr(pop_join_per_sample, "load_population_config", fake_load)
+    monkeypatch.setattr(pop_pop_var_caller, "load_population_config", fake_load)
 
     with pytest.raises(RuntimeError, match="stop after config load"):
-        pop_join_per_sample.main(
+        pop_pop_var_caller.main(
             [
                 "--config",
                 "config/call-only.yaml",
                 "--caller",
-                "join_per_sample",
+                "pop_var_caller",
                 "--skip-input-validation",
             ]
         )
@@ -220,8 +220,8 @@ def _write_population_config(
         "inputs:\n"
         f"  sample_table: {samples}\n"
         "callers:\n"
-        "  join_per_sample:\n"
-        "    label: join_per_sample\n"
+        "  pop_var_caller:\n"
+        "    label: pop_var_caller\n"
         "    mode: cohort\n"
         "    psp_args: []\n"
         "    fit_args: []\n"
@@ -237,14 +237,14 @@ def _write_population_config(
     return config
 
 
-def test_join_per_sample_is_a_canonical_pop_caller() -> None:
+def test_pop_var_caller_is_a_canonical_pop_caller() -> None:
     """The fidelity pair named configurations of the previous caller: `low`
     was the no-BAQ/no-complexity ablation, which the rewritten caller cannot
     express. New runs use one unqualified arm. The old labels stay in the list
     so archived results remain readable."""
     from snp_pipeline.population import CANONICAL_POP_CALLERS
 
-    assert "join_per_sample" in CANONICAL_POP_CALLERS
+    assert "pop_var_caller" in CANONICAL_POP_CALLERS
 
 
 def test_every_cohort_stage_is_executed(monkeypatch) -> None:
@@ -252,19 +252,19 @@ def test_every_cohort_stage_is_executed(monkeypatch) -> None:
     VCF, and the failure surfaces far downstream as a missing output rather
     than as the skipped stage it is."""
     planned = [
-        pop_join_per_sample._PlannedStage(
+        pop_pop_var_caller._PlannedStage(
             stage="generate-psps", sample_id="S1", output_path=Path("s1.psp"), command=("x",)
         ),
-        pop_join_per_sample._PlannedStage(
+        pop_pop_var_caller._PlannedStage(
             stage="generate-psps", sample_id="S2", output_path=Path("s2.psp"), command=("x",)
         ),
-        pop_join_per_sample._PlannedStage(
+        pop_pop_var_caller._PlannedStage(
             stage="estimate-parameters",
             sample_id=None,
             output_path=Path("parameters.toml"),
             command=("x",),
         ),
-        pop_join_per_sample._PlannedStage(
+        pop_pop_var_caller._PlannedStage(
             stage="call-from-psps",
             sample_id=None,
             output_path=Path("raw.vcf.gz"),
@@ -275,7 +275,7 @@ def test_every_cohort_stage_is_executed(monkeypatch) -> None:
 
     def record(*, config, output_dir, stage, force, telemetry_interval, provenance):
         executed.append(stage.stage)
-        return pop_join_per_sample.JoinPerSampleStageResult(
+        return pop_pop_var_caller.PopVarCallerStageResult(
             stage=stage.stage,
             sample_id=stage.sample_id,
             output_path=stage.output_path,
@@ -286,8 +286,8 @@ def test_every_cohort_stage_is_executed(monkeypatch) -> None:
             skipped=False,
         )
 
-    monkeypatch.setattr(pop_join_per_sample, "_run_stage", record)
-    budget = pop_join_per_sample.JoinPerSampleExecutionBudget(
+    monkeypatch.setattr(pop_pop_var_caller, "_run_stage", record)
+    budget = pop_pop_var_caller.PopVarCallerExecutionBudget(
         configured_jobs=2,
         jobs=2,
         threads_per_job=1,
@@ -295,7 +295,7 @@ def test_every_cohort_stage_is_executed(monkeypatch) -> None:
         memory_per_job_gb=1.0,
         max_memory_gb=2.0,
     )
-    pop_join_per_sample._run_stages(
+    pop_pop_var_caller._run_stages(
         config=None,
         output_dir=Path("out"),
         stages=planned,
@@ -329,20 +329,20 @@ def test_a_reused_stage_reports_what_it_cost_when_it_ran(tmp_path: Path, monkeyp
 
     output_path = tmp_path / "s1.psp"
     output_path.write_text("psp\n", encoding="ascii")
-    stage = pop_join_per_sample._PlannedStage(
+    stage = pop_pop_var_caller._PlannedStage(
         stage="generate-psps",
         sample_id="S1",
         output_path=output_path,
         command=("pop_var_caller", "generate-psps"),
     )
     config = SimpleNamespace(project_root=tmp_path)
-    monkeypatch.setattr(pop_join_per_sample, "_stage_input_paths", lambda **_: ())
+    monkeypatch.setattr(pop_pop_var_caller, "_stage_input_paths", lambda **_: ())
 
     fingerprint = build_pop_dependency_fingerprint(
         command=stage.command,
         input_paths=(),
         parameters={
-            "caller_engine": "join_per_sample",
+            "caller_engine": "pop_var_caller",
             "stage": stage.stage,
             "sample_id": stage.sample_id,
             "index_output": stage.index_output,
@@ -357,7 +357,7 @@ def test_a_reused_stage_reports_what_it_cost_when_it_ran(tmp_path: Path, monkeyp
         runtime_seconds=987.0,
     )
 
-    result = pop_join_per_sample._run_stage(
+    result = pop_pop_var_caller._run_stage(
         config=config,
         output_dir=tmp_path,
         stage=stage,
@@ -372,7 +372,7 @@ def test_a_reused_stage_reports_what_it_cost_when_it_ran(tmp_path: Path, monkeyp
 
 def test_an_unknown_runtime_is_written_as_a_blank_cell(tmp_path: Path) -> None:
     """Blank, not zero. A consumer that sees 0.0 cannot tell it from a fast stage."""
-    result = pop_join_per_sample.JoinPerSampleStageResult(
+    result = pop_pop_var_caller.PopVarCallerStageResult(
         stage="generate-psps",
         sample_id="S1",
         output_path=tmp_path / "s1.psp",
@@ -384,10 +384,10 @@ def test_an_unknown_runtime_is_written_as_a_blank_cell(tmp_path: Path) -> None:
     )
     runtime_tsv = tmp_path / "runtime.tsv"
 
-    pop_join_per_sample._write_runtime_tsv(
+    pop_pop_var_caller._write_runtime_tsv(
         runtime_tsv,
         [result],
-        caller_key="join_per_sample_high_fidelity",
+        caller_key="pop_var_caller_high_fidelity",
         config=SimpleNamespace(project_root=tmp_path),
     )
 
@@ -406,12 +406,12 @@ def test_the_failing_walk_is_what_the_run_reports_whatever_order_walks_finish_in
     from concurrent.futures import wait
 
     planned = [
-        pop_join_per_sample._PlannedStage(
+        pop_pop_var_caller._PlannedStage(
             stage="generate-psps", sample_id=sample, output_path=Path(f"{sample}.psp"), command=("x",)
         )
         for sample in ("S1", "S2")
     ] + [
-        pop_join_per_sample._PlannedStage(
+        pop_pop_var_caller._PlannedStage(
             stage=stage, sample_id=None, output_path=Path(stage), command=("x",)
         )
         for stage in ("estimate-parameters", "call-from-psps")
@@ -424,9 +424,9 @@ def test_the_failing_walk_is_what_the_run_reports_whatever_order_walks_finish_in
         wait(futures)
         yield from reversed(list(futures))
 
-    monkeypatch.setattr(pop_join_per_sample, "_run_stage", walk)
-    monkeypatch.setattr(pop_join_per_sample, "as_completed", last_submitted_first)
-    budget = pop_join_per_sample.JoinPerSampleExecutionBudget(
+    monkeypatch.setattr(pop_pop_var_caller, "_run_stage", walk)
+    monkeypatch.setattr(pop_pop_var_caller, "as_completed", last_submitted_first)
+    budget = pop_pop_var_caller.PopVarCallerExecutionBudget(
         configured_jobs=1,
         jobs=1,
         threads_per_job=1,
@@ -436,7 +436,7 @@ def test_the_failing_walk_is_what_the_run_reports_whatever_order_walks_finish_in
     )
 
     with pytest.raises(RuntimeError, match="S1 was killed"):
-        pop_join_per_sample._run_stages(
+        pop_pop_var_caller._run_stages(
             config=None,
             output_dir=Path("out"),
             stages=planned,

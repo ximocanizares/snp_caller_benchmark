@@ -16,7 +16,7 @@ from snp_pipeline import dev_container
 from snp_pipeline.errors import CallerExecutionError, InputValidationError
 from snp_pipeline.pop_caller_provenance import (
     CallerProvenance,
-    join_checkout_command,
+    pop_var_caller_checkout_command,
     measure_caller_provenance,
     provenance_metadata,
     require_unchanged_checkout,
@@ -60,7 +60,7 @@ from snp_pipeline.toolkit_scripts import ToolkitScript, caller_wrapper, recorded
 # v3: the run records the caller it ran -- caller_version, the commit of the
 # checkout the container mounts; caller_tree_dirty; caller_checkout -- and the
 # container_image, _id and _digest it ran in. A v2 manifest names neither.
-RUN_SCHEMA_VERSION = "ibs-join-per-sample-population-run-v3"
+RUN_SCHEMA_VERSION = "ibs-pop-var-caller-population-run-v3"
 # Run once, in the checkout, before any stage. `rustup show active-toolchain`
 # names, and on the rustups that do so installs, the toolchain
 # rust-toolchain.toml pins; where it does not, the build installs it through
@@ -70,20 +70,20 @@ RUN_SCHEMA_VERSION = "ibs-join-per-sample-population-run-v3"
 # Cargo.lock, a tracked file: it fails saying the lock file needs updating
 # rather than dirtying the checkout the run is about to name. --quiet keeps
 # cargo's progress lines out of the error a failure carries.
-JOIN_TOOLCHAIN_PREPARATION = (
+POP_VAR_CALLER_TOOLCHAIN_PREPARATION = (
     "rustup show active-toolchain && cargo build --release --locked --quiet --bin pop_var_caller"
 )
 # A toolchain download and a release build from scratch take minutes; an hour
 # says something is stuck rather than slow.
-JOIN_TOOLCHAIN_PREPARATION_TIMEOUT_SECONDS = 3600
+POP_VAR_CALLER_TOOLCHAIN_PREPARATION_TIMEOUT_SECONDS = 3600
 # One arm. The fidelity pair named configurations of the previous caller —
 # `low` being its no-BAQ/no-complexity-filter ablation — and the rewritten
 # caller expresses neither.
-SUPPORTED_CALLERS = ("join_per_sample",)
+SUPPORTED_CALLERS = ("pop_var_caller",)
 
 
 @dataclass(frozen=True)
-class JoinPerSampleStageResult:
+class PopVarCallerStageResult:
     stage: str
     sample_id: str | None
     output_path: Path
@@ -95,19 +95,19 @@ class JoinPerSampleStageResult:
 
 
 @dataclass(frozen=True)
-class JoinPerSampleRunResult:
+class PopVarCallerRunResult:
     caller_key: str
     output_dir: Path
     output_vcf: Path
     output_index: Path
     normalized_vcf: Path
     normalized_index: Path
-    stages: tuple[JoinPerSampleStageResult, ...]
+    stages: tuple[PopVarCallerStageResult, ...]
     dry_run: bool
 
 
 @dataclass(frozen=True)
-class JoinPerSampleExecutionBudget:
+class PopVarCallerExecutionBudget:
     configured_jobs: int
     jobs: int
     threads_per_job: int
@@ -132,7 +132,7 @@ class _PlannedStage:
         return tuple(recorded_command(self.command))
 
 
-def run_join_per_sample_population(
+def run_pop_var_caller_population(
     config: PopulationConfig,
     *,
     caller_key: str,
@@ -140,14 +140,14 @@ def run_join_per_sample_population(
     dry_run: bool = False,
     force: bool = False,
     validate_inputs: bool = True,
-) -> JoinPerSampleRunResult:
-    """Run population join_per_sample calling from per-sample PSP files.
+) -> PopVarCallerRunResult:
+    """Run population pop_var_caller calling from per-sample PSP files.
 
     Under the lock every managed caller run takes, from before the caller is
     measured until the manifest is written; a dry run takes it too.
     """
     with caller_execution_lock(config.project_root):
-        return _run_join_per_sample_population(
+        return _run_pop_var_caller_population(
             config,
             caller_key=caller_key,
             output_dir=output_dir,
@@ -157,7 +157,7 @@ def run_join_per_sample_population(
         )
 
 
-def _run_join_per_sample_population(
+def _run_pop_var_caller_population(
     config: PopulationConfig,
     *,
     caller_key: str,
@@ -165,7 +165,7 @@ def _run_join_per_sample_population(
     dry_run: bool,
     force: bool,
     validate_inputs: bool,
-) -> JoinPerSampleRunResult:
+) -> PopVarCallerRunResult:
     caller_config = _caller_config(config.raw, caller_key)
     validate_configured_pop_caller_label(
         caller_config.get("label"),
@@ -184,7 +184,7 @@ def _run_join_per_sample_population(
     provenance = (
         None
         if dry_run
-        else measure_caller_provenance("join_per_sample", workspace=config.project_root)
+        else measure_caller_provenance("pop_var_caller", workspace=config.project_root)
     )
     run_output_dir = caller_run_directory(
         config, output_dir or _configured_output_dir(config.raw, caller_key)
@@ -197,7 +197,7 @@ def _run_join_per_sample_population(
         validate_truth_vcf_genotype_states(config)
 
     if provenance is not None:
-        _prepare_join_toolchain()
+        _prepare_pop_var_caller_toolchain()
         _require_the_preparation_left_the_checkout(provenance)
         # Validated and prepared, about to write: only now is the dry run's
         # manifest no longer the directory's.
@@ -269,7 +269,7 @@ def _run_join_per_sample_population(
     _write_runtime_tsv(
         run_output_dir / "runtime.tsv", results, caller_key=caller_key, config=config
     )
-    return JoinPerSampleRunResult(
+    return PopVarCallerRunResult(
         caller_key=caller_key,
         output_dir=run_output_dir,
         output_vcf=final_vcf,
@@ -293,19 +293,19 @@ def _require_the_preparation_left_the_checkout(provenance: CallerProvenance) -> 
     try:
         require_unchanged_checkout(provenance)
     except CallerExecutionError as exc:
-        if exc.code != "JOIN_CHECKOUT_CHANGED_DURING_RUN":
+        if exc.code != "POP_VAR_CALLER_CHECKOUT_CHANGED_DURING_RUN":
             raise
         raise CallerExecutionError(
-            "The toolchain preparation itself changed the join_per_sample checkout, so no "
-            f"stage was run. {exc} Find what the preparation (`{JOIN_TOOLCHAIN_PREPARATION}`) "
-            "writes into tracked files -- git status in the checkout shows it -- and fix it "
-            "there.",
-            code="JOIN_TOOLCHAIN_PREPARATION_CHANGED_CHECKOUT",
+            "The toolchain preparation itself changed the pop_var_caller checkout, so no "
+            f"stage was run. {exc} Find what the preparation "
+            f"(`{POP_VAR_CALLER_TOOLCHAIN_PREPARATION}`) writes into tracked files -- git "
+            "status in the checkout shows it -- and fix it there.",
+            code="POP_VAR_CALLER_TOOLCHAIN_PREPARATION_CHANGED_CHECKOUT",
             context=exc.context,
         ) from exc
 
 
-def _prepare_join_toolchain() -> None:
+def _prepare_pop_var_caller_toolchain() -> None:
     """Install the pinned toolchain and build pop_var_caller once, before any stage.
 
     Every stage runs `cargo run`, and the walks run in parallel. In a container
@@ -317,9 +317,9 @@ def _prepare_join_toolchain() -> None:
     the binary built. It runs before anything is written or fingerprinted, so a
     failure leaves the output directory as it was.
     """
-    command = join_checkout_command(JOIN_TOOLCHAIN_PREPARATION)
+    command = pop_var_caller_checkout_command(POP_VAR_CALLER_TOOLCHAIN_PREPARATION)
     print(
-        "Preparing join_per_sample: installing the pinned toolchain and building "
+        "Preparing pop_var_caller: installing the pinned toolchain and building "
         "pop_var_caller once, before the stages.",
         file=sys.stderr,
         flush=True,
@@ -327,16 +327,16 @@ def _prepare_join_toolchain() -> None:
     try:
         dev_container.run_podman(
             command,
-            what="install join_per_sample's toolchain and build pop_var_caller",
-            timeout=JOIN_TOOLCHAIN_PREPARATION_TIMEOUT_SECONDS,
+            what="install pop_var_caller's toolchain and build pop_var_caller",
+            timeout=POP_VAR_CALLER_TOOLCHAIN_PREPARATION_TIMEOUT_SECONDS,
         )
     except InputValidationError as exc:
         raise CallerExecutionError(
-            f"Preparing join_per_sample failed, so no stage was run. Installing the "
+            f"Preparing pop_var_caller failed, so no stage was run. Installing the "
             f"toolchain the checkout's rust-toolchain.toml pins (`rustup show "
             f"active-toolchain`) or building pop_var_caller (`cargo build --release "
             f"--bin pop_var_caller`) did not succeed: {exc}",
-            code="JOIN_TOOLCHAIN_PREPARATION_FAILED",
+            code="POP_VAR_CALLER_TOOLCHAIN_PREPARATION_FAILED",
             context={"command": command},
         ) from exc
 
@@ -433,11 +433,11 @@ def _build_stages(
 def _require_catalog(config: PopulationConfig) -> Path:
     if config.repeat_catalog is None:
         raise InputValidationError(
-            "join_per_sample requires reference.repeat_catalog. Build it with "
+            "pop_var_caller requires reference.repeat_catalog. Build it with "
             "`pop_var_caller repeat-catalog --reference <reference>`; a catalog "
             "built under different repeat criteria changes every call.",
             code="CALLER_INPUT_MISSING",
-            context={"caller": "join_per_sample", "field": "reference.repeat_catalog"},
+            context={"caller": "pop_var_caller", "field": "reference.repeat_catalog"},
         )
     return config.repeat_catalog
 
@@ -455,7 +455,7 @@ def _build_generate_psps_command(
     over cores; the caller itself offers no thread knob here.
     """
     command = [
-        str(caller_wrapper("join_per_sample").path),
+        str(caller_wrapper("pop_var_caller").path),
         "generate-psps",
         "--reference",
         _container_path(config, config.reference_fasta),
@@ -486,7 +486,7 @@ def _build_estimate_parameters_command(
     here and not in a single-sample run.
     """
     command = [
-        str(caller_wrapper("join_per_sample").path),
+        str(caller_wrapper("pop_var_caller").path),
         "estimate-parameters",
         "--reference",
         _container_path(config, config.reference_fasta),
@@ -517,7 +517,7 @@ def _build_call_from_psps_command(
     what gets called.
     """
     command = [
-        str(caller_wrapper("join_per_sample").path),
+        str(caller_wrapper("pop_var_caller").path),
         "call-from-psps",
         "--reference",
         _container_path(config, config.reference_fasta),
@@ -542,9 +542,9 @@ def _run_stages(
     stages: list[_PlannedStage],
     force: bool,
     telemetry_interval: float,
-    budget: JoinPerSampleExecutionBudget,
+    budget: PopVarCallerExecutionBudget,
     provenance: CallerProvenance,
-) -> list[JoinPerSampleStageResult]:
+) -> list[PopVarCallerStageResult]:
     pileup_stages = [stage for stage in stages if stage.stage == "generate-psps"]
     # The fit and the call are cohort-wide and ordered: the call scores with
     # what the fit wrote, so they never overlap and never run in parallel.
@@ -555,11 +555,11 @@ def _run_stages(
     ]
     if [stage.stage for stage in cohort_stages] != ["estimate-parameters", "call-from-psps"]:
         raise AssertionError(
-            "join_per_sample population run must plan exactly one fit followed "
+            "pop_var_caller population run must plan exactly one fit followed "
             "by one cohort call."
         )
 
-    results_by_sample: dict[str | None, JoinPerSampleStageResult] = {}
+    results_by_sample: dict[str | None, PopVarCallerStageResult] = {}
     # Set by the first walk that fails -- a refused checkout above all -- in
     # its own worker, before that worker takes the next walk, so no walk queued
     # behind it is started. A cohort can queue hours of walks; each would only
@@ -567,7 +567,7 @@ def _run_stages(
     # name. Walks already running finish, under their own checks.
     stopped = threading.Event()
 
-    def walk(stage: _PlannedStage) -> JoinPerSampleStageResult | None:
+    def walk(stage: _PlannedStage) -> PopVarCallerStageResult | None:
         if stopped.is_set():
             return None
         try:
@@ -625,7 +625,7 @@ def _run_stage(
     force: bool,
     telemetry_interval: float,
     provenance: CallerProvenance,
-) -> JoinPerSampleStageResult:
+) -> PopVarCallerStageResult:
     output_index = Path(f"{stage.output_path}.tbi")
     output_paths = (
         (stage.output_path, output_index)
@@ -636,7 +636,7 @@ def _run_stage(
         command=stage.recorded,
         input_paths=_stage_input_paths(config=config, stage=stage),
         parameters={
-            "caller_engine": POP_CALLER_ENGINE_LABELS["join_per_sample"],
+            "caller_engine": POP_CALLER_ENGINE_LABELS["pop_var_caller"],
             "stage": stage.stage,
             "sample_id": stage.sample_id,
             "index_output": stage.index_output,
@@ -692,8 +692,8 @@ def _run_stage(
     runtime_seconds = completed.telemetry.duration_seconds
     if completed.exit_code != 0:
         raise CallerExecutionError(
-            f"join_per_sample {stage.stage} failed.",
-            code="IBS_JOIN_PER_SAMPLE_STAGE_FAILED",
+            f"pop_var_caller {stage.stage} failed.",
+            code="IBS_POP_VAR_CALLER_STAGE_FAILED",
             context={
                 "stage": stage.stage,
                 "sample_id": stage.sample_id,
@@ -705,7 +705,7 @@ def _run_stage(
         _run_checked(
             ["tabix", "-f", "-p", "vcf", _project_path(config, stage.output_path)],
             cwd=config.project_root,
-            code="IBS_JOIN_PER_SAMPLE_INDEX_FAILED",
+            code="IBS_POP_VAR_CALLER_INDEX_FAILED",
             context={"output_vcf": str(stage.output_path)},
         )
     # Before the sidecar, which claims the output for the caller measured at the
@@ -737,7 +737,7 @@ def _stage_input_paths(
         config.reference_fasta,
         config.reference_fai,
         config.regions_bed,
-        caller_wrapper("join_per_sample"),
+        caller_wrapper("pop_var_caller"),
     )
     if stage.stage == "generate-psps":
         sample = _sample_by_id(config, stage.sample_id)
@@ -779,7 +779,7 @@ def _sample_by_id(config: PopulationConfig, sample_id: str | None) -> Population
     for sample in config.samples:
         if sample.sample_id == sample_id:
             return sample
-    raise AssertionError(f"Unknown sample id for join_per_sample stage: {sample_id}")
+    raise AssertionError(f"Unknown sample id for pop_var_caller stage: {sample_id}")
 
 
 def _stage_result(
@@ -789,8 +789,8 @@ def _stage_result(
     exit_code: int,
     telemetry: PopResourceTelemetry | None = None,
     skipped: bool = False,
-) -> JoinPerSampleStageResult:
-    return JoinPerSampleStageResult(
+) -> PopVarCallerStageResult:
+    return PopVarCallerStageResult(
         stage=stage.stage,
         sample_id=stage.sample_id,
         output_path=stage.output_path,
@@ -805,15 +805,15 @@ def _stage_result(
 def _caller_config(raw: dict[str, Any], caller_key: str) -> dict[str, Any]:
     if caller_key not in SUPPORTED_CALLERS:
         raise InputValidationError(
-            f"Unsupported join_per_sample IBS caller mode: {caller_key}",
-            code="IBS_JOIN_PER_SAMPLE_CALLER_UNSUPPORTED",
+            f"Unsupported pop_var_caller IBS caller mode: {caller_key}",
+            code="IBS_POP_VAR_CALLER_CALLER_UNSUPPORTED",
             context={"caller_key": caller_key, "supported": list(SUPPORTED_CALLERS)},
         )
     callers = raw.get("callers")
     if not isinstance(callers, dict) or not isinstance(callers.get(caller_key), dict):
         raise InputValidationError(
             f"IBS config is missing caller block: callers.{caller_key}",
-            code="IBS_JOIN_PER_SAMPLE_CALLER_CONFIG_MISSING",
+            code="IBS_POP_VAR_CALLER_CALLER_CONFIG_MISSING",
             context={"caller_key": caller_key},
         )
     return callers[caller_key]
@@ -825,8 +825,8 @@ def _args(caller_config: dict[str, Any], *, field: str) -> list[str]:
         return []
     if not isinstance(value, list) or not all(isinstance(arg, str) for arg in value):
         raise InputValidationError(
-            f"join_per_sample {field} must be a list of strings.",
-            code="IBS_JOIN_PER_SAMPLE_ARGS_INVALID",
+            f"pop_var_caller {field} must be a list of strings.",
+            code="IBS_POP_VAR_CALLER_ARGS_INVALID",
             context={"field": field, "value": value},
         )
     return list(value)
@@ -837,12 +837,12 @@ def _execution_budget(
     caller_config: dict[str, Any],
     *,
     sample_count: int,
-) -> JoinPerSampleExecutionBudget:
+) -> PopVarCallerExecutionBudget:
     runtime = raw.get("runtime")
     if not isinstance(runtime, dict):
         raise InputValidationError(
-            "IBS config must contain a runtime mapping for join_per_sample budgeting.",
-            code="IBS_JOIN_PER_SAMPLE_RUNTIME_CONFIG_MISSING",
+            "IBS config must contain a runtime mapping for pop_var_caller budgeting.",
+            code="IBS_POP_VAR_CALLER_RUNTIME_CONFIG_MISSING",
             context={"field": "runtime"},
         )
     pileup_parallelism = caller_config.get("pileup_parallelism", {})
@@ -850,22 +850,22 @@ def _execution_budget(
         pileup_parallelism = {}
     if not isinstance(pileup_parallelism, dict):
         raise InputValidationError(
-            "join_per_sample pileup_parallelism must be a mapping.",
-            code="IBS_JOIN_PER_SAMPLE_PARALLELISM_INVALID",
+            "pop_var_caller pileup_parallelism must be a mapping.",
+            code="IBS_POP_VAR_CALLER_PARALLELISM_INVALID",
             context={"field": "pileup_parallelism", "value": pileup_parallelism},
         )
     enabled = pileup_parallelism.get("enabled", True)
     if type(enabled) is not bool:
         raise InputValidationError(
-            "join_per_sample pileup_parallelism.enabled must be a boolean.",
-            code="IBS_JOIN_PER_SAMPLE_PARALLELISM_ENABLED_INVALID",
+            "pop_var_caller pileup_parallelism.enabled must be a boolean.",
+            code="IBS_POP_VAR_CALLER_PARALLELISM_ENABLED_INVALID",
             context={"field": "pileup_parallelism.enabled", "value": enabled},
         )
     configured_jobs = (
         _positive_int(
             pileup_parallelism.get("jobs", 1),
             field="pileup_parallelism.jobs",
-            code="IBS_JOIN_PER_SAMPLE_PILEUP_JOBS_INVALID",
+            code="IBS_POP_VAR_CALLER_PILEUP_JOBS_INVALID",
         )
         if enabled
         else 1
@@ -874,31 +874,31 @@ def _execution_budget(
     threads_per_job = _positive_int(
         runtime.get("threads_per_job", 1),
         field="runtime.threads_per_job",
-        code="IBS_JOIN_PER_SAMPLE_THREADS_PER_JOB_INVALID",
+        code="IBS_POP_VAR_CALLER_THREADS_PER_JOB_INVALID",
     )
     max_total_threads = _positive_int(
         # Passed through rather than used as a default, so a configured
         # ceiling is still checked against the machine.
         resolve_thread_ceiling(configured=runtime.get("max_total_threads")),
         field="runtime.max_total_threads",
-        code="IBS_JOIN_PER_SAMPLE_MAX_TOTAL_THREADS_INVALID",
+        code="IBS_POP_VAR_CALLER_MAX_TOTAL_THREADS_INVALID",
     )
     memory_per_job_gb = _positive_float(
         runtime.get("memory_per_job_gb", 1),
         field="runtime.memory_per_job_gb",
-        code="IBS_JOIN_PER_SAMPLE_MEMORY_PER_JOB_INVALID",
+        code="IBS_POP_VAR_CALLER_MEMORY_PER_JOB_INVALID",
     )
     max_memory_gb = _positive_float(
         resolve_memory_ceiling_gb(configured=runtime.get("max_memory_gb")),
         field="runtime.max_memory_gb",
-        code="IBS_JOIN_PER_SAMPLE_MAX_MEMORY_INVALID",
+        code="IBS_POP_VAR_CALLER_MAX_MEMORY_INVALID",
     )
 
     requested_threads = jobs * threads_per_job
     if requested_threads > max_total_threads:
         raise InputValidationError(
-            "join_per_sample requested PSP CPU budget exceeds runtime.max_total_threads.",
-            code="IBS_JOIN_PER_SAMPLE_THREAD_BUDGET_EXCEEDED",
+            "pop_var_caller requested PSP CPU budget exceeds runtime.max_total_threads.",
+            code="IBS_POP_VAR_CALLER_THREAD_BUDGET_EXCEEDED",
             context={
                 "configured_jobs": configured_jobs,
                 "jobs": jobs,
@@ -911,8 +911,8 @@ def _execution_budget(
     requested_memory_gb = jobs * memory_per_job_gb
     if requested_memory_gb > max_memory_gb:
         raise InputValidationError(
-            "join_per_sample requested PSP memory budget exceeds runtime.max_memory_gb.",
-            code="IBS_JOIN_PER_SAMPLE_MEMORY_BUDGET_EXCEEDED",
+            "pop_var_caller requested PSP memory budget exceeds runtime.max_memory_gb.",
+            code="IBS_POP_VAR_CALLER_MEMORY_BUDGET_EXCEEDED",
             context={
                 "configured_jobs": configured_jobs,
                 "jobs": jobs,
@@ -922,7 +922,7 @@ def _execution_budget(
             },
         )
 
-    return JoinPerSampleExecutionBudget(
+    return PopVarCallerExecutionBudget(
         configured_jobs=configured_jobs,
         jobs=jobs,
         threads_per_job=threads_per_job,
@@ -967,9 +967,9 @@ def _write_run_manifest(
     psp_args: list[str],
     fit_args: list[str],
     call_args: list[str],
-    budget: JoinPerSampleExecutionBudget,
+    budget: PopVarCallerExecutionBudget,
     telemetry_interval: float,
-    stages: Iterable[JoinPerSampleStageResult],
+    stages: Iterable[PopVarCallerStageResult],
     provenance: CallerProvenance | None,
 ) -> None:
     stage_list = list(stages)
@@ -978,8 +978,8 @@ def _write_run_manifest(
         "created_time_utc": _utc_now_iso(),
         "benchmark_id": config.benchmark_id,
         "caller": caller_key,
-        "caller_engine": POP_CALLER_ENGINE_LABELS["join_per_sample"],
-        "engine": "join_per_sample",
+        "caller_engine": POP_CALLER_ENGINE_LABELS["pop_var_caller"],
+        "engine": "pop_var_caller",
         "mode": "population_psp_cohort",
         "dry_run": dry_run,
         # Null in a dry run, which calls no caller.
@@ -1056,7 +1056,7 @@ def _write_run_manifest(
         ),
         parameters={
             "caller": caller_key,
-            "caller_engine": POP_CALLER_ENGINE_LABELS["join_per_sample"],
+            "caller_engine": POP_CALLER_ENGINE_LABELS["pop_var_caller"],
             "mode": "population_psp_cohort",
             "dry_run": dry_run,
             "stage_count": len(stage_list),
@@ -1067,7 +1067,7 @@ def _write_run_manifest(
 
 def _write_runtime_tsv(
     path: Path,
-    stages: Iterable[JoinPerSampleStageResult],
+    stages: Iterable[PopVarCallerStageResult],
     *,
     caller_key: str,
     config: PopulationConfig,
@@ -1083,7 +1083,7 @@ def _write_runtime_tsv(
                 [
                     RUN_SCHEMA_VERSION,
                     caller_key,
-                    POP_CALLER_ENGINE_LABELS["join_per_sample"],
+                    POP_CALLER_ENGINE_LABELS["pop_var_caller"],
                     stage.stage,
                     stage.sample_id or "",
                     "" if stage.runtime_seconds is None else str(stage.runtime_seconds),
@@ -1175,14 +1175,14 @@ def _run_checked(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run join_per_sample population calling for the IBS benchmark."
+        description="Run pop_var_caller population calling for the IBS benchmark."
     )
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument(
         "--caller",
         choices=[*SUPPORTED_CALLERS, "all"],
         default="all",
-        help="join_per_sample mode to run. Defaults to both high and low fidelity.",
+        help="pop_var_caller mode to run. Defaults to both high and low fidelity.",
     )
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--dry-run", action="store_true")
@@ -1196,7 +1196,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     caller_keys = SUPPORTED_CALLERS if args.caller == "all" else (args.caller,)
     for caller_key in caller_keys:
-        result = run_join_per_sample_population(
+        result = run_pop_var_caller_population(
             config,
             caller_key=caller_key,
             output_dir=args.output_dir,

@@ -72,7 +72,7 @@ def _(CALLER_LABELS, mo):
     # GIAB trio joint summary
 
     Combined view of the trio's samples for FreeBayes, GATK,
-    DeepVariant, and {CALLER_LABELS["join_per_sample"]} without DUST or BAQ and without an
+    DeepVariant, and {CALLER_LABELS["pop_var_caller"]} without DUST or BAQ and without an
     additional QUAL filter.
 
     Every section shows its figures first and folds its tables after them, as
@@ -1146,8 +1146,8 @@ def _(input_state, load_runtime_rows, report_callers):
                                 "freebayes",
                                 "gatk",
                                 "deepvariant",
-                                "join_per_sample",
-                                "join_per_sample_no_dust_no_baq",
+                                "pop_var_caller",
+                                "pop_var_caller_no_dust_no_baq",
                             )
                         }
                     )

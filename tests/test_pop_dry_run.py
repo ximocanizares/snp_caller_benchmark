@@ -229,13 +229,13 @@ def test_a_dry_run_waits_for_the_run_holding_the_lock(
     real run in its window before writing -- it writes nothing until that
     run lets go."""
     config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
-    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
+    output_dir = tmp_path / "results" / "callers" / "pop_var_caller"
     (tmp_path / LOCK).parent.mkdir(parents=True, exist_ok=True)
     errors: list[BaseException] = []
 
     def dry_run() -> None:
         try:
-            _run("join_per_sample", config, output_dir, dry_run=True)
+            _run("pop_var_caller", config, output_dir, dry_run=True)
         except BaseException as exc:  # noqa: BLE001 -- reported below
             errors.append(exc)
 

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 CONTAINER_NAME="${SNP_PIPELINE_CONTAINER_NAME:-snp-pipeline-dev}"
-CONTAINER_JOIN_REPO_DIR="${SNP_PIPELINE_JOIN_REPO_DIR:-/opt/join_per_sample_vcfs}"
+CONTAINER_POP_VAR_CALLER_REPO_DIR="${SNP_PIPELINE_POP_VAR_CALLER_REPO_DIR:-/opt/pop_var_caller}"
 
 fail() { printf 'ERROR %s\n' "$*" >&2; exit 1; }
 
@@ -24,28 +24,28 @@ container_image="$(podman container inspect --format '{{.ImageName}}' "${CONTAIN
 container_image_id="$(podman container inspect --format '{{.Image}}' "${CONTAINER_NAME}")"
 container_image_digest="$(podman image inspect --format '{{.Digest}}' "${container_image_id}")"
 
-# join_per_sample's version is the commit of the checkout it runs from: the one
+# pop_var_caller's version is the commit of the checkout it runs from: the one
 # the container mounts, as podman reports it. This used to be read from a
-# checkout in the user's home directory unless SNP_PIPELINE_JOIN_REPO said
+# checkout in the user's home directory unless SNP_PIPELINE_POP_VAR_CALLER_REPO said
 # otherwise, a guess that could record one tree's commit for a run of another's.
 caller_version=""
-if [[ "$caller" == join_per_sample ]]; then
-  join_repo="$(podman container inspect \
-    --format "{{range .Mounts}}{{if eq .Destination \"${CONTAINER_JOIN_REPO_DIR}\"}}{{.Source}}{{end}}{{end}}" \
+if [[ "$caller" == pop_var_caller ]]; then
+  pop_var_caller_repo="$(podman container inspect \
+    --format "{{range .Mounts}}{{if eq .Destination \"${CONTAINER_POP_VAR_CALLER_REPO_DIR}\"}}{{.Source}}{{end}}{{end}}" \
     "${CONTAINER_NAME}")"
-  [[ -n "$join_repo" ]] \
-    || fail "Container ${CONTAINER_NAME} mounts nothing at ${CONTAINER_JOIN_REPO_DIR},
-       so join_per_sample has no checkout to run or to record. Declare
-       container.join_repo in the workspace's config/machine.local.yaml and
+  [[ -n "$pop_var_caller_repo" ]] \
+    || fail "Container ${CONTAINER_NAME} mounts nothing at ${CONTAINER_POP_VAR_CALLER_REPO_DIR},
+       so pop_var_caller has no checkout to run or to record. Declare
+       container.pop_var_caller_repo in the workspace's config/machine.local.yaml and
        recreate the container (scripts/container.sh down, then up)."
-  if [[ -n "${SNP_PIPELINE_JOIN_REPO:-}" ]] \
-    && [[ "$(realpath -m "$SNP_PIPELINE_JOIN_REPO")" != "$(realpath -m "$join_repo")" ]]; then
-    fail "SNP_PIPELINE_JOIN_REPO (${SNP_PIPELINE_JOIN_REPO}) is not the checkout
-       container ${CONTAINER_NAME} mounts at ${CONTAINER_JOIN_REPO_DIR}
-       (${join_repo}). Make them agree, or unset the variable."
+  if [[ -n "${SNP_PIPELINE_POP_VAR_CALLER_REPO:-}" ]] \
+    && [[ "$(realpath -m "$SNP_PIPELINE_POP_VAR_CALLER_REPO")" != "$(realpath -m "$pop_var_caller_repo")" ]]; then
+    fail "SNP_PIPELINE_POP_VAR_CALLER_REPO (${SNP_PIPELINE_POP_VAR_CALLER_REPO}) is not the checkout
+       container ${CONTAINER_NAME} mounts at ${CONTAINER_POP_VAR_CALLER_REPO_DIR}
+       (${pop_var_caller_repo}). Make them agree, or unset the variable."
   fi
-  caller_version="$(git -C "$join_repo" rev-parse HEAD)" \
-    || fail "Unable to read the commit of ${join_repo}, the join_per_sample_vcfs
+  caller_version="$(git -C "$pop_var_caller_repo" rev-parse HEAD)" \
+    || fail "Unable to read the commit of ${pop_var_caller_repo}, the pop_var_caller
        checkout container ${CONTAINER_NAME} mounts; it is the caller version
        this run records."
 fi
@@ -55,6 +55,6 @@ podman exec \
   --env "SNP_PIPELINE_CONTAINER_IMAGE_ID=${container_image_id}" \
   --env "SNP_PIPELINE_CONTAINER_IMAGE_DIGEST=${container_image_digest}" \
   --env "SNP_PIPELINE_CALLER_VERSION=${caller_version}" \
-  --env "SNP_PIPELINE_JOIN_REPO_DIR=${CONTAINER_JOIN_REPO_DIR}" \
+  --env "SNP_PIPELINE_POP_VAR_CALLER_REPO_DIR=${CONTAINER_POP_VAR_CALLER_REPO_DIR}" \
   "${CONTAINER_NAME}" \
   bash -lc 'cd /workspace && uv run python -m snp_pipeline.run_caller "$@"' _ "$@"

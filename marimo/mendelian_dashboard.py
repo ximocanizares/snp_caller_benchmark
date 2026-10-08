@@ -280,7 +280,7 @@ def _(CALLER_LABELS, caller_label, filter_selector, mo, panel_callers, table_set
     )
     # Laid out from the dictionary's own elements rather than rendered as the
     # dictionary: `mo.ui.dictionary` shows each key beside its element, so the
-    # page read `"join_per_sample"` next to a control already labelled
+    # page read `"pop_var_caller"` next to a control already labelled
     # "pop_var_caller minimum QUAL". The elements are the dictionary's, so
     # moving one still updates `threshold_selector.value`, keyed by caller.
     mo.vstack(

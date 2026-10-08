@@ -57,7 +57,7 @@ loci:
     # pop_var_caller invocation in this toolkit does.
     container_name: snp-pipeline-dev
     container_workspace: /workspace
-    container_binary: /opt/join_per_sample_vcfs/target/release/pop_var_caller
+    container_binary: /opt/pop_var_caller/target/release/pop_var_caller
   # Every threshold, passed explicitly and checked against the header of the
   # file type-regions writes. These are Pop_var_caller's short-read defaults.
   type_regions:

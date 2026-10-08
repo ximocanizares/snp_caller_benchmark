@@ -247,7 +247,7 @@ def _(CALLER_LABELS, experiment_callers, filter_selector, mo, tables):
         )
         # Laid out from the dictionary's own elements rather than rendered as
         # the dictionary: `mo.ui.dictionary` shows each key beside its element,
-        # so the page read `"join_per_sample"` next to a control already
+        # so the page read `"pop_var_caller"` next to a control already
         # labelled "pop_var_caller minimum QUAL". The elements are the
         # dictionary's, so moving one still updates `quality_selector.value`.
         _view = mo.vstack(

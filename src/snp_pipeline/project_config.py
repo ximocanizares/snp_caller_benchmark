@@ -35,15 +35,15 @@ EXAMPLE_CONFIG_PATH = Path("config/machine.example.yaml")
 
 _PLACEHOLDER = re.compile(r"\$\{(source|data|results)\}")
 
-# Where the development container sees the join_per_sample_vcfs checkout. The
-# container's SNP_PIPELINE_JOIN_REPO_DIR names this path.
-JOIN_REPO_CONTAINER_PATH = "/opt/join_per_sample_vcfs"
+# Where the development container sees the pop_var_caller checkout. The
+# container's SNP_PIPELINE_POP_VAR_CALLER_REPO_DIR names this path.
+POP_VAR_CALLER_REPO_CONTAINER_PATH = "/opt/pop_var_caller"
 # Container paths a data root may neither cover nor lie inside: the workspace,
 # the toolkit beside it under its usual name, and the image's environment.
-# The join_per_sample_vcfs mount is checked as a mount of its own.
+# The pop_var_caller mount is checked as a mount of its own.
 RESERVED_CONTAINER_PATHS = ("/workspace", "/snp_caller_benchmark", "/opt/snp-pipeline-venv")
 _UNPASSABLE = {"\t": "a tab", "\n": "a newline", "\0": "a NUL", ":": "a colon"}
-_CONTAINER_KEYS = frozenset({"join_repo", "data_mounts"})
+_CONTAINER_KEYS = frozenset({"pop_var_caller_repo", "data_mounts"})
 _DATA_MOUNT_KEYS = frozenset({"root", "writable"})
 
 
@@ -147,7 +147,7 @@ class MachineConfig:
     references: dict[str, Reference]
     datasets: dict[str, Dataset]
     intervals: dict[str, Path]
-    join_repo: Path | None = None
+    pop_var_caller_repo: Path | None = None
     data_mounts: dict[str, DataMount] = field(default_factory=dict)
 
     def reference(self, name: str) -> Reference:
@@ -251,13 +251,18 @@ class MachineConfig:
                 )
             if not root.is_dir():
                 missing.append((f"{key}.root", root))
-        if self.join_repo is not None:
-            join_repo = absolute(self.join_repo)
+        if self.pop_var_caller_repo is not None:
+            pop_var_caller_repo = absolute(self.pop_var_caller_repo)
             mounts.append(
-                ContainerMount("container.join_repo", join_repo, JOIN_REPO_CONTAINER_PATH, "rw")
+                ContainerMount(
+                    "container.pop_var_caller_repo",
+                    pop_var_caller_repo,
+                    POP_VAR_CALLER_REPO_CONTAINER_PATH,
+                    "rw",
+                )
             )
-            if not join_repo.is_dir():
-                missing.append(("container.join_repo", join_repo))
+            if not pop_var_caller_repo.is_dir():
+                missing.append(("container.pop_var_caller_repo", pop_var_caller_repo))
 
         # What the configuration says is checked before what the disk has, so
         # a wrong entry is reported as wrong rather than as absent.
@@ -395,7 +400,7 @@ def load_machine_config(path: Path | None = None) -> MachineConfig:
         for name, value in sorted((raw.get("intervals") or {}).items())
     }
 
-    join_repo, data_mounts = _container(raw.get("container"), expand, config_path)
+    pop_var_caller_repo, data_mounts = _container(raw.get("container"), expand, config_path)
 
     return MachineConfig(
         path=config_path,
@@ -406,7 +411,7 @@ def load_machine_config(path: Path | None = None) -> MachineConfig:
         references=references,
         datasets=datasets,
         intervals=intervals,
-        join_repo=join_repo,
+        pop_var_caller_repo=pop_var_caller_repo,
         data_mounts=data_mounts,
     )
 
@@ -439,9 +444,9 @@ def _container(
             raise invalid(f"{key} must be a non-empty path, not {value!r}.")
         return value
 
-    join_repo = (
-        expand(path(body["join_repo"], "container.join_repo"))
-        if body.get("join_repo") is not None
+    pop_var_caller_repo = (
+        expand(path(body["pop_var_caller_repo"], "container.pop_var_caller_repo"))
+        if body.get("pop_var_caller_repo") is not None
         else None
     )
 
@@ -479,7 +484,7 @@ def _container(
             root=expand(path(mount["root"], f"{key}.root")),
             writable=tuple(outputs),
         )
-    return join_repo, data_mounts
+    return pop_var_caller_repo, data_mounts
 
 
 def _expander(source: Path, data: Path, results: Path):

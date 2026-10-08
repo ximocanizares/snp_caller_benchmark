@@ -101,8 +101,8 @@ TRIO_SUMMARY_CALLERS = (
     "freebayes",
     "gatk",
     "deepvariant",
-    "join_per_sample",
-    "join_per_sample_previous",
+    "pop_var_caller",
+    "pop_var_caller_previous",
 )
 QUAL_BOXPLOT_STATUSES = ("TP", "FP")
 Y_SCALES = ("linear", "log")

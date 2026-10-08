@@ -206,9 +206,9 @@ def test_a_tracked_symlink_to_a_machine_path_is_reported(tmp_path: Path) -> None
 MACHINE_PATH_FORMS = [
     'DEFAULT = Path("/media/someone/disk/bams")',
     'metadata = "/home/someone/study/source"',
-    'repo="${HOME}/devel/join_per_sample_vcfs"',
-    "repo=$HOME/devel/join_per_sample_vcfs",
-    "# falls back to ~/devel/join_per_sample_vcfs",
+    'repo="${HOME}/devel/pop_var_caller"',
+    "repo=$HOME/devel/pop_var_caller",
+    "# falls back to ~/devel/pop_var_caller",
     'root = "/Users/someone/data"',
     r'root = "C:\\Users\\someone\\data"',
     r"root: c:\Users\someone\data",

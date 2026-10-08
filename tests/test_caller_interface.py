@@ -592,15 +592,15 @@ class CallerInterfaceTests(unittest.TestCase):
         self.assertIn("--regions", command)
         self.assertIn("/input/config/intervals/sl4ch00.bed", command)
 
-    def test_build_command_for_join_per_sample_runs_psp_pipeline(self) -> None:
-        manifest = self._base_manifest("join_per_sample")
+    def test_build_command_for_pop_var_caller_runs_psp_pipeline(self) -> None:
+        manifest = self._base_manifest("pop_var_caller")
         manifest["caller_args"] = []
         manifest["inputs"]["repeat_catalog"] = "data/repeat_catalogs/ref.repeats.parquet"
-        output_dir = Path("results/run/join_per_sample/NA12878")
+        output_dir = Path("results/run/pop_var_caller/NA12878")
 
         command = build_caller_command(manifest, output_dir)
 
-        self.assertEqual(command[0], str(caller_wrapper("join_per_sample").path))
+        self.assertEqual(command[0], str(caller_wrapper("pop_var_caller").path))
         self.assertIn("run-pipeline", command)
         self.assertIn("--reference", command)
         self.assertIn("/workspace/source/reference/ref.fa", command)
@@ -610,12 +610,12 @@ class CallerInterfaceTests(unittest.TestCase):
         # each file after the sample it walked.
         self.assertIn("--psp-dir", command)
         self.assertIn(
-            "/workspace/results/run/join_per_sample/NA12878/intermediate",
+            "/workspace/results/run/pop_var_caller/NA12878/intermediate",
             command,
         )
         self.assertIn("--output-vcf", command)
         self.assertIn(
-            "/workspace/results/run/join_per_sample/NA12878/raw.vcf.gz",
+            "/workspace/results/run/pop_var_caller/NA12878/raw.vcf.gz",
             command,
         )
         # The repeat catalog is mandatory for this caller and must be explicit:
@@ -633,35 +633,35 @@ class CallerInterfaceTests(unittest.TestCase):
         self.assertIn("--defaults", command)
         self.assertNotIn("--parameters", command)
 
-    def test_build_command_for_join_per_sample_uses_cohort_parameters(self) -> None:
-        manifest = self._base_manifest("join_per_sample")
+    def test_build_command_for_pop_var_caller_uses_cohort_parameters(self) -> None:
+        manifest = self._base_manifest("pop_var_caller")
         manifest["caller_args"] = []
         manifest["inputs"]["repeat_catalog"] = "data/repeat_catalogs/ref.repeats.parquet"
         manifest["inputs"]["parameters_file"] = (
-            "results/trio_common_100/join_per_sample/cohort/parameters.json"
+            "results/trio_common_100/pop_var_caller/cohort/parameters.json"
         )
 
         command = build_caller_command(
             manifest,
-            Path("results/trio_common_100/join_per_sample/NA12878"),
+            Path("results/trio_common_100/pop_var_caller/NA12878"),
         )
 
         self.assertIn("--parameters", command)
         self.assertIn(
-            "/workspace/results/trio_common_100/join_per_sample/cohort/parameters.json",
+            "/workspace/results/trio_common_100/pop_var_caller/cohort/parameters.json",
             command,
         )
         self.assertNotIn("--defaults", command)
 
-    def test_build_command_for_join_per_sample_requires_repeat_catalog(self) -> None:
-        manifest = self._base_manifest("join_per_sample")
+    def test_build_command_for_pop_var_caller_requires_repeat_catalog(self) -> None:
+        manifest = self._base_manifest("pop_var_caller")
         manifest["caller_args"] = []
         manifest["inputs"].pop("repeat_catalog", None)
 
         with self.assertRaises(InputValidationError) as raised:
             build_caller_command(
                 manifest,
-                Path("results/run/join_per_sample/NA12878"),
+                Path("results/run/pop_var_caller/NA12878"),
             )
 
         self.assertEqual(raised.exception.code, "CALLER_INPUT_MISSING")
@@ -1454,7 +1454,7 @@ class CallerInterfaceTests(unittest.TestCase):
             "CONTAINER_IMAGE_PROVENANCE_UNAVAILABLE",
         )
 
-    def test_collect_join_per_sample_provenance_accepts_host_git_revision(
+    def test_collect_pop_var_caller_provenance_accepts_host_git_revision(
         self,
     ) -> None:
         revision = "a" * 40
@@ -1467,7 +1467,7 @@ class CallerInterfaceTests(unittest.TestCase):
                 "SNP_PIPELINE_CONTAINER_IMAGE_DIGEST": "sha256:digest",
             },
         ):
-            provenance = collect_caller_provenance("join_per_sample")
+            provenance = collect_caller_provenance("pop_var_caller")
 
         self.assertEqual(provenance["caller_version"], revision)
         self.assertEqual(provenance["container_image_id"], "sha256:id")

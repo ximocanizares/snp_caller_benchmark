@@ -50,7 +50,7 @@ def load_coverage_benchmarks_module():
 
 coverage_benchmarks = load_coverage_benchmarks_module()
 
-CALLERS = ("freebayes", "gatk", "deepvariant", "join_per_sample")
+CALLERS = ("freebayes", "gatk", "deepvariant", "pop_var_caller")
 
 # Shaped like the first study's: one directory per sample at full coverage,
 # its query caches under analysis_cache/. Declared here, not imported: the
@@ -393,7 +393,7 @@ def test_there_is_no_layout_to_fall_back_on() -> None:
     [(PER_SAMPLE, "hg002_selected_100"), (SHARED, "deep_arm")],
 )
 def test_the_variant_arm_keeps_its_two_spellings(layout: ResultsLayout, directory: str) -> None:
-    """`join_per_sample_no_dust_no_baq` names the experiment in one layout and
+    """`pop_var_caller_no_dust_no_baq` names the experiment in one layout and
     the caller directory in the other, and hap.py keeps the full label in both."""
     full = RunPaths(
         sample_id="HG002",
@@ -402,24 +402,24 @@ def test_the_variant_arm_keeps_its_two_spellings(layout: ResultsLayout, director
         layout=layout,
     )
     downsampled = RunPaths(sample_id="HG002", coverage=10.0, seed=42, layout=layout)
-    caller = "join_per_sample_no_dust_no_baq"
+    caller = "pop_var_caller_no_dust_no_baq"
 
     assert full.run_metadata(caller) == Path(
-        f"results/{directory}_no_dust_no_baq/join_per_sample/HG002/run_metadata.json"
+        f"results/{directory}_no_dust_no_baq/pop_var_caller/HG002/run_metadata.json"
     )
-    assert full.happy_extended_csv(caller).name == "join_per_sample_no_dust_no_baq.extended.csv"
+    assert full.happy_extended_csv(caller).name == "pop_var_caller_no_dust_no_baq.extended.csv"
     assert full.happy_extended_csv(caller).is_relative_to(
         Path(f"results/{directory}_no_dust_no_baq/benchmark")
     )
     assert downsampled.run_metadata(caller) == Path(
-        "results/coverage_10x.seed42/join_per_sample_no_dust_no_baq/HG002/run_metadata.json"
+        "results/coverage_10x.seed42/pop_var_caller_no_dust_no_baq/HG002/run_metadata.json"
     )
 
 
 def test_the_directory_a_full_coverage_bundle_records_is_its_run_id() -> None:
     assert PER_SAMPLE.full_coverage_run_id("HG002", "gatk") == "hg002_selected_100"
     assert (
-        PER_SAMPLE.full_coverage_run_id("HG002", "join_per_sample_no_dust_no_baq")
+        PER_SAMPLE.full_coverage_run_id("HG002", "pop_var_caller_no_dust_no_baq")
         == "hg002_selected_100_no_dust_no_baq"
     )
     assert SHARED.full_coverage_run_id("NA12878", "gatk") == "deep_arm"
@@ -492,7 +492,7 @@ def test_the_writer_resolves_through_the_shared_resolver(
             layout=layout,
             results_root=machine.results_root,
         )
-        for caller in (*CALLERS, "join_per_sample_no_dust_no_baq"):
+        for caller in (*CALLERS, "pop_var_caller_no_dust_no_baq"):
             assert plan.query_vcf(sample_id, caller, coverage, seed) == paths.query_vcf(caller)
             assert plan.happy_summary(sample_id, caller, coverage, seed) == (
                 paths.happy_summary(caller)
@@ -595,8 +595,8 @@ def test_a_layout_may_name_its_full_coverage_records_by_the_run_directory() -> N
     assert layout.record_run_id("HG004", "freebayes") == "cohort_run"
     # The bundle records the same name, variant arm included, so the row and
     # its bundle agree.
-    assert layout.record_run_id("HG002", "join_per_sample_no_dust_no_baq") == (
-        layout.full_coverage_run_id("HG002", "join_per_sample_no_dust_no_baq")
+    assert layout.record_run_id("HG002", "pop_var_caller_no_dust_no_baq") == (
+        layout.full_coverage_run_id("HG002", "pop_var_caller_no_dust_no_baq")
     )
     per_sample = ResultsLayout(
         full_coverage=300.0,
@@ -834,9 +834,9 @@ def test_a_full_coverage_run_id_of_another_layout_is_refused(
     [
         ("coverage_hg002_300x_seed42", PER_SAMPLE, "gatk"),
         ("hg002_selected_100", PER_SAMPLE, "gatk"),
-        ("hg002_selected_100_no_dust_no_baq", PER_SAMPLE, "join_per_sample_no_dust_no_baq"),
+        ("hg002_selected_100_no_dust_no_baq", PER_SAMPLE, "pop_var_caller_no_dust_no_baq"),
         ("cohort_run", DIRECTORY, "gatk"),
-        ("cohort_run_no_dust_no_baq", DIRECTORY, "join_per_sample_no_dust_no_baq"),
+        ("cohort_run_no_dust_no_baq", DIRECTORY, "pop_var_caller_no_dust_no_baq"),
     ],
 )
 def test_the_run_ids_a_layout_mints_or_its_bundles_record_resolve(

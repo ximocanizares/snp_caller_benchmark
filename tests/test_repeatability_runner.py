@@ -191,7 +191,7 @@ IDENTITY = ContainerIdentity(
 def test_container_callers_run_run_caller_inside_the_workspace_mount(
     tmp_path: Path, machine, monkeypatch
 ) -> None:
-    for caller in ("freebayes", "gatk", "join_per_sample"):
+    for caller in ("freebayes", "gatk", "pop_var_caller"):
         job = _job(tmp_path, machine, caller, monkeypatch)
 
         command = run_caller_invocation(
@@ -282,7 +282,7 @@ def test_prepare_alignment_runs_the_module_not_a_workspace_script(machine) -> No
 # in place of subprocess.run: no container, no caller and no data.
 
 CONTAINER = "dev"
-CONTAINER_CALLERS = ("freebayes", "gatk", "join_per_sample")
+CONTAINER_CALLERS = ("freebayes", "gatk", "pop_var_caller")
 
 STUDY_CONFIG = """
 machine:

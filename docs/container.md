@@ -3,7 +3,7 @@
 Real caller runs go inside one Podman container, `snp-pipeline-dev`, built
 from this repository's `Containerfile`. It carries Python 3.13.12, samtools,
 bcftools, tabix, freebayes, GATK (with OpenJDK 21), GLnexus and a Rust
-toolchain for join_per_sample. DeepVariant, hap.py and HipSTR are not in it:
+toolchain for pop_var_caller. DeepVariant, hap.py and HipSTR are not in it:
 they run from their own images, started on the host (see
 [requirements.md](requirements.md)).
 
@@ -22,7 +22,7 @@ container. It mounts:
 | --- | --- | --- |
 | the study (`SNP_PIPELINE_WORKSPACE_ROOT`) | `/workspace` | callers are handed `/workspace/<path>` for every input a manifest names |
 | this toolkit | `/snp_caller_benchmark` (`/` + the toolkit directory's name) | the study's lock names the toolkit as `../snp_caller_benchmark`, which must resolve from `/workspace` |
-| `container.join_repo` | `/opt/join_per_sample_vcfs` | the join_per_sample_vcfs checkout `cargo run` builds and runs |
+| `container.pop_var_caller_repo` | `/opt/pop_var_caller` | the pop_var_caller checkout `cargo run` builds and runs |
 | each `container.data_mounts.<name>.root` | the same path, read-only | data disks the study's paths point into |
 | each `container.data_mounts.<name>.writable` entry | the same path, read-write | outputs carved out of a data disk; created on `up` |
 
@@ -97,11 +97,11 @@ The variables that once carried one machine's mounts
 (`SNP_PIPELINE_1000_GENOMES_ROOT`, `GIAB_DATA_ROOT` and their output roots)
 are refused, naming the `container` key that replaced each.
 
-## join_per_sample in the container
+## pop_var_caller in the container
 
-The checkout at `/opt/join_per_sample_vcfs` is built with `cargo run
+The checkout at `/opt/pop_var_caller` is built with `cargo run
 --release` the first time it is used and again whenever its source changes, so
 the first run after `up` or after a checkout change compiles first. The commit
 each run records as `caller_version` is the commit of the checkout the
-container mounts, as podman reports it; `SNP_PIPELINE_JOIN_REPO`, if set, must
-name that same checkout.
+container mounts, as podman reports it; `SNP_PIPELINE_POP_VAR_CALLER_REPO`, if
+set, must name that same checkout.

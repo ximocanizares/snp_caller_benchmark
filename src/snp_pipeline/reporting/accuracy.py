@@ -25,11 +25,11 @@ CALLER_COLORS = {
     "freebayes": "#D55E00",
     "gatk": "#7B3294",
     "deepvariant": "#0072B2",
-    "join_per_sample": "#009E73",
-    "join_per_sample_no_dust": "#56B4E9",
-    "join_per_sample_no_dust_no_baq": "#E69F00",
+    "pop_var_caller": "#009E73",
+    "pop_var_caller_no_dust": "#56B4E9",
+    "pop_var_caller_no_dust_no_baq": "#E69F00",
     # The caller before it was rewritten, replayed from the archived bundles.
-    "join_per_sample_previous": "#999999",
+    "pop_var_caller_previous": "#999999",
     # HipSTR is an STR genotyper, not a caller of this interface: it appears
     # only on the SSR dashboard, beside the four callers above. Dark crimson,
     # chosen with the dataviz palette validator against those four on the white

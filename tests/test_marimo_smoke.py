@@ -1826,7 +1826,7 @@ def _write_quality_and_false_negative_tables(
     records = []
     # Four callers where the run artifacts carry two: the QUAL controls are
     # built from these, and only four tell caller order from key order.
-    for caller in ("join_per_sample", "deepvariant", "freebayes", "gatk"):
+    for caller in ("pop_var_caller", "deepvariant", "freebayes", "gatk"):
         for variant_type, ref, alt in (("SNP", "A", "C"), ("INDEL", "A", "AT")):
             for index in range(40):
                 records.append(
@@ -1940,7 +1940,8 @@ def test_the_snp_qual_filter_shows_caller_labels_not_caller_keys(
     # In the order every figure on the page draws the callers, not by key.
     positions = [section.index(label) for label in labels]
     assert positions == sorted(positions), positions
-    for key in ("freebayes", "gatk", "deepvariant", "join_per_sample"):
+    # pop_var_caller is its own label, so only the others can show a stray key.
+    for key in ("freebayes", "gatk", "deepvariant"):
         assert key not in section, key
     assert "marimo-number" in section
 
@@ -2134,20 +2135,20 @@ def test_the_population_page_reads_a_caller_run_normalized_again(tmp_path: Path)
 # Appended to tests/test_marimo_smoke.py: the caller's name on screen and in
 # what leaves the page.
 #
-# The caller is `pop_var_caller` to a reader and `join_per_sample` to every
-# file, flag and table that identifies it. A page shows the first and exports
-# the second; the renders below hold both halves of that on the IBS page and
-# on the GIAB trio summary.
+# A caller is `FreeBayes` to a reader and `freebayes` to every file, flag and
+# table that identifies it. A page shows the first and exports the second; the
+# renders below hold both halves of that on the IBS page and on the GIAB trio
+# summary. (pop_var_caller is its own label, so it cannot show the split.)
 
-CALLER_KEY = "join_per_sample"
-CALLER_NAME = "pop_var_caller"
+CALLER_KEY = "freebayes"
+CALLER_NAME = "FreeBayes"
 
 
 def _without_paths(text: str) -> str:
     """``text`` with every token that holds a ``/`` taken out.
 
     A path names a directory, and a run's directory keeps the caller's key:
-    ``comparisons/join_per_sample/allele_frequency.tsv`` is where the file is.
+    ``comparisons/pop_var_caller/allele_frequency.tsv`` is where the file is.
     """
     return re.sub(r"\S*/\S*", " ", text)
 
@@ -2357,12 +2358,12 @@ def _write_ibs_caller_run(root: Path) -> None:
     )
 
 
-def test_the_ibs_page_names_the_caller_pop_var_caller_and_exports_its_key(
+def test_the_ibs_page_names_a_caller_by_its_label_and_exports_its_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Tables, headings and figures say `pop_var_caller`; a table's download says its key.
+    """Tables, headings and figures say `FreeBayes`; a table's download says its key.
 
-    The fixture's caller is keyed `join_per_sample` everywhere it is written:
+    The fixture's caller is keyed `freebayes` everywhere it is written:
     every table's caller column, its comparison directory, its run directory
     and manifest. The page used to print that key in every panel, because the
     label it looked the caller up in did not list it.
@@ -2371,7 +2372,7 @@ def test_the_ibs_page_names_the_caller_pop_var_caller_and_exports_its_key(
     from test_pop_dashboard_tables import write_pop_dashboard_fixture  # noqa: PLC0415
 
     root = write_pop_dashboard_fixture(
-        tmp_path / "ibs", callers=(CALLER_KEY, "freebayes")
+        tmp_path / "ibs", callers=(CALLER_KEY, "pop_var_caller")
     )
     _write_ibs_caller_run(root)
     page = _population_page(root, tmp_path, "caller_labels")
@@ -2380,7 +2381,7 @@ def test_the_ibs_page_names_the_caller_pop_var_caller_and_exports_its_key(
     assert _caller_keys_on_screen(page) == []
     shown = _shown_caller_cells(page)
     assert CALLER_NAME in shown, sorted(set(shown))
-    assert "FreeBayes" in shown
+    assert "pop_var_caller" in shown
 
     # What a table hands its download button is the column as stored.
     raw_callers = {
@@ -2406,7 +2407,7 @@ def test_the_ibs_page_names_the_caller_pop_var_caller_and_exports_its_key(
     assert CALLER_KEY.encode() not in svg
 
 
-def test_the_trio_summary_names_the_caller_pop_var_caller_and_exports_its_key(
+def test_the_trio_summary_names_a_caller_by_its_label_and_exports_its_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The GIAB trio summary: labels on screen and in SVG, keys in every TSV.

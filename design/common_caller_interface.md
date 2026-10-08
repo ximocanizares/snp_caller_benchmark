@@ -15,7 +15,7 @@ Recommended command shape:
 
 ```bash
 ./scripts/run_caller.sh \
-  --caller <freebayes|gatk|deepvariant|join_per_sample> \
+  --caller <freebayes|gatk|deepvariant|pop_var_caller> \
   --manifest <path/to/manifest.yaml> \
   --output-dir <results/run_id/caller/sample_id> \
   [--caller-arg key=value ...]
@@ -215,7 +215,7 @@ The effective configuration records its source manifest and every CLI override.
 the runner does not enforce it yet and records `memory_limit_enforced: false`.
 `resources.threads` is passed automatically to GATK
 (`--native-pair-hmm-threads`), DeepVariant (`--num_shards`), and
-`join_per_sample` (`--threads`). Explicit caller arguments take precedence.
+`pop_var_caller` (`--threads`). Explicit caller arguments take precedence.
 FreeBayes has no direct multithreading option; parallel FreeBayes execution
 requires a separate region-sharding and merge workflow.
 Managed caller executions are serialized by a project-wide operating-system
@@ -243,7 +243,7 @@ directory, the study's own `scripts/`, or the checkout's location. That is the
 form every earlier record used. `command.sh` is therefore a record, not a script
 to run as it stands from any one directory: its wrapper is relative to the
 toolkit's root, while its data paths belong to the study -- `/workspace/<path>`
-inside the container for FreeBayes, GATK and join_per_sample, and relative to
+inside the container for FreeBayes, GATK and pop_var_caller, and relative to
 the study root for DeepVariant and for the population runners' stages. To run
 one again, run it from the study root with `./scripts/` read as the toolkit's
 `scripts/` directory.
@@ -350,7 +350,7 @@ Each caller adapter translates from canonical manifest to native arguments.
   - canonical `reference_fasta` -> `--ref`
   - canonical `reads_bam` -> `--reads`
   - canonical `params.model_type` required
-- join_per_sample adapter
+- pop_var_caller adapter
   - maps to selected `pop_var_caller` subcommand contract
 
 ## Output naming conventions

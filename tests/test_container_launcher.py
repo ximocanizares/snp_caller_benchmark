@@ -33,7 +33,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "container.sh"
 PROJECT_ROOT = SCRIPT.parent.parent
 SOURCE_ROOT = PROJECT_ROOT / "src"
 TOOLKIT_MOUNT = f"/{PROJECT_ROOT.name}"
-JOIN_REPO_DESTINATION = "/opt/join_per_sample_vcfs"
+POP_VAR_CALLER_REPO_DESTINATION = "/opt/pop_var_caller"
 
 STUB_PODMAN = """#!/usr/bin/env bash
 {
@@ -136,7 +136,7 @@ def home(tmp_path: Path) -> Path:
     """A home that holds what the old script defaulted to, so a default that
     survives shows up as a mount rather than depending on this machine."""
     root = tmp_path / "home"
-    (root / "devel" / "join_per_sample_vcfs").mkdir(parents=True)
+    (root / "devel" / "pop_var_caller").mkdir(parents=True)
     return root
 
 
@@ -185,7 +185,7 @@ def _run(
             "SNP_PIPELINE_IMAGE",
             "SNP_PIPELINE_CONTAINER_NAME",
             "SNP_PIPELINE_IN_CONTAINER",
-            "SNP_PIPELINE_JOIN_REPO",
+            "SNP_PIPELINE_POP_VAR_CALLER_REPO",
             "STUB_PODMAN_EXISTS_STATUS",
             "STUB_PODMAN_INSPECT_ERROR",
             "STUB_PODMAN_IMAGE_EXISTS_STATUS",
@@ -253,7 +253,7 @@ def test_up_without_data_configured_mounts_only_the_workspace_and_toolkit(
     (args,) = outcome.runs()
     assert _mounts(args) == [f"{study}:/workspace", f"{PROJECT_ROOT}:{TOOLKIT_MOUNT}"]
     assert "/media/" not in outcome.everything()
-    assert JOIN_REPO_DESTINATION not in "\n".join(_mounts(args))
+    assert POP_VAR_CALLER_REPO_DESTINATION not in "\n".join(_mounts(args))
 
 
 def test_up_keeps_the_name_workdir_environment_and_image(
@@ -280,7 +280,7 @@ def test_up_keeps_the_name_workdir_environment_and_image(
     assert _environment_values(args) == [
         "SNP_PIPELINE_CONTAINER_NAME=snp-pipeline-check",
         "SNP_PIPELINE_IN_CONTAINER=1",
-        f"SNP_PIPELINE_JOIN_REPO_DIR={JOIN_REPO_DESTINATION}",
+        f"SNP_PIPELINE_POP_VAR_CALLER_REPO_DIR={POP_VAR_CALLER_REPO_DESTINATION}",
     ]
 
 
@@ -289,13 +289,13 @@ def test_up_mounts_what_the_machine_configuration_declares(
 ) -> None:
     cohort = tmp_path / "disks" / "cohort"
     cohort.mkdir(parents=True)
-    join_repo = tmp_path / "join_per_sample_vcfs"
-    join_repo.mkdir()
+    pop_var_caller_repo = tmp_path / "pop_var_caller"
+    pop_var_caller_repo.mkdir()
     _configure(
         study,
         f"""
 container:
-  join_repo: {join_repo}
+  pop_var_caller_repo: {pop_var_caller_repo}
   data_mounts:
     cohort:
       root: {cohort}
@@ -315,7 +315,7 @@ container:
         f"{cohort}:{cohort}:ro",
         f"{cohort}/bams/imputation:{cohort}/bams/imputation:rw",
         f"{cohort}/bams/selected_bed:{cohort}/bams/selected_bed:rw",
-        f"{join_repo}:{JOIN_REPO_DESTINATION}:rw",
+        f"{pop_var_caller_repo}:{POP_VAR_CALLER_REPO_DESTINATION}:rw",
     ]
     # Writable outputs are created, as before, so podman has a directory to bind.
     assert (cohort / "bams" / "imputation").is_dir()
@@ -325,14 +325,14 @@ container:
 def test_relative_mount_roots_resolve_against_the_workspace(
     tmp_path: Path, home: Path, study: Path
 ) -> None:
-    (tmp_path / "join_per_sample_vcfs").mkdir()
-    _configure(study, "container:\n  join_repo: ../join_per_sample_vcfs\n")
+    (tmp_path / "pop_var_caller").mkdir()
+    _configure(study, "container:\n  pop_var_caller_repo: ../pop_var_caller\n")
 
     outcome = _run(tmp_path, home, ["up"], {"SNP_PIPELINE_WORKSPACE_ROOT": str(study)})
 
     assert outcome.returncode == 0, outcome.stderr
     (args,) = outcome.runs()
-    assert f"{tmp_path / 'join_per_sample_vcfs'}:{JOIN_REPO_DESTINATION}:rw" in _mounts(args)
+    assert f"{tmp_path / 'pop_var_caller'}:{POP_VAR_CALLER_REPO_DESTINATION}:rw" in _mounts(args)
 
 
 def test_a_configured_root_that_does_not_exist_is_refused_by_name(
@@ -410,41 +410,47 @@ def test_a_retired_variable_is_refused_rather_than_ignored(
     assert "machine.local.yaml" in outcome.stderr
 
 
-def test_the_join_repo_variable_must_agree_with_the_configuration(
+def test_the_pop_var_caller_repo_variable_must_agree_with_the_configuration(
     tmp_path: Path, home: Path, study: Path
 ) -> None:
-    """run_caller.sh and the HipSTR loci build refuse a SNP_PIPELINE_JOIN_REPO
+    """run_caller.sh and the HipSTR loci build refuse a SNP_PIPELINE_POP_VAR_CALLER_REPO
     that names another checkout than the container mounts, so it is not
     refused here -- but it must name the one the configuration mounts, or
     those stages would stop later with the container already running."""
-    join_repo = tmp_path / "join_per_sample_vcfs"
-    join_repo.mkdir()
-    other = tmp_path / "other_join"
+    pop_var_caller_repo = tmp_path / "pop_var_caller"
+    pop_var_caller_repo.mkdir()
+    other = tmp_path / "other_pop_var_caller"
     other.mkdir()
     environment = {"SNP_PIPELINE_WORKSPACE_ROOT": str(study)}
 
     _configure(study)
     unconfigured = _run(
-        tmp_path, home, ["up"], {**environment, "SNP_PIPELINE_JOIN_REPO": str(join_repo)}
+        tmp_path,
+        home,
+        ["up"],
+        {**environment, "SNP_PIPELINE_POP_VAR_CALLER_REPO": str(pop_var_caller_repo)},
     )
     assert unconfigured.returncode != 0
     assert unconfigured.runs() == []
-    assert "container.join_repo" in unconfigured.stderr
+    assert "container.pop_var_caller_repo" in unconfigured.stderr
 
-    _configure(study, f"container:\n  join_repo: {join_repo}\n")
+    _configure(study, f"container:\n  pop_var_caller_repo: {pop_var_caller_repo}\n")
     different = _run(
-        tmp_path, home, ["up"], {**environment, "SNP_PIPELINE_JOIN_REPO": str(other)}
+        tmp_path, home, ["up"], {**environment, "SNP_PIPELINE_POP_VAR_CALLER_REPO": str(other)}
     )
     assert different.returncode != 0
     assert different.runs() == []
-    assert str(other) in different.stderr and str(join_repo) in different.stderr
+    assert str(other) in different.stderr and str(pop_var_caller_repo) in different.stderr
 
     agreeing = _run(
-        tmp_path, home, ["up"], {**environment, "SNP_PIPELINE_JOIN_REPO": str(join_repo)}
+        tmp_path,
+        home,
+        ["up"],
+        {**environment, "SNP_PIPELINE_POP_VAR_CALLER_REPO": str(pop_var_caller_repo)},
     )
     assert agreeing.returncode == 0, agreeing.stderr
     (args,) = agreeing.runs()
-    assert f"{join_repo}:{JOIN_REPO_DESTINATION}:rw" in _mounts(args)
+    assert f"{pop_var_caller_repo}:{POP_VAR_CALLER_REPO_DESTINATION}:rw" in _mounts(args)
 
 
 def test_up_refuses_an_existing_container_that_mounts_another_workspace(
@@ -474,9 +480,9 @@ def test_up_refuses_an_existing_container_that_mounts_another_workspace(
 def test_up_refuses_an_existing_container_whose_data_mounts_differ(
     tmp_path: Path, home: Path, study: Path
 ) -> None:
-    join_repo = tmp_path / "join_per_sample_vcfs"
-    join_repo.mkdir()
-    _configure(study, f"container:\n  join_repo: {join_repo}\n")
+    pop_var_caller_repo = tmp_path / "pop_var_caller"
+    pop_var_caller_repo.mkdir()
+    _configure(study, f"container:\n  pop_var_caller_repo: {pop_var_caller_repo}\n")
     existing = _record(
         [
             (str(study), "/workspace", True),
@@ -494,7 +500,7 @@ def test_up_refuses_an_existing_container_whose_data_mounts_differ(
 
     assert outcome.returncode != 0
     assert outcome.starts() == []
-    assert JOIN_REPO_DESTINATION in outcome.stderr
+    assert POP_VAR_CALLER_REPO_DESTINATION in outcome.stderr
     assert "down" in outcome.stderr
 
 
@@ -776,14 +782,14 @@ def test_up_runs_the_helpers_of_its_own_toolkit(tmp_path: Path, home: Path, stud
 def test_up_refuses_an_existing_container_that_mounts_ro_what_would_be_rw(
     tmp_path: Path, home: Path, study: Path
 ) -> None:
-    join_repo = tmp_path / "join_per_sample_vcfs"
-    join_repo.mkdir()
-    _configure(study, f"container:\n  join_repo: {join_repo}\n")
+    pop_var_caller_repo = tmp_path / "pop_var_caller"
+    pop_var_caller_repo.mkdir()
+    _configure(study, f"container:\n  pop_var_caller_repo: {pop_var_caller_repo}\n")
     existing = _record(
         [
             (str(study), "/workspace", True),
             (str(PROJECT_ROOT), TOOLKIT_MOUNT, True),
-            (str(join_repo), JOIN_REPO_DESTINATION, False),
+            (str(pop_var_caller_repo), POP_VAR_CALLER_REPO_DESTINATION, False),
         ]
     )
 
@@ -793,7 +799,7 @@ def test_up_refuses_an_existing_container_that_mounts_ro_what_would_be_rw(
 
     assert outcome.returncode != 0
     assert outcome.starts() == []
-    assert f"{JOIN_REPO_DESTINATION}: mounted ro; would be mounted rw" in outcome.stderr
+    assert f"{POP_VAR_CALLER_REPO_DESTINATION}: mounted ro; would be mounted rw" in outcome.stderr
 
 
 def test_a_failed_inspect_is_reported_as_such(tmp_path: Path, home: Path, study: Path) -> None:
@@ -902,7 +908,7 @@ def test_the_container_is_defined_only_here() -> None:
     """A compose file beside this script would start the same container
     without the machine configuration. The one this repository carried mounted
     the toolkit, not a study, at /workspace, and fell back to a guessed
-    join_per_sample_vcfs checkout when SNP_PIPELINE_JOIN_REPO was unset; no
+    pop_var_caller checkout when SNP_PIPELINE_POP_VAR_CALLER_REPO was unset; no
     script, test or document used it."""
     present = [name for name in COMPOSE_FILE_NAMES if (PROJECT_ROOT / name).exists()]
 

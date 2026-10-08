@@ -33,12 +33,12 @@ container:
   # Relative paths resolve against the workspace; ${source}, ${data} and
   # ${results} expand as everywhere else.
   #
-  # The join_per_sample_vcfs checkout, mounted at /opt/join_per_sample_vcfs.
-  join_repo: "../join_per_sample_vcfs"
+  # The pop_var_caller checkout, mounted at /opt/pop_var_caller.
+  pop_var_caller_repo: "../pop_var_caller"
   # Data disks, each mounted read-only at its own host path so that symlinks
   # and absolute paths into it work unchanged inside the container. A root may
   # not cover or lie inside /workspace, the toolkit's mount,
-  # /opt/snp-pipeline-venv, /opt/join_per_sample_vcfs or another root.
+  # /opt/snp-pipeline-venv, /opt/pop_var_caller or another root.
   # `writable` lists the output directories carved out of it, read-write, and
   # created on `up`. Each is a path relative to `root` (or an absolute one
   # inside it), with no ${source}/${data}/${results}: those would name the root
@@ -60,7 +60,7 @@ references:
   grch38_giab:
     fasta: "${source}/genomes/GRCh38_GIABv3_no_alt_analysis_set.fasta"
     # fai defaults to <fasta>.fai; declare it only if it lives elsewhere.
-    # The tandem-repeat catalog join_per_sample segments against. Build it with
+    # The tandem-repeat catalog pop_var_caller segments against. Build it with
     # `pop_var_caller repeat-catalog --reference <fasta>`; it is specific to
     # the reference and is NOT portable between machines with different ones.
     repeat_catalog: "${data}/repeat_catalogs/grch38_giab.repeats.parquet"

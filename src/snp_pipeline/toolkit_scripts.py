@@ -1,7 +1,7 @@
 """This toolkit's own scripts, found where the running toolkit keeps them.
 
 Every caller command runs a wrapper from this toolkit's scripts/:
-run_freebayes.sh, run_gatk.sh, run_deepvariant.sh, run_join_per_sample.sh and
+run_freebayes.sh, run_gatk.sh, run_deepvariant.sh, run_pop_var_caller.sh and
 run_glnexus.sh. The commands used to name them `./scripts/run_<caller>.sh`,
 relative to the working directory -- a study's root -- so every study had to
 carry symlinks into the toolkit, and one without them failed every caller run.

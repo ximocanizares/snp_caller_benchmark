@@ -40,8 +40,8 @@ From the machine configuration: the dataset's reference (`fasta`, and its
 above (for example `confident_bed`, `source_alignment`, `truth_vcf`,
 `noinconsistent_bed`) and the `coverage_alignment` template; the data root
 the loci go under and the results root the runs go under; and
-`container.join_repo`, the Pop_var_caller checkout the development container
-mounts.
+`container.pop_var_caller_repo`, the pop_var_caller checkout the development
+container mounts.
 
 ## Build the loci
 
@@ -66,8 +66,8 @@ every check passes. The build does not check the BEDs against
 - `--sample` restricts the build; `--force` replaces regions files whose loci
   would change.
 - `--pop-var-caller-repo` names the host checkout; by default it is the one
-  the container mounts at `/opt/join_per_sample_vcfs`, and
-  `container.join_repo` and `SNP_PIPELINE_JOIN_REPO`, if set, must name the
+  the container mounts at `/opt/pop_var_caller`, and
+  `container.pop_var_caller_repo` and `SNP_PIPELINE_POP_VAR_CALLER_REPO`, if set, must name the
   same.
 
 ## Run HipSTR

@@ -18,13 +18,13 @@ CALLER_ORDER = (
     "freebayes",
     "gatk",
     "deepvariant",
-    "join_per_sample",
-    "join_per_sample_no_dust",
-    "join_per_sample_no_dust_no_baq",
+    "pop_var_caller",
+    "pop_var_caller_no_dust",
+    "pop_var_caller_no_dust_no_baq",
     # The caller as it stood before it was rewritten, replayed from the
     # archived run bundles. It is a series of its own because it is a different
     # binary, and one line cannot stand for two.
-    "join_per_sample_previous",
+    "pop_var_caller_previous",
 )
 # The roles an accuracy row's family_role may hold: the trio's three, or none
 # for a sample outside the trio its run config declares (`benchmark.trio`).

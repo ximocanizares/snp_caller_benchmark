@@ -43,14 +43,14 @@ def test_build_pop_experiment_bundle_writes_global_manifest_and_runtime(tmp_path
     )
     _write_caller_bundle(
         output_root,
-        caller="join_per_sample_high_fidelity",
-        caller_engine="join_per_sample",
+        caller="pop_var_caller_high_fidelity",
+        caller_engine="pop_var_caller",
         mode="population_psp_cohort",
         runtime_rows=[
             {
-                "schema_version": "ibs-join-per-sample-population-run-v1",
-                "caller": "join_per_sample_high_fidelity",
-                "caller_engine": "join_per_sample",
+                "schema_version": "ibs-pop-var-caller-population-run-v1",
+                "caller": "pop_var_caller_high_fidelity",
+                "caller_engine": "pop_var_caller",
                 "stage": "pileup",
                 "sample_id": "S1",
                 "runtime_seconds": "2.0",
@@ -58,7 +58,10 @@ def test_build_pop_experiment_bundle_writes_global_manifest_and_runtime(tmp_path
                 "peak_rss_mb": "20",
                 "exit_code": "0",
                 "skipped": "false",
-                "output_path": "results/ibs_population_benchmark/callers/join_per_sample_high_fidelity/intermediate/S1.psp",
+                "output_path": (
+                    "results/ibs_population_benchmark/callers/"
+                    "pop_var_caller_high_fidelity/intermediate/S1.psp"
+                ),
             }
         ],
     )
@@ -74,7 +77,7 @@ def test_build_pop_experiment_bundle_writes_global_manifest_and_runtime(tmp_path
     assert result.missing_callers == (
         "gatk_combinegvcfs_by_chrom",
         "deepvariant_glnexus",
-        "join_per_sample_low_fidelity",
+        "pop_var_caller_low_fidelity",
     )
     assert result.manifest_path == output_root / "run_manifest.json"
     assert fingerprint_sidecar_path(result.manifest_path).exists()
@@ -90,12 +93,12 @@ def test_build_pop_experiment_bundle_writes_global_manifest_and_runtime(tmp_path
         "freebayes",
         "gatk_combinegvcfs_by_chrom",
         "deepvariant_glnexus",
-        "join_per_sample_high_fidelity",
-        "join_per_sample_low_fidelity",
+        "pop_var_caller_high_fidelity",
+        "pop_var_caller_low_fidelity",
     ]
     assert [run["caller"] for run in manifest["caller_runs"]] == [
         "freebayes",
-        "join_per_sample_high_fidelity",
+        "pop_var_caller_high_fidelity",
     ]
     assert manifest["tables"]["runtime"]["path"] == "results/ibs_population_benchmark/tables/runtime.tsv"
     assert manifest["tables"]["runtime"]["exists"] is True
@@ -115,7 +118,7 @@ def test_build_pop_experiment_bundle_writes_global_manifest_and_runtime(tmp_path
     ]
     assert {(row["caller"], row["caller_engine"]) for row in runtime_rows} == {
         ("freebayes", "freebayes"),
-        ("join_per_sample_high_fidelity", "join_per_sample"),
+        ("pop_var_caller_high_fidelity", "pop_var_caller"),
     }
     assert runtime_rows[0]["source_runtime"] == "results/ibs_population_benchmark/callers/freebayes/runtime.tsv"
     assert runtime_rows[0]["output_path"].endswith("freebayes/parts/0001_chr1/raw.vcf.gz")
@@ -141,20 +144,20 @@ def test_build_pop_experiment_bundle_writes_header_only_runtime_when_no_callers(
     )
 
 
-# The two keys a join_per_sample arm was configured under before the caller was
+# The two keys a pop_var_caller arm was configured under before the caller was
 # rewritten. Archived configurations still carry them.
-LEGACY_JOIN_PER_SAMPLE_BLOCKS = (
-    "  join_per_sample_high_fidelity:\n"
-    "    label: join_per_sample_high_fidelity\n"
-    "  join_per_sample_low_fidelity:\n"
-    "    label: join_per_sample_low_fidelity\n"
+LEGACY_POP_VAR_CALLER_BLOCKS = (
+    "  pop_var_caller_high_fidelity:\n"
+    "    label: pop_var_caller_high_fidelity\n"
+    "  pop_var_caller_low_fidelity:\n"
+    "    label: pop_var_caller_low_fidelity\n"
 )
 
 
 def _write_population_config(
     tmp_path: Path,
     *,
-    join_per_sample_blocks: str = LEGACY_JOIN_PER_SAMPLE_BLOCKS,
+    pop_var_caller_blocks: str = LEGACY_POP_VAR_CALLER_BLOCKS,
 ) -> Path:
     reference = tmp_path / "ref.fa"
     reference.write_text(">chr1\nAAAA\n>chr2\nAAAA\n", encoding="ascii")
@@ -204,7 +207,7 @@ def _write_population_config(
         "      strategy: chromosome_from_bed\n"
         "  deepvariant_glnexus:\n"
         "    label: deepvariant_glnexus\n"
-        f"{join_per_sample_blocks}"
+        f"{pop_var_caller_blocks}"
         "outputs:\n"
         "  root: results/ibs_population_benchmark\n",
         encoding="utf-8",
@@ -302,10 +305,10 @@ def test_the_global_runtime_table_says_which_rows_came_from_a_dry_run(
     assert by_caller["gatk_joint_genotyping"]["dry_run"] == "true"
 
 
-def test_the_bundle_expects_the_join_per_sample_arm_a_current_config_declares(
+def test_the_bundle_expects_the_pop_var_caller_arm_a_current_config_declares(
     tmp_path: Path,
 ) -> None:
-    """``callers.join_per_sample`` is how a run configures the rewritten caller.
+    """``callers.pop_var_caller`` is how a run configures the rewritten caller.
 
     The bundle only recognised the two fidelity keys of the caller it
     replaced, so a configuration naming the current arm recorded three
@@ -314,18 +317,18 @@ def test_the_bundle_expects_the_join_per_sample_arm_a_current_config_declares(
     """
     config_path = _write_population_config(
         tmp_path,
-        join_per_sample_blocks="  join_per_sample:\n    label: join_per_sample\n",
+        pop_var_caller_blocks="  pop_var_caller:\n    label: pop_var_caller\n",
     )
     output_root = tmp_path / "results" / "ibs_population_benchmark"
     _write_caller_bundle(
         output_root,
-        caller="join_per_sample",
-        caller_engine="join_per_sample",
+        caller="pop_var_caller",
+        caller_engine="pop_var_caller",
         mode="population_repeat_catalog_cohort",
         runtime_rows=[
             {
-                "caller": "join_per_sample",
-                "caller_engine": "join_per_sample",
+                "caller": "pop_var_caller",
+                "caller_engine": "pop_var_caller",
                 "stage": "call",
                 "runtime_seconds": "2.0",
                 "exit_code": "0",
@@ -345,10 +348,10 @@ def test_the_bundle_expects_the_join_per_sample_arm_a_current_config_declares(
         "freebayes",
         "gatk_combinegvcfs_by_chrom",
         "deepvariant_glnexus",
-        "join_per_sample",
+        "pop_var_caller",
     ]
     assert manifest["summary"]["expected_caller_count"] == 4
-    assert "join_per_sample" not in manifest["missing_callers"]
+    assert "pop_var_caller" not in manifest["missing_callers"]
     assert result.missing_callers == (
         "freebayes",
         "gatk_combinegvcfs_by_chrom",
@@ -356,7 +359,7 @@ def test_the_bundle_expects_the_join_per_sample_arm_a_current_config_declares(
     )
 
 
-def test_a_join_per_sample_block_carrying_another_callers_label_is_refused(
+def test_a_pop_var_caller_block_carrying_another_callers_label_is_refused(
     tmp_path: Path,
 ) -> None:
     """Recognised the way the other callers are: by key, with its label checked.
@@ -366,8 +369,8 @@ def test_a_join_per_sample_block_carrying_another_callers_label_is_refused(
     """
     config_path = _write_population_config(
         tmp_path,
-        join_per_sample_blocks=(
-            "  join_per_sample:\n    label: join_per_sample_high_fidelity\n"
+        pop_var_caller_blocks=(
+            "  pop_var_caller:\n    label: pop_var_caller_high_fidelity\n"
         ),
     )
 
@@ -379,7 +382,7 @@ def test_a_join_per_sample_block_carrying_another_callers_label_is_refused(
         )
 
     assert exc_info.value.code == "IBS_CANONICAL_CALLER_LABEL_MISMATCH"
-    assert exc_info.value.context["field"] == "callers.join_per_sample.label"
+    assert exc_info.value.context["field"] == "callers.pop_var_caller.label"
 
 
 DEVELOPMENT_IMAGE = {
@@ -399,19 +402,19 @@ def test_each_caller_run_names_the_caller_it_ran_as_a_giab_run_does(tmp_path: Pa
     """
     config_path = _write_population_config(
         tmp_path,
-        join_per_sample_blocks="  join_per_sample:\n    label: join_per_sample\n",
+        pop_var_caller_blocks="  pop_var_caller:\n    label: pop_var_caller\n",
     )
     output_root = tmp_path / "results" / "ibs_population_benchmark"
     _write_caller_bundle(
         output_root,
-        caller="join_per_sample",
-        caller_engine="join_per_sample",
+        caller="pop_var_caller",
+        caller_engine="pop_var_caller",
         mode="population_psp_cohort",
         dry_run=False,
         runtime_rows=[
             {
-                "caller": "join_per_sample",
-                "caller_engine": "join_per_sample",
+                "caller": "pop_var_caller",
+                "caller_engine": "pop_var_caller",
                 "stage": "call-from-psps",
                 "runtime_seconds": "2.0",
                 "exit_code": "0",
@@ -419,10 +422,10 @@ def test_each_caller_run_names_the_caller_it_ran_as_a_giab_run_does(tmp_path: Pa
             }
         ],
         manifest_fields={
-            "schema_version": "ibs-join-per-sample-population-run-v3",
+            "schema_version": "ibs-pop-var-caller-population-run-v3",
             "caller_version": "a" * 40,
             "caller_tree_dirty": True,
-            "caller_checkout": "/path/to/join_per_sample_vcfs",
+            "caller_checkout": "/path/to/pop_var_caller",
             **DEVELOPMENT_IMAGE,
         },
     )
@@ -479,12 +482,12 @@ def test_each_caller_run_names_the_caller_it_ran_as_a_giab_run_does(tmp_path: Pa
     assert manifest["schema_version"] == POP_BUNDLE_SCHEMA_VERSION
     assert POP_BUNDLE_SCHEMA_VERSION != "ibs-population-benchmark-bundle-v1"
     runs = {run["caller"]: run for run in manifest["caller_runs"]}
-    assert runs["join_per_sample"]["schema_version"] == "ibs-join-per-sample-population-run-v3"
-    assert runs["join_per_sample"]["caller_version"] == "a" * 40
-    assert runs["join_per_sample"]["caller_tree_dirty"] is True
-    assert runs["join_per_sample"]["container_image"] == DEVELOPMENT_IMAGE["container_image"]
-    assert runs["join_per_sample"]["container_image_id"] == DEVELOPMENT_IMAGE["container_image_id"]
-    assert runs["join_per_sample"]["container_image_digest"] == (
+    assert runs["pop_var_caller"]["schema_version"] == "ibs-pop-var-caller-population-run-v3"
+    assert runs["pop_var_caller"]["caller_version"] == "a" * 40
+    assert runs["pop_var_caller"]["caller_tree_dirty"] is True
+    assert runs["pop_var_caller"]["container_image"] == DEVELOPMENT_IMAGE["container_image"]
+    assert runs["pop_var_caller"]["container_image_id"] == DEVELOPMENT_IMAGE["container_image_id"]
+    assert runs["pop_var_caller"]["container_image_digest"] == (
         DEVELOPMENT_IMAGE["container_image_digest"]
     )
     assert runs["deepvariant_glnexus"]["caller_version"] == "1.10.0"
@@ -496,8 +499,8 @@ def test_each_caller_run_names_the_caller_it_ran_as_a_giab_run_does(tmp_path: Pa
     assert POP_RUNTIME_SCHEMA_VERSION != "ibs-population-runtime-v2"
     with result.runtime_table_path.open(encoding="utf-8", newline="") as handle:
         rows = {row["caller"]: row for row in csv.DictReader(handle, delimiter="\t")}
-    assert rows["join_per_sample"]["caller_version"] == "a" * 40
-    assert rows["join_per_sample"]["container_image"] == DEVELOPMENT_IMAGE["container_image"]
+    assert rows["pop_var_caller"]["caller_version"] == "a" * 40
+    assert rows["pop_var_caller"]["container_image"] == DEVELOPMENT_IMAGE["container_image"]
     assert rows["deepvariant_glnexus"]["container_image"] == "docker.io/google/deepvariant:1.10.0"
     assert rows["freebayes"]["caller_version"] == ""
     assert rows["freebayes"]["container_image"] == ""

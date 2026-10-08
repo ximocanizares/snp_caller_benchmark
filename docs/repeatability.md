@@ -18,20 +18,20 @@ Where the inputs are comes from the machine configuration:
 | Key | Used for |
 | --- | --- |
 | `datasets.<dataset>.reference` -> `references.<name>.fasta`, `fai` | every caller |
-| `references.<name>.repeat_catalog` | join_per_sample (required only when it runs) |
+| `references.<name>.repeat_catalog` | pop_var_caller (required only when it runs) |
 | `datasets.<dataset>.samples.<sample>.confident_bed` | the regions called, and the confident regions |
 | `datasets.<dataset>.samples.<sample>.truth_vcf` (with `.tbi`) | required by the manifests |
 | `datasets.<dataset>.templates.coverage_alignment` | the one shared alignment per sample, `{sample}`, `{label}` (e.g. `30x`), `{seed}` |
 | `datasets.<dataset>.samples.<sample>.source_alignment` | what that alignment is drawn from, over the `confident_bed`, when it is missing |
 
 The run config is checked against the machine configuration -- every sample
-in the dataset with both fields, a repeat catalog for join_per_sample -- before
+in the dataset with both fields, a repeat catalog for pop_var_caller -- before
 the container is asked anything or a file is written.
 
 ## Run
 
 From the study root, on the host, with the development container up and
-mounting the study; freebayes, gatk and join_per_sample run inside the
+mounting the study; freebayes, gatk and pop_var_caller run inside the
 container, deepvariant on the host:
 
 ```bash

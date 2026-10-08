@@ -7,7 +7,7 @@ documented invocation from a study died with 127. The sibling is now found
 beside the wrapper itself, through any symlink to it, whatever the working
 directory.
 
-The wrappers run with a stub `podman` (and `git`, for join_per_sample's
+The wrappers run with a stub `podman` (and `git`, for pop_var_caller's
 checkout) first on PATH, which record what they were asked. Nothing here needs
 podman, a container or data: it passes on an empty tree.
 """
@@ -22,13 +22,13 @@ from pathlib import Path
 import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
-MANAGED_CALLERS = ("freebayes", "gatk", "join_per_sample")
+MANAGED_CALLERS = ("freebayes", "gatk", "pop_var_caller")
 
 STUB_PODMAN = """#!/usr/bin/env bash
 if [[ "$1 $2" == "container inspect" ]]; then
   case "$4" in
     *.ImageName*) echo "localhost/snp-pipeline:test" ;;
-    *.Mounts*) echo "$STUB_JOIN_SOURCE" ;;
+    *.Mounts*) echo "$STUB_POP_VAR_CALLER_SOURCE" ;;
     *) echo "0123456789abcdef" ;;
   esac
   exit 0
@@ -72,7 +72,7 @@ def _managed(
     }
     env["PATH"] = f"{_bin(tmp_path)}{os.pathsep}{env.get('PATH', '')}"
     env["STUB_LOG"] = str(log)
-    env["STUB_JOIN_SOURCE"] = str(tmp_path / "join_per_sample_vcfs")
+    env["STUB_POP_VAR_CALLER_SOURCE"] = str(tmp_path / "pop_var_caller")
     completed = subprocess.run(
         [
             shutil.which("bash") or "bash",

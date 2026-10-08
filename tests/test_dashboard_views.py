@@ -1,7 +1,7 @@
 """The table views every dashboard shares: callers by label, data by key.
 
-A table on a page shows `pop_var_caller` where its `caller` column holds
-`join_per_sample`. What leaves the page through the table's own download is
+A table on a page shows `FreeBayes` where its `caller` column holds
+`freebayes`. What leaves the page through the table's own download is
 the column as the table holds it, because that file is data and its keys are
 what other tables join on.
 """
@@ -16,8 +16,8 @@ from marimo._plugins.ui._impl.table import DownloadAsArgs
 from snp_pipeline.reporting.dashboard_views import caller_table, folded_table
 
 ROWS = [
-    {"caller": "join_per_sample", "caller_label": "Pop_var_caller", "f1": 0.9},
-    {"caller": "join_per_sample_previous", "caller_label": "x", "f1": 0.8},
+    {"caller": "pop_var_caller", "caller_label": "pop_var_caller", "f1": 0.9},
+    {"caller": "pop_var_caller_previous", "caller_label": "x", "f1": 0.8},
     {"caller": "freebayes", "caller_label": "FreeBayes", "f1": 0.7},
 ]
 
@@ -44,8 +44,8 @@ def test_a_caller_table_shows_labels_and_downloads_keys() -> None:
         "FreeBayes",
     ]
     downloaded = _downloaded_csv(table)
-    assert "join_per_sample,pop_var_caller" in downloaded
-    assert "join_per_sample_previous,pop_var_caller (previous)" in downloaded
+    assert "pop_var_caller,pop_var_caller" in downloaded
+    assert "pop_var_caller_previous,pop_var_caller (previous)" in downloaded
     assert ROWS == original
 
 

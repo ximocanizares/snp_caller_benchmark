@@ -5,7 +5,7 @@ CONTAINER_NAME="${SNP_PIPELINE_CONTAINER_NAME:-snp-pipeline-dev}"
 # Siblings are found beside this script, through any symlink to it, never in the
 # working directory: that is a study's root, which has no run_caller.sh.
 script_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
-JOIN_REPO_DIR="${SNP_PIPELINE_JOIN_REPO_DIR:-/opt/join_per_sample_vcfs}"
+POP_VAR_CALLER_REPO_DIR="${SNP_PIPELINE_POP_VAR_CALLER_REPO_DIR:-/opt/pop_var_caller}"
 
 print_usage() {
   echo "Usage (managed, with telemetry): $0 --manifest <manifest.yaml> --output-dir <dir> [--caller-arg <arg> ...]"
@@ -18,21 +18,21 @@ run_pop_var_caller() {
   if [[ "${SNP_PIPELINE_IN_CONTAINER:-0}" != "1" ]] && command -v podman >/dev/null 2>&1; then
     podman exec "${CONTAINER_NAME}" bash -lc '
       set -euo pipefail
-      if [[ ! -d "'"${JOIN_REPO_DIR}"'" ]]; then
-        echo "Missing mounted directory: '"${JOIN_REPO_DIR}"'" >&2
+      if [[ ! -d "'"${POP_VAR_CALLER_REPO_DIR}"'" ]]; then
+        echo "Missing mounted directory: '"${POP_VAR_CALLER_REPO_DIR}"'" >&2
         exit 1
       fi
 
-      cd "'"${JOIN_REPO_DIR}"'"
+      cd "'"${POP_VAR_CALLER_REPO_DIR}"'"
       cargo run --release --bin pop_var_caller -- "$@"
     ' _ "$@"
   else
-    if [[ ! -d "${JOIN_REPO_DIR}" ]]; then
-      echo "Missing mounted directory: ${JOIN_REPO_DIR}" >&2
+    if [[ ! -d "${POP_VAR_CALLER_REPO_DIR}" ]]; then
+      echo "Missing mounted directory: ${POP_VAR_CALLER_REPO_DIR}" >&2
       exit 1
     fi
 
-    cd "${JOIN_REPO_DIR}"
+    cd "${POP_VAR_CALLER_REPO_DIR}"
     cargo run --release --bin pop_var_caller -- "$@"
   fi
 }
@@ -74,7 +74,7 @@ if [[ "$1" == "--manifest" ]]; then
     exit 2
   fi
 
-  cmd=("${script_dir}/run_caller.sh" "--caller" "join_per_sample" "--manifest" "$manifest" "--output-dir" "$output_dir")
+  cmd=("${script_dir}/run_caller.sh" "--caller" "pop_var_caller" "--manifest" "$manifest" "--output-dir" "$output_dir")
   for arg in "${caller_args[@]}"; do
     cmd+=("--caller-arg" "$arg")
   done

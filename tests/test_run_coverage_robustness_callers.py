@@ -99,7 +99,7 @@ def run_config(tmp_path: Path, **overrides) -> Path:
         "schema_version": "coverage-benchmark-config-v1",
         "dataset": "giab_trio",
         "samples": ["HG003", "HG004"],
-        "callers": ["freebayes", "gatk", "deepvariant", "join_per_sample"],
+        "callers": ["freebayes", "gatk", "deepvariant", "pop_var_caller"],
         "region_stratum": "FIXTURE_REGIONS",
         "downsampled": {"coverages": [5, 30], "seeds": [42, 43]},
         "full_coverage": {
@@ -298,7 +298,7 @@ def test_without_caller_settings_the_callers_run_as_they_always_have(
             {**DEFAULT_PARAMS, "model_type": "WGS", "emit_gvcf": True},
             ["--num_shards=6"],
         ),
-        "join_per_sample": (DEFAULT_PARAMS, []),
+        "pop_var_caller": (DEFAULT_PARAMS, []),
     }
     freebayes = manifests["coverage_5x.seed42/manifests/HG003/freebayes.yaml"]
     assert list(freebayes) == ["run", "inputs", "resources", "runtime", "params", "caller_args"]

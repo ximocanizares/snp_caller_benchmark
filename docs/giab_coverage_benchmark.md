@@ -27,7 +27,7 @@ From the machine configuration (`config/machine.local.yaml`):
 | --- | --- |
 | `datasets.<dataset>.reference` | the reference name below |
 | `references.<name>.fasta` (and `fai`) | every caller and hap.py |
-| `references.<name>.repeat_catalog` | join_per_sample |
+| `references.<name>.repeat_catalog` | pop_var_caller |
 | `references.<name>.vcfeval_sdf` | hap.py's vcfeval engine; built on the first hap.py run if missing |
 | `datasets.<dataset>.samples.<sample>.confident_bed` | the regions called, and the regions hap.py evaluates in |
 | `datasets.<dataset>.samples.<sample>.truth_vcf` | the truth hap.py compares with (tabix-indexed) |
@@ -86,7 +86,7 @@ uv run python ../snp_caller_benchmark/scripts/run_coverage_robustness_callers.py
   argument replaced by `--threads` (default 4). A run config without the block
   gets the runner's defaults: freebayes with `--min-alternate-count=2`,
   deepvariant with `model_type: WGS`, `emit_gvcf: true` and
-  `--num_shards={threads}`, gatk and join_per_sample with none. A caller the
+  `--num_shards={threads}`, gatk and pop_var_caller with none. A caller the
   common caller interface does not run is refused
   (`COVERAGE_ROBUSTNESS_CALLER_UNSUPPORTED`; leave it out with `--caller`),
   and one it runs that has no default needs `caller_settings`

@@ -133,7 +133,7 @@ summaries -- truth included -- under one header:
 ```bash
 T=results/trio_benchmark/tables
 { head -n 1 "$T/mendelian_parts/truth.tsv"
-  for caller in freebayes gatk deepvariant join_per_sample truth; do
+  for caller in freebayes gatk deepvariant pop_var_caller truth; do
     tail -n +2 "$T/mendelian_parts/$caller.tsv"
   done
 } > "$T/mendelian.tsv"

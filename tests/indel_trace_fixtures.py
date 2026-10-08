@@ -1,4 +1,4 @@
-"""Fixtures for the join_per_sample INDEL error traces: a small reference with
+"""Fixtures for the pop_var_caller INDEL error traces: a small reference with
 typed regions, and the text of the caller's and hap.py's outputs over it.
 
 Nothing here runs a binary: the --explain-loci and inspect-psp files are

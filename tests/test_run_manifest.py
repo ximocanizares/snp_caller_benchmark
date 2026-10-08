@@ -213,9 +213,9 @@ def test_run_manifest_records_benchmark_caller_and_non_default_options(
 ) -> None:
     write_run_bundle(
         tmp_path,
-        Path("results/trio_common_100/join_per_sample_no_dust_no_baq/HG002"),
+        Path("results/trio_common_100/pop_var_caller_no_dust_no_baq/HG002"),
         run_id="trio_common_100",
-        caller="join_per_sample",
+        caller="pop_var_caller",
         sample_id="HG002",
         reads_bam="source/giav/HG002.trio_common_random_100.sorted.m5.bam",
         intervals_bed="source/giav/trio_common_evaluable.random_100.seed42.bed",
@@ -228,8 +228,8 @@ def test_run_manifest_records_benchmark_caller_and_non_default_options(
     manifest = build_run_manifest(tmp_path, created_at="2026-06-16T00:00:00Z")
     run = manifest["experiments"][0]["runs"][0]
 
-    assert run["caller"] == "join_per_sample_no_dust_no_baq"
-    assert run["caller_engine"] == "join_per_sample"
+    assert run["caller"] == "pop_var_caller_no_dust_no_baq"
+    assert run["caller_engine"] == "pop_var_caller"
     assert run["caller_args"] == ["--no-complexity-filter", "--no-baq"]
     assert run["non_default_options"] == {
         "caller_args": ["--no-complexity-filter", "--no-baq"],

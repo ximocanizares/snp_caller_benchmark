@@ -1,17 +1,14 @@
 """The one place a caller's on-screen name comes from.
 
-The caller this project benchmarks was renamed `pop_var_caller`; everything
-that identifies it -- run directories, the `caller` column of every table,
-manifests, fingerprints, CLI flags, configuration keys -- still says
-`join_per_sample`, and must, because those are what archived results are found
-by. These tests pin the split: the label is the new name, the key is not
-touched, and there is exactly one mapping for every page to read.
+Everything that identifies a caller -- run directories, the `caller` column of
+every table, manifests, fingerprints, CLI flags, configuration keys -- says its
+key; a page shows its label. These tests pin the split: the label comes from
+one mapping, the key is not touched, and `pop_var_caller` is its own label.
 """
 
 from __future__ import annotations
 
 import ast
-import re
 from pathlib import Path
 
 import pytest
@@ -31,12 +28,12 @@ NOTEBOOK_DIR = Path(__file__).resolve().parents[1] / "marimo"
 @pytest.mark.parametrize(
     ("caller", "label"),
     [
-        ("join_per_sample", "pop_var_caller"),
-        ("join_per_sample_previous", "pop_var_caller (previous)"),
-        ("join_per_sample_no_dust", "pop_var_caller (no DUST)"),
-        ("join_per_sample_no_dust_no_baq", "pop_var_caller (no DUST, no BAQ)"),
-        ("join_per_sample_high_fidelity", "pop_var_caller high"),
-        ("join_per_sample_low_fidelity", "pop_var_caller low"),
+        ("pop_var_caller", "pop_var_caller"),
+        ("pop_var_caller_previous", "pop_var_caller (previous)"),
+        ("pop_var_caller_no_dust", "pop_var_caller (no DUST)"),
+        ("pop_var_caller_no_dust_no_baq", "pop_var_caller (no DUST, no BAQ)"),
+        ("pop_var_caller_high_fidelity", "pop_var_caller high"),
+        ("pop_var_caller_low_fidelity", "pop_var_caller low"),
         ("freebayes", "FreeBayes"),
         ("gatk", "GATK"),
         ("deepvariant", "DeepVariant"),
@@ -50,13 +47,13 @@ def test_a_known_caller_reads_as_its_label(caller: str, label: str) -> None:
 
 
 def test_a_variant_no_table_names_yet_still_reads_as_pop_var_caller() -> None:
-    """A new `join_per_sample_*` series is labelled, not shown by its key.
+    """A new `pop_var_caller_*` series is labelled, not shown by its key.
 
     The variants arrive as directory names -- an ablation, a replayed baseline
     -- and a page that met one the mapping did not list used to print the key.
     """
-    assert caller_label("join_per_sample_no_mapq_filter") == "pop_var_caller (no mapq filter)"
-    assert caller_label("join_per_sample_no_dust_previous") == "pop_var_caller (no DUST) (previous)"
+    assert caller_label("pop_var_caller_no_mapq_filter") == "pop_var_caller (no mapq filter)"
+    assert caller_label("pop_var_caller_no_dust_previous") == "pop_var_caller (no DUST) (previous)"
     assert caller_label("freebayes_previous") == "FreeBayes (previous)"
 
 
@@ -65,12 +62,12 @@ def test_a_value_that_is_not_a_caller_is_left_as_it_is() -> None:
         assert caller_label(value) == value
 
 
-def test_no_label_shows_the_internal_name() -> None:
+def test_pop_var_caller_is_its_own_label() -> None:
+    assert caller_label("pop_var_caller") == POP_VAR_CALLER_LABEL == "pop_var_caller"
     for key, label in CALLER_LABELS.items():
-        assert "join_per_sample" not in label, key
-        if key.startswith("join_per_sample"):
+        assert "Pop_var_caller" not in label, key
+        if key.startswith("pop_var_caller"):
             assert label.startswith(POP_VAR_CALLER_LABEL), (key, label)
-    assert POP_VAR_CALLER_LABEL == "pop_var_caller"
 
 
 def test_the_reporting_figures_read_the_same_mapping() -> None:
@@ -85,13 +82,13 @@ def test_the_reporting_figures_read_the_same_mapping() -> None:
 def test_display_rows_relabels_a_copy_and_leaves_the_rows_alone() -> None:
     rows = [
         {
-            "caller": "join_per_sample",
-            "caller_label": "Pop_var_caller",
-            "caller_key": "join_per_sample",
-            "intersection_id": "freebayes|join_per_sample",
-            "join_per_sample": True,
+            "caller": "freebayes",
+            "caller_label": "freebayes",
+            "caller_key": "freebayes",
+            "intersection_id": "freebayes|pop_var_caller",
+            "pop_var_caller": True,
             "freebayes": False,
-            "path": "results/x/join_per_sample/run_metadata.json",
+            "path": "results/x/freebayes/run_metadata.json",
         }
     ]
     original = [dict(row) for row in rows]
@@ -99,12 +96,13 @@ def test_display_rows_relabels_a_copy_and_leaves_the_rows_alone() -> None:
     [shown] = display_rows(rows)
 
     assert rows == original
-    # The label column is recomputed from the key, so a table built before the
-    # rename does not show the old label beside the new one.
-    assert shown["caller_label"] == "pop_var_caller"
-    # A column named after a caller is headed by its label.
-    assert shown["pop_var_caller"] is True
-    assert "join_per_sample" not in shown
+    # The label column is recomputed from the key, so a stale label is not
+    # shown beside the key.
+    assert shown["caller_label"] == "FreeBayes"
+    # A column named after a caller is headed by its label; pop_var_caller is
+    # its own label, so its column keeps its heading.
+    assert shown["FreeBayes"] is False
+    assert "freebayes" not in shown
     assert list(shown) == [
         "caller",
         "caller_label",
@@ -116,9 +114,9 @@ def test_display_rows_relabels_a_copy_and_leaves_the_rows_alone() -> None:
     ]
     # The key columns and paths keep the identifier: the page relabels them
     # only through the table's format mapping, which a download does not apply.
-    assert shown["caller"] == "join_per_sample"
-    assert shown["caller_key"] == "join_per_sample"
-    assert shown["intersection_id"] == "freebayes|join_per_sample"
+    assert shown["caller"] == "freebayes"
+    assert shown["caller_key"] == "freebayes"
+    assert shown["intersection_id"] == "freebayes|pop_var_caller"
     assert shown["path"] == original[0]["path"]
 
 
@@ -137,16 +135,13 @@ def _string_constants(path: Path) -> list[str]:
 @pytest.mark.parametrize(
     "notebook", sorted(NOTEBOOK_DIR.glob("*.py")), ids=lambda path: path.name
 )
-def test_no_notebook_spells_the_caller_name_itself(notebook: Path) -> None:
-    """A page that writes the name out keeps its own copy of it.
+def test_no_notebook_spells_a_capitalised_label(notebook: Path) -> None:
+    """A page names pop_var_caller by its key, which is also its label.
 
-    Provenance keys such as ``pop_var_caller_commit`` name the binary, not the
-    caller's label, and are allowed; a label, a prose mention or the old
-    capitalised spelling is not.
+    The capitalised spelling was once a hard-coded label beside the old key;
+    a page that writes it keeps its own copy of a name no mapping holds.
     """
     offending = [
-        value
-        for value in _string_constants(notebook)
-        if "Pop_var_caller" in value or re.search(r"pop_var_caller(?!_)", value)
+        value for value in _string_constants(notebook) if "Pop_var_caller" in value
     ]
     assert offending == [], offending

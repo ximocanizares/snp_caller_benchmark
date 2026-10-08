@@ -6,7 +6,7 @@
 # manifest names comes from the machine configuration (config/machine.local.yaml),
 # as it does for run_coverage_robustness_callers.py:
 #
-#   - the dataset's reference: its fasta, fai and, for join_per_sample only,
+#   - the dataset's reference: its fasta, fai and, for pop_var_caller only,
 #     its repeat_catalog;
 #   - each sample's confident_bed (the regions called, and the confident
 #     regions) and its truth_vcf (with <truth_vcf>.tbi), both required;
@@ -17,7 +17,7 @@
 #
 # Nothing has a default: a missing value, or a key not listed here, is an error.
 # The run config is checked against the machine configuration -- every sample
-# in the dataset, with both fields, and a repeat catalog for join_per_sample --
+# in the dataset, with both fields, and a repeat catalog for pop_var_caller --
 # before the container is asked anything or a file is written.
 #
 #   SNP_PIPELINE_WORKSPACE_ROOT="$PWD" \
@@ -40,10 +40,10 @@ dataset: giab_trio
 # by every replicate of every caller. The repeatability tables read the GIAB trio
 # today (HG002, HG003, HG004).
 samples: [HG002, HG003, HG004]
-# Any of freebayes, gatk, deepvariant and join_per_sample, each with an entry in
+# Any of freebayes, gatk, deepvariant and pop_var_caller, each with an entry in
 # caller_settings below. deepvariant runs on the host (podman run); the others in
 # the development container.
-callers: [freebayes, gatk, deepvariant, join_per_sample]
+callers: [freebayes, gatk, deepvariant, pop_var_caller]
 # The coverage the shared alignment is downsampled to, and the sampling seed.
 coverage: 30
 seed: 42
@@ -81,7 +81,7 @@ caller_settings:
       min_mapping_quality: null
     # Shards: match resources.threads.
     caller_args: ["--num_shards=4"]
-  join_per_sample:
+  pop_var_caller:
     params:
       model_type: null
       emit_gvcf: false

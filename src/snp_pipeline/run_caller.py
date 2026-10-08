@@ -48,7 +48,7 @@ from snp_pipeline.toolkit_scripts import caller_wrapper, recorded_command
 CALLER_INTERFACE_VERSION = "v4"
 DEVELOPMENT_CONTAINER_IMAGE = "localhost/snp-pipeline:py3.13.12"
 DEEPVARIANT_CONTAINER_IMAGE = "docker.io/google/deepvariant:1.10.0"
-DEFAULT_JOIN_REPO_DIR = "/opt/join_per_sample_vcfs"
+DEFAULT_POP_VAR_CALLER_REPO_DIR = "/opt/pop_var_caller"
 # The callers whose version their own wrapper reports.
 WRAPPER_VERSION_CALLERS = ("freebayes", "gatk")
 MD5_PATTERN = re.compile(r"^[0-9a-fA-F]{32}$")
@@ -321,7 +321,7 @@ def collect_caller_provenance(caller: str) -> dict[str, str]:
             **_inspect_container_image(DEEPVARIANT_CONTAINER_IMAGE),
         }
 
-    if caller == "join_per_sample":
+    if caller == "pop_var_caller":
         caller_version = os.environ.get("SNP_PIPELINE_CALLER_VERSION", "").strip()
         if caller_version:
             return {
@@ -344,11 +344,11 @@ def read_caller_version(caller: str, *, cwd: Path | None = None) -> str:
     command runs from; ``cwd`` is the workspace, or the current directory when
     it is None.
     """
-    if caller == "join_per_sample":
+    if caller == "pop_var_caller":
         command = [
             "git",
             "-C",
-            os.environ.get("SNP_PIPELINE_JOIN_REPO_DIR", DEFAULT_JOIN_REPO_DIR),
+            os.environ.get("SNP_PIPELINE_POP_VAR_CALLER_REPO_DIR", DEFAULT_POP_VAR_CALLER_REPO_DIR),
             "rev-parse",
             "HEAD",
         ]

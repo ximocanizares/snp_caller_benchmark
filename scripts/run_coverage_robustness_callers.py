@@ -52,7 +52,7 @@ DEFAULT_CALLER_SETTINGS: dict[str, dict[str, Any]] = {
         "params": {**DEFAULT_PARAMS, "model_type": "WGS", "emit_gvcf": True},
         "caller_args": ["--num_shards={threads}"],
     },
-    "join_per_sample": {"params": DEFAULT_PARAMS, "caller_args": []},
+    "pop_var_caller": {"params": DEFAULT_PARAMS, "caller_args": []},
 }
 # Replaced, in a caller argument, by this runner's --threads.
 THREADS_PLACEHOLDER = "{threads}"

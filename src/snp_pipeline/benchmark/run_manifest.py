@@ -266,17 +266,17 @@ def infer_replicate(
 
 
 def infer_benchmark_caller(caller_engine: str | None, caller_args: list[str]) -> str | None:
-    """Return the benchmark caller label, preserving join_per_sample ablations."""
-    if caller_engine != "join_per_sample":
+    """Return the benchmark caller label, preserving pop_var_caller ablations."""
+    if caller_engine != "pop_var_caller":
         return caller_engine
 
     caller_arg_set = set(caller_args)
     no_dust = "--no-complexity-filter" in caller_arg_set
     no_baq = "--no-baq" in caller_arg_set
     if no_dust and no_baq:
-        return "join_per_sample_no_dust_no_baq"
+        return "pop_var_caller_no_dust_no_baq"
     if no_dust:
-        return "join_per_sample_no_dust"
+        return "pop_var_caller_no_dust"
     return caller_engine
 
 

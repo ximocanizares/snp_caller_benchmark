@@ -9,7 +9,7 @@ from snp_pipeline.errors import InputValidationError, PipelineError
 from snp_pipeline.toolkit_scripts import caller_wrapper
 
 
-SUPPORTED_CALLERS = {"freebayes", "gatk", "deepvariant", "join_per_sample"}
+SUPPORTED_CALLERS = {"freebayes", "gatk", "deepvariant", "pop_var_caller"}
 MD5_PATTERN = re.compile(r"^[0-9a-fA-F]{32}$")
 
 
@@ -362,7 +362,7 @@ def build_caller_command(manifest: dict[str, Any], output_dir: Path) -> list[str
             command.append(f"--num_shards={threads}")
         return [*command, *caller_args]
 
-    if caller == "join_per_sample":
+    if caller == "pop_var_caller":
         # The caller walks reads into per-sample psp files, fits the cohort's
         # parameters from them, and calls from the stored evidence. The psp
         # directory is the unit here, not a single file: generate-psps names
@@ -370,17 +370,17 @@ def build_caller_command(manifest: dict[str, Any], output_dir: Path) -> list[str
         repeat_catalog = inputs.get("repeat_catalog")
         if not isinstance(repeat_catalog, str) or not repeat_catalog.strip():
             raise InputValidationError(
-                "join_per_sample requires inputs.repeat_catalog. Build it with "
+                "pop_var_caller requires inputs.repeat_catalog. Build it with "
                 "`pop_var_caller repeat-catalog --reference <reference>`; a catalog "
                 "built under different repeat criteria changes every call.",
                 code="CALLER_INPUT_MISSING",
-                context={"caller": "join_per_sample", "field": "inputs.repeat_catalog"},
+                context={"caller": "pop_var_caller", "field": "inputs.repeat_catalog"},
             )
 
         output_vcf = _workspace_path(str(output_dir / "raw.vcf.gz"))
         psp_dir = _workspace_path(str(output_dir / "intermediate"))
         command = [
-            str(caller_wrapper("join_per_sample").path),
+            str(caller_wrapper("pop_var_caller").path),
             "run-pipeline",
             "--reference",
             ref_path,

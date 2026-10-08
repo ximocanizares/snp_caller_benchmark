@@ -59,8 +59,8 @@ tools:
   # Its runs are results/<cell>/hipstr/<SAMPLE>/ (snp_pipeline.hipstr_matrix).
   str_genotyper: hipstr
   # Runs through the common caller interface; each needs raw.vcf.gz,
-  # normalized.vcf.gz and a hap.py run. join_per_sample is Pop_var_caller.
-  small_variant_callers: [join_per_sample, freebayes, gatk, deepvariant]
+  # normalized.vcf.gz and a hap.py run.
+  small_variant_callers: [pop_var_caller, freebayes, gatk, deepvariant]
 
 loci:
   # <data root>/<directory>/<SAMPLE>/, as snp_pipeline.hipstr_loci writes it.

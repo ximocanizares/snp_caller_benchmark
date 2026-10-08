@@ -293,10 +293,10 @@ def test_quality_by_coverage_status_plot_handles_log_and_outliers(
     show_fliers: bool,
 ) -> None:
     records = [
-        make_record("TP", 0, coverage=5, caller="join_per_sample", run_id="cov5", pos=1),
-        make_record("TP", 100, coverage=5, caller="join_per_sample", run_id="cov5", pos=2),
-        make_record("FP", 0, coverage=5, caller="join_per_sample", run_id="cov5", pos=3),
-        make_record("FP", 10_000, coverage=10, caller="join_per_sample", run_id="cov10", pos=4),
+        make_record("TP", 0, coverage=5, caller="pop_var_caller", run_id="cov5", pos=1),
+        make_record("TP", 100, coverage=5, caller="pop_var_caller", run_id="cov5", pos=2),
+        make_record("FP", 0, coverage=5, caller="pop_var_caller", run_id="cov5", pos=3),
+        make_record("FP", 10_000, coverage=10, caller="pop_var_caller", run_id="cov10", pos=4),
     ]
 
     figure = plot_quality_by_coverage_status_boxplot(
@@ -392,7 +392,7 @@ def test_caller_overlap_summarizes_unique_allele_intersections() -> None:
         make_record("TP", 32, caller="freebayes", pos=20),
         make_record("TP", 33, caller="gatk", pos=20),
         make_record("TP", 34, caller="deepvariant", pos=20),
-        make_record("TP", 35, caller="join_per_sample_no_dust_no_baq", pos=20),
+        make_record("TP", 35, caller="pop_var_caller_no_dust_no_baq", pos=20),
         make_record("FP", 10, caller="gatk", pos=30),
     ]
 
@@ -401,7 +401,7 @@ def test_caller_overlap_summarizes_unique_allele_intersections() -> None:
 
     assert by_id["gatk|deepvariant"]["allele_count"] == 1
     assert by_id["gatk|deepvariant"]["tp_count"] == 1
-    assert by_id["freebayes|gatk|deepvariant|join_per_sample_no_dust_no_baq"][
+    assert by_id["freebayes|gatk|deepvariant|pop_var_caller_no_dust_no_baq"][
         "allele_count"
     ] == 1
     assert by_id["gatk"]["fp_count"] == 1
@@ -771,7 +771,7 @@ def four_caller_qual_callset(seed: int = 21) -> list[QualityRecord]:
             ]
             + [7_710.0, 13_592.0]
         ),
-        "join_per_sample": (
+        "pop_var_caller": (
             [0.0] * 12
             + [0.1, 0.3, 0.6]
             + [
@@ -796,7 +796,7 @@ def four_caller_qual_callset(seed: int = 21) -> list[QualityRecord]:
     return records
 
 
-GRID_CALLERS = (("deepvariant", 1), ("join_per_sample", 1), ("gatk", 2))
+GRID_CALLERS = (("deepvariant", 1), ("pop_var_caller", 1), ("gatk", 2))
 
 
 def records_on_a_known_grid(
@@ -940,7 +940,7 @@ def test_qual_distribution_draws_every_call_including_the_ones_at_qual_zero() ->
         figure = plot_quality_distributions(
             records, variant_type="SNP", bins=40, qual_max=qual_max, density=False
         )
-        axes = dict(zip(("freebayes", "gatk", "deepvariant", "join_per_sample"), figure.axes))
+        axes = dict(zip(("freebayes", "gatk", "deepvariant", "pop_var_caller"), figure.axes))
         assert_every_call_is_drawn(axes, records)
 
 
@@ -961,7 +961,7 @@ def test_qual_distribution_gives_the_short_scale_caller_a_readable_share() -> No
 
     axis = figure.axes[0]
     linthresh = qual_axis_linthresh(quals_by_caller(records))
-    for caller in ("deepvariant", "gatk", "freebayes", "join_per_sample"):
+    for caller in ("deepvariant", "gatk", "freebayes", "pop_var_caller"):
         quals = [
             record.qual
             for record in records
@@ -983,7 +983,7 @@ def test_qual_sweep_threshold_axis_shows_all_four_curves_apart() -> None:
     lower, upper = threshold_axis.get_xlim()
     linthresh = figure.axes[1].xaxis.get_transform().linthresh
     assert lower == 0.0
-    for caller in ("deepvariant", "gatk", "freebayes", "join_per_sample"):
+    for caller in ("deepvariant", "gatk", "freebayes", "pop_var_caller"):
         visible = [
             float(row["threshold"])
             for row in rows
@@ -1063,7 +1063,7 @@ def test_the_threshold_axis_limit_still_owns_the_far_end_of_the_axis() -> None:
                 for row in rows
                 if row["caller"] == caller
             ]
-            for caller in ("deepvariant", "gatk", "freebayes", "join_per_sample")
+            for caller in ("deepvariant", "gatk", "freebayes", "pop_var_caller")
         }
     )
 
@@ -1269,7 +1269,7 @@ SWEEP_RUNS = (
     "coverage_hg003_50x_seed43",
     "coverage_hg003_50x_seed44",
 )
-SWEEP_CALLERS = ("freebayes", "gatk", "deepvariant", "join_per_sample")
+SWEEP_CALLERS = ("freebayes", "gatk", "deepvariant", "pop_var_caller")
 
 
 def make_replicated_records(
@@ -2374,14 +2374,14 @@ def _boxplot_fixture_records() -> list[QualityRecord]:
     generator = random.Random(20260930)
     records: list[QualityRecord] = []
     position = 0
-    for caller in ("gatk", "freebayes", "join_per_sample"):
+    for caller in ("gatk", "freebayes", "pop_var_caller"):
         for coverage in (5.0, 30.0, 300.0):
             if caller == "freebayes" and coverage == 300.0:
                 continue
             for status, count in (("TP", 180), ("FP", 25)):
                 if caller == "gatk" and coverage == 5.0 and status == "FP":
                     continue
-                if caller == "join_per_sample" and coverage == 30.0 and status == "FP":
+                if caller == "pop_var_caller" and coverage == 30.0 and status == "FP":
                     count = 1
                 for index in range(count):
                     position += 1
@@ -2434,7 +2434,7 @@ def test_the_boxplot_summary_carries_the_statistics_matplotlib_draws(log_y: bool
     assert summary.log_floor == max(min(positive) * 0.5, 1e-3) == 1e-3
     assert summary.coverages == (5.0, 30.0, 300.0)
     assert [axis.caller for axis in summary.caller_axes] == [
-        caller for caller in CALLER_ORDER if caller in {"gatk", "freebayes", "join_per_sample"}
+        caller for caller in CALLER_ORDER if caller in {"gatk", "freebayes", "pop_var_caller"}
     ]
     keys = {(box.caller, box.coverage, box.status) for box in summary.boxes}
     assert ("gatk", 5.0, "FP") not in keys
@@ -2486,7 +2486,7 @@ def test_the_boxplot_summary_carries_the_statistics_matplotlib_draws(log_y: bool
     single = next(
         box
         for box in summary.boxes
-        if (box.caller, box.coverage, box.status) == ("join_per_sample", 30.0, "FP")
+        if (box.caller, box.coverage, box.status) == ("pop_var_caller", 30.0, "FP")
     )
     assert single.count == 1
     assert single.whisker_low == single.whisker_high == single.median

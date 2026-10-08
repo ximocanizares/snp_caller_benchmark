@@ -182,13 +182,13 @@ def test_matching_mounts_have_no_differences(tmp_path: Path) -> None:
 
 def test_every_kind_of_difference_is_named() -> None:
     actual = [
-        _bind("/old/join", "/opt/join_per_sample_vcfs"),
+        _bind("/old/join", "/opt/pop_var_caller"),
         _bind("/data", "/data", rw=True),
         _bind("/gone", "/gone", rw=False),
         {"Type": "volume", "Source": "/var/lib/x", "Destination": "/cache", "RW": True},
     ]
     expected = [
-        ("/new/join", "/opt/join_per_sample_vcfs", "rw"),
+        ("/new/join", "/opt/pop_var_caller", "rw"),
         ("/data", "/data", "ro"),
         ("/added", "/added", "rw"),
     ]

@@ -163,7 +163,7 @@ def _(
 
     {_subject}
 
-    Short tandem repeat (SSR) loci are the `ssr_locus` rows {tool_label("join_per_sample")}'s
+    Short tandem repeat (SSR) loci are the `ssr_locus` rows {tool_label("pop_var_caller")}'s
     `type-regions` finds in each sample's BED. At each locus the genotype is
     the unordered pair of per-haplotype allele **length** differences from the
     reference tract, in bp, read by one rule for the truth, HipSTR and every
@@ -1012,7 +1012,7 @@ def _(
     AGREEMENT_CMAP = LinearSegmentedColormap.from_list(
         "ssr_agreement", ["#cde2fb", "#6da7ec", "#2a78d6", "#184f95", "#0d366b"]
     )
-    EMPHASIZED_PAIR = ("hipstr", "join_per_sample")
+    EMPHASIZED_PAIR = ("hipstr", "pop_var_caller")
     concordance_matrix = tool_concordance_matrix(
         tool_concordance_rows,
         sample_id=sample_selector.value,
@@ -1169,7 +1169,7 @@ def _(
                 "loci both called "
                 f"(`agreement_rate` = {TABLE_DEFINITIONS['tool_concordance']['agreement_rate']}); "
                 f"counts pooled over seeds in the heatmap; locus set **{selected_locus_set}**. "
-                f"{tool_label('hipstr')} against {tool_label('join_per_sample')} is outlined "
+                f"{tool_label('hipstr')} against {tool_label('pop_var_caller')} is outlined "
                 "and drawn in colour; every other pair is grey."
             ),
             fig_concordance,
@@ -1356,13 +1356,13 @@ def _(
         int(_row["query_tp"]) + int(_row["query_fp"])
         for _rows in stratum_rows.values()
         for _row in _rows
-        if _row["caller"] == "join_per_sample" and _row["stratum"] in ("ssr_bundle", "satellite")
+        if _row["caller"] == "pop_var_caller" and _row["stratum"] in ("ssr_bundle", "satellite")
     )
     _scope_rows = [
         _row
         for _rows in stratum_rows.values()
         for _row in _rows
-        if _row["caller"] == "join_per_sample" and _row["stratum"] in ("ssr_bundle", "satellite")
+        if _row["caller"] == "pop_var_caller" and _row["stratum"] in ("ssr_bundle", "satellite")
     ]
     _definitions = TABLE_DEFINITIONS["small_variant_strata"]
     mo.vstack(
@@ -1378,20 +1378,20 @@ def _(
             ),
             mo.callout(
                 mo.md(
-                    f"**{tool_label('join_per_sample')} makes no calls in `ssr_bundle` and "
+                    f"**{tool_label('pop_var_caller')} makes no calls in `ssr_bundle` and "
                     "`satellite` regions, by design** -- its zero there is scope, not error. A "
                     "satellite region is recorded as out of scope when it begins "
                     "(`GeneratorSet::begin_region`, `src/locus_generation/mod.rs`), and the "
                     "bundle generator's slot is unfilled (`Unfilled(NotImplemented)`, "
                     "`src/run/walker.rs`; the generator is deferred, `mod.rs` "
-                    f"`ssr_bundle_counts`), as of {tool_label('join_per_sample')} commit "
+                    f"`ssr_bundle_counts`), as of {tool_label('pop_var_caller')} commit "
                     "6bc8b807; the "
                     "commit that ran is under *Provenance*. "
                     + (
                         f"In this cell it made {_out_of_scope} call(s) in those strata."
                         if _scope_rows
                         else (
-                            f"This cell has no {tool_label('join_per_sample')} rows for "
+                            f"This cell has no {tool_label('pop_var_caller')} rows for "
                             "those strata."
                         )
                     )
@@ -1585,7 +1585,7 @@ def _(
         return ", ".join(str(_value) for _value in values) if values else empty
 
     _hipstr = _runs.get("hipstr") or {}
-    _pop = _runs.get("join_per_sample") or {}
+    _pop = _runs.get("pop_var_caller") or {}
     _run_config = _manifest.get("run_config") or {}
     _normalization = _rules.get("normalization") or {}
     _catalogs = sorted(
@@ -1603,7 +1603,7 @@ def _(
         f"Truth: {(_manifest.get('truth') or {}).get('label')}",
         f"HipSTR: {_joined(_hipstr.get('tool_versions'))}, image digest "
         f"`{_joined(_hipstr.get('image_digests'), '-')}`",
-        f"{tool_label('join_per_sample')}: called at commit "
+        f"{tool_label('pop_var_caller')}: called at commit "
         f"`{_joined(_pop.get('tool_versions'))}`; loci "
         f"typed at commit `{_joined(_typed_by)}`; repeat catalog sha256 `{_joined(_catalogs)}`",
         f"Normalization: `{' '.join(_normalization.get('command') or [])}`, checked against "

@@ -76,14 +76,14 @@ _SHAPES = {
         "partitions": [{"partition_id": "0001_all"}],
         "execution_budget": {"jobs": 1},
     },
-    "join_per_sample": {
-        "schema_version": "ibs-join-per-sample-population-run-v3",
-        "caller_engine": "join_per_sample",
+    "pop_var_caller": {
+        "schema_version": "ibs-pop-var-caller-population-run-v3",
+        "caller_engine": "pop_var_caller",
         "mode": "population_psp_cohort",
         "engine": "pop_var_caller",
         "caller_version": "25bfe313724d2c0d00608c4376977a1100a8cf5d",
         "caller_tree_dirty": False,
-        "caller_checkout": "/opt/join_per_sample_vcfs",
+        "caller_checkout": "/opt/pop_var_caller",
         "container_image": "localhost/snp-pipeline:py3.13.12",
         "container_image_id": "e18c8d013c74",
         "container_image_digest": "sha256:0e49",
@@ -583,8 +583,8 @@ def test_a_run_dir_whose_manifest_names_files_elsewhere_is_refused(tmp_path: Pat
     from snp_pipeline.pop_renormalize import renormalize_pop_caller_run
 
     config_path = _write_study(tmp_path)
-    live = _write_caller_run(config_path, "join_per_sample")
-    copy = tmp_path / "elsewhere" / "join_copy"
+    live = _write_caller_run(config_path, "pop_var_caller")
+    copy = tmp_path / "elsewhere" / "pop_var_caller_copy"
     shutil.copytree(live, copy)
     snapshot = {
         str(path): path.read_bytes()
@@ -598,7 +598,7 @@ def test_a_run_dir_whose_manifest_names_files_elsewhere_is_refused(tmp_path: Pat
         patch("snp_pipeline.pop_renormalize.toolkit_checkout", return_value=dict(_TOOLKIT)),
         pytest.raises(InputValidationError) as raised,
     ):
-        renormalize_pop_caller_run(config, caller="join_per_sample", run_dir=copy)
+        renormalize_pop_caller_run(config, caller="pop_var_caller", run_dir=copy)
 
     assert raised.value.code == "IBS_RENORMALIZE_OUTPUT_OUTSIDE_RUN_DIR"
     assert str(live / "normalized.vcf.gz") in str(raised.value)

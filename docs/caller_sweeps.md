@@ -6,7 +6,7 @@ study's plan of managed caller runs one after another, each through
 runs -- samples, coverages, seeds, callers, manifests, run ids, regions -- by
 writing the plan; the executor owns *how*:
 
-- **Host or container.** freebayes, gatk and join_per_sample run inside the
+- **Host or container.** freebayes, gatk and pop_var_caller run inside the
   development container ([container.md](container.md)) through `podman exec
   --workdir /workspace`, with the development image's id and digest measured on
   the host and passed in as `SNP_PIPELINE_CONTAINER_IMAGE`,
@@ -26,7 +26,7 @@ writing the plan; the executor owns *how*:
   `caller` and `sample_id`, hold every `expect.<key>` value, and name inputs that
   exist. Per caller: gatk needs a sequence dictionary beside the reference
   (`<fasta without suffix>.dict`), freebayes a `reference_fasta_fai`,
-  join_per_sample a `repeat_catalog`, deepvariant a `params.model_type` and
+  pop_var_caller a `repeat_catalog`, deepvariant a `params.model_type` and
   every input inside the study after symlinks (its container sees only the
   study, at `/input`). One bad run stops the sweep before anything has run.
 - **Carrying on.** A failed run is logged with where to look
@@ -56,7 +56,7 @@ Paths are relative to the study root, which is the working directory.
 
 | Column | Meaning |
 | --- | --- |
-| `caller` | `freebayes`, `gatk`, `join_per_sample` or `deepvariant` (required) |
+| `caller` | `freebayes`, `gatk`, `pop_var_caller` or `deepvariant` (required) |
 | `sample_id` | the sample the manifest must declare (required) |
 | `manifest` | the run's manifest (required) |
 | `output_dir` | where the run writes its bundle (required) |

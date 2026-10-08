@@ -12,8 +12,8 @@ from snp_pipeline.reporting.accuracy import caller_color, caller_label
 
 
 METADATA_CALLER_NAMES = {
-    "join_per_sample_no_dust": "join_per_sample",
-    "join_per_sample_no_dust_no_baq": "join_per_sample",
+    "pop_var_caller_no_dust": "pop_var_caller",
+    "pop_var_caller_no_dust_no_baq": "pop_var_caller",
 }
 
 

@@ -51,7 +51,7 @@ from snp_pipeline.ssr_genotypes import (
 # The tools, in the order every table and figure lists them: the two that
 # type the repeat as such first, then the three general small-variant callers.
 HIPSTR = "hipstr"
-POP_VAR_CALLER = "join_per_sample"
+POP_VAR_CALLER = "pop_var_caller"
 TOOL_ORDER = (HIPSTR, POP_VAR_CALLER, "freebayes", "gatk", "deepvariant")
 SMALL_VARIANT_CALLERS = TOOL_ORDER[1:]
 

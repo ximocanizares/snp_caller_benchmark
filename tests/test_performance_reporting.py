@@ -66,7 +66,7 @@ def test_runtime_metadata_accepts_no_dust_configuration_alias(tmp_path: Path) ->
             {
                 "run_id": "test_no_dust",
                 "sample_id": "HG002",
-                "caller": "join_per_sample",
+                "caller": "pop_var_caller",
                 "duration_seconds": 10,
                 "max_rss_mb": 512,
             }
@@ -74,6 +74,6 @@ def test_runtime_metadata_accepts_no_dust_configuration_alias(tmp_path: Path) ->
         encoding="utf-8",
     )
 
-    rows = load_runtime_rows({"join_per_sample_no_dust": metadata_path})
+    rows = load_runtime_rows({"pop_var_caller_no_dust": metadata_path})
 
     assert rows[0]["caller_label"] == "pop_var_caller (no DUST)"

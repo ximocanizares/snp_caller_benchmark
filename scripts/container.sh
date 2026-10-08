@@ -25,18 +25,18 @@ workspace_root="${SNP_PIPELINE_WORKSPACE_ROOT:-$project_root}"
 # naming the project snp-pipeline; relocked, the toolkit builds.
 image="${SNP_PIPELINE_IMAGE:-localhost/snp-pipeline:py3.13.12}"
 container_name="${SNP_PIPELINE_CONTAINER_NAME:-snp-pipeline-dev}"
-# Where the container sees join_per_sample_vcfs, when the machine has it. The
+# Where the container sees pop_var_caller, when the machine has it. The
 # path is the container's, so it is fixed; the host side is configuration.
-join_repo_dir=/opt/join_per_sample_vcfs
+pop_var_caller_repo_dir=/opt/pop_var_caller
 
 # Every other mount -- data disks, the outputs carved out of them, the
-# join_per_sample_vcfs checkout -- comes from the workspace's machine
+# pop_var_caller checkout -- comes from the workspace's machine
 # configuration. These variables used to carry one machine's paths as
 # defaults, which on any other machine mounted nothing, or the wrong thing,
 # without a word. Set, they are refused rather than silently ignored.
-# SNP_PIPELINE_JOIN_REPO is not among them: run_caller.sh and the HipSTR loci
+# SNP_PIPELINE_POP_VAR_CALLER_REPO is not among them: run_caller.sh and the HipSTR loci
 # build check it, if set, against the checkout the container mounts, so it is
-# checked against the configuration here too (see check_join_repo_variable).
+# checked against the configuration here too (see check_pop_var_caller_repo_variable).
 retired_variables=(
   "SNP_PIPELINE_1000_GENOMES_ROOT:container.data_mounts.<name>.root"
   "SNP_PIPELINE_IMPUTATION_OUTPUT_ROOT:container.data_mounts.<name>.writable"
@@ -82,7 +82,7 @@ Image built from:      $project_root/Containerfile
 optional \`container\` section (config/machine.local.yaml in the workspace, or
 \$SNP_PIPELINE_CONFIG; see the toolkit's config/machine.example.yaml): data
 roots read-only at their own paths, the writable outputs declared inside them,
-and the join_per_sample_vcfs checkout at $join_repo_dir. To list them:
+and the pop_var_caller checkout at $pop_var_caller_repo_dir. To list them:
   cd <workspace> && .venv/bin/python -m snp_pipeline.project_config --container-mounts
 \`up\` reads them with the workspace's interpreter; build, down and status do
 not need it.
@@ -101,8 +101,8 @@ Environment overrides:
   SNP_PIPELINE_CONTAINER_NAME
 
 Checked, not used for mounting:
-  SNP_PIPELINE_JOIN_REPO        if set, must name the checkout that
-                                container.join_repo declares
+  SNP_PIPELINE_POP_VAR_CALLER_REPO        if set, must name the checkout that
+                                container.pop_var_caller_repo declares
 EOF
 }
 
@@ -222,32 +222,32 @@ plan_mounts() {
   done <<<"$listing"
 }
 
-# The host-side stages that record the join_per_sample_vcfs commit take the
-# checkout from what the container mounts, and refuse a SNP_PIPELINE_JOIN_REPO
+# The host-side stages that record the pop_var_caller commit take the
+# checkout from what the container mounts, and refuse a SNP_PIPELINE_POP_VAR_CALLER_REPO
 # that names another. Checking it here says so before the container exists.
-check_join_repo_variable() {
-  [[ -n "${SNP_PIPELINE_JOIN_REPO:-}" ]] || return 0
+check_pop_var_caller_repo_variable() {
+  [[ -n "${SNP_PIPELINE_POP_VAR_CALLER_REPO:-}" ]] || return 0
   local entry host destination mode configured=""
   for entry in "${configured_mounts[@]}"; do
     IFS=$'\t' read -r host destination mode <<<"$entry"
-    if [[ "$destination" == "$join_repo_dir" ]]; then
+    if [[ "$destination" == "$pop_var_caller_repo_dir" ]]; then
       configured="$host"
     fi
   done
   [[ -n "$configured" ]] \
-    || fail "SNP_PIPELINE_JOIN_REPO is set (${SNP_PIPELINE_JOIN_REPO}), but the
-       machine configuration declares no container.join_repo, so the container
-       would not mount it. Declare container.join_repo in
+    || fail "SNP_PIPELINE_POP_VAR_CALLER_REPO is set (${SNP_PIPELINE_POP_VAR_CALLER_REPO}), but the
+       machine configuration declares no container.pop_var_caller_repo, so the container
+       would not mount it. Declare container.pop_var_caller_repo in
        config/machine.local.yaml in ${workspace_root}, or unset the variable."
-  [[ "$(realpath -m "$configured")" == "$(realpath -m "$SNP_PIPELINE_JOIN_REPO")" ]] \
-    || fail "SNP_PIPELINE_JOIN_REPO (${SNP_PIPELINE_JOIN_REPO}) and the machine
-       configuration's container.join_repo (${configured}) name different
+  [[ "$(realpath -m "$configured")" == "$(realpath -m "$SNP_PIPELINE_POP_VAR_CALLER_REPO")" ]] \
+    || fail "SNP_PIPELINE_POP_VAR_CALLER_REPO (${SNP_PIPELINE_POP_VAR_CALLER_REPO}) and the machine
+       configuration's container.pop_var_caller_repo (${configured}) name different
        checkouts. Make them agree, or unset the variable."
 }
 
 start_container() {
   plan_mounts
-  check_join_repo_variable
+  check_pop_var_caller_repo_variable
 
   if podman_exists container exists "$container_name"; then
     # A container keeps the mounts it was created with. Starting one created
@@ -287,7 +287,7 @@ start_container() {
     --workdir /workspace
     --env "SNP_PIPELINE_CONTAINER_NAME=$container_name"
     --env "SNP_PIPELINE_IN_CONTAINER=1"
-    --env "SNP_PIPELINE_JOIN_REPO_DIR=$join_repo_dir"
+    --env "SNP_PIPELINE_POP_VAR_CALLER_REPO_DIR=$pop_var_caller_repo_dir"
   )
   local entry host destination mode
   for entry in "${base_mounts[@]}"; do

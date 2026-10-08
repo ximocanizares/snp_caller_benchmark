@@ -1,11 +1,11 @@
-"""Which join_per_sample_vcfs checkout `scripts/run_caller.sh` records.
+"""Which pop_var_caller checkout `scripts/run_caller.sh` records.
 
-For join_per_sample the caller version is that checkout's commit, read on the
+For pop_var_caller the caller version is that checkout's commit, read on the
 host and handed to the run inside the development container. It used to be
-read from `$SNP_PIPELINE_JOIN_REPO`, falling back to `~/devel/join_per_sample_vcfs`
+read from `$SNP_PIPELINE_POP_VAR_CALLER_REPO`, falling back to `~/devel/pop_var_caller`
 -- a guess, and not necessarily the checkout the container mounts, so a run
 could record one tree's commit while running another's. The checkout is now
-the one the container mounts at /opt/join_per_sample_vcfs, as podman reports
+the one the container mounts at /opt/pop_var_caller, as podman reports
 it.
 
 The script runs with stub `podman` and `git` first on PATH, which record what
@@ -24,7 +24,7 @@ from pathlib import Path
 import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "run_caller.sh"
-JOIN_REPO_DESTINATION = "/opt/join_per_sample_vcfs"
+POP_VAR_CALLER_REPO_DESTINATION = "/opt/pop_var_caller"
 
 STUB_PODMAN = """#!/usr/bin/env bash
 {
@@ -35,7 +35,7 @@ STUB_PODMAN = """#!/usr/bin/env bash
 if [[ "$1 $2" == "container inspect" ]]; then
   case "$4" in
     *.ImageName*) echo "localhost/snp-pipeline:test" ;;
-    *.Mounts*) echo "${STUB_JOIN_SOURCE:-}" ;;
+    *.Mounts*) echo "${STUB_POP_VAR_CALLER_SOURCE:-}" ;;
     *) echo "0123456789abcdef" ;;
   esac
   exit 0
@@ -84,7 +84,7 @@ class Outcome:
 def home(tmp_path: Path) -> Path:
     """A home holding the checkout the script used to guess, so a guess that
     survives shows up as the recorded commit."""
-    guessed = tmp_path / "home" / "devel" / "join_per_sample_vcfs"
+    guessed = tmp_path / "home" / "devel" / "pop_var_caller"
     (guessed / ".git").mkdir(parents=True)
     return tmp_path / "home"
 
@@ -106,10 +106,10 @@ def _run(
         for key, value in os.environ.items()
         if key
         not in {
-            "SNP_PIPELINE_JOIN_REPO",
-            "SNP_PIPELINE_JOIN_REPO_DIR",
+            "SNP_PIPELINE_POP_VAR_CALLER_REPO",
+            "SNP_PIPELINE_POP_VAR_CALLER_REPO_DIR",
             "SNP_PIPELINE_CONTAINER_NAME",
-            "STUB_JOIN_SOURCE",
+            "STUB_POP_VAR_CALLER_SOURCE",
             "STUB_GIT_FAILS",
         }
     }
@@ -142,34 +142,34 @@ def _run(
     )
 
 
-def test_join_per_sample_records_the_checkout_the_container_mounts(
+def test_pop_var_caller_records_the_checkout_the_container_mounts(
     tmp_path: Path, home: Path
 ) -> None:
-    mounted = tmp_path / "join_per_sample_vcfs"
+    mounted = tmp_path / "pop_var_caller"
     mounted.mkdir()
 
-    outcome = _run(tmp_path, home, "join_per_sample", {"STUB_JOIN_SOURCE": str(mounted)})
+    outcome = _run(tmp_path, home, "pop_var_caller", {"STUB_POP_VAR_CALLER_SOURCE": str(mounted)})
 
     assert outcome.returncode == 0, outcome.stderr
     assert outcome.caller_version() == f"commit-of:{mounted}"
     assert outcome.git_calls() == [f"git -C {mounted} rev-parse HEAD"]
 
 
-def test_join_per_sample_without_a_mounted_checkout_is_refused(
+def test_pop_var_caller_without_a_mounted_checkout_is_refused(
     tmp_path: Path, home: Path
 ) -> None:
     """No guess: the home checkout is not what the container would run."""
-    outcome = _run(tmp_path, home, "join_per_sample", {"STUB_JOIN_SOURCE": ""})
+    outcome = _run(tmp_path, home, "pop_var_caller", {"STUB_POP_VAR_CALLER_SOURCE": ""})
 
     assert outcome.returncode != 0
     assert not outcome.executed()
     assert outcome.git_calls() == []
-    assert JOIN_REPO_DESTINATION in outcome.stderr
-    assert "container.join_repo" in outcome.stderr
+    assert POP_VAR_CALLER_REPO_DESTINATION in outcome.stderr
+    assert "container.pop_var_caller_repo" in outcome.stderr
 
 
 def test_the_variable_must_name_the_mounted_checkout(tmp_path: Path, home: Path) -> None:
-    mounted = tmp_path / "join_per_sample_vcfs"
+    mounted = tmp_path / "pop_var_caller"
     mounted.mkdir()
     other = tmp_path / "other_checkout"
     other.mkdir()
@@ -177,8 +177,11 @@ def test_the_variable_must_name_the_mounted_checkout(tmp_path: Path, home: Path)
     outcome = _run(
         tmp_path,
         home,
-        "join_per_sample",
-        {"STUB_JOIN_SOURCE": str(mounted), "SNP_PIPELINE_JOIN_REPO": str(other)},
+        "pop_var_caller",
+        {
+            "STUB_POP_VAR_CALLER_SOURCE": str(mounted),
+            "SNP_PIPELINE_POP_VAR_CALLER_REPO": str(other),
+        },
     )
 
     assert outcome.returncode != 0
@@ -188,22 +191,25 @@ def test_the_variable_must_name_the_mounted_checkout(tmp_path: Path, home: Path)
     agreeing = _run(
         tmp_path,
         home,
-        "join_per_sample",
-        {"STUB_JOIN_SOURCE": str(mounted), "SNP_PIPELINE_JOIN_REPO": str(mounted)},
+        "pop_var_caller",
+        {
+            "STUB_POP_VAR_CALLER_SOURCE": str(mounted),
+            "SNP_PIPELINE_POP_VAR_CALLER_REPO": str(mounted),
+        },
     )
     assert agreeing.returncode == 0, agreeing.stderr
     assert agreeing.caller_version() == f"commit-of:{mounted}"
 
 
 def test_an_unreadable_commit_is_refused(tmp_path: Path, home: Path) -> None:
-    mounted = tmp_path / "join_per_sample_vcfs"
+    mounted = tmp_path / "pop_var_caller"
     mounted.mkdir()
 
     outcome = _run(
         tmp_path,
         home,
-        "join_per_sample",
-        {"STUB_JOIN_SOURCE": str(mounted), "STUB_GIT_FAILS": "1"},
+        "pop_var_caller",
+        {"STUB_POP_VAR_CALLER_SOURCE": str(mounted), "STUB_GIT_FAILS": "1"},
     )
 
     assert outcome.returncode != 0
@@ -211,8 +217,8 @@ def test_an_unreadable_commit_is_refused(tmp_path: Path, home: Path) -> None:
     assert str(mounted) in outcome.stderr
 
 
-def test_other_callers_need_no_join_checkout(tmp_path: Path, home: Path) -> None:
-    outcome = _run(tmp_path, home, "freebayes", {"STUB_JOIN_SOURCE": ""})
+def test_other_callers_need_no_pop_var_caller_checkout(tmp_path: Path, home: Path) -> None:
+    outcome = _run(tmp_path, home, "freebayes", {"STUB_POP_VAR_CALLER_SOURCE": ""})
 
     assert outcome.returncode == 0, outcome.stderr
     assert outcome.executed()
