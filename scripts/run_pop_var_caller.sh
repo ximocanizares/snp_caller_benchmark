@@ -9,7 +9,7 @@ POP_VAR_CALLER_REPO_DIR="${SNP_PIPELINE_POP_VAR_CALLER_REPO_DIR:-/opt/pop_var_ca
 
 print_usage() {
   echo "Usage (managed, with telemetry): $0 --manifest <manifest.yaml> --output-dir <dir> [--caller-arg <arg> ...]"
-  echo "Usage (pipeline): $0 run-pipeline --reference <ref.fa> --alignment <sample.cram|bam> --psp <sample.psp> --output-vcf <raw.vcf.gz> [--threads N] [--regions regions.bed] [--pileup-arg <arg> ...] [extra var-calling args...]"
+  echo "Usage (pipeline): $0 run-pipeline --reference <ref.fa> --alignment <sample.cram|bam> --psp <sample.psp> --output-vcf <raw.vcf.gz> [--threads N] [--regions regions.bed] [--pileup-over-contigs] [--pileup-arg <arg> ...] [extra var-calling args...]"
   echo "Usage (raw): $0 <pop_var_caller_args...>"
 }
 
@@ -83,7 +83,8 @@ fi
 # One sample, end to end: pileup walks its reads once into a psp, and
 # var-calling calls that psp. Both stages are restricted to the same regions.
 # --pileup-arg <arg> passes one argument to pileup; any other unknown argument
-# goes to var-calling.
+# goes to var-calling. --pileup-over-contigs walks whole the contigs --regions
+# names, and restricts only var-calling to the regions.
 if [[ "$1" == "run-pipeline" ]]; then
   shift
 
@@ -93,6 +94,7 @@ if [[ "$1" == "run-pipeline" ]]; then
   output_vcf=""
   threads=""
   regions=""
+  pileup_over_contigs=false
   pileup_args=()
   var_calling_args=()
 
@@ -126,6 +128,10 @@ if [[ "$1" == "run-pipeline" ]]; then
         pileup_args+=("$2")
         shift 2
         ;;
+      --pileup-over-contigs)
+        pileup_over_contigs=true
+        shift
+        ;;
       --catalog|--parameters|--defaults|--psp-dir)
         # The walk/fit/call pipeline's options: the current caller has no
         # repeat catalog, no cohort fit and one psp file per sample.
@@ -147,20 +153,41 @@ if [[ "$1" == "run-pipeline" ]]; then
     fi
   done
 
+  if [[ "$pileup_over_contigs" == true && -z "$regions" ]]; then
+    echo "run-pipeline: --pileup-over-contigs walks the contigs --regions names; give --regions." >&2
+    exit 2
+  fi
+
   mkdir -p "$(dirname "$psp")" "$(dirname "$output_vcf")"
 
-  shared=()
+  threads_args=()
   if [[ -n "$threads" ]]; then
-    shared+=("--threads" "$threads")
+    threads_args+=("--threads" "$threads")
   fi
+  pileup_regions="$regions"
+  if [[ "$pileup_over_contigs" == true ]]; then
+    # pileup is several times slower over a fragmented BED than over the same
+    # bases as one interval, and var-calling restricts a psp to any BED: walk
+    # each contig the regions name whole, in the reference's order, and call
+    # the regions.
+    pileup_regions="${psp%.psp}.pileup_regions.bed"
+    awk 'BEGIN { FS = OFS = "\t" }
+         NR == FNR { if ($1 !~ /^(#|track|browser)/ && NF >= 3) wanted[$1] = 1; next }
+         ($1 in wanted) { print $1, 0, $2 }' "$regions" "${reference}.fai" > "$pileup_regions"
+  fi
+  pileup_regions_args=()
+  var_calling_regions_args=()
   if [[ -n "$regions" ]]; then
-    shared+=("--regions" "$regions")
+    pileup_regions_args+=("--regions" "$pileup_regions")
+    var_calling_regions_args+=("--regions" "$regions")
   fi
 
   pileup_cmd=("pileup" "--reference" "$reference" "--output" "$psp"
-              ${shared[@]+"${shared[@]}"} ${pileup_args[@]+"${pileup_args[@]}"} "$alignment")
+              ${threads_args[@]+"${threads_args[@]}"} ${pileup_regions_args[@]+"${pileup_regions_args[@]}"}
+              ${pileup_args[@]+"${pileup_args[@]}"} "$alignment")
   var_calling_cmd=("var-calling" "--reference" "$reference" "--output" "$output_vcf"
-                   ${shared[@]+"${shared[@]}"} ${var_calling_args[@]+"${var_calling_args[@]}"} "$psp")
+                   ${threads_args[@]+"${threads_args[@]}"} ${var_calling_regions_args[@]+"${var_calling_regions_args[@]}"}
+                   ${var_calling_args[@]+"${var_calling_args[@]}"} "$psp")
 
   run_pop_var_caller "${pileup_cmd[@]}"
   run_pop_var_caller "${var_calling_cmd[@]}"

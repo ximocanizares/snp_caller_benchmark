@@ -149,7 +149,12 @@ wrapper's `run-pipeline` mode, which runs both over the same regions:
 ```
 
 `--pileup-arg <arg>` passes one argument to `pileup`; any other argument goes to
-`var-calling`. The options of the retired walk/fit/call pipeline (`--catalog`,
+`var-calling`. `--pileup-over-contigs` has `pileup` walk whole each contig `--regions`
+names (the BED it writes beside the psp, `<sample>.pileup_regions.bed`), and
+restricts only `var-calling` to the regions: `pileup` is several times slower
+over a fragmented BED, such as a GIAB confident BED, than over the same bases in
+one interval. Calls near an interval's edge may then differ from a run that
+restricts both stages, since `pileup` no longer clips reads there. The options of the retired walk/fit/call pipeline (`--catalog`,
 `--parameters`, `--defaults`, `--psp-dir`) are refused. Anything that is not a
 wrapper mode goes to `pop_var_caller` unchanged (raw mode, run in the
 checkout's directory, so give it `/workspace/...` paths).

@@ -129,3 +129,37 @@ def test_an_option_of_the_retired_pipeline_is_refused(tmp_path: Path, retired: s
     assert outcome.returncode == 2
     assert calls == []
     assert retired in outcome.stderr
+
+
+def test_pileup_over_contigs_walks_each_regions_contig_whole_and_calls_the_regions(
+    tmp_path: Path,
+) -> None:
+    """pileup is several times slower over a fragmented BED than over the same
+    bases in one interval, and var-calling restricts a psp to any BED."""
+    reference = tmp_path / "ref.fa"
+    Path(f"{reference}.fai").write_text(
+        "chr1\t1000\t6\t60\t61\nchr2\t2000\t1100\t60\t61\nchr3\t3000\t3200\t60\t61\n"
+    )
+    regions = tmp_path / "regions.bed"
+    regions.write_text("track name=x\nchr2\t10\t20\nchr1\t5\t9\nchr2\t30\t40\n")
+    psp = tmp_path / "out" / "intermediate" / "S1.psp"
+    args = _pipeline_args(tmp_path, "--regions", str(regions), "--pileup-over-contigs")
+    args[args.index("--reference") + 1] = str(reference)
+
+    outcome, calls = _run(tmp_path, *args)
+
+    assert outcome.returncode == 0, outcome.stderr
+    pileup, var_calling = calls
+    walked = Path(pileup[pileup.index("--regions") + 1])
+    assert walked == psp.with_name("S1.pileup_regions.bed")
+    # The contigs the BED names, whole, in the reference's order.
+    assert walked.read_text() == "chr1\t0\t1000\nchr2\t0\t2000\n"
+    assert var_calling[var_calling.index("--regions") + 1] == str(regions)
+
+
+def test_pileup_over_contigs_without_regions_is_refused(tmp_path: Path) -> None:
+    outcome, calls = _run(tmp_path, *_pipeline_args(tmp_path, "--pileup-over-contigs"))
+
+    assert outcome.returncode == 2
+    assert calls == []
+    assert "--pileup-over-contigs" in outcome.stderr
