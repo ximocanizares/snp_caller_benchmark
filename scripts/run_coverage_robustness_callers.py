@@ -103,6 +103,7 @@ def build_manifest(
     force: bool,
     threads: int,
     settings: Mapping[str, Any],
+    execution_lock: bool = True,
 ) -> dict[str, object]:
     label = coverage_label(coverage)
     reads_alignment = alignment_path(machine, dataset, sample_id, coverage, seed)
@@ -138,6 +139,8 @@ def build_manifest(
             "telemetry_sampling_interval_seconds": 1,
             "calculate_output_checksums": False,
             "existing_output_policy": "replace" if force else "reuse",
+            # Present only to opt out, so every other manifest is unchanged.
+            **({} if execution_lock else {"execution_lock": False}),
         },
         "params": dict(settings["params"]),
         "caller_args": [
@@ -158,6 +161,7 @@ def write_jobs(
     force: bool,
     threads: int,
     caller_settings: Mapping[str, Mapping[str, Any]],
+    execution_lock: bool = True,
 ) -> list[CallerJob]:
     jobs: list[CallerJob] = []
     for coverage in coverages:
@@ -179,6 +183,7 @@ def write_jobs(
                         force=force,
                         threads=threads,
                         settings=caller_settings[caller],
+                        execution_lock=execution_lock,
                     )
                     manifest_path.parent.mkdir(parents=True, exist_ok=True)
                     manifest_path.write_text(
@@ -494,6 +499,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-prepare-alignments", action="store_true")
     parser.add_argument("--manifests-only", action="store_true")
     parser.add_argument("--skip-existing-success", action="store_true")
+    parser.add_argument(
+        "--no-execution-lock",
+        action="store_true",
+        help="Run without the study's global caller lock, beside other caller runs; "
+        "each run_metadata.json records that it skipped it.",
+    )
     args = parser.parse_args(argv)
     if args.threads < 1:
         raise SystemExit("--threads must be at least 1")
@@ -539,6 +550,7 @@ def main(argv: list[str] | None = None) -> int:
         coverages=selection.coverages,
         seeds=selection.seeds,
         force=args.force,
+        execution_lock=not args.no_execution_lock,
         threads=args.threads,
         caller_settings=selection.caller_settings,
     )

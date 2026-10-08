@@ -78,7 +78,11 @@ Each wrapper's managed mode is the same call:
 
 Managed runs started from the same study root are serialized by
 `results/.caller_execution.lock`, relative to the working directory; runs from
-another study, or another working directory, do not wait on it.
+another study, or another working directory, do not wait on it. A manifest
+with `runtime.execution_lock: false` runs without it, beside other runs, and
+its `run_metadata.json` records `execution_lock.skipped: true`. Its wall time
+was measured with other runs competing for the machine. The coverage runner
+writes that key with `--no-execution-lock`.
 
 ## The callers one by one
 

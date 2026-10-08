@@ -193,6 +193,26 @@ def test_a_cram_coverage_alignment_is_indexed_by_its_crai(
     assert "repeat_catalog" not in inputs
 
 
+def test_a_manifest_takes_the_caller_lock_unless_told_otherwise(machine) -> None:
+    def manifest(**extra):
+        return RUNNER.build_manifest(
+            machine=machine,
+            dataset="giab_trio",
+            sample_id="HG003",
+            caller="freebayes",
+            coverage=30,
+            seed=43,
+            force=False,
+            threads=2,
+            settings=RUNNER.DEFAULT_CALLER_SETTINGS["freebayes"],
+            **extra,
+        )
+
+    # Unchanged by default: no key, so existing manifests stay byte for byte.
+    assert "execution_lock" not in manifest()["runtime"]
+    assert manifest(execution_lock=False)["runtime"]["execution_lock"] is False
+
+
 def test_results_live_under_the_configured_root(machine) -> None:
     """The analysis machine may put results on another disk entirely."""
     root = RUNNER.result_root(machine, 30, 42)

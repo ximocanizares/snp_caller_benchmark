@@ -204,6 +204,16 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
             },
         )
 
+    # Optional, true when absent: whether the run takes the study's global
+    # caller lock (run_caller.acquire_caller_execution_lock).
+    execution_lock = runtime.get("execution_lock", True)
+    if type(execution_lock) is not bool:
+        raise InputValidationError(
+            "runtime.execution_lock must be a boolean.",
+            code="EXECUTION_LOCK_INVALID",
+            context={"field": "runtime.execution_lock", "value": execution_lock},
+        )
+
     caller_args = manifest.get("caller_args", [])
     if not isinstance(caller_args, list) or not all(
         isinstance(argument, str) for argument in caller_args

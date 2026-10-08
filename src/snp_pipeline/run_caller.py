@@ -424,6 +424,8 @@ def build_execution_fingerprint(
     """
     effective_manifest = deepcopy(manifest)
     effective_manifest["runtime"].pop("existing_output_policy", None)
+    # Whether the run waited for the lock changes no output.
+    effective_manifest["runtime"].pop("execution_lock", None)
     payload: dict[str, object] = {
         "caller_interface_version": CALLER_INTERFACE_VERSION,
         "effective_manifest": effective_manifest,
@@ -1456,7 +1458,7 @@ def _write_error_status(
 def _main(
     argv: list[str] | None,
     *,
-    execution_lock_path: Path,
+    execution_lock_path: Path | None,
     execution_lock_wait_seconds: float,
 ) -> int:
     parser = argparse.ArgumentParser(description="Run a caller using common I/O interface")
@@ -1691,10 +1693,9 @@ def _main(
         "declared_threads": manifest["resources"]["threads"],
         "declared_memory_gb": manifest["resources"]["memory_gb"],
         "memory_limit_enforced": False,
-        "execution_lock": {
-            "path": str(execution_lock_path),
-            "wait_seconds": execution_lock_wait_seconds,
-        },
+        "execution_lock": execution_lock_metadata(
+            execution_lock_path, execution_lock_wait_seconds
+        ),
         "executed_command": command,
         "output_checksum_policy": {
             "algorithm": "md5",
@@ -1803,7 +1804,40 @@ def _main(
     return proc.returncode
 
 
+def _manifest_takes_the_lock(argv: list[str] | None) -> bool:
+    """Whether the manifest named in ``argv`` keeps runtime.execution_lock on.
+
+    Read before the lock, which is taken before anything else; a manifest that
+    cannot be read here takes it, and _main reports the problem.
+    """
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--manifest")
+    known, _ = parser.parse_known_args(argv)
+    if not known.manifest:
+        return True
+    try:
+        manifest = yaml.safe_load(Path(known.manifest).read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return True
+    runtime = manifest.get("runtime") if isinstance(manifest, dict) else None
+    return not (isinstance(runtime, dict) and runtime.get("execution_lock") is False)
+
+
+def execution_lock_metadata(path: Path | None, wait_seconds: float) -> dict[str, object]:
+    """What run_metadata records about the lock; a run that skipped it says so."""
+    if path is None:
+        return {"path": None, "wait_seconds": wait_seconds, "skipped": True}
+    return {"path": str(path), "wait_seconds": wait_seconds}
+
+
 def main(argv: list[str] | None = None) -> int:
+    if not _manifest_takes_the_lock(argv):
+        print(
+            "runtime.execution_lock is false: running beside other caller runs.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return _main(argv, execution_lock_path=None, execution_lock_wait_seconds=0.0)
     execution_lock, lock_path, wait_seconds = acquire_caller_execution_lock(
         Path.cwd()
     )
