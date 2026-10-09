@@ -57,8 +57,18 @@ and write its results there.
   `experiment.json` and its provenance, and still draws any missing shared
   alignment; with `--no-prepare-alignments` as well, a missing alignment is
   refused (`REPEATABILITY_ALIGNMENT_MISSING`).
+- A missing shared alignment is drawn by `snp_pipeline.coverage_single_pass`
+  ([input_preparation.md](input_preparation.md#downsampled-alignments-one-pass-per-sample-and-seed)),
+  the toolkit's one way of drawing them, in the container, as a `.cram` (the
+  `coverage_alignment` template must name one), over the sample's
+  `confident_bed`, with the same checks before anything runs as the coverage
+  runner's. How it runs comes from the run config's optional
+  `alignment_preparation` block (`decode_threads`, `encode_threads`,
+  `memory_gb_per_output`, `output_bytes_per_base_per_x`), which the
+  `--alignment-*` flags override key by key; with neither, drawing is refused
+  (`COVERAGE_ALIGNMENT_PREPARATION_MISSING`).
 - `--machine-config` names the machine configuration; `--output-root`
-  overrides where the experiment goes; `--no-prepare-alignments`, `--threads`,
+  overrides where the experiment goes; `--no-prepare-alignments`,
   `--container-name`, `--container-python` and `--force` are the rest
   (`python -m snp_pipeline.repeatability_runner --help`).
 

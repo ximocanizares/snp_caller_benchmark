@@ -212,6 +212,15 @@ naming file and line, if a machine's path (`/home/...`, `/media/...`,
 `/path/to/...` placeholders. Locations come from the machine configuration or
 from required arguments; none has a machine's path as its default.
 
+The tests that build and read tiny alignments of their own (the single-pass
+drawing, coverage measurement) need samtools, and are skipped where it is not
+on PATH. Where it must be -- the development container, CI -- set
+`SNP_PIPELINE_REQUIRE_TOOLS=1`, and a missing samtools fails them instead:
+
+```bash
+SNP_PIPELINE_REQUIRE_TOOLS=1 uv run --extra dev pytest
+```
+
 Real caller runs need the Podman image, which carries samtools, bcftools,
 freebayes, GATK, GLnexus and Rust, and is started from the study that owns the
 run; see [docs/container.md](docs/container.md).

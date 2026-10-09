@@ -17,8 +17,9 @@ which every sample is then called over instead;
 
 `resolve_coverage_benchmark_plan` joins the two into the plan the runner
 executes: every path it names is the machine's or the layout's. Only the
-optional keys -- ``trio``, ``caller_settings``, ``calling_regions``, the
-``downsampled`` arm and ``full_coverage.run_id`` -- may be left out, each with
+optional keys -- ``trio``, ``caller_settings``, ``calling_regions``,
+``alignment_preparation``, the ``downsampled`` arm and ``full_coverage.run_id``
+-- may be left out, each with
 the meaning documented beside it; any other missing value is an error naming it.
 """
 
@@ -47,6 +48,8 @@ from snp_pipeline.benchmark.stratifications import (
     uncovered,
 )
 from snp_pipeline.benchmark.trio import DEFAULT_TRIO, Trio, trio_from_mapping
+from snp_pipeline.coverage import SAMTOOLS_MAX_SEED
+from snp_pipeline.coverage_alignments import AlignmentPreparation, parse_alignment_preparation
 from snp_pipeline.resources import is_memory_gb, is_thread_count
 from snp_pipeline.errors import InputValidationError, PipelineError
 from snp_pipeline.project_config import MachineConfig
@@ -64,6 +67,7 @@ TOP_LEVEL_KEYS = (
     "full_coverage",
     "caller_settings",
     "calling_regions",
+    "alignment_preparation",
     "outputs",
 )
 DOWNSAMPLED_KEYS = ("coverages", "seeds")
@@ -112,6 +116,9 @@ class CoverageBenchmarkConfig:
     # when the run config names none, and each sample is called over its own
     # confident_bed. hap.py evaluates in the confident_bed either way.
     calling_regions: str | None = None
+    # How the downsampled alignments are drawn (threads, memory, the size
+    # estimate); None when the run config leaves it to the runner's flags.
+    alignment_preparation: AlignmentPreparation | None = None
 
     @property
     def coverages(self) -> tuple[float, ...]:
@@ -176,7 +183,12 @@ def _is_coverage(value: object) -> bool:
 
 
 def _is_seed(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
+    # samtools truncates a seed above 2**31 - 1, so two seeds would draw alike.
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 0 <= value <= SAMTOOLS_MAX_SEED
+    )
 
 
 def _downsampled_arm(raw: Mapping, *, path: Path) -> tuple[list, list]:
@@ -225,7 +237,7 @@ def _downsampled_arm(raw: Mapping, *, path: Path) -> tuple[list, list]:
         path=path,
         field="downsampled.seeds",
         check=_is_seed,
-        kind="integer seeds",
+        kind=f"integer seeds from 0 to {SAMTOOLS_MAX_SEED}",
     )
     return coverages, seeds
 
@@ -392,6 +404,14 @@ def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig
     trio = _trio(raw, path=path)
     caller_settings = _caller_settings(raw, callers, path=path)
     calling_regions = _calling_regions(raw, path=path)
+    alignment_preparation = (
+        parse_alignment_preparation(
+            raw["alignment_preparation"],
+            invalid=lambda field, message: _invalid(path, field, message),
+        )
+        if "alignment_preparation" in raw
+        else None
+    )
     region_stratum = _text(raw, "region_stratum", path=path)
     coverages, seeds = _downsampled_arm(raw, path=path)
     layout = ResultsLayout.from_mapping(
@@ -443,6 +463,7 @@ def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig
         trio=trio,
         caller_settings=caller_settings,
         calling_regions=calling_regions,
+        alignment_preparation=alignment_preparation,
     )
 
 

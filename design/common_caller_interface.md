@@ -387,12 +387,12 @@ Examples:
   therefore versioned apart, by `run_metadata_schema_version`, which is not
   fingerprinted.
 
-### Migration note: run metadata v1 to `giab-run-metadata-v2`
+### Migration note: run metadata v1 to `caller-run-metadata-v2`
 
 Records written before caller slots carry no `run_metadata_schema_version`
 (read them as v1) and an `execution_lock` block: `{path, wait_seconds}`, plus
 `skipped: true` for a run whose manifest set `runtime.execution_lock: false`.
-From `giab-run-metadata-v2` on (caller interface still `v4`):
+From `caller-run-metadata-v2` on (caller interface still `v4`):
 
 - `execution_lock` is gone; `caller_slot` replaces it: `mode` (`slot`, or
   `skipped`), `threads` and `memory_gb` reserved, `wait_seconds`, `budget`

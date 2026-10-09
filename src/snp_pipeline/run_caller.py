@@ -50,7 +50,7 @@ from snp_pipeline.toolkit_scripts import caller_wrapper, recorded_command
 CALLER_INTERFACE_VERSION = "v4"
 # The shape of run_metadata.json. v2 replaced v1's execution_lock block
 # ({path, wait_seconds[, skipped]}) with caller_slot, and added host.
-RUN_METADATA_SCHEMA_VERSION = "giab-run-metadata-v2"
+RUN_METADATA_SCHEMA_VERSION = "caller-run-metadata-v2"
 # What run_deepvariant.sh gives its container (--cpus), when set.
 DEEPVARIANT_CPUS_ENV = "DEEPVARIANT_CPUS"
 DEVELOPMENT_CONTAINER_IMAGE = "localhost/snp-pipeline:py3.13.12"

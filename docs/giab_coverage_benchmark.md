@@ -47,7 +47,7 @@ trio_benchmark/tables`.
 The samples are any the machine's dataset declares -- HG001, the Han Chinese
 trio HG005-HG007, as well as the Ashkenazi trio -- and the callers any whose
 runs are there: the tables put the callers the toolkit knows first, in its
-order, and any other after them by name. Three keys are optional:
+order, and any other after them by name. Four keys are optional:
 
 - `trio` (`child`, `father`, `mother`) says whose child and parents the
   samples are, and so the `family_role` of every accuracy row; a sample
@@ -57,6 +57,10 @@ order, and any other after them by name. Three keys are optional:
   and optionally its `resources` (`threads` and `memory_gb`, both), for
   `run_coverage_robustness_callers.py` (below); `run_coverage_benchmarks.py`
   does not read it.
+- `alignment_preparation` (`decode_threads`, `encode_threads`,
+  `memory_gb_per_output`, `output_bytes_per_base_per_x`, all four) says how
+  `run_coverage_robustness_callers.py` draws missing alignments (below); its
+  flags override it, and without either it draws none.
 - `calling_regions` names an interval of the machine configuration's
   `intervals` -- whole autosomes, say, written with `build_contig_bed.py`
   ([input_preparation.md](input_preparation.md#a-calling-bed-of-whole-contigs))
@@ -145,16 +149,72 @@ uv run python ../snp_caller_benchmark/scripts/run_coverage_robustness_callers.py
   new manifest names (the same file, however spelled). A cell that succeeded
   over other regions, or that records none, is run again, saying why, and the
   wrapper's own reuse check decides from there.
-- Without `--no-prepare-alignments` it builds a missing alignment (or every
-  one, with `--force-alignments`) with `snp_pipeline.coverage`
-  ([input_preparation.md](input_preparation.md#deterministic-target-coverages)):
-  the sample's `source_alignment` in the run config's dataset, downsampled
-  whole, with coverage measured over the regions called (its `confident_bed`,
-  or the `calling_regions` interval -- whole contigs, N gaps included, so the
-  target coverage is averaged over all of it), into the file the
-  `coverage_alignment` template names -- in the container, through `podman
-  exec`, from the host. A template that names a file the module does not
-  write (it writes `<dir>/{sample}.{label}.seed{seed}.<bam|cram>`) is refused.
+- Without `--no-prepare-alignments` it first draws the alignments the cells
+  need, through `snp_pipeline.coverage_single_pass`, the toolkit's one way of
+  drawing them
+  ([input_preparation.md](input_preparation.md#downsampled-alignments-one-pass-per-sample-and-seed)),
+  in the container, through `podman exec --workdir /workspace <container>
+  <--container-python>`, from the host (or directly, inside the container).
+  The cells to draw -- missing, partial (a CRAM without its index counts as
+  missing), or every one with `--force-alignments` -- are grouped by sample
+  and seed, and each **single-pass group** is drawn in one read of the
+  sample's `source_alignment`: only the reads over the regions called, at a
+  coverage measured over them (the sample's `confident_bed`, or the
+  `calling_regions` interval -- whole contigs, N gaps included, so the target
+  coverage is averaged over all of it), into exactly the files the
+  `coverage_alignment` template names. For one seed a lower coverage keeps a
+  subset of the reads of a higher one: the 5x of a seed is nested in its 10x,
+  and so on. A complete alignment, or one drawn before the single pass
+  (foreign), is reused as always (with `calling_regions`, only if drawn over
+  them, above).
+- Before any group draws, every refusal comes first, each with its code:
+  a cell whose v2 record says it was drawn otherwise
+  (`COVERAGE_OUTPUT_MISMATCH`, unless `--force-alignments`); a template that is
+  not `.cram` (`COVERAGE_OUTPUT_FORMAT_INVALID`); a sample without
+  `source_alignment` (`COVERAGE_SOURCE_ALIGNMENT_MISSING`); no
+  `alignment_preparation` (`COVERAGE_ALIGNMENT_PREPARATION_MISSING`, below); a
+  group beyond the caller budget (`COVERAGE_GROUP_EXCEEDS_BUDGET`); outputs
+  whose estimated size does not fit the free space of their filesystem --
+  every group counts, since the outputs stay (`COVERAGE_DISK_SPACE_INSUFFICIENT`,
+  with the numbers); an output directory, or the source coverage records'
+  directory, not writable inside the container (`COVERAGE_OUTPUT_UNWRITABLE`,
+  naming the directory and the `container.data_mounts.<name>.writable` entry
+  to change); and then, after each sample's source is measured once (or its
+  record reused), a target above the source's coverage
+  (`TARGET_COVERAGE_UNAVAILABLE`). Each sample's measured source coverage is
+  kept under the results root, in
+  `coverage_alignments/source_coverage/<sample>.<sha256 of its regions, first
+  12>.source_coverage.json`, whatever cells are missing, and reused by its
+  seeds and later runs.
+- How groups run comes from the run config's `alignment_preparation`
+  (`decode_threads`, `encode_threads`, `memory_gb_per_output`,
+  `output_bytes_per_base_per_x`); `--alignment-decode-threads`,
+  `--alignment-encode-threads`, `--alignment-memory-gb-per-output` and
+  `--alignment-output-bytes-per-base-per-x` override it key by key. With
+  neither, drawing is refused; nothing is defaulted. A group reserves a caller
+  slot, like a caller run, in the process that draws (a `podman exec` forwards
+  no signal, and a killed one exits 0): the decode threads plus the encode
+  threads per alignment it draws, and the memory per alignment times their
+  number. `--no-execution-lock` reserves none. `--jobs N` keeps up to N groups
+  (and, first, N measurements) going at once, each one's output appended to
+  `<results>/coverage_alignments/logs/<sample>.seed<seed>.launch.log` (or
+  `<sample>.source_coverage.launch.log`). Every group is then checked: each of
+  its cells must be complete, whatever its exit status said. A failed one does
+  not stop the others; with `--jobs 1` the first failure stops the sitting.
+  If any failed, no manifest is written, no caller runs and the run exits 1.
+  `--alignments-only` draws the alignments and stops, so a study can prepare
+  every one before any caller runs:
+
+  ```bash
+  uv run python ../snp_caller_benchmark/scripts/run_coverage_robustness_callers.py \
+    --config config/<coverage benchmark>.yaml \
+    --alignments-only --jobs 2
+  ```
+
+- Every manifest's `inputs.reference_build` is the machine configuration's
+  `references.<name>.build` of the dataset's reference; a reference without
+  one is refused before anything is written
+  (`MACHINE_CONFIG_REFERENCE_BUILD_MISSING`).
 - `--jobs N` (default 1) keeps up to N cells going at once, submitted in the
   order coverage, seed, sample, caller; each still waits for a caller slot
   that fits the study's budget, so N is only how many wait at a time. With

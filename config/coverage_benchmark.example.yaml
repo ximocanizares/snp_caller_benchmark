@@ -157,6 +157,28 @@ caller_settings:
       min_mapping_quality: null
     caller_args: []
 
+# Optional; read by run_coverage_robustness_callers.py only, when it draws the
+# downsampled alignments it finds missing (snp_pipeline.coverage_single_pass:
+# every coverage of one sample and seed in one read of the source). All four
+# keys, or leave the block out and pass the runner's --alignment-* flags, which
+# override it key by key; with neither, nothing is drawn.
+alignment_preparation:
+  # Threads decoding the source, and encoding each output CRAM. A group
+  # reserves decode_threads + encode_threads x (alignments it draws) as a caller
+  # slot from the study's budget.
+  decode_threads: 4
+  encode_threads: 2
+  # Memory a group reserves per alignment it draws: each is one CRAM writer
+  # (about 250 MB resident was measured on whole-genome data), and the share
+  # covers the producer and the tee too.
+  memory_gb_per_output: 1
+  # The disk-space estimate, refused before anything runs when it does not fit:
+  # bytes per base of the regions per x of coverage. Measure it on your data --
+  # an existing output's size / (its coverage x its regions' bases) -- since it
+  # depends on read length, quality binning and the reference. For instance
+  # 0.4 (0.39 was measured for one whole-genome short-read set).
+  output_bytes_per_base_per_x: 0.4
+
 outputs:
   # Where this run config's tables go, under the machine's results root. A
   # tables directory belongs to the run config that wrote it: another run

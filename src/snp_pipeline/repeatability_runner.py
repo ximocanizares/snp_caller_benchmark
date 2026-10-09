@@ -7,12 +7,21 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Callable, Iterable, Mapping
 
 import yaml
 
 from snp_pipeline.benchmark.repeatability import REPLICATES
 from snp_pipeline import dev_container
+from snp_pipeline.caller_slots import resolve_slot_budget
+from snp_pipeline.coverage_alignments import (
+    CONTAINER_PYTHON,
+    AlignmentPreparation,
+    Cell,
+    add_alignment_preparation_options,
+    effective_alignment_preparation,
+    prepare_alignments,
+)
 from snp_pipeline.errors import InputValidationError, PipelineError
 from snp_pipeline.project_config import MachineConfig, load_machine_config
 from snp_pipeline.repeatability_config import (
@@ -50,7 +59,7 @@ HOST_CALLERS = frozenset({"deepvariant"})
 # wrapper lookup: not a missing wrapper, but a checkout to update.
 TOOLKIT_SCRIPTS_MISSING_MODULE = "No module named snp_pipeline.toolkit_scripts"
 CONTAINER_WORKSPACE = "/workspace"
-DEFAULT_CONTAINER_PYTHON = "/opt/snp-pipeline-venv/bin/python"
+DEFAULT_CONTAINER_PYTHON = CONTAINER_PYTHON
 
 
 @dataclass(frozen=True)
@@ -288,96 +297,75 @@ def missing_alignments(
     ]
 
 
-def prepare_alignment_command(
-    *,
-    machine: MachineConfig,
-    dataset: str,
-    sample_id: str,
-    coverage: float,
-    seed: int,
-    container_name: str,
-    container_python: str,
-    threads: int,
-) -> list[str]:
-    declared = machine.dataset(dataset)
-    sample = declared.sample(sample_id)
-    reference = machine.reference(declared.reference)
-    # The module, in the workspace: scripts/build_coverage_crams.sh lives in the
-    # toolkit and `cd`s there, so neither /workspace/scripts/... (absent from a
-    # study) nor the script itself would write where this run reads back from.
-    return dev_container.in_container(
-        [
-            container_python,
-            "-m",
-            "snp_pipeline.coverage",
-            "--input-cram",
-        str(sample["source_alignment"]),
-        "--reference-fasta",
-        str(reference.fasta),
-        "--regions-bed",
-        str(sample["confident_bed"]),
-        "--output-dir",
-        # Where the downsampled reads land is this machine's business; derive
-        # it from the same template the runs read them back through.
-        str(alignment_paths(machine, dataset, sample_id, coverage, seed)[0].parent),
-        "--sample-id",
-        sample_id,
-        "--target-coverage",
-        f"{coverage:g}",
-        "--seed",
-        str(seed),
-        "--threads",
-        str(threads),
-        "--output-format",
-        "bam",
-        ],
-        container=container_name,
-        workdir=CONTAINER_WORKSPACE,
-    )
-
-
 def ensure_alignments(
     *,
     machine: MachineConfig,
-    dataset: str,
+    config: RepeatabilityConfig,
     samples: Iterable[str],
-    coverage: float,
-    seed: int,
+    preparation: Callable[[], AlignmentPreparation],
     container_name: str,
     container_python: str,
-    threads: int,
     prepare_missing: bool,
 ) -> dict[str, Path]:
-    shared_alignments: dict[str, Path] = {}
-    for sample_id in samples:
-        alignment, index = alignment_paths(machine, dataset, sample_id, coverage, seed)
-        if not alignment.exists() or not index.exists():
-            if not prepare_missing:
-                raise InputValidationError(
-                    f"Missing repeatability alignment: {alignment}",
-                    code="REPEATABILITY_ALIGNMENT_MISSING",
-                    context={"sample_id": sample_id, "path": str(alignment)},
-                )
-            command = prepare_alignment_command(
-                machine=machine,
-                dataset=dataset,
-                sample_id=sample_id,
-                coverage=coverage,
-                seed=seed,
-                container_name=container_name,
-                container_python=container_python,
-                threads=threads,
+    """Each sample's shared alignment, drawn first when missing.
+
+    Drawn by the toolkit's one way of drawing alignments,
+    ``snp_pipeline.coverage_single_pass`` (through
+    ``snp_pipeline.coverage_alignments``), over the sample's confident_bed --
+    the regions every replicate is called over -- in the development container.
+    """
+    samples = tuple(samples)
+    dataset = machine.dataset(config.dataset)
+    if not prepare_missing:
+        for sample_id in missing_alignments(
+            machine, config.dataset, samples, config.coverage, config.seed
+        ):
+            alignment, _ = alignment_paths(
+                machine, config.dataset, sample_id, config.coverage, config.seed
             )
-            try:
-                subprocess.run(command, check=True)
-            except (OSError, subprocess.CalledProcessError) as exc:
-                raise PipelineError(
-                    f"Unable to prepare repeatability alignment for {sample_id}: {exc}",
-                    code="REPEATABILITY_ALIGNMENT_PREPARATION_FAILED",
-                    context={"command": command, "sample_id": sample_id},
-                ) from exc
-        shared_alignments[sample_id] = alignment
-    return shared_alignments
+            raise InputValidationError(
+                f"Missing repeatability alignment: {alignment}",
+                code="REPEATABILITY_ALIGNMENT_MISSING",
+                context={"sample_id": sample_id, "path": str(alignment)},
+            )
+    else:
+        failed = prepare_alignments(
+            [
+                Cell(
+                    sample_id=sample_id,
+                    seed=config.seed,
+                    coverage=config.coverage,
+                    alignment=alignment_paths(
+                        machine, config.dataset, sample_id, config.coverage, config.seed
+                    )[0],
+                )
+                for sample_id in samples
+            ],
+            machine=machine,
+            dataset=config.dataset,
+            regions_beds={
+                sample_id: dataset.sample(sample_id)["confident_bed"] for sample_id in samples
+            },
+            preparation=preparation,
+            budget=lambda: resolve_slot_budget(Path.cwd()),
+            container=container_name,
+            container_python=container_python,
+            parallel_jobs=1,
+            execution_lock=True,
+            force=False,
+        )
+        if failed:
+            raise PipelineError(
+                f"Unable to prepare the repeatability alignments: {', '.join(failed)} failed.",
+                code="REPEATABILITY_ALIGNMENT_PREPARATION_FAILED",
+                context={"failed": failed},
+            )
+    return {
+        sample_id: alignment_paths(
+            machine, config.dataset, sample_id, config.coverage, config.seed
+        )[0]
+        for sample_id in samples
+    }
 
 
 def write_experiment_metadata(
@@ -502,7 +490,7 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_CONTAINER_PYTHON,
         help=f"Interpreter inside the development container (default: {DEFAULT_CONTAINER_PYTHON}).",
     )
-    parser.add_argument("--threads", type=int, default=8, help="Threads for alignment preparation.")
+    add_alignment_preparation_options(parser)
     parser.add_argument("--no-prepare-alignments", action="store_true")
     parser.add_argument("--manifests-only", action="store_true")
     parser.add_argument("--force", action="store_true")
@@ -545,13 +533,13 @@ def main(argv: list[str] | None = None) -> int:
 
     alignments = ensure_alignments(
         machine=machine,
-        dataset=config.dataset,
+        config=config,
         samples=samples,
-        coverage=config.coverage,
-        seed=config.seed,
+        preparation=lambda: effective_alignment_preparation(
+            config.alignment_preparation, args, config=config.path
+        ),
         container_name=args.container_name,
         container_python=args.container_python,
-        threads=args.threads,
         prepare_missing=not args.no_prepare_alignments,
     )
     jobs = build_repeatability_jobs(

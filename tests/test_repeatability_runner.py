@@ -10,6 +10,7 @@ import pytest
 import yaml
 
 from snp_pipeline.errors import InputValidationError
+from snp_pipeline.resources import budget_from_totals
 from snp_pipeline.repeatability_config import (
     EXAMPLE_CONFIG_NAME,
     alignment_paths,
@@ -21,7 +22,6 @@ from snp_pipeline.repeatability_runner import (
     build_repeatability_jobs,
     experiment_root,
     main,
-    prepare_alignment_command,
     run_caller_invocation,
 )
 
@@ -67,23 +67,6 @@ def test_experiment_paths_include_coverage_and_seed(machine) -> None:
         expected,
         Path(f"{expected}.bai"),
     )
-
-
-def test_prepare_alignment_command_uses_one_requested_sampling(machine) -> None:
-    command = prepare_alignment_command(
-        machine=machine,
-        dataset="giab_trio",
-        sample_id="HG004",
-        coverage=25,
-        seed=11,
-        container_name="pipeline",
-        container_python="/opt/venv/bin/python",
-        threads=6,
-    )
-
-    assert command[:5] == ["podman", "exec", "--workdir", "/workspace", "pipeline"]
-    assert command[command.index("--target-coverage") + 1] == "25"
-    assert command[command.index("--seed") + 1] == "11"
 
 
 def test_build_jobs_writes_three_manifests(tmp_path: Path, machine) -> None:
@@ -249,31 +232,6 @@ def test_a_container_caller_needs_the_measured_container(
 
     with pytest.raises(InputValidationError):
         run_caller_invocation(job, container=None, container_python="/opt/venv/bin/python")
-
-
-def test_prepare_alignment_runs_the_module_not_a_workspace_script(machine) -> None:
-    command = prepare_alignment_command(
-        machine=machine,
-        dataset="giab_trio",
-        sample_id="HG002",
-        coverage=30,
-        seed=42,
-        container_name="pipeline",
-        container_python="/opt/venv/bin/python",
-        threads=4,
-    )
-
-    assert command[:7] == [
-        "podman",
-        "exec",
-        "--workdir",
-        "/workspace",
-        "pipeline",
-        "/opt/venv/bin/python",
-        "-m",
-    ]
-    assert command[7] == "snp_pipeline.coverage"
-    assert not any("scripts/" in part for part in command)
 
 
 # --- main(): what is checked before the first job, and in which order ---------
@@ -716,3 +674,117 @@ def test_a_machine_configuration_given_as_the_run_config_is_told_where_it_goes(
 
     assert raised.value.code == "REPEATABILITY_CONFIG_IS_MACHINE_CONFIG"
     assert "--machine-config" in str(raised.value)
+
+
+# --- drawing a missing shared alignment ----------------------------------------
+
+
+def _drawing_study(study: Path, **run_config_changes) -> None:
+    """The study's alignments as CRAMs, which the single pass draws."""
+    machine_config = study / "config" / "machine.local.yaml"
+    machine_config.write_text(
+        machine_config.read_text().replace(".seed{seed}.bam", ".seed{seed}.cram")
+    )
+    (study / "source" / "HG002.bed").write_text("ctgA\t0\t100\n")
+    (study / "source" / "HG002.src.bam").write_text("source\n")
+    (study / "source" / "ref.fa").write_text(">ctgA\nACGT\n")
+    path = run_config(study / "config", samples=["HG002"], **run_config_changes)
+    if run_config_changes.get("alignment_preparation", True) is None:
+        raw = yaml.safe_load(path.read_text())
+        del raw["alignment_preparation"]
+        path.write_text(yaml.safe_dump(raw, sort_keys=False))
+
+
+class DrawingPodman(Podman):
+    """Also answers the check that the alignments' directories are writable."""
+
+    def __call__(self, command, *, what: str, timeout: float | None = 120) -> str:
+        command = list(command)
+        if command[6:7] == ["-c"]:
+            self.calls.append(command)
+            return "[]"
+        return super().__call__(command, what=what, timeout=timeout)
+
+
+@pytest.fixture
+def drawn(monkeypatch) -> list[list[str]]:
+    """Every single-pass command, each leaving what a real one would."""
+    from snp_pipeline.coverage_single_pass import (
+        build_parser,
+        group_from_arguments,
+        planned_identities,
+    )
+
+    commands: list[list[str]] = []
+
+    def run(command, check=False, **_kwargs):
+        command = list(command)
+        commands.append(command)
+        parsed = build_parser().parse_args(command[command.index("-m") + 2 :])
+        group = group_from_arguments(parsed)
+        if parsed.measure_only:
+            parsed.source_coverage_record.parent.mkdir(parents=True, exist_ok=True)
+            parsed.source_coverage_record.write_text(json.dumps({"mean_coverage": 300.0}))
+        else:
+            identities = planned_identities(group)
+            for target in group.targets:
+                target.output_alignment.parent.mkdir(parents=True, exist_ok=True)
+                target.output_alignment.write_text("cram\n")
+                target.output_index.write_text("crai\n")
+                target.metadata_path.write_text(
+                    json.dumps(
+                        {**identities[target.output_alignment], "output_size_bytes": 5}
+                    )
+                )
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr("snp_pipeline.parallel_jobs.subprocess.run", run)
+    monkeypatch.setattr(
+        "snp_pipeline.repeatability_runner.resolve_slot_budget",
+        lambda root: budget_from_totals(64, 64.0),
+    )
+    return commands
+
+
+ALIGNMENT_PREPARATION = {
+    "decode_threads": 1,
+    "encode_threads": 1,
+    "memory_gb_per_output": 1,
+    "output_bytes_per_base_per_x": 0.1,
+}
+
+
+def test_a_missing_shared_alignment_is_drawn_by_the_single_pass_over_the_confident_bed(
+    study: Path, monkeypatch, launched, drawn
+) -> None:
+    _drawing_study(study, alignment_preparation=ALIGNMENT_PREPARATION)
+    _podman(monkeypatch, DrawingPodman(workspace=study))
+
+    assert _main("--manifests-only") == 0
+
+    from snp_pipeline.coverage_single_pass import build_parser
+
+    measure, draw = (build_parser().parse_args(c[c.index("-m") + 2 :]) for c in drawn)
+    assert measure.measure_only and not draw.measure_only
+    for command in drawn:
+        assert command[:9] == [
+            "podman", "exec", "--workdir", "/workspace", CONTAINER, DEFAULT_CONTAINER_PYTHON,
+            "-m", "snp_pipeline.coverage_single_pass", "--source-alignment",
+        ]
+    assert draw.regions_bed == Path("source/HG002.bed")
+    assert draw.seed == 42
+    assert draw.output == ["30=source/coverage/HG002/HG002.30x.seed42.cram"]
+    assert Path("source/coverage/HG002/HG002.30x.seed42.cram").is_file()
+
+
+def test_drawing_without_alignment_preparation_is_refused_before_anything_runs(
+    study: Path, monkeypatch, launched, drawn
+) -> None:
+    _drawing_study(study, alignment_preparation=None)
+    _podman(monkeypatch, DrawingPodman(workspace=study))
+
+    with pytest.raises(InputValidationError) as raised:
+        _main("--manifests-only")
+
+    assert raised.value.code == "COVERAGE_ALIGNMENT_PREPARATION_MISSING"
+    assert drawn == []

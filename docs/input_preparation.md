@@ -119,67 +119,157 @@ HG002, HG003 and HG004.
 
 ## Coverage subsamples
 
-### Deterministic target coverages
+### Downsampled alignments: one pass per sample and seed
 
-`snp_pipeline.coverage` downsamples one alignment to each target mean
-coverage, measured over the BED it is given, with each seed. Every output
-records its source, target, achieved coverage, sampling fraction, seed and
-commands.
+`snp_pipeline.coverage_single_pass` is the toolkit's one way of drawing
+downsampled alignments: every target coverage of one source alignment and one
+seed, from a single read of the source, restricted to a regions BED. The
+coverage robustness runner and the repeatability runner call it for the
+alignments they find missing
+([giab_coverage_benchmark.md](giab_coverage_benchmark.md#calling-the-downsampled-matrix));
+it also runs on its own, in the container, from the study root:
 
 ```bash
-podman exec snp-pipeline-dev uv run python -m snp_pipeline.coverage \
-  --input-cram source/giab/<sample>_reads.cram \
-  --reference-fasta source/genomes/<reference>.fa \
-  --regions-bed source/giab/<sample>_confident.bed \
-  --output-dir source/coverage/<sample> \
+podman exec --workdir /workspace snp-pipeline-dev \
+  uv run python -m snp_pipeline.coverage_single_pass \
+  --source-alignment <source.bam> \
+  --reference-fasta <reference.fa> \
+  --regions-bed <calling.bed> \
   --sample-id <sample> \
-  --target-coverage 5 --target-coverage 10 --target-coverage 20 --target-coverage 30 \
-  --seed 42 --seed 43 --seed 44 \
-  --output-format bam
+  --seed 42 \
+  --output 5=<dir>/<sample>.5x.seed42.cram \
+  --output 10=<dir>/<sample>.10x.seed42.cram \
+  --source-coverage-record <results>/coverage_alignments/source_coverage/<sample>.json \
+  --decode-threads 4 --encode-threads 2 --memory-gb-per-output 1
 ```
 
-Outputs are `<output-dir>/<sample>.<label>.seed<seed>.<bam|cram>` with their
-index and a coverage record, `<sample>.<label>.seed<seed>.coverage.json` for a
-CRAM and `<sample>.<label>.seed<seed>.bam.coverage.json` for a BAM; labels
-look like `5x` or `2p5x`. The whole alignment is downsampled; the BED is only
-where coverage is measured. Without `--target-coverage` the
-targets are 5, 10, 20 and 30; without `--seed`, 42. One seed is enough for a
-pilot; several give the final uncertainty bands. The coverage and
-repeatability runners read these through the machine configuration's
-`datasets.<dataset>.templates.coverage_alignment`, e.g.
-`${source}/coverage/{sample}/{sample}.{label}.seed{seed}.bam`, so write them
-where that template points, in the format it names.
+Every option but `--measure-only`, `--no-slot` and `--force` is required, and
+none has a default: the targets, the seed, the threads and the memory come
+from whoever runs it. Nothing about the genome, its contig names or the file
+names is assumed: each `--output TARGET=PATH` names a target mean coverage and
+the `.cram` it is drawn into, and seeds run from 0 to 2^31-1 (samtools
+truncates a larger one, so two seeds would draw alike;
+`DOWNSAMPLING_SEED_INVALID`). `scripts/build_coverage_crams.sh` runs the same
+module from where it is called, with the same options. `snp_pipeline.coverage`
+keeps only the helpers drawing and its readers share (bedcov parsing, labels,
+the target and seed rules); run as a module, it says where drawing went.
 
-`scripts/build_coverage_crams.sh` runs the same module from where it is
-called, with the same options: from the study root, relative paths resolve
-against the study.
+**Why one read is enough.** `samtools view -s SEED.FRAC` keeps a read when a
+hash of its name and SEED falls below FRAC, so for one seed the reads a lower
+fraction keeps are a subset of those a higher one keeps: 5x ⊂ 10x ⊂ 20x for
+seed 42, and a template keeps or loses both mates together.
+`tests/test_coverage_single_pass.py` checks this nesting on a synthetic BAM.
+The pass is therefore
 
-### Regional alignments
+1. one producer, `samtools view -u -M -L <regions> -s SEED.FMAX <source>`:
+   the source's index is iterated over the BED (not the whole file streamed),
+   so only the reads over the BED are drawn (`read_selection: regions_bed`),
+   and what no target keeps is dropped at once (FMAX is the largest fraction);
+2. `samtools reheader` giving the stream the source's header with
+   `@HD SO:coordinate` and a `@PG` line naming the pass (its region selection
+   and `-s FMAX`, which the replaced header's own `@PG` would have said);
+3. a tee to one writer per target, `samtools view -s SEED.FRAC -C -T <ref>
+   --write-index`.
 
-`scripts/prepare_giab_regional_coverage_crams.sh` is a different thing: it
-keeps only the reads inside each sample's regions BED (`samtools view -L`),
-downsampled to a target mean coverage measured over that BED, and writes
-`<output-dir>/<sample>/<sample>.<label>.seed<seed>.regions.cram` with its
-index and a `.regions.coverage.json` record (`coverage-regional-cram-v1`).
-Every input comes from the machine configuration's dataset: the reference,
-each sample's `source_alignment`, and the BED its `--regions-field` names
-(default `confident_bed`). It needs samtools, so run it in the container,
-from the study root:
+Per target, the CRAM holds exactly the records one separate
+`samtools view -M -L <regions> -s SEED.FRAC <source>` would, in the same order:
+the same test compares them record for record. The outputs that came from one
+read form a **single-pass group**, which each output's record names.
 
-```bash
-podman exec snp-pipeline-dev bash -lc 'cd /workspace && \
-  ../snp_caller_benchmark/scripts/prepare_giab_regional_coverage_crams.sh \
-    --dataset <dataset> --output-dir data/coverage_regions \
-    --coverage 30 --seed 42 --seed 43 --seed 44'
-```
+**Coverage** is the `samtools bedcov` depth sum (default read filters,
+deletions and reference skips counted) over the regions BED, merged first so
+an overlapping or repeated base counts once, divided by its bases -- every
+base, N gaps included. The fractions come from the source's coverage over the
+BED; a target above it is refused before anything is written
+(`TARGET_COVERAGE_UNAVAILABLE`). The source is measured once and kept in
+`--source-coverage-record` (`source-coverage-v1`); later groups reuse it while
+it names the same source and reference (size and modification time), BED
+(sha256) and samtools version, and measure again otherwise, one group at a
+time under a lock. `--measure-only` only does that and checks every target.
+Measurements run as several `bedcov` processes over groups of whole contigs,
+summed in Python integers, which is exactly one `bedcov` over the merged BED.
 
-`--dataset`, `--output-dir`, and at least one `--coverage` and `--seed` are
-required; `--sample-id` (repeatable) narrows the dataset's samples;
-`--config`, `--threads`, `--force` and `--check-only` (validate the inputs and
-print the plan) are the rest. The log and a lock go in the output directory
-(the log under `GIAB_COVERAGE_LOG_DIR` when that is set). Nothing else
-calls it: the coverage robustness runner builds a missing alignment with
-`snp_pipeline.coverage`, as above.
+**Every output** is a CRAM with `@HD SO:coordinate` and an `M5` on every `@SQ`,
+whatever the source's header says. The records are in coordinate order because
+`-M` returns them in the indexed source's order (an index can only be built for
+a coordinate-sorted alignment), and htslib's CRAM encoder writes the `M5` of
+each reference sequence. Both are checked on every output before it is
+committed (`COVERAGE_OUTPUT_HEADER_INVALID`). A source without an index is
+refused (`COVERAGE_SOURCE_INDEX_MISSING`), as is a BED contig the source's
+header lacks (`COVERAGE_REGIONS_CONTIG_UNKNOWN`). Beside each `<name>.cram` are
+its `.crai` and its coverage record `<name>.coverage.json`
+(`coverage-preparation-v2`, below).
+
+**Resuming.** Each output is written under a hidden `.partial` name, indexed,
+checked and measured, then its record, index and CRAM are renamed into place,
+the CRAM last: a CRAM that exists is complete, and an interrupted pass leaves
+nothing that looks complete. An output is
+
+- *complete* -- CRAM, index and a v2 record whose plan fields match, and the
+  CRAM the size its record says: reused;
+- *missing*, or *partial* -- no CRAM but its index or record, or a CRAM
+  without its index: drawn, with the group's other missing outputs, in one
+  pass;
+- *mismatch* -- a v2 record that says it was drawn otherwise: refused
+  (`COVERAGE_OUTPUT_MISMATCH`) unless `--force`;
+- *foreign* -- a CRAM and index without a v2 record (drawn before the single
+  pass): refused the same way; the runners reuse such alignments as they
+  always did.
+
+The plan fields name the inputs by content and stat, never by path, so a path
+spelled relative or absolute, or seen from the host or the container, is the
+same plan. Two passes never write one output at once (`COVERAGE_OUTPUT_BUSY`);
+stale partials and scratch directories of a killed pass are swept under each
+output's lock. Under `--force` an output's old files stay until the new ones
+are committed, so the disk must hold both meanwhile. Writes that fail -- a
+lock, a scratch directory, a rename -- are `COVERAGE_OUTPUT_UNWRITABLE`.
+
+**Resources.** A group uses `--decode-threads`, plus `--encode-threads` per
+output (the `reheader` and the tee copy the already-thinned stream), and as
+many `bedcov` processes when it measures. It reserves that many threads and
+`--memory-gb-per-output` per output as a caller slot, in its own process,
+around the work -- not when everything is already complete; `--no-slot`
+reserves none. Memory scales with the outputs because each is one CRAM writer
+(about 250 MB resident each was measured on whole-genome data), so a share per
+output, with margin, also covers the producer, the `reheader` and the tee.
+SIGTERM and SIGINT stop every child process and remove what was being
+written; the children also die with the process (PR_SET_PDEATHSIG).
+
+#### The coverage record, `coverage-preparation-v2`
+
+| Field | What it says |
+| --- | --- |
+| `schema_version`, `sample_id`, `read_selection` (`regions_bed`), `regions_bed_sha256`, `source_size_bytes`, `source_mtime_ns`, `reference_size_bytes`, `reference_mtime_ns`, `downsampling_seed`, `target_coverage` | the plan fields, compared on resume |
+| `regions_bed`, `regions_bases`, `coverage_definition` | the BED as given, its merged bases, and what coverage means |
+| `source_alignment`, `source_coverage`, `source_depth_sum`, `source_coverage_record`, `source_coverage_measured_utc` | the source and its measured coverage |
+| `reference_fasta` | the reference as given |
+| `sampling_fraction`, `samtools_subsample_argument` | the draw |
+| `achieved_coverage`, `achieved_depth_sum`, `achieved_coverage_method` | the output measured over the same BED |
+| `output_format`, `output_alignment`, `output_index`, `output_size_bytes` | the output |
+| `header` | its sort order and why, `@SQ` lines with `M5`, the pass's `@PG` id |
+| `single_pass_group` | `group_id`, `source_reads: 1`, the prefilter `-s` argument, and every output of the pass |
+| `resources` | decode and encode threads, memory per output, the threads and memory reserved, the measurement workers |
+| `tool_versions`, `commands`, `started_utc`, `finished_utc` | samtools and htslib, each command (scratch files named by what they held), when |
+
+Migration from earlier records. `coverage-preparation-v1` (the old per-cell
+`snp_pipeline.coverage`) and `coverage-regional-cram-v1` (the retired
+`prepare_giab_regional_coverage_crams.sh`) stay readable: `regions_bed` is
+where the runners' check of the regions an alignment was drawn over reads it,
+and their alignments are reused as foreign ones. In v2, `covered_bases` is
+`regions_bases` (the merged BED's bases), the source's and the output's depth
+sums are `source_depth_sum` and `achieved_depth_sum`, `output_cram` is gone
+(`output_alignment` names the file, `output_format` its format), `threads` is
+`resources`, `pass_id` is `single_pass_group.group_id`, and the plan identity
+fields and `read_selection` are new. Records of the retired regional script may
+hold 2147483647 in `covered_bases`, `source_depth_sum` and
+`achieved_depth_sum`: it summed them in awk, and an awk that prints integers
+through a 32-bit C int (mawk 1.3.4-20200120's `%d`) clamps them. Its
+`achieved_coverage`, a floating-point division, is not affected. v2 sums in
+Python integers, exactly.
+
+The single pass replaces the regional script: drawn over a sample's
+`confident_bed`, it keeps the same reads (those over the BED), at a coverage
+measured over it, with a v2 record.
 
 ### A random coverage per alignment
 

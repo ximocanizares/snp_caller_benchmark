@@ -61,6 +61,9 @@ class Reference:
     # The RTG SDF hap.py's vcfeval engine reads the reference as. Not an
     # input: the coverage benchmark builds it, so --check does not require it.
     vcfeval_sdf: Path | None = None
+    # The assembly the fasta is, as manifests record it (inputs.reference_build);
+    # None when not declared, and a stage that records it then refuses to run.
+    build: str | None = None
 
     def inputs(self) -> list[tuple[str, Path]]:
         found = [(f"references.{self.name}.fasta", self.fasta)]
@@ -666,8 +669,15 @@ def _reference(name: str, body: object, expand) -> Reference:
     fai = expand(str(body["fai"])) if body.get("fai") else Path(f"{fasta}.fai")
     catalog = expand(str(body["repeat_catalog"])) if body.get("repeat_catalog") else None
     sdf = expand(str(body["vcfeval_sdf"])) if body.get("vcfeval_sdf") else None
+    build = body.get("build")
+    if "build" in body and (not isinstance(build, str) or not build.strip()):
+        raise InputValidationError(
+            f"references.{name}.build must name the reference's assembly, not {build!r}.",
+            code="MACHINE_CONFIG_INVALID",
+            context={"reference": name},
+        )
     return Reference(
-        name=name, fasta=fasta, fai=fai, repeat_catalog=catalog, vcfeval_sdf=sdf
+        name=name, fasta=fasta, fai=fai, repeat_catalog=catalog, vcfeval_sdf=sdf, build=build
     )
 
 
@@ -918,6 +928,11 @@ def _report(path: Path | None, *, check: bool) -> int:
     print(f"config:    {config.path}")
     print(f"roots:     source={config.source_root} data={config.data_root} results={config.results_root}")
     print(f"references: {', '.join(sorted(config.references)) or '(none)'}")
+    builds = ", ".join(
+        f"{name}={config.references[name].build or '(not declared)'}"
+        for name in sorted(config.references)
+    )
+    print(f"builds:     {builds or '(none)'}")
     print(f"datasets:   {', '.join(sorted(config.datasets)) or '(none)'}")
     print(f"intervals:  {', '.join(sorted(config.intervals)) or '(none)'}")
     budget = budget_from_totals(config.execution.max_threads, config.execution.max_memory_gb)

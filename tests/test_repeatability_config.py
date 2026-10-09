@@ -413,3 +413,40 @@ def test_the_alignment_template_is_required(tmp_path: Path, machine) -> None:
 
 def test_the_example_matches_the_fixture_machine(tmp_path: Path, machine) -> None:
     assert validate_against_machine(_config(tmp_path), machine=machine) is None
+
+
+# -- how the shared alignments are drawn --------------------------------------------------
+
+
+def test_alignment_preparation_is_optional_and_read_whole(tmp_path: Path) -> None:
+    raw = _raw()
+    raw.pop("alignment_preparation", None)
+    assert load_repeatability_config(_write(tmp_path, raw)).alignment_preparation is None
+
+    block = {
+        "decode_threads": 2,
+        "encode_threads": 1,
+        "memory_gb_per_output": 0.5,
+        "output_bytes_per_base_per_x": 0.2,
+    }
+    config = load_repeatability_config(_write(tmp_path, {**raw, "alignment_preparation": block}))
+
+    assert config.alignment_preparation.to_metadata() == block
+
+
+def test_an_invalid_alignment_preparation_is_refused_naming_its_key(tmp_path: Path) -> None:
+    raw = {**_raw(), "alignment_preparation": {"decode_threads": 0}}
+
+    with pytest.raises(InputValidationError) as raised:
+        load_repeatability_config(_write(tmp_path, raw))
+
+    assert raised.value.code == "REPEATABILITY_CONFIG_INVALID"
+    assert "alignment_preparation.decode_threads" in str(raised.value)
+
+
+def test_a_seed_samtools_would_truncate_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        load_repeatability_config(_write(tmp_path, {**_raw(), "seed": 2**31}))
+
+    assert raised.value.code == "REPEATABILITY_CONFIG_INVALID"
+    assert "seed" in str(raised.value)

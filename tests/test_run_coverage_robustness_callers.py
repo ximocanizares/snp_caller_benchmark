@@ -38,6 +38,7 @@ references:
   grch38_giab:
     fasta: ${{source}}/ref.fa
     repeat_catalog: ${{data}}/ref.repeats.parquet
+    build: GRCh38
 datasets:
   giab_trio:
     reference: grch38_giab
@@ -773,10 +774,15 @@ def test_the_calling_bed_is_always_named_explicitly() -> None:
     for function, parameter in (
         (RUNNER.build_manifest, "calling_bed"),
         (RUNNER.write_jobs, "calling_beds"),
-        (RUNNER.ensure_alignment, "calling_bed"),
-        (RUNNER.alignment_preparation_args, "calling_bed"),
     ):
         declared = inspect.signature(function).parameters[parameter]
+        assert declared.default is inspect.Parameter.empty, function.__name__
+        assert declared.kind is inspect.Parameter.KEYWORD_ONLY, function.__name__
+    # The alignments are drawn over the same BEDs, named per sample.
+    from snp_pipeline.coverage_alignments import plan_alignment_groups, prepare_alignments
+
+    for function in (plan_alignment_groups, prepare_alignments):
+        declared = inspect.signature(function).parameters["regions_beds"]
         assert declared.default is inspect.Parameter.empty, function.__name__
         assert declared.kind is inspect.Parameter.KEYWORD_ONLY, function.__name__
 
@@ -1212,3 +1218,36 @@ def test_an_interrupted_sitting_still_prints_its_summary(
 
     out = capsys.readouterr().out
     assert "Cells: 2 succeeded, 0 skipped, 0 failed of 2." in out
+
+
+def test_the_reference_build_comes_from_the_machine_configuration(tmp_path: Path) -> None:
+    from snp_pipeline.project_config import load_machine_config
+
+    path = tmp_path / "machine.yaml"
+    path.write_text(
+        CONFIG.format(root=tmp_path).replace("build: GRCh38", "build: assembly-x"),
+        encoding="utf-8",
+    )
+    other = load_machine_config(path)
+
+    manifest = RUNNER.build_manifest(
+        machine=other, dataset="giab_trio", sample_id="HG003", caller="gatk", coverage=5.0,
+        seed=42, force=False, threads=1, settings=RUNNER.DEFAULT_CALLER_SETTINGS["gatk"],
+        calling_bed=tmp_path / "src" / "HG003.bed",
+    )
+
+    assert manifest["inputs"]["reference_build"] == "assembly-x"
+
+
+def test_a_reference_without_a_build_is_refused_before_anything_is_written(
+    tmp_path: Path, machine, capsys
+) -> None:
+    machine.path.write_text(machine.path.read_text().replace("    build: GRCh38\n", ""))
+    config = run_config(tmp_path, callers=["gatk"])
+
+    assert run_main(config, machine) == 2
+
+    error = capsys.readouterr().err
+    assert "MACHINE_CONFIG_REFERENCE_BUILD_MISSING" in error
+    assert "references.grch38_giab.build" in error
+    assert written_manifests(machine) == {}

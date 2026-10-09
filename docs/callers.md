@@ -133,7 +133,7 @@ number above zero is refused, `DEEPVARIANT_CPUS_INVALID`).
   slots hold `results/.caller_execution.lock`, which slot-based runs do not
   see: let them finish before starting runs with this one.
 
-`run_metadata.json` (`run_metadata_schema_version: giab-run-metadata-v2`)
+`run_metadata.json` (`run_metadata_schema_version: caller-run-metadata-v2`)
 records how the run was admitted, under `caller_slot`: `mode` (`slot` or
 `skipped`), the `threads` and `memory_gb` reserved, `wait_seconds`, the
 `budget` it was admitted under (`max_threads`, `max_memory_gb`, and per total
@@ -146,7 +146,7 @@ where it cannot be read; the development container takes the host's name
 ([container.md](container.md)). Neither enters the execution fingerprint:
 where and beside what a run ran changes none of its outputs. Earlier records
 carried an `execution_lock` block instead
-([the migration note](../design/common_caller_interface.md#migration-note-run-metadata-v1-to-giab-run-metadata-v2)).
+([the migration note](../design/common_caller_interface.md#migration-note-run-metadata-v1-to-caller-run-metadata-v2)).
 
 ## The callers one by one
 

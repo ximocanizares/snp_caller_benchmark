@@ -74,6 +74,11 @@ references:
   # moving one is a one-line change.
   grch38_giab:
     fasta: "${source}/genomes/GRCh38_GIABv3_no_alt_analysis_set.fasta"
+    # The assembly this fasta is, as every caller manifest records it
+    # (inputs.reference_build). Optional here, but a runner that writes
+    # manifests -- run_coverage_robustness_callers.py -- refuses a reference
+    # without it. `--check` prints each reference's build.
+    build: "GRCh38"
     # fai defaults to <fasta>.fai; declare it only if it lives elsewhere.
     # Optional, and read by no stage: a tandem-repeat catalog of THIS fasta
     # (repeat_catalog). Still accepted, so an older configuration loads, and

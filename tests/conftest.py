@@ -13,6 +13,8 @@ promise. Stating the promise twice is the shape those tests exist to catch.
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import tempfile
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -206,6 +208,50 @@ def this_machine_is_not_read(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     for module in (run_caller, hipstr):
         monkeypatch.setattr(module, "host_description", lambda **_: dict(FIXTURE_HOST))
+
+
+# Set to 1 where samtools must be present (the development container, CI): a
+# test that needs it then fails instead of being skipped.
+REQUIRE_TOOLS_ENV = "SNP_PIPELINE_REQUIRE_TOOLS"
+
+
+def required_tool(name: str) -> str:
+    """The path of ``name`` on PATH; skipped without it, or failed when
+    ``SNP_PIPELINE_REQUIRE_TOOLS=1`` says it must be there."""
+    path = shutil.which(name)
+    if path is not None:
+        return path
+    if os.environ.get(REQUIRE_TOOLS_ENV) == "1":
+        pytest.fail(f"{name} is not on PATH, and {REQUIRE_TOOLS_ENV}=1 requires it")
+    pytest.skip(f"{name} is not on PATH (set {REQUIRE_TOOLS_ENV}=1 to fail instead)")
+
+
+@pytest.fixture(scope="session")
+def samtools() -> str:
+    """samtools, for the tests that build and read tiny alignments of their own."""
+    return required_tool("samtools")
+
+
+# How long a test that runs samtools pipes or threads may take before it fails:
+# a pass that never sees the end of its input hangs instead of failing.
+SAMTOOLS_TEST_SECONDS = 120
+
+
+@pytest.fixture()
+def bounded_run() -> Iterator[None]:
+    """Fail, rather than hang, a test that runs samtools pipes or threads."""
+    import signal
+
+    def expired(_signum, _frame):
+        raise TimeoutError(f"the test ran for {SAMTOOLS_TEST_SECONDS}s")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(SAMTOOLS_TEST_SECONDS)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 # How long a test that blocks on a caller slot may take before it fails.

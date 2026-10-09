@@ -332,7 +332,7 @@ def test_run_metadata_records_the_reservation_the_host_and_its_schema(study: Pat
     with acquire_slot(study, threads=2, memory_gb=8, output_dir="elsewhere", label="neighbour"):
         metadata = _complete_run(study, "out", HOST)
 
-    assert metadata["run_metadata_schema_version"] == "giab-run-metadata-v2"
+    assert metadata["run_metadata_schema_version"] == "caller-run-metadata-v2"
     # Fingerprinted: bumping it would make every earlier run unreusable.
     assert metadata["caller_interface_version"] == "v4"
     assert metadata["host"] == HOST

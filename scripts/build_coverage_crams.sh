@@ -12,4 +12,4 @@ project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # from another checkout or worktree would otherwise pair this file with another
 # tree's Python half. Same reasoning as container.sh's own_python.
 PYTHONPATH="${project_root}/src${PYTHONPATH:+:${PYTHONPATH}}" \
-  exec uv run --frozen python -m snp_pipeline.coverage "$@"
+  exec uv run --frozen python -m snp_pipeline.coverage_single_pass "$@"

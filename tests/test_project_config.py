@@ -987,3 +987,52 @@ def test_a_region_source_is_read_from_a_mapping_with_one_key(value) -> None:
         parse_region_source(value, key="loci_regions", fail=fail)
 
     assert "loci_regions" in str(raised.value)
+
+
+# -- a reference's build -----------------------------------------------------------------
+
+
+def _with_references(tmp_path: Path, references: str) -> Path:
+    config = tmp_path / "machine.local.yaml"
+    config.write_text(
+        "machine:\n  id: build-box\nreferences:\n" + references, encoding="utf-8"
+    )
+    return config
+
+
+def test_a_reference_declares_its_build_or_says_none(tmp_path: Path) -> None:
+    config = _with_references(
+        tmp_path,
+        "  ref_a:\n    fasta: a.fa\n    build: assembly-7\n  ref_b:\n    fasta: b.fa\n",
+    )
+
+    machine = load_machine_config(config)
+
+    assert machine.reference("ref_a").build == "assembly-7"
+    assert machine.reference("ref_b").build is None
+
+
+@pytest.mark.parametrize("build", ['""', "7", "[a]"])
+def test_a_build_that_is_not_a_name_is_refused(tmp_path: Path, build: str) -> None:
+    config = _with_references(tmp_path, f"  ref_a:\n    fasta: a.fa\n    build: {build}\n")
+
+    with pytest.raises(InputValidationError) as raised:
+        load_machine_config(config)
+
+    assert raised.value.code == "MACHINE_CONFIG_INVALID"
+    assert "references.ref_a.build" in str(raised.value)
+
+
+def test_check_reports_each_reference_s_build(tmp_path: Path, monkeypatch, capsys) -> None:
+    from snp_pipeline.project_config import main
+
+    config = _with_references(
+        tmp_path,
+        "  ref_a:\n    fasta: a.fa\n    build: assembly-7\n  ref_b:\n    fasta: b.fa\n",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    assert main(["--config", str(config)]) == 0
+
+    out = capsys.readouterr().out
+    assert "builds:     ref_a=assembly-7, ref_b=(not declared)" in out

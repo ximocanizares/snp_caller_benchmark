@@ -185,6 +185,8 @@ def test_another_schema_is_refused(tmp_path: Path) -> None:
         ("downsampled.coverages", [300]),
         ("downsampled.seeds", [42, 42]),
         ("downsampled.seeds", [4.2]),
+        ("downsampled.seeds", [-1]),
+        ("downsampled.seeds", [2**31]),
         ("region_stratum", ""),
         ("dataset", 7),
     ],
@@ -807,3 +809,62 @@ def test_a_plan_names_the_bed_each_sample_is_called_over(tmp_path: Path, machine
 
     with pytest.raises(TypeError, match="calling_beds"):
         CoverageBenchmarkPlan(**fields)
+
+
+# -- how the alignments are drawn ----------------------------------------------------
+
+
+ALIGNMENT_PREPARATION = {
+    "decode_threads": 3,
+    "encode_threads": 2,
+    "memory_gb_per_output": 0.5,
+    "output_bytes_per_base_per_x": 0.25,
+}
+
+
+def test_alignment_preparation_is_optional_and_read_whole(tmp_path: Path) -> None:
+    assert load_coverage_benchmark_config(write(tmp_path, config_mapping())).alignment_preparation is None
+
+    config = load_coverage_benchmark_config(
+        write(tmp_path, {**config_mapping(), "alignment_preparation": ALIGNMENT_PREPARATION})
+    )
+
+    assert config.alignment_preparation.to_metadata() == ALIGNMENT_PREPARATION
+
+
+@pytest.mark.parametrize(
+    ("change", "field"),
+    [
+        ({"decode_threads": 0}, "alignment_preparation.decode_threads"),
+        ({"encode_threads": 1.5}, "alignment_preparation.encode_threads"),
+        ({"memory_gb_per_output": -1}, "alignment_preparation.memory_gb_per_output"),
+        ({"output_bytes_per_base_per_x": True}, "alignment_preparation.output_bytes_per_base_per_x"),
+        ({"spare": 1}, "alignment_preparation"),
+    ],
+)
+def test_alignment_preparation_values_are_checked(
+    tmp_path: Path, change: dict, field: str
+) -> None:
+    block = {**ALIGNMENT_PREPARATION, **change}
+
+    with pytest.raises(InputValidationError) as raised:
+        load_coverage_benchmark_config(
+            write(tmp_path, {**config_mapping(), "alignment_preparation": block})
+        )
+
+    assert raised.value.code == "COVERAGE_BENCHMARK_CONFIG_INVALID"
+    assert field in str(raised.value)
+
+
+@pytest.mark.parametrize("key", list(ALIGNMENT_PREPARATION))
+def test_every_alignment_preparation_key_is_required_once_the_block_is_given(
+    tmp_path: Path, key: str
+) -> None:
+    block = {name: value for name, value in ALIGNMENT_PREPARATION.items() if name != key}
+
+    with pytest.raises(InputValidationError) as raised:
+        load_coverage_benchmark_config(
+            write(tmp_path, {**config_mapping(), "alignment_preparation": block})
+        )
+
+    assert f"alignment_preparation.{key}" in str(raised.value)

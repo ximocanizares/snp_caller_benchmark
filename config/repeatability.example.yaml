@@ -12,7 +12,8 @@
 #   - the dataset's coverage_alignment template, filled with {sample}, {label}
 #     (the coverage label, e.g. 30x) and {seed}: the one downsampled alignment
 #     all replicates of all callers of a sample share. When it is missing, the
-#     runner draws it from the sample's source_alignment over its confident_bed.
+#     runner draws it from the sample's source_alignment over its confident_bed,
+#     with snp_pipeline.coverage_single_pass, as a .cram.
 #
 # Nothing has a default: a missing value, or a key not listed here, is an error.
 # The run config is checked against the machine configuration -- every sample
@@ -53,6 +54,15 @@ reference_build: GRCh38
 resources:
   threads: 4
   memory_gb: 16
+
+# Optional: how a missing shared alignment is drawn (the coverage benchmark run
+# config's block of the same name; the runner's --alignment-* flags override it
+# key by key). Without it, or the flags, a missing alignment is not drawn.
+alignment_preparation:
+  decode_threads: 4
+  encode_threads: 2
+  memory_gb_per_output: 1
+  output_bytes_per_base_per_x: 0.4
 
 # Per caller, the manifest's params and caller_args, copied as written (see the
 # common caller interface, design/common_caller_interface.md).

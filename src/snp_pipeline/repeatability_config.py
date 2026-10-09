@@ -27,7 +27,12 @@ from typing import Any
 import yaml
 
 from snp_pipeline import caller_interface
-from snp_pipeline.coverage import alignment_index_path, coverage_label
+from snp_pipeline.coverage import SAMTOOLS_MAX_SEED, alignment_index_path, coverage_label
+from snp_pipeline.coverage_alignments import (
+    ALIGNMENT_PREPARATION_BLOCK,
+    AlignmentPreparation,
+    parse_alignment_preparation,
+)
 from snp_pipeline.errors import InputValidationError
 from snp_pipeline.project_config import MachineConfig
 
@@ -44,6 +49,9 @@ TOP_LEVEL_KEYS = (
     "resources",
     "caller_settings",
 )
+# Optional: how the shared alignments are drawn when missing (the coverage
+# benchmark run config's block of the same name).
+OPTIONAL_KEYS = (ALIGNMENT_PREPARATION_BLOCK,)
 RESOURCE_KEYS = ("threads", "memory_gb")
 # Keys that mark a machine configuration, which a run config never has.
 MACHINE_CONFIG_KEYS = frozenset({"machine", "roots", "references", "datasets"})
@@ -71,6 +79,7 @@ class RepeatabilityConfig:
     threads: int
     memory_gb: int | float
     settings: Mapping[str, Mapping[str, Any]]
+    alignment_preparation: AlignmentPreparation | None = None
 
     def caller_params(self, caller: str) -> dict[str, Any]:
         return dict(self.settings[caller]["params"])
@@ -171,7 +180,18 @@ def load_repeatability_config(path: Path | None) -> RepeatabilityConfig:
             code="REPEATABILITY_CONFIG_IS_MACHINE_CONFIG",
             context={"path": str(path)},
         )
+    optional = {
+        key: raw.pop(key) for key in OPTIONAL_KEYS if isinstance(raw, dict) and key in raw
+    }
     raw = _mapping(raw, path=path, field="", keys=TOP_LEVEL_KEYS)
+    alignment_preparation = (
+        parse_alignment_preparation(
+            optional[ALIGNMENT_PREPARATION_BLOCK],
+            invalid=lambda field, message: _invalid(path, field, message),
+        )
+        if ALIGNMENT_PREPARATION_BLOCK in optional
+        else None
+    )
 
     version = raw["schema_version"]
     if version != CONFIG_SCHEMA_VERSION:
@@ -196,8 +216,10 @@ def load_repeatability_config(path: Path | None) -> RepeatabilityConfig:
         )
     coverage = float(_positive_number(raw["coverage"], path=path, field="coverage"))
     seed = raw["seed"]
-    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
-        raise _invalid(path, "seed", f"must be an integer of zero or more, not {seed!r}.")
+    if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed <= SAMTOOLS_MAX_SEED:
+        raise _invalid(
+            path, "seed", f"must be an integer from 0 to {SAMTOOLS_MAX_SEED}, not {seed!r}."
+        )
     reference_build = raw["reference_build"]
     if not isinstance(reference_build, str) or not reference_build.strip():
         raise _invalid(
@@ -246,6 +268,7 @@ def load_repeatability_config(path: Path | None) -> RepeatabilityConfig:
         threads=threads,
         memory_gb=memory_gb,
         settings=settings,
+        alignment_preparation=alignment_preparation,
     )
 
 
