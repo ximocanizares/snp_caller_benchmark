@@ -1036,3 +1036,199 @@ def test_check_reports_each_reference_s_build(tmp_path: Path, monkeypatch, capsy
 
     out = capsys.readouterr().out
     assert "builds:     ref_a=assembly-7, ref_b=(not declared)" in out
+
+
+# --- stratification sources --------------------------------------------------
+
+
+def _with_stratification_sources(tmp_path: Path, section: str) -> Path:
+    config = _write(tmp_path)
+    config.write_text(config.read_text() + section)
+    return config
+
+
+def _strata_release(root: Path, rows: str = "a\tGroup/a.bed\nb\tGroup/b.bed.gz\n") -> Path:
+    (root / "Group").mkdir(parents=True)
+    for line in rows.splitlines():
+        if "\t" in line:
+            target = root / line.split("\t")[1]
+            if ".." not in target.parts:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("ctgA\t0\t5\n")
+    index = root / "index.tsv"
+    index.write_text(rows)
+    return index
+
+
+def test_a_machine_declares_its_stratification_sources_with_root_placeholders(
+    tmp_path: Path,
+) -> None:
+    config = load_machine_config(
+        _with_stratification_sources(
+            tmp_path,
+            "stratification_sources:\n  release_one:\n    index: ${source}/strata/index.tsv\n",
+        )
+    )
+
+    assert config.stratification_source("release_one").index == tmp_path / "strata" / "index.tsv"
+    assert ("stratification_sources.release_one.index", tmp_path / "strata" / "index.tsv") in (
+        config.declared_inputs()
+    )
+
+
+def test_a_machine_without_stratification_sources_declares_none(tmp_path: Path) -> None:
+    config = load_machine_config(_write(tmp_path))
+
+    assert config.stratification_sources == {}
+    with pytest.raises(InputValidationError) as raised:
+        config.stratification_source("release_one")
+    assert raised.value.code == "MACHINE_CONFIG_STRATIFICATION_SOURCE_UNKNOWN"
+    assert "(none)" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        "stratification_sources: [a]\n",
+        "stratification_sources:\n  one: x.tsv\n",
+        "stratification_sources:\n  one: {}\n",
+        "stratification_sources:\n  one:\n    index: ''\n",
+        "stratification_sources:\n  one:\n    index: x.tsv\n    md5s: y.txt\n",
+    ],
+)
+def test_a_malformed_stratification_source_is_refused_naming_it(
+    tmp_path: Path, section: str
+) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        load_machine_config(_with_stratification_sources(tmp_path, section))
+
+    assert raised.value.code == "MACHINE_CONFIG_INVALID"
+    assert "stratification_sources" in str(raised.value)
+
+
+def test_check_validates_each_stratification_index(tmp_path: Path, monkeypatch, capsys) -> None:
+    from snp_pipeline.project_config import main
+
+    index = _strata_release(tmp_path / "strata")
+    config = _with_stratification_sources(
+        tmp_path, f"stratification_sources:\n  release_one:\n    index: {index}\n"
+    )
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "intervals.manifest.yaml").write_text("intervals: {}\n")
+    monkeypatch.chdir(tmp_path)
+
+    assert main(["--config", str(config), "--check"]) == 0
+    assert "release_one: 2 strata" in capsys.readouterr().out
+
+    (tmp_path / "strata" / "Group" / "b.bed.gz").unlink()
+    assert main(["--config", str(config), "--check"]) == 2
+    error = capsys.readouterr().err
+    assert "ERROR [STRATIFICATION_INDEX_FILE_MISSING]" in error
+    assert "b.bed.gz" in error
+
+
+@pytest.mark.parametrize(
+    ("rows", "code"),
+    [
+        ("a\tGroup/a.bed\na\tGroup/b.bed\n", "STRATIFICATION_INDEX_DUPLICATE_ID"),
+        ("a\tGroup/a.bed\tthird\n", "STRATIFICATION_INDEX_INVALID"),
+    ],
+)
+def test_check_refuses_an_index_hap_py_would_misread(
+    tmp_path: Path, monkeypatch, capsys, rows: str, code: str
+) -> None:
+    from snp_pipeline.project_config import main
+
+    index = _strata_release(tmp_path / "strata", rows)
+    config = _with_stratification_sources(
+        tmp_path, f"stratification_sources:\n  release_one:\n    index: {index}\n"
+    )
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "intervals.manifest.yaml").write_text("intervals: {}\n")
+    monkeypatch.chdir(tmp_path)
+
+    assert main(["--config", str(config), "--check"]) == 2
+    assert f"ERROR [{code}]" in capsys.readouterr().err
+
+
+def test_an_absent_stratification_index_is_a_missing_input(tmp_path: Path) -> None:
+    config = load_machine_config(
+        _with_stratification_sources(
+            tmp_path, f"stratification_sources:\n  one:\n    index: {tmp_path / 'absent.tsv'}\n"
+        )
+    )
+
+    with pytest.raises(InputValidationError) as raised:
+        config.require_existing()
+
+    assert raised.value.code == "MACHINE_CONFIG_INPUT_MISSING"
+    assert "stratification_sources.one.index" in str(raised.value)
+
+
+def test_the_example_documents_the_stratification_sources_section(tmp_path: Path) -> None:
+    """Commented out, so a copied example declares none; uncommented, it loads."""
+    example = Path(__file__).resolve().parents[1] / "config" / "machine.example.yaml"
+    text = example.read_text(encoding="utf-8")
+
+    assert load_machine_config(example).stratification_sources == {}
+    lines = text.splitlines()
+    start = lines.index("# stratification_sources:")
+    end = start + 1
+    while lines[end].startswith("#   "):
+        end += 1
+    lines[start:end] = [line[2:] for line in lines[start:end]]
+    uncommented = "\n".join(lines) + "\n"
+    copy = tmp_path / "machine.yaml"
+    copy.write_text(uncommented, encoding="utf-8")
+
+    source = load_machine_config(copy).stratification_source("example_strata")
+    assert source.reference == "grch38_giab"
+    assert source.reference in load_machine_config(copy).references
+
+
+def test_a_stratification_source_may_name_its_reference(tmp_path: Path) -> None:
+    config = load_machine_config(
+        _with_stratification_sources(
+            tmp_path,
+            "stratification_sources:\n  one:\n    index: x.tsv\n    reference: ref_a\n",
+        )
+    )
+
+    assert config.stratification_source("one").reference == "ref_a"
+
+
+@pytest.mark.parametrize("value", ["''", "[a]", "3"])
+def test_a_stratification_source_reference_that_is_not_a_name_is_refused(
+    tmp_path: Path, value: str
+) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        load_machine_config(
+            _with_stratification_sources(
+                tmp_path,
+                f"stratification_sources:\n  one:\n    index: x.tsv\n    reference: {value}\n",
+            )
+        )
+
+    assert raised.value.code == "MACHINE_CONFIG_INVALID"
+    assert "stratification_sources.one.reference" in str(raised.value)
+
+
+def test_check_refuses_a_stratification_source_of_an_undeclared_reference(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from snp_pipeline.project_config import main
+
+    index = _strata_release(tmp_path / "strata")
+    config = _with_stratification_sources(
+        tmp_path,
+        f"stratification_sources:\n  release_one:\n    index: {index}\n"
+        "    reference: no_such_reference\n",
+    )
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "intervals.manifest.yaml").write_text("intervals: {}\n")
+    monkeypatch.chdir(tmp_path)
+
+    assert main(["--config", str(config), "--check"]) == 2
+    error = capsys.readouterr().err
+    assert "ERROR [MACHINE_CONFIG_REFERENCE_UNKNOWN]" in error
+    assert "stratification_sources.release_one.reference" in error

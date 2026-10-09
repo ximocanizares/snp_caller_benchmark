@@ -50,6 +50,7 @@ _UNPASSABLE = {"\t": "a tab", "\n": "a newline", "\0": "a NUL", ":": "a colon"}
 _CONTAINER_KEYS = frozenset({"pop_var_caller_repo", "data_mounts"})
 _DATA_MOUNT_KEYS = frozenset({"root", "writable"})
 _EXECUTION_KEYS = frozenset({"max_threads", "max_memory_gb"})
+_STRATIFICATION_SOURCE_KEYS = frozenset({"index", "reference"})
 
 
 @dataclass(frozen=True)
@@ -119,6 +120,23 @@ class Dataset:
 
 
 @dataclass(frozen=True)
+class StratificationSource:
+    """A release of stratification BEDs this machine has, by its index.
+
+    The index is in hap.py's stratification format, ``<id><TAB><path>`` per
+    line with each path relative to the index's directory; a study's
+    stratification set (`benchmark.stratification_set`) selects strata from it
+    by name, and ``--check`` validates it. ``reference``, when declared, names
+    the `references` entry the strata are coordinates of: a run against another
+    reference refuses the source, and ``--check`` requires the name to exist.
+    """
+
+    name: str
+    index: Path
+    reference: str | None = None
+
+
+@dataclass(frozen=True)
 class DataMount:
     """A data disk the development container sees read-only, at the same path
     as the host, with the directories it may write declared inside it."""
@@ -170,6 +188,7 @@ class MachineConfig:
     pop_var_caller_repo: Path | None = None
     data_mounts: dict[str, DataMount] = field(default_factory=dict)
     execution: ExecutionTotals = field(default_factory=ExecutionTotals)
+    stratification_sources: dict[str, StratificationSource] = field(default_factory=dict)
 
     def reference(self, name: str) -> Reference:
         try:
@@ -204,6 +223,18 @@ class MachineConfig:
                 context={"interval": name, "config": str(self.path)},
             ) from None
 
+    def stratification_source(self, name: str) -> StratificationSource:
+        try:
+            return self.stratification_sources[name]
+        except KeyError:
+            raise InputValidationError(
+                f"{self.path} declares no stratification source {name}. It has: "
+                f"{', '.join(sorted(self.stratification_sources)) or '(none)'}. Declare its "
+                f"index under stratification_sources.{name}.index.",
+                code="MACHINE_CONFIG_STRATIFICATION_SOURCE_UNKNOWN",
+                context={"stratification_source": name, "config": str(self.path)},
+            ) from None
+
     def results(self, *parts: str) -> Path:
         return self.results_root.joinpath(*parts)
 
@@ -214,6 +245,10 @@ class MachineConfig:
         for dataset in sorted(self.datasets.values(), key=lambda d: d.name):
             found.extend(dataset.inputs())
         found.extend((f"intervals.{name}", path) for name, path in sorted(self.intervals.items()))
+        found.extend(
+            (f"stratification_sources.{name}.index", source.index)
+            for name, source in sorted(self.stratification_sources.items())
+        )
         return found
 
     def container_mounts(
@@ -497,6 +532,9 @@ def load_machine_config(path: Path | None = None) -> MachineConfig:
 
     pop_var_caller_repo, data_mounts = _container(raw.get("container"), expand, config_path)
     execution = _execution(raw.get("execution"), config_path)
+    stratification_sources = _stratification_sources(
+        raw.get("stratification_sources"), expand, config_path
+    )
 
     return MachineConfig(
         path=config_path,
@@ -510,7 +548,59 @@ def load_machine_config(path: Path | None = None) -> MachineConfig:
         pop_var_caller_repo=pop_var_caller_repo,
         data_mounts=data_mounts,
         execution=execution,
+        stratification_sources=stratification_sources,
     )
+
+
+def _stratification_sources(
+    body: object, expand, config_path: Path
+) -> dict[str, StratificationSource]:
+    """The optional `stratification_sources` section: name -> {index: path,
+    reference: name (optional)}.
+
+    Its keys are checked, because a misspelt one would otherwise be a source
+    that silently is not there. Whether the index and its files exist is
+    `--check`'s question, not loading's.
+    """
+    if body is None:
+        return {}
+
+    def invalid(message: str) -> InputValidationError:
+        return InputValidationError(
+            f"{config_path}: {message}",
+            code="MACHINE_CONFIG_INVALID",
+            context={"config": str(config_path)},
+        )
+
+    if not isinstance(body, dict):
+        raise invalid(
+            "stratification_sources must be a mapping of name to {index: path, "
+            "reference: name}."
+        )
+    sources: dict[str, StratificationSource] = {}
+    for name, source in sorted(body.items(), key=lambda item: str(item[0])):
+        key = f"stratification_sources.{name}"
+        if not isinstance(source, dict) or "index" not in source:
+            raise invalid(f"{key} must be a mapping that declares `index`.")
+        unknown = sorted(set(map(str, source)) - _STRATIFICATION_SOURCE_KEYS)
+        if unknown:
+            raise invalid(
+                f"{key} has unknown key(s) {', '.join(unknown)}; "
+                f"it takes {', '.join(sorted(_STRATIFICATION_SOURCE_KEYS))}."
+            )
+        index = source["index"]
+        if not isinstance(index, str) or not index.strip():
+            raise invalid(f"{key}.index must be a non-empty path, not {index!r}.")
+        reference = source.get("reference")
+        if reference is not None and (not isinstance(reference, str) or not reference.strip()):
+            raise invalid(
+                f"{key}.reference must name a references entry, or be left out, not "
+                f"{reference!r}."
+            )
+        sources[str(name)] = StratificationSource(
+            name=str(name), index=expand(index), reference=reference
+        )
+    return sources
 
 
 def _execution(body: object, config_path: Path) -> ExecutionTotals:
@@ -935,6 +1025,10 @@ def _report(path: Path | None, *, check: bool) -> int:
     print(f"builds:     {builds or '(none)'}")
     print(f"datasets:   {', '.join(sorted(config.datasets)) or '(none)'}")
     print(f"intervals:  {', '.join(sorted(config.intervals)) or '(none)'}")
+    print(
+        "stratification_sources: "
+        f"{', '.join(sorted(config.stratification_sources)) or '(none)'}"
+    )
     budget = budget_from_totals(config.execution.max_threads, config.execution.max_memory_gb)
     memory = "unknown" if budget.max_memory_gb is None else f"{budget.max_memory_gb:g}"
     print(
@@ -946,6 +1040,20 @@ def _report(path: Path | None, *, check: bool) -> int:
         # What `container.sh up` would mount, so --check cannot pass while up fails.
         mounts = config.container_mounts()
         verify_intervals(config.intervals)
+        # Imported here: the stratification module reads machine configurations.
+        from snp_pipeline.benchmark.stratification_set import check_stratification_index
+
+        for name, source in sorted(config.stratification_sources.items()):
+            if source.reference is not None and source.reference not in config.references:
+                raise InputValidationError(
+                    f"{config.path}: stratification_sources.{name}.reference is "
+                    f"{source.reference}, and no references entry has that name. It has: "
+                    f"{', '.join(sorted(config.references)) or '(none)'}.",
+                    code="MACHINE_CONFIG_REFERENCE_UNKNOWN",
+                    context={"reference": source.reference, "config": str(config.path)},
+                )
+            index = check_stratification_index(source.index)
+            print(f"stratification source {name}: {len(index.entries)} strata, all present")
         print(
             f"OK: {len(config.declared_inputs())} declared inputs present, regions match, "
             f"{len(mounts)} container mount(s) present"

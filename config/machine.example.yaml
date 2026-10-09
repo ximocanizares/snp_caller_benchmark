@@ -101,6 +101,19 @@ intervals:
   trio_shared_regions: "${data}/intervals/trio_shared_regions.bed"
   selected_regions: "${data}/intervals/selected_regions.bed"
 
+# Optional. Releases of stratification BEDs this machine has, each by its index
+# in hap.py's stratification format: one line per stratum, <id><TAB><path>,
+# each path relative to the index's directory. A study's stratification set
+# (the toolkit's config/stratification_set.example.yaml) names a source here
+# and selects strata from it; --check reads every index and requires every
+# file it lists. `reference`, optional, names the references entry the strata
+# are coordinates of: a run against another reference refuses the source, and
+# --check requires the name to exist. Uncomment to declare one:
+# stratification_sources:
+#   example_strata:
+#     index: "${source}/stratifications/example_strata/index.tsv"
+#     reference: grch38_giab
+
 datasets:
   giab_trio:
     reference: grch38_giab

@@ -18,16 +18,21 @@ which every sample is then called over instead;
 `resolve_coverage_benchmark_plan` joins the two into the plan the runner
 executes: every path it names is the machine's or the layout's. Only the
 optional keys -- ``trio``, ``caller_settings``, ``calling_regions``,
-``alignment_preparation``, the ``downsampled`` arm and ``full_coverage.run_id``
--- may be left out, each with
+``alignment_preparation``, ``stratification_set``, the ``downsampled`` arm and
+``full_coverage.run_id`` -- may be left out, each with
 the meaning documented beside it; any other missing value is an error naming it.
+
+A ``stratification_set`` (`benchmark.stratification_set`) is resolved and
+checked against its pins by `attach_stratification`, which the hap.py runner
+calls once per invocation that uses strata; resolving a plan does not, so the
+readers that only need its paths do not hash a release of strata.
 """
 
 from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -39,6 +44,10 @@ from snp_pipeline.benchmark.run_paths import (
     coverage_run_id,
     coverage_run_root,
     recorded_results_layout,
+)
+from snp_pipeline.benchmark.stratification_set import (
+    VerifiedStratificationSet,
+    load_verified_stratification_set,
 )
 from snp_pipeline.benchmark.stratifications import (
     BedInterval,
@@ -68,6 +77,7 @@ TOP_LEVEL_KEYS = (
     "caller_settings",
     "calling_regions",
     "alignment_preparation",
+    "stratification_set",
     "outputs",
 )
 DOWNSAMPLED_KEYS = ("coverages", "seeds")
@@ -119,6 +129,10 @@ class CoverageBenchmarkConfig:
     # How the downsampled alignments are drawn (threads, memory, the size
     # estimate); None when the run config leaves it to the runner's flags.
     alignment_preparation: AlignmentPreparation | None = None
+    # The stratification set every hap.py run gets, resolved against this
+    # file's directory; None when the run config names none (or null), and
+    # hap.py runs without --stratification.
+    stratification_set: Path | None = None
 
     @property
     def coverages(self) -> tuple[float, ...]:
@@ -259,6 +273,22 @@ def _calling_regions(raw: Mapping, *, path: Path) -> str | None:
             "leave it out to call each sample over its confident_bed.",
         )
     return value
+
+
+def _stratification_set(raw: Mapping, *, path: Path) -> Path | None:
+    """The stratification set's file, relative to the run config; None when the
+    key is absent or null."""
+    value = raw.get("stratification_set")
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip() or Path(value).is_absolute():
+        raise _invalid(
+            path,
+            "stratification_set",
+            f"is {value!r}; it must be the stratification set's file name, relative to "
+            "this run config's directory, or left out for hap.py without strata.",
+        )
+    return path.parent / value
 
 
 def _trio(raw: Mapping, *, path: Path) -> Trio:
@@ -413,6 +443,7 @@ def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig
         else None
     )
     region_stratum = _text(raw, "region_stratum", path=path)
+    stratification_set = _stratification_set(raw, path=path)
     coverages, seeds = _downsampled_arm(raw, path=path)
     layout = ResultsLayout.from_mapping(
         _required(raw, "full_coverage", path=path), where=str(path)
@@ -464,6 +495,7 @@ def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig
         caller_settings=caller_settings,
         calling_regions=calling_regions,
         alignment_preparation=alignment_preparation,
+        stratification_set=stratification_set,
     )
 
 
@@ -485,6 +517,10 @@ class CoverageBenchmarkPlan:
     # alignment is drawn over: the run config's calling_regions, or the
     # sample's confident BED, as resolve_coverage_benchmark_plan decides.
     calling_beds: Mapping[str, Path]
+    # The run config's stratification set, verified against its pins on this
+    # machine (`attach_stratification`); None without one, or before it is
+    # attached.
+    stratification: VerifiedStratificationSet | None = None
 
     @property
     def layout(self) -> ResultsLayout:
@@ -561,6 +597,11 @@ class CoverageBenchmarkPlan:
     ) -> Path:
         return self.run_paths(sample_id, coverage, seed).accuracy_fragment(caller)
 
+    def accuracy_by_stratum_fragment_path(
+        self, sample_id: str, caller: str, coverage: float, seed: int
+    ) -> Path:
+        return self.run_paths(sample_id, coverage, seed).accuracy_by_stratum_fragment(caller)
+
     def quality_cache_path(self, sample_id: str, caller: str, coverage: float, seed: int) -> Path:
         return self.run_paths(sample_id, coverage, seed).quality_cache(caller)
 
@@ -623,6 +664,29 @@ def resolve_coverage_benchmark_plan(
         truth_vcfs=truth_vcfs,
         calling_beds=calling_beds,
     )
+
+
+def attach_stratification(
+    plan: CoverageBenchmarkPlan, machine: MachineConfig
+) -> CoverageBenchmarkPlan:
+    """The plan with its run config's stratification set, verified; as it is
+    without one.
+
+    Every sample of the run config must be one the set lists, the set's
+    source must not declare a reference other than the dataset's, and the
+    set's selection and files must match its pins
+    (`stratification_set.load_verified_stratification_set`): checked here,
+    once, before any hap.py run or table.
+    """
+    if plan.config.stratification_set is None:
+        return plan
+    verified = load_verified_stratification_set(
+        plan.config.stratification_set,
+        machine,
+        samples=plan.config.samples,
+        reference=plan.reference_name,
+    )
+    return replace(plan, stratification=verified)
 
 
 def _calling_interval(config: CoverageBenchmarkConfig, machine: MachineConfig) -> Path | None:

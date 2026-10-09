@@ -11,6 +11,12 @@ and each sample's ``confident_bed`` and ``truth_vcf``. Nothing names a study.
 
 The layout is recorded in the sidecar of the accuracy and quality tables, which
 is where every reader of those tables takes it from.
+
+A run config that names a ``stratification_set`` has every hap.py run given
+``--stratification`` with each sample's strata, and the per-stratum rows of
+hap.py's extended.csv written to a table of their own,
+``accuracy_by_stratum.tsv``. Without one, nothing of that exists: the commands
+and every other table are what they are without the key.
 """
 from __future__ import annotations
 
@@ -35,6 +41,11 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from snp_pipeline.benchmark.accuracy_by_stratum import (
+    AccuracyByStratumRecord,
+    load_accuracy_by_stratum_tsv,
+    write_accuracy_by_stratum_tsv,
+)
 from snp_pipeline.benchmark.accuracy import (
     AccuracyRecord,
     load_accuracy_tsv,
@@ -43,10 +54,22 @@ from snp_pipeline.benchmark.accuracy import (
 )
 from snp_pipeline.benchmark.coverage_benchmark_config import (
     CoverageBenchmarkPlan,
+    attach_stratification,
     load_coverage_benchmark_config,
     resolve_coverage_benchmark_plan,
 )
-from snp_pipeline.benchmark.happy import load_happy_summary
+from snp_pipeline.benchmark.happy import (
+    HappyStratificationFile,
+    happy_stratification_file,
+    happy_stratification_matches,
+    happy_stratification_record,
+    happy_stratification_record_path,
+    happy_stratification_strata_sha256,
+    load_happy_extended,
+    load_happy_summary,
+    write_happy_stratification_file,
+    write_happy_stratification_record,
+)
 from snp_pipeline.benchmark.mendelian import (
     VariantQuality,
     load_vcf_qualities,
@@ -178,6 +201,9 @@ GENOTYPE_QUALITY_SUMMARY_FIELDNAMES = (
     "mean_dp",
 )
 RUN_SUMMARY_SCHEMA_VERSION = "giab-coverage-benchmark-run-summary-v1"
+ACCURACY_BY_STRATUM_TABLE_NAME = "accuracy_by_stratum.tsv"
+# How many refused jobs a refusal names.
+JOBS_SHOWN = 10
 RUN_HISTORY_FIELDNAMES = (
     "schema_version",
     "started_at",
@@ -440,7 +466,12 @@ RUN_SUMMARY_NAME = "coverage_benchmark_run_summary.json"
 RUN_CONFIG_KEY = "run_config"
 # What records the owner of a tables directory: its run summary, and the
 # sidecars of the tables whose rows name runs.
-OWNER_RECORDS = (RUN_SUMMARY_NAME, "accuracy.tsv.metadata.json", "quality.tsv.metadata.json")
+OWNER_RECORDS = (
+    RUN_SUMMARY_NAME,
+    "accuracy.tsv.metadata.json",
+    "quality.tsv.metadata.json",
+    f"{ACCURACY_BY_STRATUM_TABLE_NAME}.metadata.json",
+)
 # Beside the full-coverage query caches, which run config fills them.
 QUERY_CACHE_OWNER_NAME = ".run_config.json"
 
@@ -861,6 +892,73 @@ def prepare_vcfeval_template(
         raise SystemExit(f"RTG format did not create a valid SDF at {sdf_dir}")
 
 
+def plan_stratification_file(
+    plan: CoverageBenchmarkPlan, sample_id: str, *, workspace: Path
+) -> HappyStratificationFile | None:
+    """The sample's hap.py stratification TSV under the results root, each path
+    spelt as hap.py's container sees it (`container_argument`); None when the
+    plan has no set."""
+    if plan.stratification is None:
+        return None
+    return happy_stratification_file(
+        plan.results_root,
+        plan.stratification,
+        sample_id,
+        spell=lambda path: container_argument(path, workspace=workspace),
+    )
+
+
+def job_stratification_record_path(plan: CoverageBenchmarkPlan, job: BenchmarkJob) -> Path:
+    return happy_stratification_record_path(
+        plan.happy_prefix(job.sample_id, job.caller, job.coverage, job.seed)
+    )
+
+
+def job_stratification_matches(plan: CoverageBenchmarkPlan, job: BenchmarkJob) -> bool:
+    """Whether the job's hap.py outputs were made with its sample's strata as the
+    plan's set pins them now (`happy.happy_stratification_matches`); True
+    without a set."""
+    if plan.stratification is None:
+        return True
+    return happy_stratification_matches(
+        job_stratification_record_path(plan, job), plan.stratification, job.sample_id
+    )
+
+
+def _stratification_mismatch(
+    plan: CoverageBenchmarkPlan, jobs: Sequence[BenchmarkJob], *, remedy: str
+) -> InputValidationError:
+    assert plan.stratification is not None
+    shown = ", ".join(job.label for job in jobs[:JOBS_SHOWN])
+    more = f", and {len(jobs) - JOBS_SHOWN} more" if len(jobs) > JOBS_SHOWN else ""
+    return InputValidationError(
+        f"{len(jobs)} hap.py output(s) were not made with their sample's strata as the run "
+        f"config's stratification set {plan.stratification.name} pins them now (their "
+        f"<prefix>.stratification.json is missing or records other strata): "
+        f"{shown}{more}. {remedy}",
+        code="HAPPY_STRATIFICATION_MISMATCH",
+        context={
+            "stratification_set": plan.stratification.name,
+            "jobs": [job.label for job in jobs],
+        },
+    )
+
+
+def refuse_unstratified_outputs(
+    plan: CoverageBenchmarkPlan, jobs: Iterable[BenchmarkJob]
+) -> None:
+    """Refuse, all named, the jobs whose hap.py outputs were not made with their
+    sample's strata as pinned now: what the per-stratum table is built from."""
+    mismatched = [job for job in jobs if not job_stratification_matches(plan, job)]
+    if mismatched:
+        raise _stratification_mismatch(
+            plan,
+            mismatched,
+            remedy="Run hap.py again for them with the set (run_coverage_benchmarks.py "
+            "--force, narrowed with --sample, --caller, --coverage and --seed).",
+        )
+
+
 def build_happy_command(
     *,
     plan: CoverageBenchmarkPlan,
@@ -870,21 +968,43 @@ def build_happy_command(
     threads: int,
     workspace: Path | None = None,
 ) -> list[str]:
+    """The podman command of one hap.py run.
+
+    With a stratification set, the sample's stratification TSV is added at the
+    end (``--stratification``), and it and every stratum file it names are
+    mounted like any other input, one mount per directory.
+    """
     workspace = Path.cwd() if workspace is None else workspace
     truth_vcf = plan.truth_vcf(job.sample_id)
     vcf_path = plan.query_vcf(job.sample_id, job.caller, job.coverage, job.seed)
     regions_bed = plan.confident_bed(job.sample_id)
     prefix = plan.happy_prefix(job.sample_id, job.caller, job.coverage, job.seed)
+    happy_file = plan_stratification_file(plan, job.sample_id, workspace=workspace)
+    stratification_inputs = (
+        ()
+        if happy_file is None
+        else (happy_file.path, *(stratum.file for stratum in happy_file.strata))
+    )
 
     def argument(path: Path) -> str:
         return container_argument(path, workspace=workspace)
 
+    stratification = (
+        [] if happy_file is None else ["--stratification", argument(happy_file.path)]
+    )
     return [
         "podman",
         "run",
         "--rm",
         *container_volumes(
-            inputs=(truth_vcf, vcf_path, regions_bed, plan.reference_fasta, sdf_dir),
+            inputs=(
+                truth_vcf,
+                vcf_path,
+                regions_bed,
+                plan.reference_fasta,
+                sdf_dir,
+                *stratification_inputs,
+            ),
             outputs=(prefix,),
             workspace=workspace,
         ),
@@ -904,6 +1024,7 @@ def build_happy_command(
         "--engine-vcfeval-template",
         argument(sdf_dir),
         f"--threads={threads}",
+        *stratification,
     ]
 
 
@@ -922,13 +1043,31 @@ def run_one_happy_job(
     prefix.parent.mkdir(parents=True, exist_ok=True)
     stdout_path = prefix.with_suffix(".happy.stdout.log")
     stderr_path = prefix.with_suffix(".happy.stderr.log")
+    workspace = Path.cwd()
     command = build_happy_command(
         plan=plan,
         job=job,
         happy_image=happy_image,
         sdf_dir=sdf_dir,
         threads=threads,
+        workspace=workspace,
     )
+    happy_file = plan_stratification_file(plan, job.sample_id, workspace=workspace)
+    record_path = happy_stratification_record_path(prefix)
+    summary_path = plan.happy_summary(job.sample_id, job.caller, job.coverage, job.seed)
+    extended_path = plan.run_paths(job.sample_id, job.coverage, job.seed).happy_extended_csv(
+        job.caller
+    )
+    # Whatever the old record said, the outputs it described are about to go:
+    # with a set or without, a run never leaves a record of another run.
+    record_path.unlink(missing_ok=True)
+    if happy_file is not None:
+        # With a set, the outputs about to be made go too, so a hap.py that
+        # fails, or exits 0 without rewriting one of them, cannot leave old
+        # outputs under a new record. Without one, a summary is replaced as
+        # hap.py replaces it, as always.
+        summary_path.unlink(missing_ok=True)
+        extended_path.unlink(missing_ok=True)
     print(f"RUN {job.label}", flush=True)
     try:
         with stdout_path.open("w", encoding="utf-8") as stdout_handle, stderr_path.open(
@@ -946,9 +1085,16 @@ def run_one_happy_job(
         raise RuntimeError(
             f"hap.py failed for {job.label}; see {stdout_path} and {stderr_path}"
         ) from exc
-    summary_path = plan.happy_summary(job.sample_id, job.caller, job.coverage, job.seed)
     if not summary_path.exists():
         raise RuntimeError(f"hap.py did not create expected summary: {summary_path}")
+    if happy_file is not None:
+        assert plan.stratification is not None
+        if not extended_path.exists():
+            raise RuntimeError(f"hap.py did not create expected extended counts: {extended_path}")
+        write_happy_stratification_record(
+            record_path,
+            happy_stratification_record(plan.stratification, job.sample_id, happy_file),
+        )
     return summary_path
 
 
@@ -964,7 +1110,17 @@ def run_happy_jobs(
     budget: ResourceBudget,
     force: bool,
 ) -> None:
+    """Run hap.py for every job of the selection whose summary is missing, or
+    every one with ``force``.
+
+    With a stratification set, an existing summary is reused only when its
+    record says it was made with its sample's strata as pinned now; any other
+    is refused, all of them named, before anything runs: ``force`` runs them
+    again.
+    """
+    workspace = Path.cwd()
     pending_jobs = []
+    mismatched: list[BenchmarkJob] = []
     for job in selected_jobs(
         plan=plan,
         samples=samples,
@@ -974,9 +1130,19 @@ def run_happy_jobs(
     ):
         summary_path = plan.happy_summary(job.sample_id, job.caller, job.coverage, job.seed)
         if summary_path.exists() and not force:
+            if not job_stratification_matches(plan, job):
+                mismatched.append(job)
+                continue
             print(f"SKIP {summary_path}", flush=True)
             continue
         pending_jobs.append(job)
+    if mismatched:
+        raise _stratification_mismatch(
+            plan,
+            mismatched,
+            remedy="Pass --force to run hap.py again for the selection (narrow it with "
+            "--sample, --caller, --coverage and --seed).",
+        )
     if not pending_jobs:
         return
     # Every job's container is checked before the first runs, so a path no
@@ -989,6 +1155,11 @@ def run_happy_jobs(
             sdf_dir=sdf_dir,
             threads=budget.threads_per_job,
         )
+    # Each sample's TSV is written once, before any job reads it.
+    for sample_id in dict.fromkeys(job.sample_id for job in pending_jobs):
+        happy_file = plan_stratification_file(plan, sample_id, workspace=workspace)
+        if happy_file is not None:
+            write_happy_stratification_file(happy_file)
     print(f"Resource budget: {describe_resource_budget(budget)}", flush=True)
     if budget.jobs == 1:
         for job in pending_jobs:
@@ -1200,6 +1371,169 @@ def build_accuracy_table(
         results_layout=plan.layout,
         run_config=plan.config.path,
     )
+
+
+def accuracy_by_stratum_fragment_parameters(
+    plan: CoverageBenchmarkPlan, job: BenchmarkJob
+) -> dict[str, object]:
+    """A job's accuracy parameters, the set's name and pins, and the sample's
+    strata: stricter than what makes hap.py's outputs reusable
+    (`happy.happy_stratification_identity`), since a fragment is cheap to read
+    again."""
+    assert plan.stratification is not None
+    return {
+        **accuracy_fragment_parameters(plan, job),
+        "stratification_set": plan.stratification.as_record(),
+        "strata": list(plan.stratification.stratum_ids(job.sample_id)),
+        "strata_sha256": happy_stratification_strata_sha256(plan.stratification, job.sample_id),
+    }
+
+
+def accuracy_by_stratum_fragment_command(extended_path: Path) -> list[str]:
+    return ["load_happy_extended", cache_key(extended_path)]
+
+
+def _accuracy_by_stratum_fragment_inputs(
+    plan: CoverageBenchmarkPlan, job: BenchmarkJob
+) -> tuple[Path, Path]:
+    return (
+        plan.run_paths(job.sample_id, job.coverage, job.seed).happy_extended_csv(job.caller),
+        job_stratification_record_path(plan, job),
+    )
+
+
+def load_or_build_accuracy_by_stratum_fragment(
+    job: BenchmarkJob,
+    *,
+    plan: CoverageBenchmarkPlan,
+    force_accuracy: bool,
+) -> list[AccuracyByStratumRecord]:
+    """A job's per-stratum rows: its fragment when it is fresh, or read again
+    from hap.py's extended.csv."""
+    assert plan.stratification is not None
+    fragment_path = plan.accuracy_by_stratum_fragment_path(
+        job.sample_id, job.caller, job.coverage, job.seed
+    )
+    inputs = _accuracy_by_stratum_fragment_inputs(plan, job)
+    parameters = accuracy_by_stratum_fragment_parameters(plan, job)
+    command = accuracy_by_stratum_fragment_command(inputs[0])
+    if (
+        not force_accuracy
+        and fragment_path.is_file()
+        and fragment_path.stat().st_size > 0
+        and dependency_manifest_is_fresh(
+            manifest_path=dependency_manifest_path(fragment_path),
+            artifact_type="accuracy_by_stratum_fragment",
+            inputs=inputs,
+            outputs=(fragment_path,),
+            parameters=parameters,
+            command=command,
+        )
+    ):
+        print(f"REUSE accuracy_by_stratum fragment {fragment_path}", flush=True)
+        return load_accuracy_by_stratum_tsv(fragment_path)
+    print(f"BUILD accuracy_by_stratum fragment {fragment_path}", flush=True)
+    records = load_happy_extended(
+        inputs[0],
+        strata=plan.stratification.stratum_ids(job.sample_id),
+        caller=job.caller,
+        run_id=plan.run_id(job.sample_id, job.caller, job.coverage, job.seed),
+        sample_id=job.sample_id,
+        family_role=plan.config.trio.role(job.sample_id),
+        region_stratum=plan.config.region_stratum,
+        coverage=job.coverage,
+        replicate=plan.replicate(job.coverage, job.seed),
+        filters=("ALL", "PASS"),
+    )
+    write_accuracy_by_stratum_tsv(records, fragment_path)
+    write_dependency_manifest(
+        manifest_path=dependency_manifest_path(fragment_path),
+        artifact_type="accuracy_by_stratum_fragment",
+        inputs=inputs,
+        outputs=(fragment_path,),
+        parameters=parameters,
+        command=command,
+    )
+    return records
+
+
+def build_accuracy_by_stratum_table(
+    *,
+    plan: CoverageBenchmarkPlan,
+    samples: tuple[str, ...],
+    callers: tuple[str, ...],
+    coverages: tuple[float, ...],
+    seeds: tuple[int, ...],
+    output_path: Path,
+    force_accuracy: bool,
+) -> None:
+    """``accuracy_by_stratum.tsv``: every job's per-stratum rows.
+
+    Each job's hap.py outputs must have been made with its sample's strata as
+    pinned now (their record says so); any other is refused, all named, before
+    any fragment or table is written. A build that fails after that removes
+    the table and its sidecar, which would otherwise describe other runs.
+    """
+    if plan.stratification is None:
+        raise RuntimeError(
+            f"The run config {plan.config.path} names a stratification_set and the plan has "
+            "none attached: attach_stratification must run before the table is built."
+        )
+    jobs = list(
+        selected_jobs(plan=plan, samples=samples, callers=callers, coverages=coverages, seeds=seeds)
+    )
+    refuse_unstratified_outputs(plan, jobs)
+    try:
+        records: list[AccuracyByStratumRecord] = []
+        fragment_paths = []
+        for job in jobs:
+            fragment_paths.append(
+                plan.accuracy_by_stratum_fragment_path(
+                    job.sample_id, job.caller, job.coverage, job.seed
+                )
+            )
+            records.extend(
+                load_or_build_accuracy_by_stratum_fragment(
+                    job, plan=plan, force_accuracy=force_accuracy
+                )
+            )
+        write_accuracy_by_stratum_tsv(records, output_path)
+        write_dependency_manifest(
+            manifest_path=dependency_manifest_path(output_path),
+            artifact_type="accuracy_by_stratum_table",
+            inputs=fragment_paths,
+            outputs=(output_path,),
+            parameters={
+                "callers": list(callers),
+                "coverages": list(coverages),
+                "samples": list(samples),
+                "seeds": list(seeds),
+                "stratification_set": {
+                    **plan.stratification.as_record(),
+                    "strata_sha256": {
+                        sample_id: happy_stratification_strata_sha256(
+                            plan.stratification, sample_id
+                        )
+                        for sample_id in samples
+                    },
+                },
+            },
+            command=["aggregate_accuracy_by_stratum_fragments", cache_key(output_path)],
+            results_layout=plan.layout,
+            run_config=plan.config.path,
+        )
+    except BaseException:
+        remove_accuracy_by_stratum_table(output_path, reason="its rebuild did not complete")
+        raise
+
+
+def remove_accuracy_by_stratum_table(output_path: Path, *, reason: str) -> None:
+    """Remove the per-stratum table and its sidecar, saying why: one that no
+    longer describes the runs of this tables directory must not stay."""
+    for path in (output_path, dependency_manifest_path(output_path)):
+        if path.exists():
+            print(f"REMOVE {path}: {reason}", flush=True)
+            path.unlink()
 
 
 def analysis_bcf_parameters(
@@ -2502,6 +2836,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         machine = load_machine_config(args.machine_config)
         machine.require_existing()
         plan = resolve_coverage_benchmark_plan(config, machine)
+        # The strata are verified -- every file hashed -- only when this
+        # invocation uses them: hap.py runs, or the per-stratum table is built.
+        if not (args.skip_happy and args.skip_accuracy):
+            plan = attach_stratification(plan, machine)
     except PipelineError as error:
         print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)
         return error.exit_code
@@ -2568,6 +2906,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)
             return error.exit_code
 
+    stratum_table = tables_dir / ACCURACY_BY_STRATUM_TABLE_NAME
+    if config.stratification_set is None:
+        # Whether or not this invocation builds tables: a per-stratum table in
+        # the tables directory of a run config without a set describes runs it
+        # no longer makes.
+        remove_accuracy_by_stratum_table(
+            stratum_table, reason="the run config names no stratification_set"
+        )
+    elif not args.skip_accuracy:
+        # Refused before any table is written, so a refusal leaves them all as
+        # they were.
+        try:
+            refuse_unstratified_outputs(
+                plan,
+                selected_jobs(
+                    plan=plan, samples=samples, callers=callers, coverages=coverages, seeds=seeds
+                ),
+            )
+        except PipelineError as error:
+            print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)
+            return error.exit_code
     entries = matrix_entries(
         plan=plan,
         samples=samples,
@@ -2586,6 +2945,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             output_path=tables_dir / "accuracy.tsv",
             force_accuracy=args.force_accuracy,
         )
+        if config.stratification_set is not None:
+            try:
+                build_accuracy_by_stratum_table(
+                    plan=plan,
+                    samples=samples,
+                    callers=callers,
+                    coverages=coverages,
+                    seeds=seeds,
+                    output_path=stratum_table,
+                    force_accuracy=args.force_accuracy,
+                )
+            except PipelineError as error:
+                print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)
+                return error.exit_code
     if not args.skip_quality:
         build_quality_table(
             plan=plan,

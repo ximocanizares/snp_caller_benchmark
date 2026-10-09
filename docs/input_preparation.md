@@ -81,9 +81,110 @@ same module runs as `python -m snp_pipeline.contig_bed`. A coverage benchmark
 run config calls over it with `calling_regions: <name>`
 ([giab_coverage_benchmark.md](giab_coverage_benchmark.md#inputs)).
 
+## Stratification sets
+
+hap.py reports accuracy inside any number of strata -- homopolymers,
+segmental duplications, low mappability, a sample's own difficult regions --
+when it is given `--stratification`, a TSV of `<id><TAB><BED>` lines. A study
+says which strata its runs get with a stratification set, and the toolkit
+checks them by checksum before any run uses them. Three files are involved;
+the coverage benchmark runner is what uses them
+([giab_coverage_benchmark.md](giab_coverage_benchmark.md#per-stratum-accuracy)).
+
+1. **The source**, declared in the machine configuration: a release of
+   stratification BEDs with an index in hap.py's own format, one line per
+   stratum, `<id><TAB><path>`, each path relative to the index's directory.
+   `reference`, optional, names the `references` entry the strata are
+   coordinates of: a run against another reference then refuses the source.
+
+   ```yaml
+   stratification_sources:
+     <source name>:
+       index: ${source}/<release>/<index>.tsv
+       reference: <references name>   # optional
+   ```
+
+   `python -m snp_pipeline.project_config --check` reads every index and
+   requires every file it lists and the reference it names. Refused: an index
+   that cannot be read (`STRATIFICATION_INDEX_UNREADABLE`); a line with another
+   number of columns, a column with surrounding whitespace, a path that is
+   absolute or leaves the index's directory, or no stratum at all
+   (`STRATIFICATION_INDEX_INVALID`); an id given twice
+   (`STRATIFICATION_INDEX_DUPLICATE_ID`); a listed file this machine does not
+   have (`STRATIFICATION_INDEX_FILE_MISSING`); and a `reference` no
+   `references` entry has (`MACHINE_CONFIG_REFERENCE_UNKNOWN`). A misspelt key
+   of a source is refused when the configuration loads
+   (`MACHINE_CONFIG_INVALID`).
+
+2. **The set**, a file the study tracks, made from the toolkit's
+   [`config/stratification_set.example.yaml`](../config/stratification_set.example.yaml)
+   (`stratification-set-v1`): its `name` (a directory name), the `source` it
+   selects from, `common` selectors for every sample, under `samples` each
+   sample's own selectors keyed by sample id, and the `pins` file beside it.
+   A selector is a `directory` of the index's paths (every stratum under it,
+   by whole path components), an exact `id`, an `id_glob` (`fnmatch`,
+   case-sensitive), or a `directory` with an `id_glob`. A sample's strata are
+   the common ones and its own, in the index's order; another sample's are
+   never applied to it. Every sample a run uses the set for must be listed
+   (an empty list for one with only the common strata).
+
+   Refused when the set file is read: no such file
+   (`STRATIFICATION_SET_MISSING`); a file that is not a mapping, a missing or
+   unknown key, another `schema_version`, a `name` that is not a directory
+   name, a sample id with whitespace or a comma, and a `pins` that is
+   absolute or the set file itself (`STRATIFICATION_SET_INVALID`); and a
+   selector of another shape (`STRATIFICATION_SELECTOR_INVALID`). Refused when
+   it is resolved against the index: a source the machine does not declare
+   (`MACHINE_CONFIG_STRATIFICATION_SOURCE_UNKNOWN`), a selector that selects
+   nothing (`STRATIFICATION_SELECTOR_MATCHES_NOTHING`, naming it), a stratum
+   selected twice for one sample (`STRATIFICATION_SELECTION_DUPLICATE`), a
+   selected id hap.py uses itself (`*`, `CONF`, `TS_contained`,
+   `TS_boundary`; `STRATIFICATION_ID_RESERVED`), and a selected id with
+   whitespace or any of `, : ; = |`, which hap.py cannot carry intact
+   (`STRATIFICATION_ID_INVALID`).
+
+3. **The pins**, written from the study root, then committed:
+
+   ```bash
+   uv run python -m snp_pipeline.benchmark.stratification_set pin config/<set>.yaml
+   ```
+
+   The pins file (`stratification-pins-v1`) records the set's name, its
+   source, the index's sha256 and, for every stratum any sample gets, its
+   path, size, sha256 and the samples it applies to; the command prints how
+   many strata the common selectors and each sample get. Run again unchanged,
+   it rewrites nothing; a pins file that differs from what the strata give now
+   is replaced only with `--force` (`STRATIFICATION_PINS_EXIST`), and one that
+   cannot be written is `STRATIFICATION_PINS_UNWRITABLE`. `verify` instead of
+   `pin` checks every sample the set lists without writing;
+   `--machine-config` names the machine configuration.
+
+Verifying a set -- `verify`, or a runner that uses it -- refuses: a source
+whose `reference` is not the runs' (`STRATIFICATION_SOURCE_REFERENCE_MISMATCH`);
+a sample of the run the set does not list (`STRATIFICATION_SET_SAMPLE_MISSING`)
+or that gets no stratum (`STRATIFICATION_SET_SAMPLE_EMPTY`); no pins file
+(`STRATIFICATION_PINS_MISSING`) or a malformed one -- a missing, repeated or
+unknown header line, other columns, a row with another number of fields, a
+size that is not a whole number or a sha256 that is not one
+(`STRATIFICATION_PINS_INVALID`); a selection that resolves to other strata,
+paths, samples, order, set name or source than the pins record
+(`STRATIFICATION_SELECTION_CHANGED`); an index or stratum file that is absent
+or whose size or sha256 is not the pinned one (`STRATIFICATION_PIN_MISMATCH`);
+and a file that cannot be read (`STRATIFICATION_FILE_UNREADABLE`). A stratum
+whose content changed is a different experiment: restore the file, or re-pin
+deliberately and commit the new pins.
+
 ## GIAB regions
 
 ### Stratified evaluable BEDs
+
+The legacy tool for strata: `build_stratification_beds.py` intersects a
+sample's confident BED with each stratum of a stratification config and
+writes the results as BEDs of their own, with a `stratifications.json` of
+schema `giab-stratifications-v1`. The coverage benchmark does not read them:
+its per-stratum accuracy comes from hap.py itself, given a
+[stratification set](#stratification-sets), which is the mechanism for strata
+going forward.
 
 Intersect a sample's confident BED with each GIAB stratification listed in a
 stratification config (the toolkit's

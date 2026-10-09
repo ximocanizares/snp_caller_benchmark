@@ -1,0 +1,57 @@
+# A stratification set: which strata of a release hap.py reports accuracy in,
+# for each sample of a study's coverage benchmark.
+#
+# Example only. A study writes its own, tracks it in its config/, and names it
+# from its coverage benchmark run config (stratification_set:). No path to data
+# appears here: the release is the machine configuration's, declared under
+# stratification_sources by the name `source` gives below, as a hap.py-format
+# index -- one line per stratum, <id><TAB><path relative to the index>.
+#
+# Each selector picks strata of that index by one of:
+#   directory: <dir>            every stratum whose file lies under <dir>/
+#                               (whole path components: Repeats is not
+#                               RepeatsExtra)
+#   id: <id>                    exactly that stratum
+#   id_glob: <pattern>          every id matching it (fnmatch, case-sensitive)
+#   directory + id_glob         both
+# Each selector must select at least one stratum, and no stratum may be
+# selected twice for one sample. A selected id must not be one hap.py uses
+# itself (*, CONF, TS_contained, TS_boundary), nor contain whitespace or any of
+# , : ; = | (hap.py could not carry it intact). A sample's strata are the common ones and its
+# own, in the index's order. Every sample of the run config must be listed
+# under samples (an empty list for one with only the common strata).
+#
+# Then pin it, from the study root, and commit the pins file it writes:
+#
+#   uv run python -m snp_pipeline.benchmark.stratification_set pin <this file>
+#
+# The coverage benchmark runner checks the selection and every selected file
+# against the pins once per invocation that runs hap.py or builds the
+# per-stratum table, and refuses a mismatch: a changed stratum is a different
+# experiment. `verify` instead of `pin` checks without writing.
+
+schema_version: stratification-set-v1
+
+# Names the set in the results (a directory name: letters, digits, . _ -).
+name: example_strata_v1
+# The machine configuration's stratification_sources entry it selects from.
+source: example_strata
+
+# Strata every sample's runs get.
+common:
+  - directory: Repeats
+  - directory: Mappability
+  - id: segmental_duplications
+
+# Strata only that sample's runs get.
+samples:
+  sampleA:
+    - directory: PerSample
+      id_glob: "sampleA_*"
+  sampleB:
+    - directory: PerSample
+      id_glob: "sampleB_*"
+  sampleC: []
+
+# Written by the pin command, beside this file (not this file itself).
+pins: stratification_set.example.pins.tsv

@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import dataclasses
 import gzip
+import hashlib
 import importlib.util
 import itertools
 import json
@@ -16,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from snp_pipeline.benchmark.accuracy import load_accuracy_tsv
+from snp_pipeline.benchmark.happy import happy_stratification_strata_sha256
 from snp_pipeline.benchmark.coverage_benchmark_config import (
     CoverageBenchmarkConfig,
     CoverageBenchmarkPlan,
@@ -2408,3 +2410,847 @@ def test_a_query_cache_directory_belongs_to_one_run_config(
     assert "QUERY_CACHE_DIRECTORY_OWNED_BY_ANOTHER_RUN_CONFIG" in capsys.readouterr().err
     # Its owner keeps using it.
     assert _skip_happy_run(sweep, machine) == 0
+
+
+# -- hap.py --stratification and the per-stratum table ---------------------------------
+
+EXTENDED_FIXTURE = (
+    Path(__file__).resolve().parent / "fixtures" / "happy_stratified" / "run.extended.csv"
+)
+# The strata of the real fixture: first_half and second_half partition the
+# confident region and every sample gets them; no_variants is HG002's own and
+# outside_conf HG003's.
+_RELEASE_ROWS = (
+    ("first_half", "Halves/first_half.bed"),
+    ("second_half", "Halves/second_half.bed"),
+    ("no_variants", "PerSample/no_variants.bed"),
+    ("outside_conf", "PerSample/outside_conf.bed"),
+)
+
+
+_SET_SAMPLES = {
+    "HG002": [{"id": "no_variants"}],
+    "HG003": [{"id": "outside_conf"}],
+    "HG004": [],
+}
+
+
+def _write_stratification_set(
+    set_path: Path, machine, *, name="fixture_set", common=None, samples=None
+) -> None:
+    """The fixture's set, (re)pinned: every sample gets the halves, HG002 and
+    HG003 one stratum of their own."""
+    import yaml
+
+    from snp_pipeline.benchmark.stratification_set import pin_stratification_set
+
+    set_path.parent.mkdir(parents=True, exist_ok=True)
+    set_path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": "stratification-set-v1",
+                "name": name,
+                "source": "fixture_release",
+                "common": [{"directory": "Halves"}] if common is None else common,
+                "samples": _SET_SAMPLES if samples is None else samples,
+                "pins": "strata.pins.tsv",
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    pin_stratification_set(set_path, machine, force=True)
+
+
+def _stratified_study(
+    tmp_path: Path, machine, *, source_reference=None, set_common=None, set_samples=None,
+    **run_config_overrides,
+):
+    """A machine with a stratification source, a pinned set, and a run config naming it."""
+    from snp_pipeline.project_config import load_machine_config
+
+    release = tmp_path / "src" / "release"
+    for number, (_stratum, relative) in enumerate(_RELEASE_ROWS):
+        write_text_file(release / relative, f"ctgA\t{number}\t{number + 10}\n")
+    write_text_file(
+        release / "index.tsv", "".join(f"{s}\t{r}\n" for s, r in _RELEASE_ROWS)
+    )
+    reference = "" if source_reference is None else f"    reference: {source_reference}\n"
+    machine.path.write_text(
+        machine.path.read_text(encoding="utf-8")
+        + "stratification_sources:\n  fixture_release:\n    index: ${source}/release/index.tsv\n"
+        + reference,
+        encoding="utf-8",
+    )
+    machine = load_machine_config(machine.path)
+    set_path = tmp_path / "config" / "strata.yaml"
+    _write_stratification_set(set_path, machine, common=set_common, samples=set_samples)
+    config = _write_run_config(
+        tmp_path, stratification_set="config/strata.yaml", **run_config_overrides
+    )
+    _write_query_vcfs(config, machine)
+    return machine, config, set_path
+
+
+def _write_query_vcfs(config: Path, machine) -> None:
+    """Every caller VCF the run config's matrix names, for hap.py to be run on."""
+    from snp_pipeline.benchmark.coverage_benchmark_config import (
+        load_coverage_benchmark_config,
+        resolve_coverage_benchmark_plan,
+    )
+
+    plan = resolve_coverage_benchmark_plan(load_coverage_benchmark_config(config), machine)
+    for job in coverage_benchmarks.selected_jobs(
+        plan=plan,
+        samples=plan.config.samples,
+        callers=plan.config.callers,
+        coverages=plan.config.coverages,
+        seeds=plan.config.seeds,
+    ):
+        write_text_file(plan.query_vcf(job.sample_id, job.caller, job.coverage, job.seed))
+
+
+def _stratified_plan(config: Path, machine) -> CoverageBenchmarkPlan:
+    from snp_pipeline.benchmark.coverage_benchmark_config import (
+        attach_stratification,
+        load_coverage_benchmark_config,
+        resolve_coverage_benchmark_plan,
+    )
+
+    plan = resolve_coverage_benchmark_plan(load_coverage_benchmark_config(config), machine)
+    return attach_stratification(plan, machine)
+
+
+def _whole_region_only(text: str) -> str:
+    """An extended.csv as hap.py writes it without --stratification: the header
+    and its own subsets only."""
+    header, *rows = text.splitlines(keepends=True)
+    return header + "".join(row for row in rows if row.split(",")[2] in ("*", "TS_contained"))
+
+
+def _fake_happy(
+    monkeypatch, calls: list[list[str]], *, exit_code: int = 0, writes_extended: bool = True
+) -> None:
+    """hap.py as a function: its summary and the real fixture's extended.csv,
+    whose strata rows only a run given --stratification has."""
+    import subprocess
+
+    fixture = EXTENDED_FIXTURE.read_text(encoding="utf-8")
+
+    def run(command, check, stdout, stderr, text):
+        calls.append(list(command))
+        if exit_code:
+            raise subprocess.CalledProcessError(exit_code, command)
+        prefix = command[command.index("-o") + 1]
+        write_happy_summary(Path(f"{prefix}.summary.csv"))
+        if writes_extended:
+            Path(f"{prefix}.extended.csv").write_text(
+                fixture if "--stratification" in command else _whole_region_only(fixture),
+                encoding="utf-8",
+            )
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(coverage_benchmarks.subprocess, "run", run)
+
+
+def _happy_main(config: Path, machine, *extra: str) -> int:
+    return coverage_benchmarks.main(
+        [
+            "--config",
+            str(config),
+            "--machine-config",
+            str(machine.path),
+            "--sdf-dir",
+            "data/reference.sdf",
+            "--skip-sdf",
+            "--skip-quality",
+            *extra,
+        ]
+    )
+
+
+def test_a_plan_with_a_set_hands_hap_py_each_sample_s_strata(
+    tmp_path: Path, machine, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    machine, config, _set_path = _stratified_study(tmp_path, machine)
+    plan = _stratified_plan(config, machine)
+    job = coverage_benchmarks.BenchmarkJob(sample_id="HG002", caller="gatk", coverage=5.0, seed=42)
+    without = coverage_benchmarks.build_happy_command(
+        plan=dataclasses.replace(plan, stratification=None),
+        job=job,
+        happy_image="image",
+        sdf_dir=Path("data/reference.sdf"),
+        threads=2,
+        workspace=tmp_path,
+    )
+
+    command = coverage_benchmarks.build_happy_command(
+        plan=plan,
+        job=job,
+        happy_image="image",
+        sdf_dir=Path("data/reference.sdf"),
+        threads=2,
+        workspace=tmp_path,
+    )
+
+    # The command of a plan without a set, then the flag, and nothing else.
+    assert command[: len(without)] == without
+    assert "--stratification" not in without
+    tsv_argument = command[-1]
+    assert command[-2:] == ["--stratification", tsv_argument]
+    happy_file = coverage_benchmarks.plan_stratification_file(plan, "HG002", workspace=tmp_path)
+    assert tsv_argument == "out/stratification/fixture_set/" + happy_file.path.name
+    assert happy_file.path.name == f"HG002.{happy_file.sha256[:16]}.happy.tsv"
+    assert happy_file.text == (
+        "first_half\tsrc/release/Halves/first_half.bed\n"
+        "second_half\tsrc/release/Halves/second_half.bed\n"
+        "no_variants\tsrc/release/PerSample/no_variants.bed\n"
+    )
+    other = coverage_benchmarks.plan_stratification_file(plan, "HG003", workspace=tmp_path)
+    assert other.text.splitlines()[-1] == "outside_conf\tsrc/release/PerSample/outside_conf.bed"
+    assert other.path != happy_file.path
+
+
+def test_strata_outside_the_workspace_are_mounted_once_per_directory(
+    tmp_path: Path, machine, monkeypatch
+) -> None:
+    workspace = tmp_path / "study"
+    workspace.mkdir()
+    monkeypatch.chdir(tmp_path)
+    machine, config, _set_path = _stratified_study(tmp_path, machine)
+    plan = _stratified_plan(config, machine)
+    job = coverage_benchmarks.BenchmarkJob(sample_id="HG002", caller="gatk", coverage=5.0, seed=42)
+
+    command = coverage_benchmarks.build_happy_command(
+        plan=plan,
+        job=job,
+        happy_image="image",
+        sdf_dir=tmp_path / "data" / "ref.sdf",
+        threads=2,
+        workspace=workspace,
+    )
+
+    volumes = _volumes(command)
+    release = tmp_path / "src" / "release"
+    strata_mounts = [volume for volume in volumes if str(release) in volume]
+    assert sorted(strata_mounts) == [
+        f"{release / 'Halves'}:{release / 'Halves'}:ro",
+        f"{release / 'PerSample'}:{release / 'PerSample'}:ro",
+    ]
+    tsv = coverage_benchmarks.plan_stratification_file(plan, "HG002", workspace=workspace)
+    assert f"{tsv.path.parent}:{tsv.path.parent}:ro" in volumes
+    assert command[-1] == str(tsv.path)
+    assert f"first_half\t{release / 'Halves' / 'first_half.bed'}\n" in tsv.text
+
+
+def test_a_stratum_hap_py_s_container_cannot_mount_is_refused(
+    tmp_path: Path, machine, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    machine, config, _set_path = _stratified_study(tmp_path, machine)
+    plan = _stratified_plan(config, machine)
+    stratum = plan.stratification.strata("HG002")[0]
+    moved = dataclasses.replace(stratum, file=Path("/opt/hap.py/strata/first_half.bed"))
+    by_sample = dict(plan.stratification.by_sample)
+    by_sample["HG002"] = (moved, *by_sample["HG002"][1:])
+    plan = dataclasses.replace(
+        plan, stratification=dataclasses.replace(plan.stratification, by_sample=by_sample)
+    )
+    job = coverage_benchmarks.BenchmarkJob(sample_id="HG002", caller="gatk", coverage=5.0, seed=42)
+
+    with pytest.raises(coverage_benchmarks.InputValidationError) as raised:
+        coverage_benchmarks.build_happy_command(
+            plan=plan,
+            job=job,
+            happy_image="image",
+            sdf_dir=Path("data/reference.sdf"),
+            threads=2,
+            workspace=tmp_path,
+        )
+
+    assert raised.value.code == "CONTAINER_MOUNT_REFUSED"
+
+
+def test_a_stratified_hap_py_run_records_its_set_beside_its_outputs(
+    tmp_path: Path, machine, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    machine, config, set_path = _stratified_study(tmp_path, machine)
+    calls: list[list[str]] = []
+    _fake_happy(monkeypatch, calls)
+
+    assert _happy_main(config, machine, "--sample", "HG002", "--caller", "gatk") == 0
+
+    # 2 downsampled coverages x 2 seeds + the full arm.
+    assert len(calls) == 5
+    assert all("--stratification" in command for command in calls)
+    plan = _stratified_plan(config, machine)
+    happy_file = coverage_benchmarks.plan_stratification_file(plan, "HG002", workspace=tmp_path)
+    assert happy_file.path.read_text(encoding="utf-8") == happy_file.text
+    record = json.loads(
+        coverage_benchmarks.happy_stratification_record_path(
+            plan.happy_prefix("HG002", "gatk", 5.0, 42)
+        ).read_text(encoding="utf-8")
+    )
+    assert record["stratification_set"]["name"] == "fixture_set"
+    assert record["stratification_set"]["source"] == "fixture_release"
+    assert record["stratification_set"]["pins_sha256"] == hashlib.sha256(
+        (set_path.parent / "strata.pins.tsv").read_bytes()
+    ).hexdigest()
+    assert record["happy_stratification_tsv"]["sha256"] == happy_file.sha256
+    assert record["happy_stratification_tsv"]["strata"] == 3
+    # What reuse compares: the sample's strata, by path in the release and checksum.
+    assert record["schema_version"] == "happy-stratification-record-v1"
+    assert [stratum["stratum_id"] for stratum in record["strata"]] == [
+        "first_half",
+        "second_half",
+        "no_variants",
+    ]
+    first = tmp_path / "src" / "release" / "Halves" / "first_half.bed"
+    assert record["strata"][0] == {
+        "stratum_id": "first_half",
+        "path": "Halves/first_half.bed",
+        "bytes": first.stat().st_size,
+        "sha256": hashlib.sha256(first.read_bytes()).hexdigest(),
+    }
+
+
+def test_an_output_of_another_or_no_set_is_refused_until_forced(
+    tmp_path: Path, machine, monkeypatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    machine, config, _set_path = _stratified_study(tmp_path, machine)
+    plan = _stratified_plan(config, machine)
+    # hap.py ran here before, without the set.
+    _write_summaries(plan, ("HG002",), ("gatk",), (5.0, 10.0, 300.0), (42, 43))
+    calls: list[list[str]] = []
+    _fake_happy(monkeypatch, calls)
+
+    code = _happy_main(config, machine, "--sample", "HG002", "--caller", "gatk")
+
+    assert code != 0
+    error = capsys.readouterr().err
+    assert "ERROR [HAPPY_STRATIFICATION_MISMATCH]" in error
+    assert "--force" in error
+    assert calls == []
+
+    assert _happy_main(config, machine, "--sample", "HG002", "--caller", "gatk", "--force") == 0
+    assert len(calls) == 5
+
+    # Now every output matches the set: reused, nothing runs.
+    calls.clear()
+    assert _happy_main(config, machine, "--sample", "HG002", "--caller", "gatk") == 0
+    assert calls == []
+
+
+def test_a_record_of_other_strata_is_a_mismatch(tmp_path: Path, machine, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    machine, config, _set_path = _stratified_study(tmp_path, machine)
+    calls: list[list[str]] = []
+    _fake_happy(monkeypatch, calls)
+    assert _happy_main(config, machine, "--sample", "HG002", "--caller", "gatk") == 0
+    plan = _stratified_plan(config, machine)
+    record_path = coverage_benchmarks.happy_stratification_record_path(
+        plan.happy_prefix("HG002", "gatk", 10.0, 43)
+    )
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record["strata"][0]["sha256"] = "0" * 64
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+    job = coverage_benchmarks.BenchmarkJob(sample_id="HG002", caller="gatk", coverage=10.0, seed=43)
+
+    assert not coverage_benchmarks.job_stratification_matches(plan, job)
+    with pytest.raises(coverage_benchmarks.InputValidationError) as raised:
+        coverage_benchmarks.run_happy_jobs(
+            plan=plan,
+            samples=("HG002",),
+            callers=("gatk",),
+            coverages=(10.0,),
+            seeds=(43,),
+            happy_image="image",
+            sdf_dir=Path("data/reference.sdf"),
+            budget=coverage_benchmarks.resolve_resource_budget(
+                jobs=1,
+                threads=None,
+                threads_per_job=None,
+                max_total_threads=None,
+                memory_per_job_gb=None,
+                max_memory_gb=None,
+            ),
+            force=False,
+        )
+    assert raised.value.code == "HAPPY_STRATIFICATION_MISMATCH"
+    assert "HG002/gatk/10x/seed43" in str(raised.value)
+
+
+def test_without_a_set_an_existing_summary_is_reused_as_always(
+    tmp_path: Path, machine, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    config = _write_run_config(tmp_path)
+    _ready_summaries(config, machine)
+    calls: list[list[str]] = []
+    _fake_happy(monkeypatch, calls)
+
+    assert _happy_main(config, machine) == 0
+
+    assert calls == []
+    assert not (machine.results_root / "fixture" / "tables" / "accuracy_by_stratum.tsv").exists()
+
+
+def test_a_stratified_run_writes_the_stratum_table_and_leaves_accuracy_as_it_was(
+    tmp_path: Path, machine, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    # Another run config over the same runs, without the set; its full-coverage
+    # query caches are its own, as every run config's must be.
+    plain_config = _write_run_config(
+        tmp_path,
+        name="plain.yaml",
+        full_coverage={
+            "coverage": 300,
+            "seed": 42,
+            "run_directory": "{sample_lower}_full",
+            "query_cache_directory": "analysis_cache/plain_query",
+        },
+    )
+    machine, config, set_path = _stratified_study(tmp_path, machine)
+    calls: list[list[str]] = []
+    _fake_happy(monkeypatch, calls)
+    assert _happy_main(config, machine) == 0
+    tables = machine.results_root / "fixture" / "tables"
+    stratified_accuracy = (tables / "accuracy.tsv").read_bytes()
+
+    records = coverage_benchmarks.load_accuracy_by_stratum_tsv(tables / "accuracy_by_stratum.tsv")
+
+    # 2 samples x 2 callers x 5 cells x 3 strata x 2 types x 2 filters.
+    assert len(records) == 2 * 2 * 5 * 3 * 2 * 2
+    assert {r.stratum_id for r in records if r.accuracy.sample_id == "HG002"} == {
+        "first_half",
+        "second_half",
+        "no_variants",
+    }
+    assert {r.stratum_id for r in records if r.accuracy.sample_id == "HG003"} == {
+        "first_half",
+        "second_half",
+        "outside_conf",
+    }
+    assert {r.accuracy.region_stratum for r in records} == {"FIXTURE_REGIONS"}
+    sidecar = json.loads((tables / "accuracy_by_stratum.tsv.metadata.json").read_text())
+    stratification = sidecar["parameters"]["stratification_set"]
+    plan = _stratified_plan(config, machine)
+    assert stratification == {
+        "name": "fixture_set",
+        "source": "fixture_release",
+        "pins_sha256": plan.stratification.pins_sha256,
+        "strata_sha256": {
+            sample: happy_stratification_strata_sha256(plan.stratification, sample)
+            for sample in ("HG002", "HG003")
+        },
+    }
+    assert sidecar["run_config"]["path"] == "coverage_benchmark.yaml"
+    assert recorded_results_layout(tables / "accuracy_by_stratum.tsv") == plan.layout
+
+    # The accuracy table is the one a run without the set writes, byte for byte.
+    plain_tables = tmp_path / "plain_tables"
+    assert (
+        coverage_benchmarks.main(
+            [
+                "--config",
+                str(plain_config),
+                "--machine-config",
+                str(machine.path),
+                "--skip-happy",
+                "--skip-quality",
+                "--tables-dir",
+                str(plain_tables),
+                "--force-accuracy",
+            ]
+        )
+        == 0
+    )
+    assert (plain_tables / "accuracy.tsv").read_bytes() == stratified_accuracy
+    assert not (plain_tables / "accuracy_by_stratum.tsv").exists()
+
+
+def test_stratum_fragments_are_reused_while_their_hap_py_outputs_stand(
+    tmp_path: Path, machine, monkeypatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    machine, config, _set_path = _stratified_study(tmp_path, machine)
+    calls: list[list[str]] = []
+    _fake_happy(monkeypatch, calls)
+    assert _happy_main(config, machine, "--sample", "HG002", "--caller", "gatk") == 0
+    capsys.readouterr()
+
+    assert _happy_main(config, machine, "--sample", "HG002", "--caller", "gatk") == 0
+
+    out = capsys.readouterr().out
+    assert out.count("REUSE accuracy_by_stratum fragment") == 5
+    plan = _stratified_plan(config, machine)
+    fragment = plan.accuracy_by_stratum_fragment_path("HG002", "gatk", 5.0, 42)
+    manifest = json.loads(Path(f"{fragment}.metadata.json").read_text())
+    assert manifest["parameters"]["strata"] == ["first_half", "second_half", "no_variants"]
+    assert manifest["parameters"]["stratification_set"]["name"] == "fixture_set"
+
+    # hap.py's output of one job is new: that job's rows are read again.
+    extended = plan.run_paths("HG002", 5.0, 42).happy_extended_csv("gatk")
+    extended.write_bytes(extended.read_bytes())
+    os.utime(extended, ns=(extended.stat().st_mtime_ns + 10**9,) * 2)
+    assert _happy_main(config, machine, "--sample", "HG002", "--caller", "gatk") == 0
+    out = capsys.readouterr().out
+    assert out.count("BUILD accuracy_by_stratum fragment") == 1
+    assert out.count("REUSE accuracy_by_stratum fragment") == 4
+
+
+def test_a_skip_happy_run_refuses_outputs_hap_py_made_without_the_set(
+    tmp_path: Path, machine, monkeypatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    machine, config, _set_path = _stratified_study(tmp_path, machine)
+    plan = _stratified_plan(config, machine)
+    _write_summaries(plan, ("HG002", "HG003"), ("freebayes", "gatk"), (5.0, 10.0, 300.0), (42, 43))
+
+    code = _skip_happy_run(config, machine)
+
+    assert code != 0
+    assert "ERROR [HAPPY_STRATIFICATION_MISMATCH]" in capsys.readouterr().err
+
+
+def test_a_run_whose_pins_no_longer_match_stops_before_any_work(
+    tmp_path: Path, machine, monkeypatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    machine, config, _set_path = _stratified_study(tmp_path, machine)
+    write_text_file(tmp_path / "src" / "release" / "Halves" / "first_half.bed", "ctgB\t0\t1\n")
+    calls: list[list[str]] = []
+    _fake_happy(monkeypatch, calls)
+
+    code = _happy_main(config, machine)
+
+    assert code != 0
+    assert "ERROR [STRATIFICATION_PIN_MISMATCH]" in capsys.readouterr().err
+    assert calls == []
+    assert not (machine.results_root / "fixture" / "tables").exists()
+
+
+def test_the_set_is_verified_once_per_invocation(tmp_path: Path, machine, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    machine, config, _set_path = _stratified_study(tmp_path, machine)
+    from snp_pipeline.benchmark import coverage_benchmark_config, stratification_set
+
+    verified: list[Path] = []
+    real = stratification_set.load_verified_stratification_set
+
+    def counting(path, *args, **kwargs):
+        verified.append(path)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(
+        coverage_benchmark_config, "load_verified_stratification_set", counting
+    )
+    _fake_happy(monkeypatch, [])
+
+    assert _happy_main(config, machine) == 0
+
+    assert len(verified) == 1
+
+
+def test_a_stale_stratum_table_goes_when_the_run_config_drops_its_set(
+    tmp_path: Path, machine, monkeypatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    machine, config, _set_path = _stratified_study(tmp_path, machine)
+    _fake_happy(monkeypatch, [])
+    assert _happy_main(config, machine) == 0
+    tables = machine.results_root / "fixture" / "tables"
+    assert (tables / "accuracy_by_stratum.tsv").is_file()
+    plain = _write_run_config(tmp_path)  # the same file, now without the set
+
+    assert _skip_happy_run(plain, machine) == 0
+
+    assert not (tables / "accuracy_by_stratum.tsv").exists()
+    assert not (tables / "accuracy_by_stratum.tsv.metadata.json").exists()
+    assert "REMOVE" in capsys.readouterr().out
+
+
+def _record_path(plan: CoverageBenchmarkPlan, sample: str, caller: str, coverage, seed) -> Path:
+    return coverage_benchmarks.happy_stratification_record_path(
+        plan.happy_prefix(sample, caller, coverage, seed)
+    )
+
+
+def test_outputs_remade_without_the_set_are_refused_when_the_set_comes_back(
+    tmp_path: Path, machine, monkeypatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    machine, config, _set_path = _stratified_study(tmp_path, machine)
+    calls: list[list[str]] = []
+    _fake_happy(monkeypatch, calls)
+    selection = ("--sample", "HG002", "--caller", "gatk")
+    assert _happy_main(config, machine, *selection) == 0
+    plan = _stratified_plan(config, machine)
+    assert _record_path(plan, "HG002", "gatk", 5.0, 42).is_file()
+
+    # The run config drops its set, and hap.py runs again without it.
+    _write_run_config(tmp_path)
+    assert _happy_main(config, machine, *selection, "--force") == 0
+    assert not _record_path(plan, "HG002", "gatk", 5.0, 42).exists()
+    capsys.readouterr()
+
+    # The set comes back: the outputs made without it are not reused.
+    calls.clear()
+    _write_run_config(tmp_path, stratification_set="config/strata.yaml")
+    code = _happy_main(config, machine, *selection)
+
+    assert code != 0
+    assert "ERROR [HAPPY_STRATIFICATION_MISMATCH]" in capsys.readouterr().err
+    assert calls == []
+
+
+def test_a_failed_hap_py_run_leaves_neither_a_record_nor_old_outputs(
+    tmp_path: Path, machine, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    machine, config, _set_path = _stratified_study(tmp_path, machine)
+    selection = ("--sample", "HG002", "--caller", "gatk", "--coverage", "5", "--seed", "42")
+    _fake_happy(monkeypatch, [])
+    assert _happy_main(config, machine, *selection) == 0
+    plan = _stratified_plan(config, machine)
+    record = _record_path(plan, "HG002", "gatk", 5.0, 42)
+    assert record.is_file()
+    _fake_happy(monkeypatch, [], exit_code=1)
+
+    with pytest.raises(RuntimeError, match="hap.py failed"):
+        _happy_main(config, machine, *selection, "--force")
+
+    assert not record.exists()
+    assert not plan.happy_summary("HG002", "gatk", 5.0, 42).exists()
+    assert not plan.run_paths("HG002", 5.0, 42).happy_extended_csv("gatk").exists()
+
+
+def test_a_stratified_hap_py_run_without_extended_counts_gets_no_record(
+    tmp_path: Path, machine, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    machine, config, _set_path = _stratified_study(tmp_path, machine)
+    _fake_happy(monkeypatch, [], writes_extended=False)
+
+    with pytest.raises(RuntimeError, match="extended counts"):
+        _happy_main(config, machine, "--sample", "HG002", "--caller", "gatk")
+
+    plan = _stratified_plan(config, machine)
+    assert not _record_path(plan, "HG002", "gatk", 5.0, 42).exists()
+
+
+def test_force_accuracy_reads_every_stratum_fragment_again(
+    tmp_path: Path, machine, monkeypatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    machine, config, _set_path = _stratified_study(tmp_path, machine)
+    _fake_happy(monkeypatch, [])
+    selection = ("--sample", "HG002", "--caller", "gatk")
+    assert _happy_main(config, machine, *selection) == 0
+    capsys.readouterr()
+
+    assert _happy_main(config, machine, *selection, "--force-accuracy") == 0
+
+    out = capsys.readouterr().out
+    assert out.count("BUILD accuracy_by_stratum fragment") == 5
+    assert out.count("REUSE accuracy_by_stratum fragment") == 0
+
+
+@pytest.mark.parametrize(
+    ("set_common", "set_samples", "code"),
+    [
+        (None, {"HG002": [{"id": "no_variants"}]}, "STRATIFICATION_SET_SAMPLE_MISSING"),
+        ([], {"HG002": [{"id": "no_variants"}], "HG003": []}, "STRATIFICATION_SET_SAMPLE_EMPTY"),
+    ],
+)
+def test_a_run_sample_the_set_gives_no_strata_stops_before_hap_py(
+    tmp_path: Path, machine, monkeypatch, capsys, set_common, set_samples, code
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    machine, config, _set_path = _stratified_study(
+        tmp_path, machine, set_common=set_common, set_samples=set_samples
+    )
+    calls: list[list[str]] = []
+    _fake_happy(monkeypatch, calls)
+
+    assert _happy_main(config, machine) != 0
+
+    error = capsys.readouterr().err
+    assert f"ERROR [{code}]" in error and "HG003" in error
+    assert calls == []
+
+
+def test_a_source_of_another_reference_stops_before_hap_py(
+    tmp_path: Path, machine, monkeypatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    machine, config, _set_path = _stratified_study(
+        tmp_path, machine, source_reference="another_reference"
+    )
+    calls: list[list[str]] = []
+    _fake_happy(monkeypatch, calls)
+
+    assert _happy_main(config, machine) != 0
+
+    assert "ERROR [STRATIFICATION_SOURCE_REFERENCE_MISMATCH]" in capsys.readouterr().err
+    assert calls == []
+
+
+def test_a_source_of_the_dataset_s_reference_is_used(
+    tmp_path: Path, machine, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    reference = machine.datasets["giab_trio"].reference
+    machine, config, _set_path = _stratified_study(tmp_path, machine, source_reference=reference)
+    calls: list[list[str]] = []
+    _fake_happy(monkeypatch, calls)
+
+    assert _happy_main(config, machine, "--sample", "HG002", "--caller", "gatk") == 0
+    assert len(calls) == 5
+
+
+def test_renaming_the_set_or_adding_a_sample_to_it_reuses_every_output(
+    tmp_path: Path, machine, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    machine, config, set_path = _stratified_study(tmp_path, machine)
+    calls: list[list[str]] = []
+    _fake_happy(monkeypatch, calls)
+    assert _happy_main(config, machine) == 0
+    calls.clear()
+
+    _write_stratification_set(
+        set_path,
+        machine,
+        name="renamed_set",
+        samples={**_SET_SAMPLES, "HG005": [{"id": "no_variants"}]},
+    )
+    assert _happy_main(config, machine) == 0
+
+    assert calls == []
+    records = coverage_benchmarks.load_accuracy_by_stratum_tsv(
+        machine.results_root / "fixture" / "tables" / "accuracy_by_stratum.tsv"
+    )
+    assert len(records) == 2 * 2 * 5 * 3 * 2 * 2
+
+
+def test_changing_a_sample_s_strata_refuses_only_that_sample_s_outputs(
+    tmp_path: Path, machine, monkeypatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    machine, config, set_path = _stratified_study(tmp_path, machine)
+    calls: list[list[str]] = []
+    _fake_happy(monkeypatch, calls)
+    assert _happy_main(config, machine) == 0
+    capsys.readouterr()
+
+    # HG002's own stratum changes content, deliberately re-pinned.
+    write_text_file(tmp_path / "src" / "release" / "PerSample" / "no_variants.bed", "ctgA\t0\t9\n")
+    _write_stratification_set(set_path, machine)
+
+    assert _happy_main(config, machine, "--sample", "HG003") == 0
+    assert _happy_main(config, machine, "--sample", "HG002") != 0
+    error = capsys.readouterr().err
+    assert "ERROR [HAPPY_STRATIFICATION_MISMATCH]" in error
+    assert "HG002/" in error and "HG003/" not in error
+
+
+def test_a_refused_skip_happy_run_rewrites_no_table(
+    tmp_path: Path, machine, monkeypatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    machine, config, _set_path = _stratified_study(tmp_path, machine)
+    _fake_happy(monkeypatch, [])
+    assert _happy_main(config, machine) == 0
+    tables = machine.results_root / "fixture" / "tables"
+    matrix = tmp_path / "fixture.matrix.local.yaml"
+    written = {
+        path: path.stat().st_mtime_ns
+        for path in (
+            tables / "accuracy.tsv",
+            tables / "accuracy_by_stratum.tsv",
+            tables / "accuracy_by_stratum.tsv.metadata.json",
+            matrix,
+        )
+    }
+    plan = _stratified_plan(config, machine)
+    _record_path(plan, "HG003", "freebayes", 10.0, 43).unlink()
+    capsys.readouterr()
+
+    assert _skip_happy_run(config, machine) != 0
+
+    assert "ERROR [HAPPY_STRATIFICATION_MISMATCH]" in capsys.readouterr().err
+    assert {path: path.stat().st_mtime_ns for path in written} == written
+
+
+def test_a_stratum_table_whose_rebuild_fails_is_removed(
+    tmp_path: Path, machine, monkeypatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    machine, config, _set_path = _stratified_study(tmp_path, machine)
+    _fake_happy(monkeypatch, [])
+    assert _happy_main(config, machine) == 0
+    tables = machine.results_root / "fixture" / "tables"
+    assert (tables / "accuracy_by_stratum.tsv").is_file()
+    plan = _stratified_plan(config, machine)
+    # One run's extended.csv loses a stratum's row.
+    extended = plan.run_paths("HG002", 5.0, 42).happy_extended_csv("gatk")
+    extended.write_text(
+        "".join(
+            line
+            for line in extended.read_text(encoding="utf-8").splitlines(keepends=True)
+            if not line.startswith("SNP,*,first_half,PASS,")
+        ),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+
+    assert _skip_happy_run(config, machine) != 0
+
+    captured = capsys.readouterr()
+    assert "ERROR [HAPPY_EXTENDED_STRATUM_MISSING]" in captured.err
+    assert not (tables / "accuracy_by_stratum.tsv").exists()
+    assert not (tables / "accuracy_by_stratum.tsv.metadata.json").exists()
+    assert "REMOVE" in captured.out
+
+
+def test_a_stale_stratum_table_goes_even_when_no_table_is_built(
+    tmp_path: Path, machine, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    machine, config, _set_path = _stratified_study(tmp_path, machine)
+    _fake_happy(monkeypatch, [])
+    assert _happy_main(config, machine) == 0
+    tables = machine.results_root / "fixture" / "tables"
+    plain = _write_run_config(tmp_path)  # the same file, now without the set
+
+    assert _skip_happy_run(plain, machine, "--skip-accuracy") == 0
+
+    assert not (tables / "accuracy_by_stratum.tsv").exists()
+    assert not (tables / "accuracy_by_stratum.tsv.metadata.json").exists()
+
+
+def test_a_run_that_uses_no_strata_does_not_verify_them(
+    tmp_path: Path, machine, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    machine, config, _set_path = _stratified_study(tmp_path, machine)
+    from snp_pipeline.benchmark import coverage_benchmark_config
+
+    verified: list[Path] = []
+    monkeypatch.setattr(
+        coverage_benchmark_config,
+        "load_verified_stratification_set",
+        lambda path, *args, **kwargs: verified.append(path),
+    )
+    _ready_summaries(config, machine)
+    # Even a stratum that no longer matches its pin is not read.
+    write_text_file(tmp_path / "src" / "release" / "Halves" / "first_half.bed", "ctgB\t0\t1\n")
+
+    assert _skip_happy_run(config, machine, "--skip-accuracy") == 0
+
+    assert verified == []

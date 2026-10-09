@@ -637,6 +637,15 @@ class RunPaths:
     def accuracy_fragment(self, caller: str) -> Path:
         return self.fragment_cache_root(caller) / "accuracy" / self.sample_id / f"{caller}.tsv"
 
+    def accuracy_by_stratum_fragment(self, caller: str) -> Path:
+        """The run's per-stratum accuracy rows, beside its accuracy fragment."""
+        return (
+            self.fragment_cache_root(caller)
+            / "accuracy_by_stratum"
+            / self.sample_id
+            / f"{caller}.tsv"
+        )
+
     def quality_cache(self, caller: str) -> Path:
         return self.fragment_cache_root(caller) / "quality" / self.sample_id / f"{caller}.tsv"
 

@@ -10,6 +10,7 @@ including on a machine and a layout shaped like nothing the first study has.
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 
 import pytest
@@ -868,3 +869,60 @@ def test_every_alignment_preparation_key_is_required_once_the_block_is_given(
         )
 
     assert f"alignment_preparation.{key}" in str(raised.value)
+
+
+# -- the stratification set -------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", ["absent", None])
+def test_without_a_stratification_set_the_config_is_what_it_was(
+    tmp_path: Path, value
+) -> None:
+    mapping = config_mapping()
+    if value != "absent":
+        mapping["stratification_set"] = value
+
+    config = load_coverage_benchmark_config(write(tmp_path, mapping))
+
+    assert config.stratification_set is None
+    # The same dataclass, field for field, as a config that never had the key.
+    plain = load_coverage_benchmark_config(write(tmp_path, config_mapping(), "plain.yaml"))
+    assert dataclasses.replace(plain, path=config.path) == config
+
+
+def test_a_stratification_set_is_named_relative_to_the_run_config(tmp_path: Path) -> None:
+    mapping = config_mapping()
+    mapping["stratification_set"] = "stratifications/strata.yaml"
+
+    config = load_coverage_benchmark_config(write(tmp_path, mapping))
+
+    assert config.stratification_set == tmp_path / "stratifications" / "strata.yaml"
+
+
+@pytest.mark.parametrize("value", ["", "  ", 3, ["a.yaml"], "/abs/strata.yaml"])
+def test_a_stratification_set_that_is_not_a_relative_file_name_is_refused(
+    tmp_path: Path, value
+) -> None:
+    mapping = config_mapping()
+    mapping["stratification_set"] = value
+
+    with pytest.raises(InputValidationError) as raised:
+        load_coverage_benchmark_config(write(tmp_path, mapping))
+
+    assert raised.value.code == "COVERAGE_BENCHMARK_CONFIG_INVALID"
+    assert "stratification_set" in str(raised.value)
+
+
+def test_resolving_a_plan_leaves_the_stratification_to_the_runner(
+    tmp_path: Path, machine
+) -> None:
+    """Resolving does not hash a hundred strata for every reader of the plan:
+    the hap.py runner attaches the verified set itself."""
+    mapping = config_mapping()
+    mapping["stratification_set"] = "absent.yaml"
+
+    plan = resolve_coverage_benchmark_plan(
+        load_coverage_benchmark_config(write(tmp_path, mapping)), machine
+    )
+
+    assert plan.stratification is None

@@ -32,6 +32,7 @@ From the machine configuration (`config/machine.local.yaml`):
 | `datasets.<dataset>.samples.<sample>.truth_vcf` | the truth hap.py compares with (tabix-indexed) |
 | `datasets.<dataset>.templates.coverage_alignment` | the downsampled alignment of `{sample}`, `{label}` (e.g. `30x`) and `{seed}` |
 | `intervals.<name>` | a pinned BED; `run_coverage_benchmarks.py` checks a sample's `confident_bed` that an interval names against `config/intervals.manifest.yaml` before any hap.py work, and `run_coverage_robustness_callers.py` checks the interval the run config's `calling_regions` names before anything is written (the full-coverage caller runs do not) |
+| `stratification_sources.<name>.index` (and optional `.reference`) | a release of stratification BEDs, by its hap.py-format index, that the run config's `stratification_set` selects strata from ([input_preparation.md](input_preparation.md#stratification-sets)) |
 
 From the study's run config, made from the toolkit's
 [`config/coverage_benchmark.example.yaml`](../config/coverage_benchmark.example.yaml)
@@ -47,7 +48,7 @@ trio_benchmark/tables`.
 The samples are any the machine's dataset declares -- HG001, the Han Chinese
 trio HG005-HG007, as well as the Ashkenazi trio -- and the callers any whose
 runs are there: the tables put the callers the toolkit knows first, in its
-order, and any other after them by name. Four keys are optional:
+order, and any other after them by name. Five keys are optional:
 
 - `trio` (`child`, `father`, `mother`) says whose child and parents the
   samples are, and so the `family_role` of every accuracy row; a sample
@@ -78,6 +79,10 @@ order, and any other after them by name. Four keys are optional:
   would count those bases as false negatives. hap.py and the tables do not
   otherwise read it: `run_coverage_benchmarks.py` always evaluates each sample
   inside its `confident_bed`.
+- `stratification_set` names a stratification set file, relative to the run
+  config: every hap.py run then gets its sample's strata, and the runner
+  writes `accuracy_by_stratum.tsv` ([below](#per-stratum-accuracy)). Left out
+  (or `null`), hap.py runs without strata and nothing else changes.
 
 ## Calling the downsampled matrix
 
@@ -266,6 +271,7 @@ then rebuilds every table from all of them:
 | `genotype_quality_summary.tsv`, `genotype_quality_histograms.tsv` | GQ and DP summaries |
 | `caller_overlap.tsv` | calls shared between callers |
 | `coverage_benchmark_run_history.tsv`, `coverage_benchmark_run_summary.json` | what each invocation did |
+| `accuracy_by_stratum.tsv` | only with a `stratification_set`: hap.py's `ALL` and `PASS` rows per stratum, from its `extended.csv` ([below](#per-stratum-accuracy)) |
 
 Each table but the run history and run summary has a `.metadata.json`
 sidecar. The benchmark matrix
@@ -309,6 +315,100 @@ and those readers say so: rebuild them with `--skip-happy`, which reuses every
 hap.py summary and rewrites the tables byte for byte, then rebuild the
 caller-version comparison and the trio summary tables so their sidecars carry
 it too.
+
+### Per-stratum accuracy
+
+When the run config names a `stratification_set`, every hap.py run is given
+`--stratification` with its sample's strata, and the runner writes
+`accuracy_by_stratum.tsv`. The source, the set, its pins, the `pin` and
+`verify` commands and what each refuses are the toolkit's generic mechanism,
+documented in
+[input_preparation.md](input_preparation.md#stratification-sets); this
+section is what the runner does with it.
+
+**When the set is checked.** Once per invocation that uses strata -- one
+that runs hap.py, or builds the table -- before any work: the set's source must
+not declare a `reference` other than the dataset's
+(`STRATIFICATION_SOURCE_REFERENCE_MISMATCH`), every sample of the run config
+must be listed and get a stratum, and the selection and every file must match
+the pins (each refusal with its code, as `verify` gives it). A
+`--skip-happy --skip-accuracy` invocation does not read the strata.
+
+**What hap.py gets.** Each sample's stratification TSV is written under the
+results root, at
+`stratification/<set name>/<sample>.<first 16 hex digits of its sha256>.happy.tsv`,
+each path spelt as hap.py's container sees it. The command is the one
+without a set with `--stratification <TSV>` added at the end; the TSV and
+every stratum file are mounted like any other input, one read-only mount per
+directory outside the workspace, so a hundred strata in ten directories are
+ten mounts. Before a stratified run, its old record, `summary.csv` and
+`extended.csv` are removed, so a hap.py that fails, or exits 0 without
+writing one of them, leaves no old output under a new record (without a set,
+only a stale record is removed, and the summary is replaced as hap.py
+replaces it). After it, `<prefix>.stratification.json`
+(`happy-stratification-record-v1`) records the sample's strata -- each one's
+id, path relative to the index, size and sha256, in order -- and, as
+provenance only, the set's name, source and pins sha256 and the TSV's path,
+sha256 and number of strata.
+
+**Reuse.** With a set, an existing hap.py summary is reused only when its
+record lists the sample's strata as the set pins them now: the record's
+schema and that list are compared, nothing else. Renaming the set, adding a
+sample to it, changing another sample's strata, or reaching the release
+through another path (another root, relative or absolute, another workspace)
+reuses every output, once the set is re-pinned; changing one of the sample's
+own strata -- a file's content, one added or removed, their order -- does
+not. Any output whose record is missing or lists other strata -- outputs of
+other strata, or made without a set -- is refused before anything runs, all
+of them named (`HAPPY_STRATIFICATION_MISMATCH`): `--force` runs hap.py again
+for the selection (narrow it with `--sample`, `--caller`, `--coverage` and
+`--seed`). A `--skip-happy` run refuses the same outputs before it writes the
+matrix or any table, so a refusal leaves every table as it was. Without a
+set, an existing summary is reused as always, whatever record lies beside it.
+
+**The table.** `accuracy_by_stratum.tsv` (`accuracy-by-stratum-v1`) has one
+row per run, stratum, variant type (SNP, INDEL) and filter (`ALL`, `PASS`):
+the columns of `accuracy.tsv`, with `region_stratum` still the run config's
+label for the regions hap.py evaluated in, plus `stratum_id`,
+`stratum_bases` (hap.py's `Subset.Size`) and `stratum_confident_bases`
+(`Subset.IS_CONF.Size`, the stratum's bases inside the `confident_bed`). The
+rows are hap.py's `extended.csv` rows whose `Subset` is one of the sample's
+strata, with `Subtype`, `Genotype` and `QQ` `*`, counted by the rules of
+`accuracy.tsv` (`query_tp` is `QUERY.TOTAL - QUERY.FP - QUERY.UNK`). hap.py
+writes the rows of a variant type only when the truth or the query has one --
+a run without any INDEL has no INDEL row, not even the whole region's `*` --
+and then reports every stratum it is given, with zero counts when the stratum
+holds no variant. So a stratum is required for each type and filter the `*`
+rows have, and one missing there is refused
+(`HAPPY_EXTENDED_STRATUM_MISSING`); an `extended.csv` without any `*` row is
+refused too (`HAPPY_EXTENDED_WHOLE_MISSING`). Query calls outside the
+`confident_bed` are `UNK`, in the whole and in every stratum that holds them;
+so where strata partition the confident regions, their `truth_tp`,
+`query_tp`, `fp` and `fn` add up to the run's `accuracy.tsv` row, and their
+`QUERY.TOTAL` need not. Each job's rows are cached as a fragment, under
+`<cell>/accuracy_by_stratum/<sample>/<caller>.tsv` beside its accuracy
+fragment, and rebuilt when its `extended.csv` or its record changes, when
+the set's name or pins or the sample's strata change, or with
+`--force-accuracy`. `--skip-accuracy` skips the table too. The sidecar
+records the set's name, source and pins sha256, and a sha256 of each
+sample's strata.
+
+A build of the table that fails after that check removes the table and its
+sidecar, which would otherwise describe other runs. A run config without a
+set removes an `accuracy_by_stratum.tsv` an earlier run left in its tables
+directory, even with `--skip-accuracy`. No other table, sidecar or matrix
+changes with a set: `accuracy.tsv` is byte for byte the one a run without it
+writes, given the same `summary.csv`, and hap.py's `summary.csv` is itself
+the same with `--stratification` and without -- checked byte for byte on a
+synthetic run with hap.py v0.3.12 (`tests/fixtures/happy_stratified_edge`),
+not on whole-genome data. The dashboards do not read the new table yet.
+
+**Not measured yet.** The cost of about a hundred whole-genome strata:
+hap.py's time and peak memory per job with them (for about a hundred GIAB
+v3.3 strata, about 1 GB of gzipped BEDs per sample, which every job reads) at
+the planned `--jobs`; the size of each
+`extended.csv`; and the size of hap.py's annotated output VCF, whose `Regions`
+INFO lists every stratum a record lies in.
 
 ### A run that is not a coverage sweep
 

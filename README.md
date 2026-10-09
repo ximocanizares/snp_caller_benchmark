@@ -163,13 +163,17 @@ The configuration has `roots` (`source`, `data`, `results`, which `${source}`,
 `fai` and `vcfeval_sdf`, and an optional `repeat_catalog` that nothing reads but
 `--check` still requires to exist when declared), `intervals` (region files by
 name), `datasets` (per-sample files and path `templates`), an optional
-`container` section of what the development container mounts, and an optional
+`container` section of what the development container mounts, an optional
 `execution` section, the budget of threads and memory managed caller runs
-share ([callers.md](docs/callers.md#caller-slots)).
+share ([callers.md](docs/callers.md#caller-slots)), and an optional
+`stratification_sources` section, releases of stratification BEDs by their
+hap.py-format index
+([input_preparation.md](docs/input_preparation.md#stratification-sets)).
 `config/machine.example.yaml` explains every key. `--check` verifies that
 every declared input exists, that every region file the manifest pins and
 the configuration names under `intervals` still has the checksum and extent
-`config/intervals.manifest.yaml` records, and that the container section can
+`config/intervals.manifest.yaml` records, that every stratification index
+reads and lists only files that exist, and that the container section can
 be mounted; it also prints the execution totals and where each came from.
 
 ## Documentation

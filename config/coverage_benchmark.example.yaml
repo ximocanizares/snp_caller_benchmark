@@ -6,8 +6,9 @@
 # confident_bed (the regions hap.py evaluates inside) and truth_vcf, and the
 # dataset's reference with its vcfeval_sdf, come from the machine configuration
 # (config/machine.local.yaml). Nothing has a default but full_coverage.run_id,
-# trio, caller_settings and calling_regions, and only the downsampled arm may be
-# left out -- any other missing value is an error.
+# trio, caller_settings, calling_regions, alignment_preparation and
+# stratification_set, and only the downsampled arm may be left out -- any other
+# missing value is an error.
 #
 #   python <toolkit>/scripts/run_coverage_benchmarks.py --config <this file>
 #
@@ -74,6 +75,14 @@ region_stratum: GIAB_CONFIDENT
 # --skip-existing-success, a cell that succeeded over another intervals_bed is
 # called again.
 # calling_regions: grch38_autosomes
+# Optional. The stratification set every hap.py run gets: a file the study
+# tracks, named relative to this file's directory, made from the toolkit's
+# config/stratification_set.example.yaml and pinned. Each run then gets
+# --stratification with its sample's strata, and the runner writes
+# accuracy_by_stratum.tsv beside accuracy.tsv
+# (docs/giab_coverage_benchmark.md#per-stratum-accuracy). Left out, or null,
+# hap.py runs without strata and nothing else changes.
+# stratification_set: stratifications/<set>.yaml
 
 downsampled:
   # Run under results/coverage_<label>.seed<seed>/ for every seed. A run
