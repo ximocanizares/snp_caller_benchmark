@@ -8,7 +8,6 @@ hold the command to that, for a manifest shaped like each of the four callers'.
 
 from __future__ import annotations
 
-import fcntl
 import gzip
 import json
 import shutil
@@ -465,25 +464,22 @@ def test_an_unknown_toolkit_commit_is_refused(tmp_path: Path) -> None:
 
 
 @needs_bcftools
-def test_the_caller_execution_lock_is_held_while_it_normalizes(tmp_path: Path) -> None:
+def test_the_whole_caller_budget_is_held_while_it_normalizes(tmp_path: Path) -> None:
     """A caller run writing the same directory would otherwise race it."""
     from snp_pipeline import pop_renormalize
 
     config_path = _write_study(tmp_path)
     _write_caller_run(config_path, "freebayes")
-    lock_path = tmp_path / "results" / ".caller_execution.lock"
+    from snp_pipeline.caller_slots import live_reservations
+
     held: list[bool] = []
     real = pop_renormalize.write_canonical_normalized_vcf
 
     def normalize(*args, **kwargs):
-        with lock_path.open("a+", encoding="utf-8") as handle:
-            try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                held.append(True)
-            else:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-                held.append(False)
+        # The whole caller budget: no caller run can be admitted beside it.
+        held.append(
+            any(r.exclusive and r.admitted for r in live_reservations(tmp_path))
+        )
         return real(*args, **kwargs)
 
     with patch("snp_pipeline.pop_renormalize.write_canonical_normalized_vcf", side_effect=normalize):

@@ -23,13 +23,15 @@ module says *how*, which is the same for every study on a machine like this:
   reuse`` only reuses a *complete and matching* bundle: against a half-written
   one it raises EXISTING_RUN_NOT_REUSABLE rather than starting over. Clearing
   first turns that error into a retry.
-* **The caller lock.** Killing this process does not kill the caller: for a
+* **Live runs.** Killing this process does not kill the caller: for a
   container caller the host only holds a ``podman exec`` client, and the caller
   usually goes on to finish inside the container a minute later. So before
-  clearing anything, a rerun waits on ``results/.caller_execution.lock`` -- the
-  one every managed run takes -- and then reads ``exit_status.json`` again.
-  Without the wait, a rerun started too soon would delete a live run's output
-  from under it.
+  clearing anything, a rerun waits until no running caller slot names the
+  directory and no run holds the whole caller budget
+  (``snp_pipeline.caller_slots``, under ``results/.caller_slots/``) -- every
+  managed run reserves one -- and then reads ``exit_status.json`` again. The
+  clear happens while no slot can be admitted. Without the wait, a rerun
+  started too soon would delete a live run's output from under it.
 
 The plan is a TSV file with a header. Required columns: ``caller``,
 ``sample_id``, ``manifest``, ``output_dir`` and ``log``. Optional: ``cell``, a
@@ -62,12 +64,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from types import FrameType
-from typing import Any, TextIO
+from typing import Any
 
 import yaml
 
 from snp_pipeline.errors import InputValidationError, PipelineError
-from snp_pipeline.run_caller import caller_execution_lock_path
+from snp_pipeline.caller_slots import output_directory_quiet
 
 REQUIRED_COLUMNS = ("caller", "sample_id", "manifest", "output_dir", "log")
 LABEL_COLUMN = "cell"
@@ -561,19 +563,6 @@ def prepare_launchers(
 # --- running ----------------------------------------------------------------
 
 
-def wait_for_caller_lock(handle: TextIO, seconds: float) -> bool:
-    """Take the caller execution lock, waiting up to ``seconds``; False if it stayed held."""
-    deadline = time.monotonic() + seconds
-    while True:
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return True
-        except BlockingIOError:
-            if time.monotonic() >= deadline:
-                return False
-            time.sleep(CALLER_LOCK_POLL_SECONDS)
-
-
 def _interrupted(signum: int, frame: FrameType | None) -> None:
     raise KeyboardInterrupt
 
@@ -595,10 +584,6 @@ def execute(
         raise PipelineError(
             f"Another sweep holds {args.lock}", code="SWEEP_ALREADY_RUNNING"
         ) from exc
-    caller_lock_path = caller_execution_lock_path(project_root)
-    caller_lock_path.parent.mkdir(parents=True, exist_ok=True)
-    # Opened, not locked: taken and released around each directory clear.
-    caller_lock = caller_lock_path.open("a", encoding="utf-8")
     timings = None
     if args.timings:
         timings = project_root / args.timings
@@ -624,23 +609,26 @@ def execute(
             if args.resume and output_dir.is_dir() and any(output_dir.iterdir()):
                 # Left behind by an interrupted or failed run, and not
                 # reusable. But first make sure nothing is still writing it.
-                if not wait_for_caller_lock(caller_lock, args.caller_lock_wait):
-                    log(
-                        f"{progress} SKIP  {run.cell}: another caller has held "
-                        f"{caller_lock_path} for {args.caller_lock_wait}s and "
-                        f"{run.output_dir} is not safe to clear"
-                    )
-                    failed.append(f"{run.cell} (caller lock busy)")
-                    continue
-                try:
+                with output_directory_quiet(
+                    project_root,
+                    output_dir,
+                    timeout_seconds=args.caller_lock_wait,
+                    poll_seconds=CALLER_LOCK_POLL_SECONDS,
+                ) as quiet:
+                    if not quiet:
+                        log(
+                            f"{progress} SKIP  {run.cell}: a live caller run has held "
+                            f"{run.output_dir}, or the whole caller budget, for "
+                            f"{args.caller_lock_wait}s, and it is not safe to clear"
+                        )
+                        failed.append(f"{run.cell} (live caller run)")
+                        continue
                     if not args.force and run_succeeded(output_dir):
                         log(f"{progress} SKIP  {run.cell}: completed while this rerun was waiting")
                         completed.append(run.cell)
                         continue
                     log(f"      clearing unusable previous attempt in {run.output_dir}")
                     shutil.rmtree(output_dir)
-                finally:
-                    fcntl.flock(caller_lock.fileno(), fcntl.LOCK_UN)
 
             log(f"{progress} START {run.cell} ({run.side}) -> {run.output_dir}")
             output_dir.mkdir(parents=True, exist_ok=True)
@@ -673,14 +661,14 @@ def execute(
             f"\n[{_now()}] Interrupted. The caller that was running has NOT been stopped:\n"
             "       for a container caller the host only held a podman exec client, and the\n"
             "       caller itself usually finishes inside the container. Rerun this sweep --\n"
-            f"       with --resume it waits for {caller_lock_path} and keeps whatever completed.",
+            "       with --resume it waits for a live run of a leftover directory and keeps\n"
+            "       whatever completed.",
             file=sys.stderr,
             flush=True,
         )
         return 130
     finally:
         signal.signal(signal.SIGTERM, previous)
-        caller_lock.close()
         fcntl.flock(sweep_lock.fileno(), fcntl.LOCK_UN)
         sweep_lock.close()
 
@@ -718,8 +706,8 @@ def parser() -> argparse.ArgumentParser:
             "Run a study's plan of managed caller runs from the study root: the container "
             "callers through podman exec with the development image measured on the host, "
             "deepvariant on the host, every input validated first, failures carried past, "
-            "and with --resume a finished run skipped and a broken one cleared once the "
-            "caller lock is free."
+            "and with --resume a finished run skipped and a broken one cleared once no live "
+            "caller run is writing it."
         )
     )
     result.add_argument(
@@ -804,8 +792,9 @@ def parser() -> argparse.ArgumentParser:
         default=float(
             os.environ.get("SNP_PIPELINE_CALLER_LOCK_WAIT", DEFAULT_CALLER_LOCK_WAIT_SECONDS)
         ),
-        help="seconds --resume waits on the caller lock before giving up on a leftover "
-        "directory; default: $SNP_PIPELINE_CALLER_LOCK_WAIT, else %(default)s",
+        help="seconds --resume waits for a live caller run of a leftover directory (a "
+        "caller slot naming it, or a run holding the whole caller budget) before giving up "
+        "on it; default: $SNP_PIPELINE_CALLER_LOCK_WAIT, else %(default)s",
     )
     return result
 

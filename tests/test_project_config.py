@@ -859,3 +859,73 @@ def test_same_file_sees_through_another_spelling(tmp_path: Path, monkeypatch) ->
     assert not same_file(bed, tmp_path / "other.bed")
     # Two spellings of one absent file are the same path.
     assert same_file(Path("absent.bed"), tmp_path / "absent.bed")
+
+
+# --- The execution totals: the budget managed caller runs reserve slots from ------
+
+
+def test_a_machine_declares_its_execution_totals(tmp_path: Path) -> None:
+    config = load_machine_config(
+        _container_config(tmp_path, "execution:\n  max_threads: 30\n  max_memory_gb: 110.5\n")
+    )
+
+    assert (config.execution.max_threads, config.execution.max_memory_gb) == (30, 110.5)
+
+
+@pytest.mark.parametrize("body", ["", "execution: {}\n", "execution:\n"])
+def test_a_machine_without_execution_totals_declares_none(tmp_path: Path, body: str) -> None:
+    """Left out, each total is the machine's detected ceiling (caller_slots)."""
+    config = load_machine_config(_container_config(tmp_path, body))
+
+    assert (config.execution.max_threads, config.execution.max_memory_gb) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("body", "key"),
+    [
+        ("execution: [1]\n", "`execution`"),
+        ("execution:\n  max_thread: 4\n", "max_thread"),
+        ("execution:\n  max_threads: 0\n", "execution.max_threads"),
+        ("execution:\n  max_threads: 2.5\n", "execution.max_threads"),
+        ("execution:\n  max_threads: true\n", "execution.max_threads"),
+        ("execution:\n  max_threads: '8'\n", "execution.max_threads"),
+        ("execution:\n  max_memory_gb: 0\n", "execution.max_memory_gb"),
+        ("execution:\n  max_memory_gb: -4\n", "execution.max_memory_gb"),
+        ("execution:\n  max_memory_gb: false\n", "execution.max_memory_gb"),
+        ("execution:\n  max_memory_gb: .inf\n", "execution.max_memory_gb"),
+    ],
+)
+def test_an_invalid_execution_section_is_refused_naming_its_key(
+    tmp_path: Path, body: str, key: str
+) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        load_machine_config(_container_config(tmp_path, body))
+
+    assert raised.value.code == "MACHINE_CONFIG_INVALID"
+    assert key in str(raised.value)
+
+
+def test_the_report_prints_the_execution_totals_and_where_each_came_from(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from snp_pipeline import resources
+    from snp_pipeline.project_config import main
+
+    monkeypatch.setattr(resources, "detected_execution_ceilings", lambda: (12, 40.0))
+    config = _container_config(tmp_path, "execution:\n  max_threads: 30\n")
+
+    assert main(["--config", str(config)]) == 0
+
+    out = capsys.readouterr().out
+    assert "execution: max_threads=30 (machine_config), max_memory_gb=40 (detected)" in out
+
+
+def test_the_example_documents_the_execution_section() -> None:
+    """Commented out, so a copied example runs on the detected ceilings."""
+    example = Path(__file__).resolve().parents[1] / "config" / "machine.example.yaml"
+    text = example.read_text(encoding="utf-8")
+
+    assert "# execution:" in text
+    assert "#   max_threads:" in text and "#   max_memory_gb:" in text
+    config = load_machine_config(example)
+    assert (config.execution.max_threads, config.execution.max_memory_gb) == (None, None)

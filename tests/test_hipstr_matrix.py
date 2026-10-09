@@ -390,17 +390,17 @@ def test_a_nonzero_exit_is_a_failure_even_beside_a_success_record(machine, confi
     assert outcomes[0].exit_code == 3
 
 
-# -- review follow-up: clearing under the lock every run holds ----------------------------
+# -- review follow-up: clearing only once no live run may be writing --------------------
 
 
-def test_a_directory_is_cleared_only_while_holding_the_caller_lock(machine, config) -> None:
+def test_a_directory_is_cleared_only_while_it_is_quiet(machine, config) -> None:
     cells = hipstr_matrix.plan_matrix(config, machine)[:1]
     write_bundle(cells[0], success=False, fingerprint="current")
     events: list[str] = []
 
     @contextmanager
-    def lock():
-        events.append("lock")
+    def lock(output_dir):
+        events.append(f"lock {output_dir.name}")
         yield
         events.append("unlock")
 
@@ -418,7 +418,7 @@ def test_a_directory_is_cleared_only_while_holding_the_caller_lock(machine, conf
 
     # The run itself takes the lock in its own process; the launcher only
     # holds it around the decision to clear and the clearing.
-    assert events == ["lock", "clear", "unlock", "run"]
+    assert events == [f"lock {cells[0].output_dir.name}", "clear", "unlock", "run"]
 
 
 def test_a_run_that_finished_while_the_launcher_waited_for_the_lock_is_kept(
@@ -430,7 +430,7 @@ def test_a_run_that_finished_while_the_launcher_waited_for_the_lock_is_kept(
     write_bundle(cells[0], success=False, fingerprint="current")
 
     @contextmanager
-    def lock_released_by_a_finished_run():
+    def lock_released_by_a_finished_run(_output_dir):
         write_bundle(cells[0], success=True, fingerprint="current")
         yield
 
@@ -441,6 +441,54 @@ def test_a_run_that_finished_while_the_launcher_waited_for_the_lock_is_kept(
     assert runner.calls == []
     assert outcomes[0].status == "skipped"
     assert (cells[0].output_dir / "raw.vcf.gz").exists()
+
+
+@pytest.mark.usefixtures("bounded_wait")
+def test_main_clears_only_once_no_live_run_may_be_writing_and_holds_no_slot_back(
+    tmp_path, monkeypatch
+) -> None:
+    """The guard main hands execute_matrix: it waits while a HipSTR run holds the
+    whole caller budget, and does not stall every caller slot while it waits."""
+    import threading
+
+    from snp_pipeline.caller_slots import acquire_slot, reserve_whole_caller_budget
+    from snp_pipeline import caller_slots
+
+    study = build_matrix_study(tmp_path)
+    monkeypatch.chdir(study["study"])
+    monkeypatch.setattr(caller_slots, "SLOT_POLL_SECONDS", 0.02)
+    handed: list = []
+
+    def capture(cells, **options):
+        handed.append(options["clear_lock"])
+        return []
+
+    monkeypatch.setattr(hipstr_matrix, "execute_matrix", capture)
+    run_matrix_main(study)
+    (clear_lock,) = handed
+    target = study["study"] / "results" / "coverage_5x.seed42" / "hipstr" / "HG002"
+
+    # Beside a caller slot of another directory, it clears at once ...
+    with acquire_slot(study["study"], threads=1, memory_gb=1, output_dir="elsewhere",
+                      label="caller"):
+        with clear_lock(target):
+            pass
+    # ... and while a HipSTR run holds the whole budget, it waits for it.
+    entered = threading.Event()
+    whole = reserve_whole_caller_budget(study["study"], label="HipSTR run")
+
+    def clear() -> None:
+        with clear_lock(target):
+            entered.set()
+
+    clearing = threading.Thread(target=clear, daemon=True)
+    clearing.start()
+    try:
+        assert not entered.wait(0.4), "it cleared while a HipSTR run held the budget"
+    finally:
+        whole.release()
+    assert entered.wait(10)
+    clearing.join(timeout=10)
 
 
 # -- review follow-up: a leftover container is not a running one ---------------------

@@ -22,7 +22,6 @@ from snp_pipeline.errors import (
 from snp_pipeline.toolkit_scripts import caller_wrapper
 from snp_pipeline.run_caller import (
     _wait_for_process,
-    acquire_caller_execution_lock,
     build_configuration_provenance,
     build_contig_compatibility_report,
     build_execution_fingerprint,
@@ -43,14 +42,26 @@ from snp_pipeline.run_caller import (
 
 class CallerInterfaceTests(unittest.TestCase):
     def setUp(self) -> None:
-        # run_caller.main() takes results/.caller_execution.lock in the working
-        # directory, the study root it assumes it runs from. Each test gets an
-        # empty one of its own, so none writes into this checkout.
+        # run_caller.main() reserves a caller slot under results/.caller_slots/
+        # in the working directory, the study root it assumes it runs from,
+        # against the budget its machine configuration declares. Each test gets
+        # an empty study of its own, so none writes into this checkout, with a
+        # budget of its own, so none depends on the cores and memory of the
+        # machine that runs it.
         study = tempfile.TemporaryDirectory()
         self.addCleanup(study.cleanup)
         previous = Path.cwd()
         os.chdir(study.name)
         self.addCleanup(os.chdir, previous)
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("SNP_PIPELINE_CONFIG", None)
+        Path("config").mkdir()
+        Path("config/machine.local.yaml").write_text(
+            "machine:\n  id: fixture\nexecution:\n  max_threads: 64\n  max_memory_gb: 512\n",
+            encoding="utf-8",
+        )
 
     def _base_manifest(self, caller: str = "freebayes") -> dict:
         return {
@@ -410,23 +421,21 @@ class CallerInterfaceTests(unittest.TestCase):
             },
         )
 
-    def test_caller_execution_lock_records_owner(self) -> None:
+    def test_the_whole_caller_budget_records_its_owner(self) -> None:
+        """The whole-budget mode of the caller slots, held by this process."""
+        from snp_pipeline.caller_slots import reserve_whole_caller_budget
+
         with tempfile.TemporaryDirectory() as temp_dir:
             project_root = Path(temp_dir)
 
-            lock_file, lock_path, wait_seconds = acquire_caller_execution_lock(
-                project_root
-            )
-            try:
-                payload = json.loads(lock_path.read_text(encoding="utf-8"))
+            with reserve_whole_caller_budget(project_root, label="owner test") as slot:
+                payload = json.loads(slot.path.read_text(encoding="utf-8"))
                 self.assertEqual(payload["pid"], os.getpid())
-                self.assertGreaterEqual(wait_seconds, 0)
-                self.assertEqual(
-                    lock_path,
-                    project_root / "results" / ".caller_execution.lock",
-                )
-            finally:
-                lock_file.close()
+                self.assertEqual(payload["mode"], "exclusive")
+                self.assertTrue(payload["admitted"])
+                self.assertGreaterEqual(slot.wait_seconds, 0)
+                self.assertEqual(slot.path.parent, project_root / "results" / ".caller_slots")
+            self.assertFalse(slot.path.exists())
 
     def test_wait_for_process_does_not_delay_completed_run(self) -> None:
         process = unittest.mock.Mock()

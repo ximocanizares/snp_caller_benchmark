@@ -12,8 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
@@ -29,7 +28,6 @@ from snp_pipeline.pop_atomize import (
     isolated_atomize_command,
     run_isolated_atomize,
 )
-from snp_pipeline.run_caller import acquire_caller_execution_lock
 from snp_pipeline.process_telemetry import (
     read_process_tree_usage as _read_process_tree_usage,
 )
@@ -1305,25 +1303,6 @@ def caller_run_directory(config: PopulationConfig, output_dir: Path) -> Path:
     Resolved once here, every path of the run lands in the same tree.
     """
     return _runtime_path(config.project_root, output_dir)
-
-
-@contextmanager
-def caller_execution_lock(project_root: Path) -> Iterator[None]:
-    """Hold the lock every managed caller run on this machine takes.
-
-    run_caller's own: GIAB runs hold it for their whole duration, and the
-    coverage sweep waits on it. A population run holds it from before it
-    measures its caller until its manifest is written, and a dry run while it
-    plans, so neither interleaves with another run's window before it writes,
-    and pop_var_caller's toolchain preparation never races a GIAB run's
-    `cargo run` in the same container. A run started while another holds it
-    says so and waits.
-    """
-    handle, _, _ = acquire_caller_execution_lock(project_root)
-    try:
-        yield
-    finally:
-        handle.close()
 
 
 def refuse_dry_run_over_real_run(output_dir: Path, *, caller: str) -> None:

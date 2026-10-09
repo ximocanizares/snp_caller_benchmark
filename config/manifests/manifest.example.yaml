@@ -22,13 +22,16 @@ input_checksums:
     value: "0123456789abcdef0123456789abcdef"
 
 resources:
-  # Propagated automatically to GATK, DeepVariant, and pop_var_caller.
-  # FreeBayes itself has no direct multithreading option.
+  # Both required. They size the caller slot the run reserves from the study's
+  # budget (docs/callers.md#caller-slots): it starts once they fit beside the
+  # runs already going. threads is also propagated to GATK, DeepVariant and
+  # pop_var_caller; FreeBayes itself has no multithreading option.
   threads: 8
   memory_gb: 16
 
 runtime:
-  # Managed runs are globally serialized; a second caller waits for the first.
+  # Optional: execution_lock: false runs without reserving a caller slot,
+  # beside every other run whatever the budget.
   telemetry_sampling_interval_seconds: 1
   calculate_output_checksums: false
   existing_output_policy: "reuse"

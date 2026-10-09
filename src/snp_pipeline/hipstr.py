@@ -66,10 +66,13 @@ from snp_pipeline.hipstr_loci import (
 )
 from snp_pipeline.alignment_header import parse_alignment_read_groups, read_alignment_header
 from snp_pipeline.process_telemetry import parse_podman_stats, read_process_tree_usage
-from snp_pipeline.run_caller import acquire_caller_execution_lock
+from snp_pipeline.resources import host_description
+from snp_pipeline.caller_slots import reserve_whole_caller_budget
 
 RUN_SCHEMA_VERSION = "hipstr-run-v1"
-RUN_METADATA_SCHEMA_VERSION = "hipstr-run-metadata-v1"
+# v2 replaced v1's execution_lock block ({path, wait_seconds}) with
+# caller_slot, and added host. Recorded, never fingerprinted.
+RUN_METADATA_SCHEMA_VERSION = "hipstr-run-metadata-v2"
 TOOL_NAME = "HipSTR"
 # The directory name a HipSTR run takes in the results layout, beside the
 # callers' own (`results/coverage_<label>.seed<seed>/<tool>/<sample>/`).
@@ -1278,18 +1281,27 @@ def run_hipstr(
     read_alignment_header: Callable[[Path], str] = read_alignment_header,
 ) -> int:
     """Run one HipSTR job end to end; return its exit code."""
-    lock, lock_path, lock_wait = acquire_caller_execution_lock(project_root)
     state = {"claimed": False}
+    absolute_output = Path(os.path.abspath(project_root / output_dir))
     try:
-        return _run_locked(
-            manifest_path=manifest_path,
-            output_dir=output_dir,
-            project_root=project_root,
-            engine=engine,
-            read_alignment_header=read_alignment_header,
-            lock_record={"path": str(lock_path), "wait_seconds": lock_wait},
-            state=state,
-        )
+        # The whole caller budget: no managed caller run is admitted beside it.
+        with reserve_whole_caller_budget(project_root, label=f"HipSTR {output_dir}") as slot:
+            return _run_locked(
+                manifest_path=manifest_path,
+                output_dir=output_dir,
+                project_root=project_root,
+                engine=engine,
+                read_alignment_header=read_alignment_header,
+                lock_record=slot.metadata(),
+                state=state,
+            )
+    except PipelineError as error:
+        # A typed error that reached here -- the budget's machine configuration
+        # could not be read, say -- is recorded as itself. Before the run
+        # claimed its directory, an earlier run's record in it is left alone.
+        _write_failure(absolute_output, error, preserve_existing=not state["claimed"])
+        print(f"FAIL {absolute_output}: {error}", file=sys.stderr, flush=True)
+        return error.exit_code
     except Exception as exc:  # noqa: BLE001 - the entry point: record, never escape
         # Whatever was not anticipated still ends in a recorded failure, so the
         # matrix sees a failed run and not a directory with no status at all.
@@ -1300,12 +1312,9 @@ def run_hipstr(
             code="RUNNER_UNEXPECTED_ERROR",
             context={"exception_type": type(exc).__name__, "message": str(exc)},
         )
-        absolute_output = Path(os.path.abspath(project_root / output_dir))
         _write_failure(absolute_output, error, preserve_existing=not state["claimed"])
         print(f"FAIL {absolute_output}: {error}", file=sys.stderr, flush=True)
         return error.exit_code
-    finally:
-        lock.close()
 
 
 def _run_locked(
@@ -1396,7 +1405,9 @@ def _run_locked(
         # Recorded, not fingerprinted: what decides the genotypes is the
         # image, the inputs and the arguments, all of which are.
         "toolkit": toolkit_revision(),
-        "execution_lock": lock_record,
+        "caller_slot": lock_record,
+        # Recorded, not fingerprinted: the machine that ran it.
+        "host": host_description(),
         "inputs": prepared.input_provenance,
         # Checked before the run: the FASTA read, by SHA-256, is the one the loci
         # manifest says the loci were typed on.

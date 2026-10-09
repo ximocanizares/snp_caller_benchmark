@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -11,10 +11,10 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TextIO
 
 import yaml
 
@@ -29,6 +29,7 @@ from snp_pipeline.alignment_header import (
     parse_alignment_read_groups as _parse_alignment_read_groups,
 )
 from snp_pipeline.alignment_header import read_alignment_header as _read_alignment_header
+from snp_pipeline.caller_slots import CallerSlot, acquire_slot
 from snp_pipeline.config_loader import load_config
 from snp_pipeline.process_telemetry import parse_memory_mb as _parse_memory_mb  # noqa: F401
 from snp_pipeline.process_telemetry import parse_podman_stats as _parse_podman_stats
@@ -42,10 +43,16 @@ from snp_pipeline.errors import (
     OutputValidationError,
     PipelineError,
 )
+from snp_pipeline.resources import host_description
 from snp_pipeline.toolkit_scripts import caller_wrapper, recorded_command
 
 
 CALLER_INTERFACE_VERSION = "v4"
+# The shape of run_metadata.json. v2 replaced v1's execution_lock block
+# ({path, wait_seconds[, skipped]}) with caller_slot, and added host.
+RUN_METADATA_SCHEMA_VERSION = "giab-run-metadata-v2"
+# What run_deepvariant.sh gives its container (--cpus), when set.
+DEEPVARIANT_CPUS_ENV = "DEEPVARIANT_CPUS"
 DEVELOPMENT_CONTAINER_IMAGE = "localhost/snp-pipeline:py3.13.12"
 DEEPVARIANT_CONTAINER_IMAGE = "docker.io/google/deepvariant:1.10.0"
 DEFAULT_POP_VAR_CALLER_REPO_DIR = "/opt/pop_var_caller"
@@ -56,49 +63,6 @@ MD5_PATTERN = re.compile(r"^[0-9a-fA-F]{32}$")
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
-
-
-def caller_execution_lock_path(project_root: Path) -> Path:
-    """The lock every managed caller run in ``project_root`` takes.
-
-    A sweep that clears a leftover output directory waits on it first
-    (``snp_pipeline.caller_sweep``), so the two name it in one place.
-    """
-    return project_root / "results" / ".caller_execution.lock"
-
-
-def acquire_caller_execution_lock(
-    project_root: Path,
-) -> tuple[TextIO, Path, float]:
-    """Serialize managed caller executions across processes."""
-    lock_path = caller_execution_lock_path(project_root)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_file = lock_path.open("a+", encoding="utf-8")
-    wait_started = time.monotonic()
-    try:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        print(
-            f"Another caller is running; waiting for {lock_path}.",
-            file=sys.stderr,
-            flush=True,
-        )
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-
-    wait_seconds = round(time.monotonic() - wait_started, 3)
-    lock_file.seek(0)
-    lock_file.truncate()
-    lock_file.write(
-        json.dumps(
-            {
-                "pid": os.getpid(),
-                "acquired_time_utc": _utc_now_iso(),
-            }
-        )
-        + "\n"
-    )
-    lock_file.flush()
-    return lock_file, lock_path, wait_seconds
 
 
 def _read_podman_usage(container_id_path: Path) -> tuple[float, float, int] | None:
@@ -424,7 +388,8 @@ def build_execution_fingerprint(
     """
     effective_manifest = deepcopy(manifest)
     effective_manifest["runtime"].pop("existing_output_policy", None)
-    # Whether the run waited for the lock changes no output.
+    # Whether the run reserved a caller slot, and how long it waited for one,
+    # changes no output.
     effective_manifest["runtime"].pop("execution_lock", None)
     payload: dict[str, object] = {
         "caller_interface_version": CALLER_INTERFACE_VERSION,
@@ -1455,12 +1420,7 @@ def _write_error_status(
     )
 
 
-def _main(
-    argv: list[str] | None,
-    *,
-    execution_lock_path: Path | None,
-    execution_lock_wait_seconds: float,
-) -> int:
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run a caller using common I/O interface")
     parser.add_argument("--caller", required=True, choices=sorted(SUPPORTED_CALLERS))
     parser.add_argument("--manifest", required=True)
@@ -1471,28 +1431,54 @@ def _main(
         default=[],
         help="Additional caller-specific argument",
     )
-    args = parser.parse_args(argv)
+    return parser
+
+
+def _load_manifest(args: argparse.Namespace) -> dict:
+    """The run's effective manifest, validated: its file, --caller and --caller-arg."""
+    manifest = load_config(args.manifest)
+    manifest.setdefault("run", {})["caller"] = args.caller
+    if args.caller_arg:
+        existing_caller_args = manifest.get("caller_args", [])
+        if not isinstance(existing_caller_args, list):
+            raise InputValidationError(
+                "caller_args must be a list of strings.",
+                code="CALLER_ARGS_INVALID",
+                context={"field": "caller_args"},
+            )
+        manifest["caller_args"] = [*existing_caller_args, *args.caller_arg]
+    validate_manifest(manifest)
+    return manifest
+
+
+def _preparation_error(args: argparse.Namespace, exc: Exception) -> InputValidationError:
+    return InputValidationError(
+        f"Unable to prepare caller inputs: {exc}",
+        code="INPUT_PREPARATION_FAILED",
+        context={
+            "manifest": args.manifest,
+            "caller": args.caller,
+            "exception_type": type(exc).__name__,
+        },
+    )
+
+
+def _main(
+    argv: list[str] | None,
+    *,
+    caller_slot: dict[str, object],
+) -> int:
+    args = _parser().parse_args(argv)
 
     output_dir = Path(args.output_dir)
 
     try:
-        manifest = load_config(args.manifest)
+        manifest = _load_manifest(args)
         configuration_provenance = build_configuration_provenance(
             manifest_path=args.manifest,
             caller=args.caller,
             caller_args=args.caller_arg,
         )
-        manifest.setdefault("run", {})["caller"] = args.caller
-        if args.caller_arg:
-            existing_caller_args = manifest.get("caller_args", [])
-            if not isinstance(existing_caller_args, list):
-                raise InputValidationError(
-                    "caller_args must be a list of strings.",
-                    code="CALLER_ARGS_INVALID",
-                    context={"field": "caller_args"},
-                )
-            manifest["caller_args"] = [*existing_caller_args, *args.caller_arg]
-        validate_manifest(manifest)
         alignment_read_groups = validate_input_files(
             manifest,
             project_root=Path.cwd(),
@@ -1525,15 +1511,7 @@ def _main(
         _write_error_status(output_dir, exc, preserve_existing=True)
         return exc.exit_code
     except (OSError, TypeError, ValueError, KeyError, yaml.YAMLError) as exc:
-        error = InputValidationError(
-            f"Unable to prepare caller inputs: {exc}",
-            code="INPUT_PREPARATION_FAILED",
-            context={
-                "manifest": args.manifest,
-                "caller": args.caller,
-                "exception_type": type(exc).__name__,
-            },
-        )
+        error = _preparation_error(args, exc)
         _write_error_status(output_dir, error, preserve_existing=True)
         return error.exit_code
 
@@ -1681,6 +1659,9 @@ def _main(
     max_process_count = max(process_counts) if process_counts else 0
 
     run_metadata = {
+        # Not fingerprinted, unlike caller_interface_version: a new record
+        # shape must not make every earlier run unreusable.
+        "run_metadata_schema_version": RUN_METADATA_SCHEMA_VERSION,
         "caller_interface_version": CALLER_INTERFACE_VERSION,
         "run_id": manifest.get("run", {}).get("run_id"),
         "sample_id": manifest.get("run", {}).get("sample_id"),
@@ -1693,9 +1674,11 @@ def _main(
         "declared_threads": manifest["resources"]["threads"],
         "declared_memory_gb": manifest["resources"]["memory_gb"],
         "memory_limit_enforced": False,
-        "execution_lock": execution_lock_metadata(
-            execution_lock_path, execution_lock_wait_seconds
-        ),
+        # How the run was admitted: its caller slot, or none; and what else ran.
+        "caller_slot": caller_slot,
+        # Recorded, never fingerprinted: the same run on another machine is the
+        # same run.
+        "host": host_description(),
         "executed_command": command,
         "output_checksum_policy": {
             "algorithm": "md5",
@@ -1804,51 +1787,89 @@ def _main(
     return proc.returncode
 
 
-def _manifest_takes_the_lock(argv: list[str] | None) -> bool:
-    """Whether the manifest named in ``argv`` keeps runtime.execution_lock on.
+def reserved_threads(manifest: dict, environment: Mapping[str, str]) -> int:
+    """The threads a run reserves: its manifest's, or more where DeepVariant gets more.
 
-    Read before the lock, which is taken before anything else; a manifest that
-    cannot be read here takes it, and _main reports the problem.
+    run_deepvariant.sh gives its container ``--cpus=$DEEPVARIANT_CPUS``, and an
+    inherited value (from a budget that shares the machine among DeepVariant
+    jobs) wins over the manifest's threads, so the slot covers whichever is
+    larger, rounded up to whole threads.
     """
-    parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--manifest")
-    known, _ = parser.parse_known_args(argv)
-    if not known.manifest:
-        return True
+    threads = manifest["resources"]["threads"]
+    if manifest["run"]["caller"] != "deepvariant" or DEEPVARIANT_CPUS_ENV not in environment:
+        return threads
+    value = environment[DEEPVARIANT_CPUS_ENV]
     try:
-        manifest = yaml.safe_load(Path(known.manifest).read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError):
-        return True
-    runtime = manifest.get("runtime") if isinstance(manifest, dict) else None
-    return not (isinstance(runtime, dict) and runtime.get("execution_lock") is False)
+        cpus = float(value)
+    except ValueError:
+        cpus = math.nan
+    if not (math.isfinite(cpus) and cpus > 0):
+        raise InputValidationError(
+            f"{DEEPVARIANT_CPUS_ENV} is {value!r}; run_deepvariant.sh passes it to podman "
+            "--cpus, which needs a number of CPUs greater than zero. Unset it, or set a "
+            "number.",
+            code="DEEPVARIANT_CPUS_INVALID",
+            context={"variable": DEEPVARIANT_CPUS_ENV, "value": value},
+        )
+    return max(threads, math.ceil(cpus))
 
 
-def execution_lock_metadata(path: Path | None, wait_seconds: float) -> dict[str, object]:
-    """What run_metadata records about the lock; a run that skipped it says so."""
-    if path is None:
-        return {"path": None, "wait_seconds": wait_seconds, "skipped": True}
-    return {"path": str(path), "wait_seconds": wait_seconds}
+def caller_slot_metadata(slot: CallerSlot | None) -> dict[str, object]:
+    """What run_metadata records about the run's caller slot; a run that
+    reserved none (runtime.execution_lock: false) says so."""
+    if slot is None:
+        return {
+            "mode": "skipped",
+            "threads": None,
+            "memory_gb": None,
+            "wait_seconds": 0.0,
+            "budget": None,
+            "admitted_beside": None,
+        }
+    return slot.metadata()
 
 
 def main(argv: list[str] | None = None) -> int:
-    if not _manifest_takes_the_lock(argv):
+    """Validate the run, reserve its caller slot, then run it.
+
+    The manifest is read and validated before anything is reserved: one that
+    cannot run fails now, and never holds slots it will not use.
+    """
+    args = _parser().parse_args(argv)
+    output_dir = Path(args.output_dir)
+    try:
+        manifest = _load_manifest(args)
+        threads = reserved_threads(manifest, os.environ)
+    except PipelineError as error:
+        _write_error_status(output_dir, error, preserve_existing=True)
+        return error.exit_code
+    except (OSError, TypeError, ValueError, KeyError, yaml.YAMLError) as exc:
+        error = _preparation_error(args, exc)
+        _write_error_status(output_dir, error, preserve_existing=True)
+        return error.exit_code
+
+    if manifest["runtime"].get("execution_lock", True) is False:
         print(
-            "runtime.execution_lock is false: running beside other caller runs.",
+            "runtime.execution_lock is false: running without a caller slot, beside every "
+            "other run.",
             file=sys.stderr,
             flush=True,
         )
-        return _main(argv, execution_lock_path=None, execution_lock_wait_seconds=0.0)
-    execution_lock, lock_path, wait_seconds = acquire_caller_execution_lock(
-        Path.cwd()
-    )
+        return _main(argv, caller_slot=caller_slot_metadata(None))
     try:
-        return _main(
-            argv,
-            execution_lock_path=lock_path,
-            execution_lock_wait_seconds=wait_seconds,
+        slot = acquire_slot(
+            Path.cwd(),
+            threads=threads,
+            memory_gb=manifest["resources"]["memory_gb"],
+            output_dir=args.output_dir,
+            label=f"{args.caller} {args.output_dir}",
         )
-    finally:
-        execution_lock.close()
+    except PipelineError as error:
+        print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)
+        _write_error_status(output_dir, error, preserve_existing=True)
+        return error.exit_code
+    with slot:
+        return _main(argv, caller_slot=caller_slot_metadata(slot))
 
 
 if __name__ == "__main__":

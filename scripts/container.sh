@@ -248,6 +248,10 @@ check_pop_var_caller_repo_variable() {
 start_container() {
   plan_mounts
   check_pop_var_caller_repo_variable
+  # The container takes the host's name, so a run record made inside it
+  # (run_metadata.json's host block) names the machine, not a container id.
+  local host_name
+  host_name="$(hostname 2>/dev/null || uname -n)"
 
   if podman_exists container exists "$container_name"; then
     # A container keeps the mounts it was created with. Starting one created
@@ -256,12 +260,12 @@ start_container() {
     local status=0
     printf '%s\n' "${base_mounts[@]}" "${configured_mounts[@]}" \
       | (cd "$workspace_root" && own_python -m snp_pipeline.dev_container \
-          check-mounts --engine podman --name "$container_name") \
+          check-mounts --engine podman --name "$container_name" --hostname "$host_name") \
       || status=$?
     case "$status" in
       0) ;;
-      3) fail "Container ${container_name} exists, with other mounts than \`up\`
-       would create now (above). Recreate it: $0 down, then $0 up." ;;
+      3) fail "Container ${container_name} exists, with other mounts or another hostname
+       than \`up\` would create now (above). Recreate it: $0 down, then $0 up." ;;
       *) fail "Could not read the mounts of container ${container_name}: podman
        inspect failed or reported something unexpected (above). Nothing was
        started." ;;
@@ -284,6 +288,7 @@ start_container() {
   run_args=(
     run -d
     --name "$container_name"
+    --hostname "$host_name"
     --workdir /workspace
     --env "SNP_PIPELINE_CONTAINER_NAME=$container_name"
     --env "SNP_PIPELINE_IN_CONTAINER=1"

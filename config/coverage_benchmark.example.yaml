@@ -113,10 +113,19 @@ full_coverage:
 
 # Optional; read by run_coverage_robustness_callers.py only. Per caller, the
 # manifest's params and caller_args, copied as written (see the common caller
-# interface, design/common_caller_interface.md); {threads} in an argument
-# becomes the runner's --threads. Given, it names every caller above and no
-# other. Left out, the runner calls each with the settings written here, which
-# are its defaults.
+# interface, design/common_caller_interface.md). Given, it names every caller
+# above and no other. Left out, the runner calls each with the settings written
+# here, which are its defaults.
+#
+# Each caller may also give `resources: {threads: <int>, memory_gb: <number>}`,
+# both: its manifests' resources, and so the caller slot each of its runs
+# reserves from the study's budget (the machine configuration's `execution`
+# section), and what {threads} in an argument becomes. Left out, a manifest
+# declares the runner's --threads and 16 GB, and {threads} is --threads. For
+# instance, under freebayes, single-threaded:
+#     resources: {threads: 1, memory_gb: 8}
+# and under deepvariant, whose --num_shards={threads} then follows it:
+#     resources: {threads: 16, memory_gb: 48}
 caller_settings:
   freebayes:
     params:

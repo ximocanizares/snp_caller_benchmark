@@ -21,7 +21,7 @@ from unittest.mock import patch
 
 import pytest
 
-from snp_pipeline import dev_container, run_caller
+from snp_pipeline import dev_container, hipstr, resources, run_caller
 from snp_pipeline.project_config import MachineConfig, load_machine_config
 
 SAMPLES = ("HG002", "HG003", "HG004")
@@ -174,6 +174,65 @@ def machine(tmp_path: Path) -> MachineConfig:
 _SCAN_SIZE_LIMIT_BYTES = 8 * 1024 * 1024
 
 
+# What every test sees of "this machine": fixed values, never the /proc of the
+# host running the suite, nor a machine configuration its shell exports. A test
+# about detection itself calls the functions in snp_pipeline.resources directly,
+# or restores them.
+FIXTURE_DETECTED_THREADS = 64
+FIXTURE_DETECTED_MEMORY_GB = 256.0
+FIXTURE_HOST = {
+    "hostname": "fixture-host",
+    "in_container": False,
+    "cpu_model": "fixture CPU",
+    "logical_cpus": FIXTURE_DETECTED_THREADS,
+    "memory_gb": 320.0,
+}
+
+
+@pytest.fixture(autouse=True)
+def this_machine_is_not_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test depends on the machine, or the environment, that runs it.
+
+    SNP_PIPELINE_CONFIG is removed (a test that wants one sets it), the caller
+    budget's detected ceilings are pinned, and the host block run records carry
+    is a fixture's: ``resources.host_description`` reads /proc/cpuinfo through
+    ``cpu_model``, and only its own tests, with their own files, reach it.
+    """
+    monkeypatch.delenv("SNP_PIPELINE_CONFIG", raising=False)
+    monkeypatch.setattr(
+        resources,
+        "detected_execution_ceilings",
+        lambda: (FIXTURE_DETECTED_THREADS, FIXTURE_DETECTED_MEMORY_GB),
+    )
+    for module in (run_caller, hipstr):
+        monkeypatch.setattr(module, "host_description", lambda **_: dict(FIXTURE_HOST))
+
+
+# How long a test that blocks on a caller slot may take before it fails.
+BOUNDED_WAIT_SECONDS = 60
+
+
+@pytest.fixture()
+def bounded_wait() -> Iterator[None]:
+    """Fail, rather than hang, a test whose own thread blocks on a caller slot.
+
+    A regression in admission (a reservation never pruned, a budget off by
+    one) makes an acquire wait forever; SIGALRM turns that into a failure.
+    """
+    import signal
+
+    def expired(_signum, _frame):
+        raise TimeoutError(f"the test blocked for {BOUNDED_WAIT_SECONDS}s")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(BOUNDED_WAIT_SECONDS)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 @pytest.fixture(autouse=True)
 def no_record_names_a_removed_scratch_path(
     tmp_path: Path,
@@ -265,8 +324,8 @@ def the_toolkit_tree_is_not_written() -> Iterator[None]:
     """Fail any test that writes into this checkout instead of a temporary directory.
 
     The suite runs on an empty tree, and a test that creates ``results/`` or
-    ``data/`` here -- a managed run's ``results/.caller_execution.lock``, taken
-    in whatever the working directory is -- leaves the toolkit holding a study's
+    ``data/`` here -- a managed run's ``results/.caller_slots/`` reservation,
+    made in whatever the working directory is -- leaves the toolkit holding a study's
     files. Only the top level is compared, plus a ``results/`` should one exist.
     """
     before = _toolkit_tree_state()

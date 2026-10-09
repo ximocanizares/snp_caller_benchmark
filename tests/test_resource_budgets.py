@@ -202,3 +202,83 @@ def test_the_container_is_only_capped_when_the_operator_set_a_budget() -> None:
     assert _stage_environment(chosen)["DEEPVARIANT_MEMORY_GB"] == "12"
     # Threads are always safe to cap: the value is what the tool is told to use.
     assert _stage_environment(unset)["DEEPVARIANT_CPUS"] == "1"
+
+
+# --- What a run record says about the machine it ran on ---------------------------
+
+CPUINFO = """processor\t: 0
+vendor_id\t: AuthenticAMD
+model name\t: AMD EPYC 7302 16-Core Processor
+cpu MHz\t\t: 3000.000
+
+processor\t: 1
+model name\t: AMD EPYC 7302 16-Core Processor
+"""
+
+
+def test_the_host_block_names_the_machine(tmp_path: Path, monkeypatch) -> None:
+    from snp_pipeline import resources
+
+    cpuinfo = tmp_path / "cpuinfo"
+    cpuinfo.write_text(CPUINFO, encoding="utf-8")
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal:       131072000 kB\n", encoding="utf-8")
+    monkeypatch.setattr(resources.socket, "gethostname", lambda: "analysis-server")
+    monkeypatch.setattr(resources.os, "cpu_count", lambda: 32)
+    monkeypatch.setenv("SNP_PIPELINE_IN_CONTAINER", "1")
+
+    host = resources.host_description(cpuinfo_path=cpuinfo, meminfo_path=meminfo)
+
+    assert host == {
+        "hostname": "analysis-server",
+        "in_container": True,
+        "cpu_model": "AMD EPYC 7302 16-Core Processor",
+        "logical_cpus": 32,
+        "memory_gb": round(131072000 / (1024 * 1024), 3),
+    }
+
+
+def test_what_cannot_be_read_is_null_never_a_guess(tmp_path: Path, monkeypatch) -> None:
+    from snp_pipeline import resources
+
+    no_model = tmp_path / "cpuinfo"
+    no_model.write_text("processor\t: 0\nvendor_id\t: unknown\n", encoding="utf-8")
+    monkeypatch.setattr(resources.socket, "gethostname", lambda: "")
+    monkeypatch.setattr(resources.os, "cpu_count", lambda: None)
+    monkeypatch.setattr(resources, "machine_memory_gb", lambda meminfo_path=None: None)
+    monkeypatch.delenv("SNP_PIPELINE_IN_CONTAINER", raising=False)
+
+    for cpuinfo in (no_model, tmp_path / "absent"):
+        assert resources.host_description(cpuinfo_path=cpuinfo) == {
+            "hostname": None,
+            "in_container": False,
+            "cpu_model": None,
+            "logical_cpus": None,
+            "memory_gb": None,
+        }
+
+
+@pytest.mark.parametrize(
+    "value", [1, 2.5, 1e-3, 128],
+)
+def test_an_amount_of_memory_is_a_finite_positive_number(value: object) -> None:
+    from snp_pipeline.resources import is_memory_gb
+
+    assert is_memory_gb(value)
+
+
+@pytest.mark.parametrize(
+    "value", [0, -1, True, False, None, "8", float("nan"), float("inf"), float("-inf")],
+)
+def test_what_is_not_an_amount_of_memory(value: object) -> None:
+    from snp_pipeline.resources import is_memory_gb
+
+    assert not is_memory_gb(value)
+
+
+def test_a_thread_count_is_a_whole_positive_number() -> None:
+    from snp_pipeline.resources import is_thread_count
+
+    assert is_thread_count(1) and is_thread_count(32)
+    for value in (0, -2, 2.0, True, None, "4", float("nan")):
+        assert not is_thread_count(value), value

@@ -76,13 +76,77 @@ Each wrapper's managed mode is the same call:
   --output-dir results/example_run/pop_var_caller/<sample>
 ```
 
-Managed runs started from the same study root are serialized by
-`results/.caller_execution.lock`, relative to the working directory; runs from
-another study, or another working directory, do not wait on it. A manifest
-with `runtime.execution_lock: false` runs without it, beside other runs, and
-its `run_metadata.json` records `execution_lock.skipped: true`. Its wall time
-was measured with other runs competing for the machine. The coverage runner
-writes that key with `--no-execution-lock`.
+### Caller slots
+
+Managed runs started from the same study root share one budget of threads and
+memory (`snp_pipeline.caller_slots`). A run first reads and validates its
+manifest: one that cannot be read, or whose `resources` are missing or invalid
+(`threads` a whole number above zero, `memory_gb` a finite number above zero),
+fails at once and reserves nothing. Then it reserves the `resources.threads`
+and `resources.memory_gb` its manifest declares, and starts once they fit
+beside the runs already admitted and no admitted run names the same output
+directory -- two runs of one directory never run together, as they never did
+under the lock; until then it waits, saying once on stderr what it waits for.
+A request larger than the whole budget is refused at once
+(`CALLER_SLOT_EXCEEDS_BUDGET`, recorded in `exit_status.json`). DeepVariant
+reserves the larger of its manifest's threads and an inherited
+`DEEPVARIANT_CPUS`, which sizes its container (rounded up; one that is not a
+number above zero is refused, `DEEPVARIANT_CPUS_INVALID`).
+
+- **The budget** is the machine configuration's optional `execution` section,
+  `max_threads` and `max_memory_gb` (see
+  [`config/machine.example.yaml`](../config/machine.example.yaml)), read from
+  `SNP_PIPELINE_CONFIG` or the study's `config/machine.local.yaml`. Only that
+  section is read here: a mistake elsewhere in the file is for the stage that
+  reads it to report, and does not stop caller runs. A `SNP_PIPELINE_CONFIG`
+  that names no file is an error. A total the section leaves out, or a study
+  without a machine configuration, is the machine's detected ceiling, as the
+  population runners use: its logical CPUs, and 80 % of its memory (no memory
+  limit where memory cannot be read); without a configuration the run says so
+  once on stderr. `python -m snp_pipeline.project_config --check` prints both
+  totals and where each came from.
+- **One budget for all.** Each reservation records the budget its owner
+  resolved -- the container and the host, or a runner given another machine
+  configuration, may resolve different ones -- and a run is admitted against
+  the smallest budget any live reservation holds. The record says which
+  budget it was admitted under.
+- **Reservations** are files under `results/.caller_slots/` of the working
+  directory -- the study root, not the machine configuration's `roots.results`:
+  one per run, holding its threads, memory, output directory, label, pid,
+  host and budget. Each owner holds an `flock` on its own file while it runs,
+  so a file whose owner died is recognised by its free lock -- between the
+  container and the host, where pids mean nothing -- and removed. A live file
+  that cannot be read blocks every admission until its owner ends: what it
+  holds is unknown. Runs from another study, or another working directory, do
+  not share the budget. Admission is not first come, first served: whichever
+  waiting run fits when a slot frees starts.
+- **The whole budget.** HipSTR runs, the population runners and their
+  renormalization hold all of it (`caller_slots.reserve_whole_caller_budget`):
+  they wait until no slot is running, and no slot is admitted while they wait
+  or run, so they never overlap a managed caller run. It caps nothing: the
+  population runners size their jobs from their own `runtime` totals.
+- **Opting out.** A manifest with `runtime.execution_lock: false` reserves no
+  caller slot and runs beside every other run, whatever the budget; the
+  coverage runner writes that key with `--no-execution-lock`. Its wall time was
+  measured with other runs competing for the machine.
+- **Switching from the lock.** Runs started with a toolkit from before caller
+  slots hold `results/.caller_execution.lock`, which slot-based runs do not
+  see: let them finish before starting runs with this one.
+
+`run_metadata.json` (`run_metadata_schema_version: giab-run-metadata-v2`)
+records how the run was admitted, under `caller_slot`: `mode` (`slot` or
+`skipped`), the `threads` and `memory_gb` reserved, `wait_seconds`, the
+`budget` it was admitted under (`max_threads`, `max_memory_gb`, and per total
+its `source`, `machine_config` or `detected`), and `admitted_beside`: how many
+runs were already admitted then, their threads, memory and labels -- wall
+times measured beside others contend for CPU and I/O. A skipped run has nulls
+there. Beside it, `host` names the machine: `hostname`, `in_container`,
+`cpu_model` (from `/proc/cpuinfo`), `logical_cpus` and `memory_gb`, each null
+where it cannot be read; the development container takes the host's name
+([container.md](container.md)). Neither enters the execution fingerprint:
+where and beside what a run ran changes none of its outputs. Earlier records
+carried an `execution_lock` block instead
+([the migration note](../design/common_caller_interface.md#migration-note-run-metadata-v1-to-giab-run-metadata-v2)).
 
 ## The callers one by one
 

@@ -218,9 +218,20 @@ the runner does not enforce it yet and records `memory_limit_enforced: false`.
 `pop_var_caller` (`--threads`). Explicit caller arguments take precedence.
 FreeBayes has no direct multithreading option; parallel FreeBayes execution
 requires a separate region-sharding and merge workflow.
-Managed caller executions are serialized by a project-wide operating-system
-lock under `results/`. A second invocation waits without starting its caller
-until the active run, including VCF finalization, has finished.
+Managed caller executions share a study-wide budget of threads and memory
+(caller slots, `snp_pipeline.caller_slots`, under `results/.caller_slots/` of
+the working directory). The manifest is validated first; then each run
+reserves its `resources.threads` and `resources.memory_gb` -- both required, a
+whole number of threads and a finite number of GB above zero -- and holds them
+until it ends, including VCF finalization. A run that does not fit beside the
+runs already admitted, or whose output directory another admitted run names,
+waits without starting its caller; one larger than the whole budget is
+refused (`CALLER_SLOT_EXCEEDS_BUDGET`). `runtime.execution_lock: false`
+(optional, true when absent; the name manifests on disk already use) reserves
+no caller slot. The totals are the machine configuration's
+`execution.max_threads` and `execution.max_memory_gb`, or the machine's
+detected ceilings. `run_metadata.json` records the reservation under
+`caller_slot` and the machine under `host`; see `docs/callers.md`.
 Telemetry defaults to one sample every 60 seconds. Waiting for the next sample
 is interruptible, so a completed caller is collected immediately rather than
 waiting for the interval to expire.
@@ -259,7 +270,9 @@ execution and launched by immutable image ID rather than by its mutable tag.
 The runner stores `execution_fingerprint` as a SHA-256 over:
 
 - the caller interface version;
-- effective configuration, excluding only `existing_output_policy`;
+- effective configuration, excluding only `existing_output_policy` and
+  `runtime.execution_lock` (where and beside what a run ran, like `host` and
+  `caller_slot`, changes no output);
 - input paths, sizes, timestamps, and available checksums;
 - caller version and immutable container identity;
 - the exact command, as recorded: the wrapper named `./scripts/run_<caller>.sh`.
@@ -369,3 +382,27 @@ Examples:
 - This contract is versioned as `caller_interface_version`.
 - Initial version: `v1`.
 - Breaking changes require a new version and migration note.
+- `caller_interface_version` is part of the execution fingerprint, so bumping
+  it makes every earlier run unreusable. The shape of `run_metadata.json` is
+  therefore versioned apart, by `run_metadata_schema_version`, which is not
+  fingerprinted.
+
+### Migration note: run metadata v1 to `giab-run-metadata-v2`
+
+Records written before caller slots carry no `run_metadata_schema_version`
+(read them as v1) and an `execution_lock` block: `{path, wait_seconds}`, plus
+`skipped: true` for a run whose manifest set `runtime.execution_lock: false`.
+From `giab-run-metadata-v2` on (caller interface still `v4`):
+
+- `execution_lock` is gone; `caller_slot` replaces it: `mode` (`slot`, or
+  `skipped`), `threads` and `memory_gb` reserved, `wait_seconds`, `budget`
+  (`max_threads`, `max_memory_gb`, `source` per total: `machine_config` or
+  `detected`) as admitted, and `admitted_beside` (`count`, `threads`,
+  `memory_gb`, `labels` of the runs already admitted then). A skipped run has
+  nulls for all but `mode` and `wait_seconds`.
+- `host` is new: `hostname`, `in_container`, `cpu_model`, `logical_cpus`,
+  `memory_gb`, each null where it cannot be read.
+
+Neither block is fingerprinted, so v1 runs stay reusable. HipSTR's run
+metadata moved the same way, from `hipstr-run-metadata-v1` to
+`hipstr-run-metadata-v2` (`caller_slot` with `mode: exclusive`, and `host`).

@@ -34,6 +34,8 @@ PROJECT_ROOT = SCRIPT.parent.parent
 SOURCE_ROOT = PROJECT_ROOT / "src"
 TOOLKIT_MOUNT = f"/{PROJECT_ROOT.name}"
 POP_VAR_CALLER_REPO_DESTINATION = "/opt/pop_var_caller"
+# What the stub `hostname` on PATH answers: the host the container is started on.
+HOST_NAME = "analysis-host"
 
 STUB_PODMAN = """#!/usr/bin/env bash
 {
@@ -173,6 +175,10 @@ def _run(
     stub.chmod(0o755)
     log = tmp_path / "podman.args"
     log.write_text("", encoding="utf-8")
+    # The host's name, as `up` reads it to give the container the same one.
+    stub_hostname = bin_dir / "hostname"
+    stub_hostname.write_text(f"#!/bin/sh\necho {HOST_NAME}\n", encoding="utf-8")
+    stub_hostname.chmod(0o755)
 
     env = {
         key: value
@@ -221,11 +227,14 @@ def _run(
     return Outcome(completed.returncode, completed.stdout, completed.stderr, invocations)
 
 
-def _record(mounts: list[tuple[str, str, bool]], *, running: bool = False) -> list[dict]:
+def _record(
+    mounts: list[tuple[str, str, bool]], *, running: bool = False, hostname: str = "analysis-host"
+) -> list[dict]:
     return [
         {
             "Name": "snp-pipeline-dev",
             "State": {"Running": running},
+            "Config": {"Hostname": hostname},
             "Mounts": [
                 {"Type": "bind", "Source": source, "Destination": destination, "RW": rw}
                 for source, destination, rw in mounts
@@ -526,6 +535,37 @@ def test_up_starts_an_existing_container_that_mounts_the_same(
     assert outcome.returncode == 0, outcome.stderr
     assert outcome.runs() == []
     assert outcome.starts() == [["start", "snp-pipeline-dev"]]
+
+
+def test_up_gives_the_container_the_host_s_name(tmp_path: Path, home: Path, study: Path) -> None:
+    """So a run record made inside it names the machine, not a container id."""
+    _configure(study)
+
+    outcome = _run(tmp_path, home, ["up"], {"SNP_PIPELINE_WORKSPACE_ROOT": str(study)})
+
+    assert outcome.returncode == 0, outcome.stderr
+    (args,) = outcome.runs()
+    assert args[args.index("--hostname") + 1] == HOST_NAME
+
+
+def test_up_refuses_an_existing_container_that_names_itself_otherwise(
+    tmp_path: Path, home: Path, study: Path
+) -> None:
+    """One created before `up` passed --hostname records its id as its host."""
+    _configure(study)
+    existing = _record(
+        [(str(study), "/workspace", True), (str(PROJECT_ROOT), TOOLKIT_MOUNT, True)],
+        hostname="ac766af76d83",
+    )
+
+    outcome = _run(
+        tmp_path, home, ["up"], {"SNP_PIPELINE_WORKSPACE_ROOT": str(study)}, existing=existing
+    )
+
+    assert outcome.returncode != 0
+    assert outcome.starts() == [] and outcome.runs() == []
+    assert "ac766af76d83" in outcome.stderr and HOST_NAME in outcome.stderr
+    assert "down" in outcome.stderr
 
 
 @pytest.mark.parametrize(

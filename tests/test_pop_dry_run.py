@@ -26,12 +26,11 @@ from snp_pipeline.errors import InputValidationError
 from snp_pipeline.population import load_population_config
 from test_pop_run_provenance import (
     CALLERS,
-    LOCK,
     MODULES,
     _install_fake_callers,
     _run,
     _write_population_config,
-    lock_is_held,
+    whole_budget_is_held,
 )
 
 
@@ -202,7 +201,7 @@ def test_a_real_run_that_fails_validation_keeps_the_dry_run_manifest(
 
 
 @pytest.mark.parametrize("caller", CALLERS)
-def test_a_dry_run_holds_the_caller_lock_while_it_writes(
+def test_a_dry_run_holds_the_whole_caller_budget_while_it_writes(
     caller: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
 ) -> None:
     config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
@@ -211,7 +210,7 @@ def test_a_dry_run_holds_the_caller_lock_while_it_writes(
     write_placeholder = module._write_dry_run_placeholder
 
     def probe(path: Path) -> None:
-        held.append(lock_is_held(tmp_path))
+        held.append(whole_budget_is_held(tmp_path))
         write_placeholder(path)
 
     monkeypatch.setattr(module, "_write_dry_run_placeholder", probe)
@@ -219,18 +218,18 @@ def test_a_dry_run_holds_the_caller_lock_while_it_writes(
     _run(caller, config, tmp_path / "results" / "callers" / caller, dry_run=True)
 
     assert held and all(held)
-    assert not lock_is_held(tmp_path)
+    assert not whole_budget_is_held(tmp_path)
 
 
-def test_a_dry_run_waits_for_the_run_holding_the_lock(
+@pytest.mark.usefixtures("bounded_wait")
+def test_a_dry_run_waits_for_the_run_holding_a_caller_slot(
     tmp_path: Path, fake_podman: FakePodman
 ) -> None:
-    """Started while a run holds the lock -- a GIAB run, or this caller's own
-    real run in its window before writing -- it writes nothing until that
-    run lets go."""
+    """Started while a caller run holds a slot -- a GIAB run, or this caller's
+    own real run in its window before writing -- it writes nothing until that
+    run lets go: it waits for the whole caller budget."""
     config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
     output_dir = tmp_path / "results" / "callers" / "pop_var_caller"
-    (tmp_path / LOCK).parent.mkdir(parents=True, exist_ok=True)
     errors: list[BaseException] = []
 
     def dry_run() -> None:
@@ -239,16 +238,16 @@ def test_a_dry_run_waits_for_the_run_holding_the_lock(
         except BaseException as exc:  # noqa: BLE001 -- reported below
             errors.append(exc)
 
-    import fcntl
+    from snp_pipeline.caller_slots import acquire_slot
 
-    with (tmp_path / LOCK).open("a+", encoding="utf-8") as other_run:
-        fcntl.flock(other_run.fileno(), fcntl.LOCK_EX)
+    # Another managed run holds a caller slot: the dry run takes the whole
+    # budget, so it waits for that run to finish.
+    with acquire_slot(tmp_path, threads=1, memory_gb=1, output_dir=None, label="other run"):
         planner = threading.Thread(target=dry_run)
         planner.start()
         planner.join(timeout=1.0)
-        assert planner.is_alive(), "the dry run did not wait for the lock"
+        assert planner.is_alive(), "the dry run did not wait for the running slot"
         assert not output_dir.exists()
-        fcntl.flock(other_run.fileno(), fcntl.LOCK_UN)
     planner.join(timeout=30)
 
     assert not planner.is_alive() and errors == []

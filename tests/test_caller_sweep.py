@@ -5,7 +5,7 @@ output directory, log -- and `snp_pipeline.caller_sweep` runs it: the three
 container callers through `podman exec` with the development image measured on
 the host, DeepVariant on the host, every input validated before any run starts,
 a failure carried past, and, with --resume, a finished run skipped and a broken
-one cleared and retried once nothing holds the caller lock.
+one cleared and retried once no live caller run is writing it.
 
 podman and the host interpreter are stubs that record what they were asked and
 play the part of a caller: they write exit_status.json into the output
@@ -25,7 +25,11 @@ from pathlib import Path
 import pytest
 
 from snp_pipeline import caller_sweep
-from snp_pipeline.run_caller import caller_execution_lock_path
+from snp_pipeline.caller_slots import (
+    acquire_slot,
+    reservation_files,
+    reserve_whole_caller_budget,
+)
 
 TOOLKIT = Path(__file__).resolve().parents[1]
 IMAGE = "localhost/snp-pipeline:test"
@@ -617,28 +621,74 @@ def test_check_only_reports_what_resume_would_run(
     assert study.calls() == []
 
 
-def test_resume_does_not_clear_a_directory_while_a_caller_holds_the_lock(
+def _resume_one(study: Study, row: dict, *flags: str) -> int:
+    return caller_sweep.main(
+        study.args("--resume", "--select", f"caller={row['caller']}",
+                   "--select", f"sample_id={row['sample_id']}", *flags)
+    )
+
+
+def _slot_writing(study: Study, output_dir: str):
+    """A live managed run of that directory, as run_caller reserves it."""
+    return acquire_slot(
+        study.root, threads=1, memory_gb=1, output_dir=output_dir, label="live run"
+    )
+
+
+@pytest.mark.usefixtures("bounded_wait")
+def test_resume_does_not_clear_a_directory_a_live_run_is_writing(
     study: Study, capsys: pytest.CaptureFixture[str]
 ) -> None:
     row = study.rows[0]
     partial = study.root / row["output_dir"]
     partial.mkdir(parents=True)
     (partial / "raw.vcf.gz").write_text("still being written\n", encoding="utf-8")
-    lock = caller_execution_lock_path(study.root)
-    lock.parent.mkdir(parents=True, exist_ok=True)
 
-    with lock.open("a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        status = caller_sweep.main(
-            study.args("--resume", "--select", f"caller={row['caller']}",
-                       "--select", f"sample_id={row['sample_id']}",
-                       "--caller-lock-wait", "1")
-        )
+    # Spelled as run_caller in the container would: relative to the study root.
+    with _slot_writing(study, row["output_dir"]):
+        status = _resume_one(study, row, "--caller-lock-wait", "1")
 
     assert status == 1
     assert (partial / "raw.vcf.gz").exists()
     assert study.calls() == []
-    assert "caller lock busy" in capsys.readouterr().out
+    assert "live caller run" in capsys.readouterr().out
+
+
+@pytest.mark.usefixtures("bounded_wait")
+def test_resume_clears_a_directory_beside_live_runs_of_other_directories(
+    study: Study,
+) -> None:
+    """Runs of other cells go on in parallel; they do not hold this one back."""
+    row, other = study.rows[0], study.rows[1]
+    partial = study.root / row["output_dir"]
+    partial.mkdir(parents=True)
+    (partial / "raw.vcf.gz").write_text("left by a dead run\n", encoding="utf-8")
+
+    with _slot_writing(study, other["output_dir"]):
+        status = _resume_one(study, row, "--caller-lock-wait", "1")
+
+    assert status == 0
+    assert not (partial / "raw.vcf.gz").exists()
+    assert len(study.calls()) == 1
+    assert len(reservation_files(study.root)) == 0
+
+
+@pytest.mark.usefixtures("bounded_wait")
+def test_resume_does_not_clear_anything_while_the_whole_budget_is_held(
+    study: Study, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An exclusive run names no directory, so any may be its."""
+    row = study.rows[0]
+    partial = study.root / row["output_dir"]
+    partial.mkdir(parents=True)
+    (partial / "raw.vcf.gz").write_text("still being written\n", encoding="utf-8")
+
+    with reserve_whole_caller_budget(study.root, label="HipSTR"):
+        status = _resume_one(study, row, "--caller-lock-wait", "1")
+
+    assert status == 1
+    assert (partial / "raw.vcf.gz").exists()
+    assert "live caller run" in capsys.readouterr().out
 
 
 def test_resume_keeps_a_run_that_finished_while_it_waited(
@@ -651,13 +701,13 @@ def test_resume_keeps_a_run_that_finished_while_it_waited(
     plan = study.plan()
     # The run looks partial when the sweep plans, and complete once the lock
     # is free: what an interrupted container caller does.
-    original = caller_sweep.wait_for_caller_lock
+    original = caller_sweep.output_directory_quiet
 
     def finish_while_waiting(*args: object, **kwargs: object):
         (finished / "exit_status.json").write_text('{"success": true}', encoding="utf-8")
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(caller_sweep, "wait_for_caller_lock", finish_while_waiting)
+    monkeypatch.setattr(caller_sweep, "output_directory_quiet", finish_while_waiting)
     status = caller_sweep.main(
         study.args("--resume", "--select", f"caller={row['caller']}",
                    "--select", f"sample_id={row['sample_id']}", plan=plan)

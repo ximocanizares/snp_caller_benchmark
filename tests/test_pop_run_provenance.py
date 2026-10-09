@@ -18,7 +18,6 @@ either, or data.
 
 from __future__ import annotations
 
-import fcntl
 import json
 import re
 from pathlib import Path
@@ -44,6 +43,7 @@ from snp_pipeline import (
     pop_gatk,
     pop_pop_var_caller,
 )
+from snp_pipeline.caller_slots import live_reservations
 from snp_pipeline.errors import PipelineError
 from snp_pipeline.population import (
     CanonicalVcfNormalizationResult,
@@ -118,21 +118,13 @@ def _one_worker_config(tmp_path: Path) -> Path:
     return path
 
 
-LOCK = Path("results") / ".caller_execution.lock"
-
-
-def lock_is_held(project_root: Path) -> bool:
-    """Whether someone holds the lock every managed caller run takes."""
-    path = project_root / LOCK
-    if not path.exists():
-        return False
-    with path.open("a+", encoding="utf-8") as handle:
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        return False
+def whole_budget_is_held(project_root: Path) -> bool:
+    """Whether a run holds the whole caller budget: the exclusive mode of the
+    caller slots, which waits for every managed caller run and admits none."""
+    return any(
+        reservation.exclusive and reservation.admitted
+        for reservation in live_reservations(project_root)
+    )
 
 
 def _expected_provenance(caller: str, podman: FakePodman) -> dict[str, Any]:
@@ -541,11 +533,11 @@ def test_a_run_whose_stages_were_all_reused_still_checks_its_checkout(
 
 
 @pytest.mark.parametrize("caller", CALLERS)
-def test_a_run_holds_the_caller_lock_from_start_to_end(
+def test_a_run_holds_the_whole_caller_budget_from_start_to_end(
     caller: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
 ) -> None:
-    """The lock every GIAB run takes in run_caller: a second run, a dry run or
-    a GIAB run's `cargo run` cannot interleave with this one."""
+    """It holds the whole caller budget, from start to end: no GIAB run's slot, no
+    second run, dry run or GIAB run's `cargo run` is admitted beside it."""
     config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
     held_by_stage: list[bool] = []
     held_by_preparation: list[bool] = []
@@ -553,12 +545,12 @@ def test_a_run_holds_the_caller_lock_from_start_to_end(
 
     def probe(command, *, what, timeout=None):
         if is_pop_var_caller_preparation(command):
-            held_by_preparation.append(lock_is_held(tmp_path))
+            held_by_preparation.append(whole_budget_is_held(tmp_path))
         return real_podman(command, what=what)
 
     monkeypatch.setattr(dev_container, "run_podman", probe)
     _install_fake_callers(
-        monkeypatch, MODULES[caller], on_stage=lambda _: held_by_stage.append(lock_is_held(tmp_path))
+        monkeypatch, MODULES[caller], on_stage=lambda _: held_by_stage.append(whole_budget_is_held(tmp_path))
     )
 
     _run(caller, config, tmp_path / "results" / "callers" / caller)
@@ -566,7 +558,7 @@ def test_a_run_holds_the_caller_lock_from_start_to_end(
     assert held_by_stage and all(held_by_stage)
     if caller == "pop_var_caller":
         assert held_by_preparation == [True]
-    assert not lock_is_held(tmp_path), "the lock outlived the run"
+    assert not whole_budget_is_held(tmp_path), "the reservation outlived the run"
 
 
 # --- The toolchain is installed and the caller built once, before the stages ------

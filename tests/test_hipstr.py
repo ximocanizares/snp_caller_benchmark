@@ -640,6 +640,14 @@ def test_a_successful_run_leaves_an_indexed_vcf_and_a_complete_record(tmp_path: 
     assert metadata["execution_fingerprint"]
     # Which toolkit code ran, beside which tool ran; None only outside a checkout.
     assert "toolkit" in metadata
+    # It held the whole caller budget, and says on which machine it ran.
+    assert "execution_lock" not in metadata
+    assert metadata["caller_slot"]["mode"] == "exclusive"
+    assert metadata["caller_slot"]["wait_seconds"] >= 0
+    assert set(metadata["caller_slot"]["budget"]) == {"max_threads", "max_memory_gb", "source"}
+    assert set(metadata["host"]) == {
+        "hostname", "in_container", "cpu_model", "logical_cpus", "memory_gb",
+    }
     assert metadata["duration_seconds"] >= 0
     assert (output_dir / "command.sh").read_text().startswith("#!/usr/bin/env bash")
     assert yaml.safe_load((output_dir / "effective_config.yaml").read_text())["hipstr"] == PARAMS
@@ -879,6 +887,26 @@ def test_an_unexpected_error_is_recorded_not_raised(tmp_path: Path, monkeypatch)
 
     assert code != 0
     assert failure_code(output_dir) == "RUNNER_UNEXPECTED_ERROR"
+
+
+def test_a_budget_that_cannot_be_resolved_is_a_recorded_failure(tmp_path: Path) -> None:
+    """Reserving the whole caller budget reads the machine configuration; when
+    that fails the run still ends in a recorded failure, not a bare traceback."""
+    root, manifest_path, engine = build_project(tmp_path, vcf=GOOD_VCF)
+    (root / "config").mkdir(exist_ok=True)
+    (root / "config" / "machine.local.yaml").write_text(
+        "execution:\n  max_threads: 0\n", encoding="utf-8"
+    )
+
+    code, output_dir = run(root, manifest_path, engine)
+
+    assert code != 0
+    assert failure_code(output_dir) == "MACHINE_CONFIG_INVALID"
+
+
+def test_the_run_metadata_schema_is_v2() -> None:
+    """v2 replaced v1's execution_lock {path, wait_seconds} with caller_slot, and added host."""
+    assert hipstr.RUN_METADATA_SCHEMA_VERSION == "hipstr-run-metadata-v2"
 
 
 def test_a_missing_container_engine_is_named_as_such(tmp_path: Path) -> None:

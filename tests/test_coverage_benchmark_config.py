@@ -306,6 +306,60 @@ def test_caller_settings_cover_exactly_the_callers_in_the_expected_shape(
     assert named in str(raised.value)
 
 
+def test_a_caller_may_declare_the_resources_its_runs_reserve(tmp_path: Path) -> None:
+    mapping = config_mapping()
+    mapping["caller_settings"] = {
+        "freebayes": {**_settings(), "resources": {"threads": 1, "memory_gb": 6}},
+        "gatk": {**_settings(), "resources": {"threads": 4, "memory_gb": 12.5}},
+    }
+    config = load_coverage_benchmark_config(write(tmp_path, mapping))
+
+    assert config.caller_settings is not None
+    assert config.caller_settings["freebayes"]["resources"] == {"threads": 1, "memory_gb": 6}
+    assert config.caller_settings["gatk"]["resources"] == {"threads": 4, "memory_gb": 12.5}
+
+
+def test_without_resources_a_caller_s_settings_carry_no_such_key(tmp_path: Path) -> None:
+    """So a run config without it reads exactly as it always has."""
+    mapping = config_mapping()
+    mapping["caller_settings"] = {"freebayes": _settings(), "gatk": _settings()}
+    config = load_coverage_benchmark_config(write(tmp_path, mapping))
+
+    assert config.caller_settings is not None
+    assert "resources" not in config.caller_settings["gatk"]
+
+
+@pytest.mark.parametrize(
+    ("resources", "named"),
+    [
+        ([4, 8], "caller_settings.gatk.resources"),
+        ({"threads": 4}, "caller_settings.gatk.resources.memory_gb"),
+        ({"memory_gb": 8}, "caller_settings.gatk.resources.threads"),
+        ({"threads": 0, "memory_gb": 8}, "caller_settings.gatk.resources.threads"),
+        ({"threads": 2.0, "memory_gb": 8}, "caller_settings.gatk.resources.threads"),
+        ({"threads": True, "memory_gb": 8}, "caller_settings.gatk.resources.threads"),
+        ({"threads": 2, "memory_gb": 0}, "caller_settings.gatk.resources.memory_gb"),
+        ({"threads": 2, "memory_gb": "8"}, "caller_settings.gatk.resources.memory_gb"),
+        ({"threads": 2, "memory_gb": float("nan")}, "caller_settings.gatk.resources.memory_gb"),
+        ({"threads": 2, "memory_gb": 8, "cpus": 2}, "cpus"),
+    ],
+)
+def test_resources_must_be_threads_and_memory(
+    tmp_path: Path, resources: object, named: str
+) -> None:
+    mapping = config_mapping()
+    mapping["caller_settings"] = {
+        "freebayes": _settings(),
+        "gatk": {**_settings(), "resources": resources},
+    }
+
+    with pytest.raises(InputValidationError) as raised:
+        load_coverage_benchmark_config(write(tmp_path, mapping))
+
+    assert raised.value.code == "COVERAGE_BENCHMARK_CONFIG_INVALID"
+    assert named in str(raised.value)
+
+
 # -- resolving on a machine -------------------------------------------------------
 
 

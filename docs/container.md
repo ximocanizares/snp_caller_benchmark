@@ -30,7 +30,10 @@ Everything after the first two comes from the study's
 `config/machine.local.yaml`, section `container` (see
 [`config/machine.example.yaml`](../config/machine.example.yaml)). Nothing is
 mounted by default; a declared path that is absent is an error naming its key.
-To see what `up` would mount, from the study root:
+`up` also gives the container the host's own name (`--hostname`), so the
+`host` block of a run record made inside it names the machine rather than a
+container id (`in_container` says which side ran). To see what `up` would
+mount, from the study root:
 
 ```bash
 uv run python -m snp_pipeline.project_config --container-mounts
@@ -39,7 +42,9 @@ uv run python -m snp_pipeline.project_config --container-mounts
 `up` reads that section with the study's own interpreter (`.venv/bin/python`,
 or `SNP_PIPELINE_HOST_PYTHON`), so run `uv sync` in the study first. It reuses
 an existing container only if that container mounts exactly what `up` would
-create now; otherwise it refuses, and you run `down`, then `up`.
+create now, under the host's name; otherwise -- a container created before
+`up` passed `--hostname` names itself by its id -- it refuses, and you run
+`down`, then `up`.
 
 **Without `SNP_PIPELINE_WORKSPACE_ROOT`, `up` mounts the toolkit at
 `/workspace`.** Every caller then receives `/workspace/<path>` for files that

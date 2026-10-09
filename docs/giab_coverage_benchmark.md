@@ -53,8 +53,9 @@ order, and any other after them by name. Three keys are optional:
   samples are, and so the `family_role` of every accuracy row; a sample
   outside it carries `none`. Left out, it is the GIAB Ashkenazi trio
   (HG002, son of HG003 and HG004).
-- `caller_settings` gives each caller's manifest `params` and `caller_args`
-  for `run_coverage_robustness_callers.py` (below); `run_coverage_benchmarks.py`
+- `caller_settings` gives each caller's manifest `params` and `caller_args`,
+  and optionally its `resources` (`threads` and `memory_gb`, both), for
+  `run_coverage_robustness_callers.py` (below); `run_coverage_benchmarks.py`
   does not read it.
 - `calling_regions` names an interval of the machine configuration's
   `intervals` -- whole autosomes, say, written with `build_contig_bed.py`
@@ -115,8 +116,18 @@ uv run python ../snp_caller_benchmark/scripts/run_coverage_robustness_callers.py
     `--no-prepare-alignments`: point `coverage_alignment` at a new location,
     or pass `--force-alignments` to draw them again.
 - Each caller's manifest `params` and `caller_args` come from the run
-  config's `caller_settings`, copied as written, with `{threads}` in an
-  argument replaced by `--threads` (default 4). A run config without the block
+  config's `caller_settings`, copied as written. Its `resources` are the
+  caller's `resources` there, when given, and otherwise `--threads` (default 4)
+  threads and 16 GB; `{threads}` in an argument becomes those threads. A
+  caller's resources are what each of its runs reserves from the study's
+  caller budget ([callers.md](callers.md#caller-slots)): give a
+  single-threaded caller one thread and DeepVariant its shards, and as many
+  runs as fit go at once. Without `resources` the manifests are byte for byte
+  what they were before the key existed. Giving or changing a caller's
+  `resources` changes its manifests, which the execution fingerprint covers:
+  cells that already succeeded are then reused only through
+  `--skip-existing-success` (or the sweep executor's `--resume`), and run again
+  otherwise. A run config without the block
   gets the runner's defaults: freebayes with `--min-alternate-count=2`,
   deepvariant with `model_type: WGS`, `emit_gvcf: true` and
   `--num_shards={threads}`, gatk and pop_var_caller with none. A caller the
@@ -144,10 +155,28 @@ uv run python ../snp_caller_benchmark/scripts/run_coverage_robustness_callers.py
   `coverage_alignment` template names -- in the container, through `podman
   exec`, from the host. A template that names a file the module does not
   write (it writes `<dir>/{sample}.{label}.seed{seed}.<bam|cram>`) is refused.
-- It stops at the first failed run. For a long matrix, write the manifests
-  with `--manifests-only --no-prepare-alignments` and run them with the
-  toolkit's sweep executor, which resumes, carries on past a failure and waits
-  on the caller lock before clearing a failed cell
+- `--jobs N` (default 1) keeps up to N cells going at once, submitted in the
+  order coverage, seed, sample, caller; each still waits for a caller slot
+  that fits the study's budget, so N is only how many wait at a time. With
+  `--jobs 1` the cells run one after another, their wrapper output on the
+  terminal, and the run stops at the first failed cell. With more, each
+  cell's wrapper output is appended to its launch log,
+  `<results>/coverage_<label>.seed<seed>/logs/<sample>/<caller>.launch.log`
+  (the bundle's own `stdout.log` and `stderr.log` are unchanged); the terminal
+  gets `RUN`, `SKIP`, `RERUN`, then `DONE` or `FAILED` per cell; a failed
+  cell does not stop the others; and a closing summary counts the cells that
+  succeeded, were skipped and failed, names each failed cell with its output
+  directory and log, and the run exits 1 if any failed. Whatever goes wrong
+  with one cell -- its record cannot be read, its log cannot be opened, its
+  wrapper cannot start (`FAILED ... could not start`) -- is that cell's
+  failure; the summary is printed however the sitting ends, Ctrl-C included.
+- `--no-execution-lock` writes `runtime.execution_lock: false` into every
+  manifest: the runs reserve no caller slot and run beside everything,
+  whatever the budget.
+- For a long matrix, the manifests can also be written with
+  `--manifests-only --no-prepare-alignments` and run with the toolkit's sweep
+  executor, which resumes, carries on past a failure and waits for a live run
+  of a failed cell before clearing it
   ([caller_sweeps.md](caller_sweeps.md)); the reference study's
   `scripts/run_coverage_sweep.sh` is a launcher for it.
 

@@ -25,6 +25,21 @@ roots:
   # nothing else in the project assumes it sits inside the checkout.
   results: "results"
 
+# Optional. The budget every managed caller run in a study on this machine
+# shares (snp_pipeline.caller_slots): a run reserves the threads and memory_gb
+# its manifest declares, and starts once they fit beside the runs already
+# going; HipSTR, the population runners and renormalization reserve all of it.
+# Reservations live under results/.caller_slots/ of the study root (the working
+# directory, not roots.results). Only this section is read for that, and a run
+# admitted under smaller totals -- another configuration's, the container's or
+# the host's -- holds everyone to them while it lives. A total left out is the
+# machine's detected ceiling: its logical CPUs, and 80 % of its memory.
+# `--check` prints both and where each came from. Uncomment to set them -- to
+# leave cores and memory to hap.py, the table builders or other users, say:
+# execution:
+#   max_threads: 30
+#   max_memory_gb: 110
+
 container:
   # What scripts/container.sh mounts into the development container besides the
   # workspace (/workspace) and this toolkit (/snp_caller_benchmark). Every entry

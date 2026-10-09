@@ -161,13 +161,15 @@ rather than guesses; a missing configuration is an error that says what to do.
 The configuration has `roots` (`source`, `data`, `results`, which `${source}`,
 `${data}` and `${results}` expand to), `references` (each a `fasta`, optional
 `fai`, `repeat_catalog` and `vcfeval_sdf`), `intervals` (region files by
-name), `datasets` (per-sample files and path `templates`), and an optional
-`container` section of what the development container mounts.
+name), `datasets` (per-sample files and path `templates`), an optional
+`container` section of what the development container mounts, and an optional
+`execution` section, the budget of threads and memory managed caller runs
+share ([callers.md](docs/callers.md#caller-slots)).
 `config/machine.example.yaml` explains every key. `--check` verifies that
 every declared input exists, that every region file the manifest pins and
 the configuration names under `intervals` still has the checksum and extent
 `config/intervals.manifest.yaml` records, and that the container section can
-be mounted.
+be mounted; it also prints the execution totals and where each came from.
 
 ## Documentation
 

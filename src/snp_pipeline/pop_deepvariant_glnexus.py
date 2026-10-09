@@ -20,9 +20,9 @@ from snp_pipeline.pop_caller_provenance import (
     provenance_metadata,
 )
 from snp_pipeline.pop_freebayes import FreeBayesPartition, build_chromosome_partitions
+from snp_pipeline.caller_slots import reserve_whole_caller_budget
 from snp_pipeline.population import (
     configured_outputs_root,
-    caller_execution_lock,
     caller_run_directory,
     discard_dry_run_manifest,
     refuse_dry_run_over_real_run,
@@ -162,10 +162,12 @@ def run_deepvariant_glnexus_population(
 ) -> DeepVariantGlnexusRunResult:
     """Run DeepVariant gVCFs per sample and GLnexus cohort calling.
 
-    Under the lock every managed caller run takes, from before the caller is
-    measured until the manifest is written; a dry run takes it too.
+    Holding the whole caller budget (``snp_pipeline.caller_slots``), from
+    before the caller is measured until the manifest is written, so no managed
+    caller run overlaps it; a dry run holds it too. It caps nothing: the run is
+    sized by its own runtime totals.
     """
-    with caller_execution_lock(config.project_root):
+    with reserve_whole_caller_budget(config.project_root, label="population DeepVariant + GLnexus run"):
         return _run_deepvariant_glnexus_population(
             config,
             output_dir=output_dir,

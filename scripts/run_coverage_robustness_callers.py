@@ -4,8 +4,9 @@
 What runs comes from the study's coverage benchmark run config (``--config``,
 made from the toolkit's ``config/coverage_benchmark.example.yaml``), the same
 one ``run_coverage_benchmarks.py`` measures: its dataset, samples, callers,
-downsampled coverages and seeds, and, under ``caller_settings``, the params and
-caller_args each caller's manifest carries. A run config without that block
+downsampled coverages and seeds, and, under ``caller_settings``, the params,
+caller_args and optional resources each caller's manifest carries. A run config
+without that block
 gets this runner's ``DEFAULT_CALLER_SETTINGS``. Where the inputs are comes from
 the machine configuration (``--machine-config``). ``--sample``, ``--caller``,
 ``--coverage`` and ``--seed`` narrow the run config's matrix, never beyond it.
@@ -18,6 +19,17 @@ A missing downsampled alignment is drawn over the same BED. The manifests'
 ``calling_regions``, the interval is checked against the study's interval
 manifest, and an existing alignment drawn over other regions is refused,
 before anything is written.
+
+Each cell runs its wrapper as a managed run, which reserves a caller slot --
+the threads and memory_gb of its manifest -- from the study's budget
+(``snp_pipeline.caller_slots``). ``--jobs N`` keeps up to N cells going at
+once; admission to the machine is the slots' business, so N is only how many
+wait for one at a time. With ``--jobs 1`` (the default) the cells run one
+after another, their output on this terminal, and the first failure stops the
+run, as always. With more, each cell's wrapper output goes to its own launch
+log, ``<results>/coverage_<label>.seed<seed>/logs/<sample>/<caller>.launch.log``,
+a failed cell does not stop the others, and a summary at the end names every
+failed cell; the run then exits non-zero.
 """
 from __future__ import annotations
 
@@ -26,8 +38,12 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -74,8 +90,12 @@ DEFAULT_CALLER_SETTINGS: dict[str, dict[str, Any]] = {
     },
     "pop_var_caller": {"params": DEFAULT_PARAMS, "caller_args": []},
 }
-# Replaced, in a caller argument, by this runner's --threads.
+# Replaced, in a caller argument, by the threads the caller's manifest declares:
+# its caller_settings resources, or this runner's --threads.
 THREADS_PLACEHOLDER = "{threads}"
+# The memory a manifest declares, and its caller slot reserves, when the run
+# config's caller_settings give the caller no resources.
+DEFAULT_MEMORY_GB = 16
 # Every path this runner uses comes from the machine's own configuration.
 # Nothing here names a location: two machines keep their reads, references and
 # regions in different places, and a constant in this file is a merge conflict
@@ -108,6 +128,12 @@ class CallerJob:
     command: tuple[str, ...]
     # The BED its manifest calls over (inputs.intervals_bed).
     intervals_bed: Path
+    # Where its wrapper's output goes when cells run in parallel (--jobs > 1).
+    launch_log: Path
+
+    @property
+    def cell(self) -> str:
+        return f"{self.caller} {self.sample_id} {coverage_label(self.coverage)} seed{self.seed}"
 
 
 def build_manifest(
@@ -130,6 +156,14 @@ def build_manifest(
     machine_dataset = machine.dataset(dataset)
     sample = machine_dataset.sample(sample_id)
     reference = machine.reference(machine_dataset.reference)
+    # The caller's own resources when the run config gives them; else --threads
+    # and the memory every manifest declared before it could.
+    resources = settings.get("resources")
+    if resources is not None:
+        threads = resources["threads"]
+        memory_gb = resources["memory_gb"]
+    else:
+        memory_gb = DEFAULT_MEMORY_GB
     return {
         "run": {
             "run_id": (
@@ -153,13 +187,14 @@ def build_manifest(
         },
         "resources": {
             "threads": threads,
-            "memory_gb": 16,
+            "memory_gb": memory_gb,
         },
         "runtime": {
             "telemetry_sampling_interval_seconds": 1,
             "calculate_output_checksums": False,
             "existing_output_policy": "replace" if force else "reuse",
-            # Present only to opt out, so every other manifest is unchanged.
+            # Present only to opt out of the caller slot, so every other
+            # manifest is unchanged.
             **({} if execution_lock else {"execution_lock": False}),
         },
         "params": dict(settings["params"]),
@@ -230,6 +265,7 @@ def write_jobs(
                                 str(output_dir),
                             ),
                             intervals_bed=calling_beds[sample_id],
+                            launch_log=root / "logs" / sample_id / f"{caller}.launch.log",
                         )
                     )
     return jobs
@@ -593,28 +629,151 @@ def _recorded_intervals_bed(output_dir: Path) -> tuple[Path | None, str]:
     return Path(recorded), f"it was called over intervals_bed {recorded}"
 
 
-def run_jobs(jobs: Iterable[CallerJob], *, skip_existing_success: bool) -> None:
+@dataclass
+class JobSummary:
+    """What became of each cell of a sitting."""
+
+    succeeded: list[CallerJob] = field(default_factory=list)
+    skipped: list[CallerJob] = field(default_factory=list)
+    failed: list[CallerJob] = field(default_factory=list)
+
+
+def _say(message: str) -> None:
+    print(message, flush=True)
+
+
+def _skips(job: CallerJob, *, skip_existing_success: bool, say=_say) -> bool:
+    """Whether a cell's last run already succeeded over the regions it calls now."""
+    exit_status_path = job.output_dir / "exit_status.json"
+    if not (skip_existing_success and exit_status_path.exists()):
+        return False
+    payload = json.loads(exit_status_path.read_text(encoding="utf-8"))
+    if payload.get("success") is not True:
+        return False
+    # A success over other regions is not this cell's: a run config that
+    # gained calling_regions calls it again.
+    recorded, why = _recorded_intervals_bed(job.output_dir)
+    if recorded is not None and same_file(recorded, job.intervals_bed):
+        say(f"SKIP {job.cell}")
+        return True
+    say(
+        f"RERUN {job.cell}, which succeeded, but {why}, and its manifest now names "
+        f"intervals_bed {job.intervals_bed}"
+    )
+    return False
+
+
+def run_jobs(
+    jobs: Iterable[CallerJob], *, skip_existing_success: bool, parallel_jobs: int = 1
+) -> JobSummary:
+    """Run each cell's wrapper; ``parallel_jobs`` of them at once.
+
+    One at a time, as always: output on this terminal, and the first failure
+    raises CalledProcessError. More: see ``_run_in_parallel``.
+    """
+    if parallel_jobs > 1:
+        return _run_in_parallel(
+            list(jobs), skip_existing_success=skip_existing_success, workers=parallel_jobs
+        )
+    summary = JobSummary()
     for job in jobs:
-        exit_status_path = job.output_dir / "exit_status.json"
-        if skip_existing_success and exit_status_path.exists():
-            payload = json.loads(exit_status_path.read_text(encoding="utf-8"))
-            if payload.get("success") is True:
-                cell = (
-                    f"{job.caller} {job.sample_id} {coverage_label(job.coverage)} seed{job.seed}"
-                )
-                # A success over other regions is not this cell's: a run config
-                # that gained calling_regions calls it again.
-                recorded, why = _recorded_intervals_bed(job.output_dir)
-                if recorded is not None and same_file(recorded, job.intervals_bed):
-                    print(f"SKIP {cell}", flush=True)
-                    continue
-                print(
-                    f"RERUN {cell}, which succeeded, but {why}, and its manifest now names "
-                    f"intervals_bed {job.intervals_bed}",
-                    flush=True,
-                )
+        if _skips(job, skip_existing_success=skip_existing_success):
+            summary.skipped.append(job)
+            continue
         print("RUN " + " ".join(job.command), flush=True)
         subprocess.run(job.command, check=True)
+        summary.succeeded.append(job)
+    return summary
+
+
+def _run_in_parallel(
+    jobs: Sequence[CallerJob], *, skip_existing_success: bool, workers: int
+) -> JobSummary:
+    """Up to ``workers`` cells at once, submitted in the jobs' order.
+
+    Each wrapper's stdout and stderr go to the cell's launch log, appended,
+    after a line naming when and what ran, so cells running together do not
+    interleave on the terminal; the terminal gets RUN, SKIP, RERUN, DONE and
+    FAILED lines naming the cell. Whatever goes wrong with one cell -- its
+    record cannot be read, its log cannot be opened, its wrapper cannot start
+    or fails -- is that cell's failure and never stops the others. The summary
+    is printed however the sitting ends, Ctrl-C included.
+    """
+    summary = JobSummary()
+    printing = threading.Lock()
+
+    def say(message: str) -> None:
+        with printing:
+            print(message, flush=True)
+
+    def failed(job: CallerJob, reason: str, elapsed: int | None = None) -> None:
+        after = "" if elapsed is None else f" after {elapsed}s"
+        with printing:
+            summary.failed.append(job)
+            print(
+                f"FAILED {job.cell} {reason}{after}; see "
+                f"{job.output_dir}/exit_status.json and {job.launch_log}",
+                flush=True,
+            )
+
+    def run(job: CallerJob) -> None:
+        started = time.monotonic()
+        try:
+            job.launch_log.parent.mkdir(parents=True, exist_ok=True)
+            with job.launch_log.open("a", encoding="utf-8") as log:
+                log.write(f"=== {datetime.now(UTC).isoformat()} {' '.join(job.command)}\n")
+                log.flush()
+                try:
+                    returncode = subprocess.run(
+                        job.command, stdout=log, stderr=subprocess.STDOUT, check=False
+                    ).returncode
+                except OSError as exc:
+                    failed(job, f"could not start: {exc}", round(time.monotonic() - started))
+                    return
+        except Exception as exc:  # noqa: BLE001 -- one cell's failure, never the sitting's
+            failed(job, f"could not run: {type(exc).__name__}: {exc}")
+            return
+        elapsed = round(time.monotonic() - started)
+        if returncode == 0:
+            with printing:
+                summary.succeeded.append(job)
+                print(f"DONE {job.cell} {elapsed}s", flush=True)
+        else:
+            failed(job, f"exit {returncode}", elapsed)
+
+    executor = ThreadPoolExecutor(max_workers=workers)
+    try:
+        futures = []
+        for job in jobs:
+            try:
+                skips = _skips(job, skip_existing_success=skip_existing_success, say=say)
+            except Exception as exc:  # noqa: BLE001 -- one cell's failure, never the sitting's
+                failed(job, f"could not read its last run: {type(exc).__name__}: {exc}")
+                continue
+            if skips:
+                summary.skipped.append(job)
+                continue
+            say(f"RUN {job.cell} (log: {job.launch_log}): " + " ".join(job.command))
+            futures.append(executor.submit(run, job))
+        for future in futures:
+            future.result()
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+        _print_summary(jobs, summary, say)
+    return summary
+
+
+def _print_summary(jobs: Sequence[CallerJob], summary: JobSummary, say) -> None:
+    order = {id(job): index for index, job in enumerate(jobs)}
+    for cells in (summary.succeeded, summary.failed):
+        cells.sort(key=lambda job: order[id(job)])
+    total = len(summary.succeeded) + len(summary.skipped) + len(summary.failed)
+    say(
+        f"Cells: {len(summary.succeeded)} succeeded, {len(summary.skipped)} skipped, "
+        f"{len(summary.failed)} failed of {total}."
+    )
+    for job in summary.failed:
+        say(f"  FAILED {job.cell}: {job.output_dir} (log: {job.launch_log})")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -654,7 +813,20 @@ def main(argv: list[str] | None = None) -> int:
         default=4,
         help=(
             f"Threads per caller run, and what {THREADS_PLACEHOLDER} in a caller argument "
-            "becomes."
+            "becomes, for a caller whose caller_settings give no resources; also the "
+            "threads of each alignment drawn."
+        ),
+    )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=1,
+        help=(
+            "Cells run at once (default 1: one after another, stopping at the first "
+            "failure). Each run still waits for a caller slot that fits the study's budget. "
+            "With more than 1, each cell's wrapper output goes to "
+            "<run root>/logs/<sample>/<caller>.launch.log, a failure does not stop the "
+            "others, and the run exits non-zero if any cell failed."
         ),
     )
     parser.add_argument("--container-name", default="snp-pipeline-dev")
@@ -666,12 +838,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--no-execution-lock",
         action="store_true",
-        help="Run without the study's global caller lock, beside other caller runs; "
-        "each run_metadata.json records that it skipped it.",
+        help="Run without reserving a caller slot, beside every other run whatever the "
+        "study's budget (runtime.execution_lock: false in each manifest); each "
+        "run_metadata.json records that it skipped the reservation.",
     )
     args = parser.parse_args(argv)
     if args.threads < 1:
         raise SystemExit("--threads must be at least 1")
+    if args.jobs < 1:
+        raise SystemExit("--jobs must be at least 1")
 
     # Load and validate the matrix and the layout up front: a run that names
     # data this machine does not have should say so now, not an hour in.
@@ -730,8 +905,10 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Prepared {len(jobs)} caller jobs.", flush=True)
     if args.manifests_only:
         return 0
-    run_jobs(jobs, skip_existing_success=args.skip_existing_success)
-    return 0
+    summary = run_jobs(
+        jobs, skip_existing_success=args.skip_existing_success, parallel_jobs=args.jobs
+    )
+    return 1 if summary.failed else 0
 
 
 if __name__ == "__main__":

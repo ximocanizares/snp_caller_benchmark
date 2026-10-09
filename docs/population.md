@@ -242,8 +242,8 @@ for caller in freebayes gatk_combinegvcfs_by_chrom deepvariant_glnexus pop_var_c
 done
 ```
 
-For each caller it takes the caller execution lock, so it never interleaves
-with a caller run. It refuses a run with no `run_manifest.json`, a dry run's
+For each caller it holds the whole caller budget
+([callers.md](callers.md#caller-slots)), so no managed caller run overlaps it. It refuses a run with no `run_manifest.json`, a dry run's
 manifest, a manifest naming another caller, one without its fingerprint
 sidecar, or one whose outputs are not inside the run directory -- so
 `--run-dir` on a copy of a run cannot rewrite the original. It refuses if any

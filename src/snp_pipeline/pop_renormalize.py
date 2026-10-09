@@ -10,7 +10,8 @@ The population runners cannot do that on their own. They normalize only at the
 end of a run, and they reach that end only after re-checking every caller stage
 against its fingerprint -- which, for a run whose inputs have since been copied
 or touched, means running the caller again. This module is the path that does
-not: for one caller, under the lock every managed caller run takes, it
+not: for one caller, holding the whole caller budget (no managed caller run is
+admitted beside it; ``snp_pipeline.caller_slots``), it
 
 1. refuses a run with no manifest, a dry run's manifest, a manifest naming
    another caller, or one without its fingerprint sidecar, and validates the raw
@@ -50,9 +51,9 @@ from typing import Any
 
 from snp_pipeline.dev_container import checkout_state
 from snp_pipeline.errors import CallerExecutionError, InputValidationError
+from snp_pipeline.caller_slots import reserve_whole_caller_budget
 from snp_pipeline.population import (
     PopulationConfig,
-    caller_execution_lock,
     caller_run_directory,
     fingerprint_sidecar_path,
     json_artifact_fingerprint,
@@ -130,7 +131,9 @@ def renormalize_pop_caller_run(
     """
     canonical = validate_canonical_pop_caller_label(caller)
     run_directory = caller_run_directory(config, run_dir or _default_run_dir(config, canonical))
-    with caller_execution_lock(config.project_root):
+    with reserve_whole_caller_budget(
+        config.project_root, label=f"renormalization of {canonical}"
+    ):
         return _renormalize(config, caller=canonical, run_dir=run_directory, bcftools=bcftools)
 
 
@@ -457,7 +460,8 @@ def main(argv: list[str] | None = None) -> int:
             "Normalize a finished IBS population caller run's raw.vcf.gz again with the "
             "canonical normalization, without running the caller, and record it in the "
             "run's manifest: the normalization block is replaced and the previous one kept "
-            "under superseded_normalizations. Takes the caller execution lock."
+            "under superseded_normalizations. Holds the whole caller budget, so no managed "
+            "caller run overlaps it."
         )
     )
     parser.add_argument("--config", required=True, type=Path, help="IBS population config.")

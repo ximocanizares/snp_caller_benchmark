@@ -14,7 +14,7 @@ study and is documented there.
 | Downloading reference data and the 1000 Genomes CRAMs | [downloads.md](downloads.md) |
 | Preparing inputs: regions, coverage subsamples, regional CRAMs and VCFs | [input_preparation.md](input_preparation.md) |
 | GIAB coverage benchmark: calling the coverage matrix, hap.py, accuracy tables | [giab_coverage_benchmark.md](giab_coverage_benchmark.md) |
-| Running a study's sweep of caller runs: host or container, resume, the caller lock | [caller_sweeps.md](caller_sweeps.md) |
+| Running a study's sweep of caller runs: host or container, resume, live runs | [caller_sweeps.md](caller_sweeps.md) |
 | Mendelian consistency of a trio | [mendelian.md](mendelian.md) |
 | Trio summary tables (the joint summary and its Pareto) | [trio_summary.md](trio_summary.md) |
 | Caller repeatability | [repeatability.md](repeatability.md) |

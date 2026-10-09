@@ -193,18 +193,41 @@ def container_mounts(
     stage cannot exec into one. The container helper restarts stopped ones,
     so it asks only what they mount.
     """
+    return _mounts_of(_inspect_record(engine, name, run=run), name)
+
+
+def _inspect_record(engine: str, name: str, *, run: Reader | None = None) -> dict:
     read = _reader(run)
     output = read([engine, "inspect", name], what=f"inspect container {name}")
     try:
         payload = json.loads(output)
         record = payload[0] if isinstance(payload, list) else payload
-        raw_mounts = record.get("Mounts") or []
-    except (ValueError, IndexError, AttributeError) as exc:
+        if not isinstance(record, dict):
+            raise ValueError("not an object")
+    except (ValueError, IndexError) as exc:
         raise InputValidationError(
             f"Unable to read the inspect output of container {name}: {exc}",
             code="DEVELOPMENT_CONTAINER_INSPECT_UNEXPECTED",
             context={"container": name},
         ) from exc
+    return record
+
+
+def container_hostname(record: Mapping[str, object]) -> str | None:
+    """The hostname a container was created with, as podman inspect reports it."""
+    config = record.get("Config")
+    hostname = config.get("Hostname") if isinstance(config, Mapping) else None
+    return hostname if isinstance(hostname, str) and hostname else None
+
+
+def _mounts_of(record: Mapping[str, object], name: str) -> list[dict[str, object]]:
+    raw_mounts = record.get("Mounts") or []
+    if not isinstance(raw_mounts, list):
+        raise InputValidationError(
+            f"Unable to read the inspect output of container {name}: Mounts is not a list",
+            code="DEVELOPMENT_CONTAINER_INSPECT_UNEXPECTED",
+            context={"container": name},
+        )
     mounts: list[dict[str, object]] = []
     for mount in raw_mounts:
         _require_mount_fields(mount)
@@ -278,6 +301,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--engine", default="podman")
     parser.add_argument("--name", required=True)
     parser.add_argument("--workspace-path", default="/workspace")
+    parser.add_argument(
+        "--hostname",
+        default=None,
+        help="the hostname `up` would give the container (the host's own); an existing "
+        "container created with another is a mismatch",
+    )
     args = parser.parse_args(argv)
 
     expected: list[tuple[str, str, str]] = []
@@ -287,7 +316,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             expected.append((host, destination, mode))
 
     try:
-        mounts = container_mounts(args.engine, args.name)
+        record = _inspect_record(args.engine, args.name)
+        mounts = _mounts_of(record, args.name)
         workspace = next(
             (host for host, destination, _ in expected if destination == args.workspace_path),
             None,
@@ -301,6 +331,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 consequence="every path a manifest names would resolve in the wrong tree",
             )
         differences = mount_differences(mounts, expected)
+        hostname = container_hostname(record)
+        if args.hostname is not None and hostname != args.hostname:
+            # Run records made inside it name the machine by this hostname.
+            differences.append(f"hostname: {hostname}; would be {args.hostname}")
         if differences:
             listing = "\n".join(f"  {line}" for line in differences)
             raise InputValidationError(

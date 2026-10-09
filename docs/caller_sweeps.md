@@ -39,13 +39,21 @@ writing the plan; the executor owns *how*:
   (`EXISTING_RUN_NOT_REUSABLE`) instead of starting over. `--force` (with
   `--resume`) reruns successes too. Without `--resume` every selected run is
   started again, as `run_caller` would be by hand.
-- **The caller lock.** Interrupting a sweep does not stop a container caller:
-  the host only holds a `podman exec` client. So before clearing a leftover
-  directory, `--resume` waits on `results/.caller_execution.lock` -- the lock
-  every managed run takes -- for up to `--caller-lock-wait` seconds (default
-  `SNP_PIPELINE_CALLER_LOCK_WAIT`, else 7200), then reads `exit_status.json`
-  again: a run that finished on its own is kept, not redone. If the lock stays
-  held, the run is skipped and reported, and its directory is left alone.
+- **Live runs.** Interrupting a sweep does not stop a container caller: the
+  host only holds a `podman exec` client. So before clearing a leftover
+  directory, `--resume` waits until no caller slot names that directory --
+  running, or waiting to run into it -- and no run holds the whole caller
+  budget
+  ([callers.md](callers.md#caller-slots); every managed run reserves a slot
+  under `results/.caller_slots/`) -- for up to `--caller-lock-wait` seconds
+  (default `SNP_PIPELINE_CALLER_LOCK_WAIT`, else 7200) -- then reads
+  `exit_status.json` again: a run that finished on its own is kept, not
+  redone. Runs of other directories do not hold it back, and no slot is
+  admitted while it clears. If the directory stays busy, the run is skipped
+  and reported (`live caller run`), and its directory is left alone. A run
+  that reserved nothing (`runtime.execution_lock: false`) is invisible to this
+  check. The sweep itself runs its rows one after another; running rows in
+  parallel is not supported yet.
 - **One sweep at a time.** `--lock` names the sweep's own lock file; a second
   sweep holding it is refused.
 
@@ -71,7 +79,7 @@ must all hold. `caller`, `sample_id` and every other axis can be selected; an
 axis or value the plan does not have is refused rather than selecting nothing.
 `--timings` appends one row per run -- the axes in plan order, then `seconds`
 and `status` (`ok` or `fail`) -- which is the executor's view (podman startup
-and lock waits included); the authoritative time is `duration_seconds` in the
+and caller slot waits included); the authoritative time is `duration_seconds` in the
 run's `run_metadata.json`.
 
 ## Running it
@@ -105,8 +113,8 @@ uv run python -m snp_pipeline.caller_sweep \
   (`docker.io/google/deepvariant:1.10.0`).
 
 A sweep outlives an ssh session; run it under `byobu`, `tmux` or `screen`.
-Ctrl-C stops the executor, not the caller that was running (see the caller
-lock above): rerun with `--resume`.
+Ctrl-C stops the executor, not the caller that was running (see live runs
+above): rerun with `--resume`.
 
 ## A study launcher
 

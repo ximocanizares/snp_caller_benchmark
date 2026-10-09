@@ -28,6 +28,7 @@ from pathlib import Path, PurePosixPath
 import yaml
 
 from snp_pipeline.errors import InputValidationError, PipelineError
+from snp_pipeline.resources import budget_from_totals, is_memory_gb, is_thread_count
 
 CONFIG_ENV_VAR = "SNP_PIPELINE_CONFIG"
 DEFAULT_CONFIG_PATH = Path("config/machine.local.yaml")
@@ -45,6 +46,7 @@ RESERVED_CONTAINER_PATHS = ("/workspace", "/snp_caller_benchmark", "/opt/snp-pip
 _UNPASSABLE = {"\t": "a tab", "\n": "a newline", "\0": "a NUL", ":": "a colon"}
 _CONTAINER_KEYS = frozenset({"pop_var_caller_repo", "data_mounts"})
 _DATA_MOUNT_KEYS = frozenset({"root", "writable"})
+_EXECUTION_KEYS = frozenset({"max_threads", "max_memory_gb"})
 
 
 @dataclass(frozen=True)
@@ -136,6 +138,18 @@ def _overlap(left: str, right: str) -> bool:
 
 
 @dataclass(frozen=True)
+class ExecutionTotals:
+    """The optional `execution` section: the budget managed caller runs share.
+
+    Each total left out is None, and ``snp_pipeline.caller_slots`` then uses
+    the machine's detected ceiling for it.
+    """
+
+    max_threads: int | None = None
+    max_memory_gb: float | None = None
+
+
+@dataclass(frozen=True)
 class MachineConfig:
     """One machine's answer to "where is everything"."""
 
@@ -149,6 +163,7 @@ class MachineConfig:
     intervals: dict[str, Path]
     pop_var_caller_repo: Path | None = None
     data_mounts: dict[str, DataMount] = field(default_factory=dict)
+    execution: ExecutionTotals = field(default_factory=ExecutionTotals)
 
     def reference(self, name: str) -> Reference:
         try:
@@ -401,6 +416,7 @@ def load_machine_config(path: Path | None = None) -> MachineConfig:
     }
 
     pop_var_caller_repo, data_mounts = _container(raw.get("container"), expand, config_path)
+    execution = _execution(raw.get("execution"), config_path)
 
     return MachineConfig(
         path=config_path,
@@ -413,7 +429,71 @@ def load_machine_config(path: Path | None = None) -> MachineConfig:
         intervals=intervals,
         pop_var_caller_repo=pop_var_caller_repo,
         data_mounts=data_mounts,
+        execution=execution,
     )
+
+
+def _execution(body: object, config_path: Path) -> ExecutionTotals:
+    """The optional `execution` section. Its keys are checked, because a misspelt
+    total would otherwise silently become the detected one."""
+    if body is None:
+        return ExecutionTotals()
+
+    def invalid(message: str) -> InputValidationError:
+        return InputValidationError(
+            f"{config_path}: {message}",
+            code="MACHINE_CONFIG_INVALID",
+            context={"config": str(config_path)},
+        )
+
+    if not isinstance(body, dict):
+        raise invalid("`execution` must be a mapping of max_threads and max_memory_gb.")
+    unknown = sorted(set(map(str, body)) - _EXECUTION_KEYS)
+    if unknown:
+        raise invalid(
+            f"execution has unknown key(s) {', '.join(unknown)}; "
+            f"it takes {', '.join(sorted(_EXECUTION_KEYS))}."
+        )
+    threads = body.get("max_threads")
+    if threads is not None and not is_thread_count(threads):
+        raise invalid(
+            f"execution.max_threads must be a whole number of threads, at least 1, "
+            f"not {threads!r}."
+        )
+    memory = body.get("max_memory_gb")
+    if memory is not None and not is_memory_gb(memory):
+        raise invalid(
+            f"execution.max_memory_gb must be a finite number of GB greater than zero, "
+            f"not {memory!r}."
+        )
+    return ExecutionTotals(max_threads=threads, max_memory_gb=memory)
+
+
+def read_execution_totals(path: Path) -> ExecutionTotals:
+    """Only the `execution` section of the machine configuration at ``path``.
+
+    What the caller slots read before every managed run: a mistake elsewhere in
+    the configuration is for the stage that reads that part to report, and must
+    not stop every caller run. The file must still be readable YAML, and the
+    section valid.
+    """
+    try:
+        raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise InputValidationError(
+            f"Unable to read machine configuration {path}: {exc}",
+            code="MACHINE_CONFIG_INVALID",
+            context={"path": str(path)},
+        ) from exc
+    if raw is None:
+        return ExecutionTotals()
+    if not isinstance(raw, dict):
+        raise InputValidationError(
+            f"Machine configuration {path} is not a mapping.",
+            code="MACHINE_CONFIG_INVALID",
+            context={"path": str(path)},
+        )
+    return _execution(raw.get("execution"), Path(path))
 
 
 def _container(
@@ -763,6 +843,12 @@ def _report(path: Path | None, *, check: bool) -> int:
     print(f"references: {', '.join(sorted(config.references)) or '(none)'}")
     print(f"datasets:   {', '.join(sorted(config.datasets)) or '(none)'}")
     print(f"intervals:  {', '.join(sorted(config.intervals)) or '(none)'}")
+    budget = budget_from_totals(config.execution.max_threads, config.execution.max_memory_gb)
+    memory = "unknown" if budget.max_memory_gb is None else f"{budget.max_memory_gb:g}"
+    print(
+        f"execution: max_threads={budget.max_threads} ({budget.source['max_threads']}), "
+        f"max_memory_gb={memory} ({budget.source['max_memory_gb']})"
+    )
     if check:
         config.require_existing()
         # What `container.sh up` would mount, so --check cannot pass while up fails.

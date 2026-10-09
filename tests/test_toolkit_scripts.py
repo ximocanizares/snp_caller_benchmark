@@ -371,6 +371,12 @@ def test_run_caller_runs_the_toolkits_wrapper_and_records_it_as_before(
     recorded it -- so no earlier run stops being reusable."""
     study = _empty_study(tmp_path)
     monkeypatch.chdir(study)
+    # The run reserves a caller slot: a budget of the study's own, not this machine's.
+    monkeypatch.delenv("SNP_PIPELINE_CONFIG", raising=False)
+    (study / "config").mkdir(exist_ok=True)
+    (study / "config" / "machine.local.yaml").write_text(
+        "execution:\n  max_threads: 8\n  max_memory_gb: 16\n", encoding="utf-8"
+    )
     manifest = _giab_manifest("freebayes")
     (study / "manifest.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
     caller_provenance = {

@@ -27,12 +27,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -53,7 +54,7 @@ from snp_pipeline.errors import (
 from snp_pipeline.hipstr_config import HipstrStudyConfig, load_hipstr_study_config
 from snp_pipeline.hipstr_loci import sample_loci_paths, sha256_of, toolkit_revision
 from snp_pipeline.project_config import MachineConfig, load_machine_config
-from snp_pipeline.run_caller import acquire_caller_execution_lock
+from snp_pipeline.caller_slots import output_directory_quiet
 
 RUN_TABLE_SCHEMA_VERSION = "hipstr-ssr-matrix-runs-v1"
 RUN_TABLE_NAME = "runs.tsv"
@@ -354,6 +355,18 @@ def outcome_from_records(
     )
 
 
+@contextmanager
+def quiet_to_clear(project_root: Path, output_dir: Path) -> Iterator[None]:
+    """Hold while a leftover run directory is cleared: once no live run may write it.
+
+    A HipSTR run holds the whole caller budget while it writes, so this waits
+    for it, however long it takes; a caller slot of another directory does not
+    hold it back, and no slot is admitted while the body clears.
+    """
+    with output_directory_quiet(project_root, output_dir, timeout_seconds=math.inf):
+        yield
+
+
 def execute_matrix(
     cells: Sequence[HipstrCell],
     *,
@@ -363,17 +376,18 @@ def execute_matrix(
     force: bool,
     check_only: bool,
     results_root: Path,
-    clear_lock: Callable[[], AbstractContextManager[object]],
+    clear_lock: Callable[[Path], AbstractContextManager[object]],
     remove_tree: Callable[[Path], None] = shutil.rmtree,
     log_of: Callable[[HipstrCell], Path | None] = lambda cell: None,
     report: Callable[[str], None] = lambda line: None,
 ) -> list[CellOutcome]:
     """Decide and run each cell in order; a cell's error is that cell's failure.
 
-    `clear_lock` is the lock every HipSTR run holds while it writes its
-    directory. A directory is cleared only while holding it, and the decision
-    to clear is taken again once it is held: a run that was still writing when
-    the launcher looked may have finished by then.
+    `clear_lock(output_dir)` holds while no live run may be writing that
+    directory (`quiet_to_clear`: every HipSTR run holds the whole caller budget
+    while it writes). A directory is cleared only inside it, and the decision
+    to clear is taken again once inside: a run that was still writing when the
+    launcher looked may have finished by then.
     """
     outcomes: list[CellOutcome] = []
     for index, cell in enumerate(cells, start=1):
@@ -432,7 +446,7 @@ def _execute_cell(
     force: bool,
     check_only: bool,
     results_root: Path,
-    clear_lock: Callable[[], AbstractContextManager[object]],
+    clear_lock: Callable[[Path], AbstractContextManager[object]],
     remove_tree: Callable[[Path], None],
     log_of: Callable[[HipstrCell], Path | None],
     report: Callable[[str], None],
@@ -447,7 +461,7 @@ def _execute_cell(
             cell=cell, action=decision.action, reason=decision.reason, status="planned"
         )
     if decision.action in {"retry", "replace"}:
-        with clear_lock():
+        with clear_lock(cell.output_dir):
             decision = _decide(
                 cell, fingerprint=fingerprint, force=force, container_running=container_running
             )
@@ -713,13 +727,8 @@ def main(argv: list[str] | None = None) -> int:
                     context={"run_id": cell.run_id},
                 ) from exc
 
-        @contextmanager
-        def clear_lock():
-            lock, _path, _wait = acquire_caller_execution_lock(project_root)
-            try:
-                yield
-            finally:
-                lock.close()
+        def clear_lock(output_dir: Path) -> AbstractContextManager[object]:
+            return quiet_to_clear(project_root, output_dir)
 
         def log_of(cell: HipstrCell) -> Path:
             return log_dir / f"{cell.run_id}.log"

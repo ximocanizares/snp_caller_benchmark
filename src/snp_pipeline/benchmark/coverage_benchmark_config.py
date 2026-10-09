@@ -45,6 +45,7 @@ from snp_pipeline.benchmark.stratifications import (
     subtract_intervals,
 )
 from snp_pipeline.benchmark.trio import DEFAULT_TRIO, Trio, trio_from_mapping
+from snp_pipeline.resources import is_memory_gb, is_thread_count
 from snp_pipeline.errors import InputValidationError, PipelineError
 from snp_pipeline.project_config import MachineConfig
 
@@ -64,7 +65,10 @@ TOP_LEVEL_KEYS = (
     "outputs",
 )
 DOWNSAMPLED_KEYS = ("coverages", "seeds")
-CALLER_SETTING_KEYS = ("params", "caller_args")
+CALLER_SETTING_KEYS = ("params", "caller_args", "resources")
+# A caller's optional resources: what each of its manifests declares, and so
+# the caller slot each of its runs reserves.
+CALLER_RESOURCE_KEYS = ("threads", "memory_gb")
 # Keys that mark a machine configuration, which a run config never has.
 MACHINE_CONFIG_KEYS = frozenset({"machine", "roots", "references", "datasets"})
 OUTPUT_KEYS = ("tables_directory", "matrix")
@@ -100,8 +104,9 @@ class CoverageBenchmarkConfig:
     # accuracy row carries. Optional, the GIAB Ashkenazi trio when left out.
     trio: Trio = DEFAULT_TRIO
     # Per caller, the params and caller_args of the manifests
-    # run_coverage_robustness_callers.py writes; None when the run config
-    # leaves them to that runner's own (its DEFAULT_CALLER_SETTINGS).
+    # run_coverage_robustness_callers.py writes, and their resources when the
+    # run config gives them; None when the run config leaves them to that
+    # runner's own (its DEFAULT_CALLER_SETTINGS).
     caller_settings: Mapping[str, Mapping[str, Any]] | None = None
     # The machine configuration's interval every sample is called over; None
     # when the run config names none, and each sample is called over its own
@@ -257,7 +262,8 @@ def _trio(raw: Mapping, *, path: Path) -> Trio:
 def _caller_settings(
     raw: Mapping, callers: Sequence[str], *, path: Path
 ) -> dict[str, dict[str, Any]] | None:
-    """Each caller's manifest params and caller_args, or None when not given.
+    """Each caller's manifest params, caller_args and optional resources, or None
+    when not given.
 
     Given, the block covers every caller of the run config and no other, as a
     repeatability run config's does: a setting for a caller that is not run is
@@ -295,7 +301,31 @@ def _caller_settings(
                 path, f"{field}.caller_args", f"must be a list of strings, not {caller_args!r}."
             )
         settings[caller] = {"params": dict(params), "caller_args": list(caller_args)}
+        if "resources" in entry:
+            settings[caller]["resources"] = _caller_resources(
+                entry["resources"], path=path, field=f"{field}.resources"
+            )
     return settings
+
+
+def _caller_resources(value: object, *, path: Path, field: str) -> dict[str, Any]:
+    """A caller's ``resources``: both its threads and its memory, or neither."""
+    if not isinstance(value, dict):
+        raise _invalid(path, field, f"must be a mapping of threads and memory_gb, not {value!r}.")
+    _refuse_unknown(value, CALLER_RESOURCE_KEYS, path=path, prefix=field)
+    threads = _required(value, "threads", path=path, prefix=field)
+    if not is_thread_count(threads):
+        raise _invalid(
+            path, f"{field}.threads", f"must be a whole number of threads, at least 1, not "
+            f"{threads!r}."
+        )
+    memory_gb = _required(value, "memory_gb", path=path, prefix=field)
+    if not is_memory_gb(memory_gb):
+        raise _invalid(
+            path, f"{field}.memory_gb", f"must be a finite number of GB greater than zero, "
+            f"not {memory_gb!r}."
+        )
+    return {"threads": threads, "memory_gb": memory_gb}
 
 
 def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig:

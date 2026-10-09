@@ -806,16 +806,17 @@ def _succeeded_cell(tmp_path: Path, *, recorded_intervals_bed: str | None):
     return output_dir
 
 
-def _job(output_dir: Path, intervals_bed: Path):
+def _job(output_dir: Path, intervals_bed: Path, *, caller: str = "gatk", command=None):
     return RUNNER.CallerJob(
         sample_id="HG003",
-        caller="gatk",
+        caller=caller,
         coverage=5.0,
         seed=42,
         manifest_path=output_dir / "manifest.yaml",
         output_dir=output_dir,
-        command=("run_gatk.sh",),
+        command=command or (f"run_{caller}.sh",),
         intervals_bed=intervals_bed,
+        launch_log=output_dir.parent / "logs" / f"{caller}.launch.log",
     )
 
 
@@ -882,3 +883,332 @@ def test_a_written_job_carries_the_bed_its_manifest_calls_over(tmp_path: Path, m
     manifest = yaml.safe_load(job.manifest_path.read_text(encoding="utf-8"))
     assert job.intervals_bed == machine.interval("autosomes")
     assert manifest["inputs"]["intervals_bed"] == str(job.intervals_bed)
+
+
+def test_a_written_job_logs_its_launch_beside_its_manifests(tmp_path: Path, machine) -> None:
+    """Under the run root's logs/, never inside the output directory the
+    wrapper's reuse check reads."""
+    (job,) = RUNNER.write_jobs(
+        machine=machine,
+        dataset="giab_trio",
+        samples=["HG004"],
+        callers=["gatk"],
+        coverages=[30.0],
+        seeds=[42],
+        force=False,
+        threads=2,
+        caller_settings=RUNNER.DEFAULT_CALLER_SETTINGS,
+        calling_beds={"HG004": confident_bed(machine, "HG004")},
+    )
+
+    root = RUNNER.result_root(machine, 30.0, 42)
+    assert job.launch_log == root / "logs" / "HG004" / "gatk.launch.log"
+    assert job.output_dir not in job.launch_log.parents
+
+
+# -- per-caller resources ----------------------------------------------------------------
+
+
+def test_a_caller_s_resources_are_its_manifests_and_its_threads(tmp_path: Path, machine) -> None:
+    config = run_config(
+        tmp_path,
+        samples=["HG003"],
+        callers=["freebayes", "deepvariant"],
+        downsampled={"coverages": [5], "seeds": [42]},
+        caller_settings={
+            "freebayes": {
+                "params": DEFAULT_PARAMS,
+                "caller_args": ["--min-alternate-count=2"],
+                "resources": {"threads": 1, "memory_gb": 6},
+            },
+            "deepvariant": {
+                "params": {**DEFAULT_PARAMS, "model_type": "WGS", "emit_gvcf": True},
+                "caller_args": ["--num_shards={threads}"],
+                "resources": {"threads": 16, "memory_gb": 48.5},
+            },
+        },
+    )
+
+    assert run_main(config, machine, "--threads", "6") == 0
+
+    manifests = written_manifests(machine)
+    freebayes = manifests["coverage_5x.seed42/manifests/HG003/freebayes.yaml"]
+    assert freebayes["resources"] == {"threads": 1, "memory_gb": 6}
+    deepvariant = manifests["coverage_5x.seed42/manifests/HG003/deepvariant.yaml"]
+    assert deepvariant["resources"] == {"threads": 16, "memory_gb": 48.5}
+    # {threads} is the caller's own threads, not --threads.
+    assert deepvariant["caller_args"] == ["--num_shards=16"]
+
+
+def test_caller_settings_without_resources_write_today_s_manifest_byte_for_byte(
+    tmp_path: Path, machine
+) -> None:
+    config = run_config(
+        tmp_path, samples=["HG003"], callers=["deepvariant"],
+        downsampled={"coverages": [5], "seeds": [42]},
+        caller_settings={"deepvariant": RUNNER.DEFAULT_CALLER_SETTINGS["deepvariant"]},
+    )
+
+    assert run_main(config, machine, "--threads", "6") == 0
+
+    written = machine.results_root / "coverage_5x.seed42/manifests/HG003/deepvariant.yaml"
+    assert written.read_text(encoding="utf-8") == TODAY_S_MANIFEST.format(root=tmp_path)
+
+
+# -- --jobs: cells in parallel -----------------------------------------------------------
+
+# A wrapper that stamps when it starts and ends, and waits -- up to a limit --
+# until as many cells have started as are meant to overlap: run in parallel it
+# returns at once; run one after another it reaches the limit, and its stamps
+# do not overlap its partner's.
+FAKE_WRAPPER = """#!{python}
+import sys, time
+from pathlib import Path
+
+arguments = sys.argv[1:]
+output_dir = Path(arguments[arguments.index("--output-dir") + 1])
+name = output_dir.name
+stamps = Path({stamps!r})
+stamps.mkdir(parents=True, exist_ok=True)
+(stamps / f"{{name}}.start").write_text(repr(time.time()))
+print(f"stdout of {{name}}", flush=True)
+print(f"stderr of {{name}}", file=sys.stderr, flush=True)
+deadline = time.time() + {limit}
+while time.time() < deadline and len(list(stamps.glob("*.start"))) < {together}:
+    time.sleep(0.02)
+(stamps / f"{{name}}.end").write_text(repr(time.time()))
+sys.exit(3 if name in {failing!r} else 0)
+"""
+
+
+def _fake_wrapper(tmp_path: Path, *, failing=(), together: int = 2, limit: float = 5.0) -> Path:
+    path = tmp_path / "fake_wrapper.py"
+    path.write_text(
+        FAKE_WRAPPER.format(
+            python=sys.executable,
+            stamps=str(tmp_path / "stamps"),
+            limit=limit,
+            together=together,
+            failing=tuple(failing),
+        ),
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return path
+
+
+def _stamps(tmp_path: Path, name: str) -> tuple[float, float]:
+    stamps = tmp_path / "stamps"
+    return (
+        float((stamps / f"{name}.start").read_text()),
+        float((stamps / f"{name}.end").read_text()),
+    )
+
+
+def _cells(tmp_path: Path, wrapper: Path, names: list[str]):
+    bed = tmp_path / "HG003.bed"
+    bed.write_text("chr1\t0\t10\n", encoding="utf-8")
+    jobs = []
+    for name in names:
+        output_dir = tmp_path / "out" / name
+        jobs.append(
+            _job(
+                output_dir,
+                bed,
+                caller=name,
+                command=(str(wrapper), "--manifest", "m.yaml", "--output-dir", str(output_dir)),
+            )
+        )
+    return jobs
+
+
+def test_one_job_at_a_time_runs_as_it_always_has(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Same order, same lines, output on the terminal, and the first failure stops it."""
+    import subprocess
+
+    ran: list[tuple[str, ...]] = []
+
+    def run(command, check=False):
+        # As subprocess.run does: a failure raises only when asked to check.
+        ran.append(command)
+        returncode = 2 if command[0] == "run_gatk.sh" else 0
+        if check and returncode:
+            raise subprocess.CalledProcessError(returncode, command)
+        return subprocess.CompletedProcess(command, returncode)
+
+    monkeypatch.setattr(RUNNER.subprocess, "run", run)
+    bed = tmp_path / "HG003.bed"
+    bed.write_text("chr1\t0\t10\n", encoding="utf-8")
+    jobs = [
+        _job(tmp_path / "out" / name, bed, caller=name)
+        for name in ("freebayes", "gatk", "deepvariant")
+    ]
+
+    with pytest.raises(subprocess.CalledProcessError):
+        RUNNER.run_jobs(jobs, skip_existing_success=False, parallel_jobs=1)
+
+    assert ran == [("run_freebayes.sh",), ("run_gatk.sh",)]
+    assert capsys.readouterr().out == "RUN run_freebayes.sh\nRUN run_gatk.sh\n"
+    assert not any(job.launch_log.exists() for job in jobs)
+
+
+def test_two_jobs_run_cells_at_once_and_carry_on_past_a_failure(tmp_path: Path, capsys) -> None:
+    wrapper = _fake_wrapper(tmp_path, failing=("second",))
+    jobs = _cells(tmp_path, wrapper, ["first", "second", "third"])
+
+    summary = RUNNER.run_jobs(jobs, skip_existing_success=False, parallel_jobs=2)
+
+    first, second = _stamps(tmp_path, "first"), _stamps(tmp_path, "second")
+    assert first[0] < second[1] and second[0] < first[1], "the first two cells did not overlap"
+    # The failure stopped nothing: the third cell ran after it.
+    assert _stamps(tmp_path, "third")[0] > 0
+    assert [job.caller for job in summary.succeeded] == ["first", "third"]
+    assert [job.caller for job in summary.failed] == ["second"]
+    out = capsys.readouterr().out
+    run_lines = [line for line in out.splitlines() if line.startswith("RUN ")]
+    assert [line.split()[1] for line in run_lines] == ["first", "second", "third"]
+    assert "DONE first HG003 5x seed42" in out and "DONE third HG003 5x seed42" in out
+    assert "FAILED second HG003 5x seed42 exit 3" in out
+    # Each cell's own output in its own log, not interleaved on the terminal.
+    for job in jobs:
+        log = job.launch_log.read_text(encoding="utf-8")
+        assert f"stdout of {job.caller}" in log and f"stderr of {job.caller}" in log
+        assert f"stdout of {job.caller}" not in out
+
+
+def test_parallel_cells_still_skip_and_rerun_by_the_recorded_regions(
+    tmp_path: Path, capsys
+) -> None:
+    wrapper = _fake_wrapper(tmp_path, together=1)
+    (done, again) = _cells(tmp_path, wrapper, ["done", "again"])
+    import json
+
+    for job, recorded in ((done, done.intervals_bed), (again, tmp_path / "other.bed")):
+        job.output_dir.mkdir(parents=True)
+        (job.output_dir / "exit_status.json").write_text(json.dumps({"success": True}))
+        (job.output_dir / "run_metadata.json").write_text(
+            json.dumps({"inputs": {"intervals_bed": {"path": str(recorded)}}})
+        )
+
+    summary = RUNNER.run_jobs([done, again], skip_existing_success=True, parallel_jobs=2)
+
+    out = capsys.readouterr().out
+    assert "SKIP done HG003 5x seed42" in out
+    assert "RERUN again HG003 5x seed42" in out and "DONE again HG003 5x seed42" in out
+    assert [job.caller for job in summary.skipped] == ["done"]
+    assert [job.caller for job in summary.succeeded] == ["again"]
+    assert not (tmp_path / "stamps" / "done.start").exists()
+
+
+def test_with_jobs_a_failed_cell_fails_the_run_with_a_summary(
+    tmp_path: Path, machine, monkeypatch, capsys
+) -> None:
+    from snp_pipeline.toolkit_scripts import ToolkitScript
+
+    wrapper = _fake_wrapper(tmp_path, failing=("HG004",), together=1)
+    monkeypatch.setattr(
+        RUNNER, "caller_wrapper", lambda caller: ToolkitScript(name=wrapper.name, path=wrapper)
+    )
+    config = run_config(
+        tmp_path, callers=["gatk"], downsampled={"coverages": [5], "seeds": [42]}
+    )
+
+    status = RUNNER.main(
+        [
+            "--config", str(config), "--machine-config", str(machine.path),
+            "--no-prepare-alignments", "--jobs", "2",
+        ]
+    )
+
+    assert status == 1
+    out = capsys.readouterr().out
+    failed_dir = RUNNER.result_root(machine, 5.0, 42) / "gatk" / "HG004"
+    assert "1 succeeded, 0 skipped, 1 failed" in out
+    assert f"gatk HG004 5x seed42: {failed_dir}" in out
+
+
+def test_jobs_must_be_at_least_one(tmp_path: Path, machine) -> None:
+    config = run_config(tmp_path)
+
+    with pytest.raises(SystemExit):
+        RUNNER.main(
+            ["--config", str(config), "--machine-config", str(machine.path), "--jobs", "0"]
+        )
+
+
+def test_a_cell_whose_wrapper_cannot_start_fails_alone(tmp_path: Path, capsys) -> None:
+    wrapper = _fake_wrapper(tmp_path, together=1)
+    broken = tmp_path / "not_executable.sh"
+    broken.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    broken.chmod(0o644)
+    jobs = _cells(tmp_path, wrapper, ["first", "broken", "third"])
+    jobs[1] = _job(
+        jobs[1].output_dir, jobs[1].intervals_bed, caller="broken",
+        command=(str(broken), "--output-dir", str(jobs[1].output_dir)),
+    )
+
+    summary = RUNNER.run_jobs(jobs, skip_existing_success=False, parallel_jobs=2)
+
+    assert [job.caller for job in summary.succeeded] == ["first", "third"]
+    assert [job.caller for job in summary.failed] == ["broken"]
+    assert "FAILED broken HG003 5x seed42 could not start" in capsys.readouterr().out
+
+
+def test_an_unexpected_error_in_one_cell_is_that_cell_s_failure(
+    tmp_path: Path, capsys
+) -> None:
+    """A cell whose record cannot be read, or whose log cannot be opened, fails
+    alone; it never cancels the others."""
+    wrapper = _fake_wrapper(tmp_path, together=1)
+    jobs = _cells(tmp_path, wrapper, ["unreadable", "unloggable", "fine"])
+    jobs[0].output_dir.mkdir(parents=True)
+    (jobs[0].output_dir / "exit_status.json").write_text("{not json", encoding="utf-8")
+    # A file where the log's directory would go.
+    jobs[1].launch_log.parent.parent.mkdir(parents=True, exist_ok=True)
+    jobs[1].launch_log.parent.write_text("in the way", encoding="utf-8")
+    jobs[2] = _job(
+        jobs[2].output_dir, jobs[2].intervals_bed, caller="fine", command=jobs[2].command
+    )
+    object.__setattr__(jobs[2], "launch_log", tmp_path / "fine_logs" / "fine.launch.log")
+
+    summary = RUNNER.run_jobs(jobs, skip_existing_success=True, parallel_jobs=2)
+
+    assert [job.caller for job in summary.failed] == ["unreadable", "unloggable"]
+    assert [job.caller for job in summary.succeeded] == ["fine"]
+    out = capsys.readouterr().out
+    assert "FAILED unreadable HG003 5x seed42" in out
+    assert "FAILED unloggable HG003 5x seed42" in out
+    assert "1 succeeded, 0 skipped, 2 failed" in out
+
+
+def test_two_sittings_append_to_one_launch_log(tmp_path: Path) -> None:
+    wrapper = _fake_wrapper(tmp_path, together=1)
+    jobs = _cells(tmp_path, wrapper, ["first", "second"])
+
+    RUNNER.run_jobs(jobs, skip_existing_success=False, parallel_jobs=2)
+    RUNNER.run_jobs(jobs, skip_existing_success=False, parallel_jobs=2)
+
+    log = jobs[0].launch_log.read_text(encoding="utf-8")
+    assert log.count("=== ") == 2
+    assert log.count("stdout of first") == 2
+
+
+def test_an_interrupted_sitting_still_prints_its_summary(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    wrapper = _fake_wrapper(tmp_path, together=1)
+    jobs = _cells(tmp_path, wrapper, ["first", "second", "third"])
+    real = RUNNER._skips
+
+    def interrupt_at_the_third(job, **options):
+        if job.caller == "third":
+            raise KeyboardInterrupt
+        return real(job, **options)
+
+    monkeypatch.setattr(RUNNER, "_skips", interrupt_at_the_third)
+
+    with pytest.raises(KeyboardInterrupt):
+        RUNNER.run_jobs(jobs, skip_existing_success=False, parallel_jobs=2)
+
+    out = capsys.readouterr().out
+    assert "Cells: 2 succeeded, 0 skipped, 0 failed of 2." in out

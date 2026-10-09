@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from snp_pipeline.errors import InputValidationError, PipelineError
+from snp_pipeline.resources import is_memory_gb, is_thread_count
 from snp_pipeline.toolkit_scripts import caller_wrapper
 
 
@@ -137,21 +138,18 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
             code="MANIFEST_FIELD_INVALID",
             context={"field": "resources"},
         )
-    threads = resources.get("threads", 1)
-    if type(threads) is not int or threads < 1:
+    # Both required: they size the caller slot the run reserves.
+    threads = resources.get("threads")
+    if not is_thread_count(threads):
         raise InputValidationError(
             "resources.threads must be an integer greater than zero.",
             code="RESOURCE_THREADS_INVALID",
             context={"field": "resources.threads", "value": threads},
         )
     memory_gb = resources.get("memory_gb")
-    if (
-        isinstance(memory_gb, bool)
-        or not isinstance(memory_gb, (int, float))
-        or memory_gb <= 0
-    ):
+    if not is_memory_gb(memory_gb):
         raise InputValidationError(
-            "resources.memory_gb must be a number greater than zero.",
+            "resources.memory_gb must be a finite number greater than zero.",
             code="RESOURCE_MEMORY_INVALID",
             context={"field": "resources.memory_gb", "value": memory_gb},
         )
@@ -204,8 +202,9 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
             },
         )
 
-    # Optional, true when absent: whether the run takes the study's global
-    # caller lock (run_caller.acquire_caller_execution_lock).
+    # Optional, true when absent: whether the run reserves a caller slot of the
+    # study's budget (snp_pipeline.caller_slots); false runs beside everything.
+    # The name is the one manifests on disk already use.
     execution_lock = runtime.get("execution_lock", True)
     if type(execution_lock) is not bool:
         raise InputValidationError(
