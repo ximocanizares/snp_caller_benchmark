@@ -1561,6 +1561,10 @@ def _(
             "loci": (_entry.get("kept") or {}).get("rows"),
             "typed_by_pop_var_caller_commit": _entry.get("pop_var_caller_commit"),
             "pop_var_caller_binary_sha256": _entry.get("pop_var_caller_binary_sha256"),
+            # The header's own tool: pop_var_caller_exp type-regions for
+            # hipstr-loci-v3, the main binary's type-regions for v2.
+            "typed_by": _entry.get("type_regions_tool") or "not recorded",
+            "type_regions_window_bp": _entry.get("type_regions_window_bp"),
             "repeat_catalog_sha256": (_entry.get("repeat_catalog") or {}).get("sha256"),
             "reference_fasta_sha256": _entry.get("reference_fasta_sha256"),
             "regions_bed": (_entry.get("regions_bed") or {}).get("path"),
@@ -1589,9 +1593,20 @@ def _(
     _run_config = _manifest.get("run_config") or {}
     _normalization = _rules.get("normalization") or {}
     _catalogs = sorted(
-        {str((_entry.get("repeat_catalog") or {}).get("sha256")) for _entry in _loci.values()}
+        {
+            str(_entry["repeat_catalog"].get("sha256"))
+            for _entry in _loci.values()
+            if _entry.get("repeat_catalog")
+        }
     )
     _typed_by = sorted({str(_entry.get("pop_var_caller_commit")) for _entry in _loci.values()})
+    _typing_binaries = sorted(
+        {
+            f"{_entry.get('type_regions_tool') or 'tool not recorded'} "
+            f"(binary sha256 {_entry.get('pop_var_caller_binary_sha256')})"
+            for _entry in _loci.values()
+        }
+    )
     _facts = [
         f"Generated: `{_manifest.get('generated_utc')}` on machine "
         f"`{(_manifest.get('machine') or {}).get('id')}`",
@@ -1605,7 +1620,8 @@ def _(
         f"`{_joined(_hipstr.get('image_digests'), '-')}`",
         f"{tool_label('pop_var_caller')}: called at commit "
         f"`{_joined(_pop.get('tool_versions'))}`; loci "
-        f"typed at commit `{_joined(_typed_by)}`; repeat catalog sha256 `{_joined(_catalogs)}`",
+        f"typed at commit `{_joined(_typed_by)}` by `{_joined(_typing_binaries)}`"
+        + (f"; repeat catalog sha256 `{_joined(_catalogs)}`" if _catalogs else ""),
         f"Normalization: `{' '.join(_normalization.get('command') or [])}`, checked against "
         f"{_normalization.get('checked_against')}",
         "Tools measured: `"

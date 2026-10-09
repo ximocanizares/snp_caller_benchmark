@@ -21,8 +21,8 @@ own project and imports this one.
 - **Canonical tables**, versioned and with machine-readable sidecars.
   Dashboards read those tables and nothing else.
 - **SSR genotyping with HipSTR** (`snp_pipeline.hipstr_loci`, `.hipstr`,
-  `.hipstr_matrix`) over the loci Pop_var_caller types itself, from HipSTR's
-  own image pinned by digest, for a locus-by-locus SSR comparison. HipSTR is
+  `.hipstr_matrix`) over the loci `pop_var_caller_exp type-regions` types, from
+  HipSTR's own image pinned by digest, for a locus-by-locus SSR comparison. HipSTR is
   not a SNP caller: it stays out of the caller interface and the SNP tables.
   `config/hipstr_ssr_genotyping.example.yaml` documents every setting.
 - **An SSR benchmark** (`snp_pipeline.ssr_benchmark`, `marimo/ssr_dashboard.py`):
@@ -160,7 +160,8 @@ rather than guesses; a missing configuration is an error that says what to do.
 
 The configuration has `roots` (`source`, `data`, `results`, which `${source}`,
 `${data}` and `${results}` expand to), `references` (each a `fasta`, optional
-`fai`, `repeat_catalog` and `vcfeval_sdf`), `intervals` (region files by
+`fai` and `vcfeval_sdf`, and an optional `repeat_catalog` that nothing reads but
+`--check` still requires to exist when declared), `intervals` (region files by
 name), `datasets` (per-sample files and path `templates`), an optional
 `container` section of what the development container mounts, and an optional
 `execution` section, the budget of threads and memory managed caller runs

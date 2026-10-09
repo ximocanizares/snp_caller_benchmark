@@ -8,7 +8,13 @@ per-locus explanation switched on, and classifies each error site.
 evidence with `inspect-psp`, and the caller's current branch has neither. It
 asks the binary's `--help` first and refuses (`TRACE_CALLER_CLI_UNSUPPORTED`)
 until it is adapted to the caller's current command line. It also reads the
-typed regions of the HipSTR loci build, which is parked too.
+typed regions of the HipSTR loci build, which now come from
+`pop_var_caller_exp type-regions` (`hipstr-loci-v3`). Its cross-check of those
+regions against the caller's own walk reads report lines the current caller
+no longer prints, so unparking it needs that check adapted too. It also still
+passes the run's own `intervals_bed` as the loci regions (the v2 equality, not
+v3's containment) and still requires the run to have been handed a
+`repeat_catalog`, which no current caller run is.
 
 ## Inputs
 

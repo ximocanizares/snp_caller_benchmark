@@ -1,7 +1,8 @@
-# SSR benchmark: length genotypes of Pop_var_caller's SSR loci, by HipSTR and
-# by the small-variant callers, against a small-variant truth set; and the
-# callers' own hap.py accuracy split by the typed-regions stratum a variant
-# falls in. Tables for marimo/ssr_dashboard.py.
+# SSR benchmark: length genotypes of the SSR loci pop_var_caller_exp
+# type-regions types, by HipSTR and by the small-variant callers, against a
+# small-variant truth set; and the callers' own hap.py accuracy inside the loci
+# regions, split by the typed-regions stratum a variant falls in. Tables for
+# marimo/ssr_dashboard.py.
 #
 # The file names no data path. Samples, their BEDs and truth VCFs, and the
 # reference come from the machine's configuration (config/machine.local.yaml)
@@ -16,7 +17,7 @@
 # --allow-partial to build from the runs there are, and the manifest, the
 # tables and the dashboard say the build is partial.
 
-schema_version: ssr-benchmark-config-v2
+schema_version: ssr-benchmark-config-v3
 
 # The study's coverage benchmark run config, relative to this file. Its
 # full_coverage block says where the full-coverage runs are; this config's
@@ -26,21 +27,37 @@ results_layout: coverage_benchmark.example.yaml
 study:
   id: giab_trio_ssr_benchmark
   description: >-
-    Length genotypes of the GIAB trio's SSR loci (Pop_var_caller type-regions
-    ssr_locus rows inside each sample's BED) by HipSTR and four small-variant
-    callers, against GIAB v4.2.1, at full coverage and downsampled.
+    Length genotypes of the GIAB trio's SSR loci (pop_var_caller_exp
+    type-regions ssr_locus rows inside each sample's loci regions) by HipSTR and
+    four small-variant callers, against GIAB v4.2.1, at full coverage and
+    downsampled.
 
 # A dataset of the machine config, and the per-sample fields read from it.
 dataset: giab_trio
 samples: [HG002, HG003, HG004]
-# The BED the callers ran over and the loci were typed over; every caller
-# run and every hap.py run must name this same file.
-regions_field: confident_bed
+# The regions whose loci are typed, genotyped and benchmarked: exactly one of
+#   sample_field: a per-sample field of the dataset (each sample its own BED), or
+#   interval:     a region file of the machine configuration's intervals (one BED
+#                 for every sample), as the coverage run config's calling_regions.
+# They must be the loci regions the loci were built over (the HipSTR
+# genotyping config's loci_regions; the loci manifest pins the BED's sha256).
+#
+# The regions the callers called over are not restated here. Each caller run
+# records its own (run_metadata.json inputs.intervals_bed; the coverage run
+# config's calling_regions decides it), and each hap.py run its fp_bedfile. The
+# build refuses, counting the bases left out, unless the loci regions lie inside
+# both for every run, and inside the truth's confident regions below. hap.py's
+# accuracy by stratum then counts its records inside the loci regions only.
+#
+# (ssr-benchmark-config-v2 configs are still read: their regions_field names one
+# BED that is at once the loci regions, every caller's BED and hap.py's.)
+loci_regions:
+  sample_field: confident_bed
 truth:
   vcf_field: truth_vcf
-  # The truth's own confident regions. Every interval of regions_field must lie
-  # inside them: a locus no truth record touches reads as the reference only
-  # where the truth set vouches for the reference.
+  # The truth's own confident regions. The loci regions must lie inside them:
+  # a locus no truth record touches reads as the reference only where the truth
+  # set vouches for the reference.
   confident_bed_field: noinconsistent_bed
   # How the truth set is named in the tables and on the dashboard.
   label: GIAB v4.2.1

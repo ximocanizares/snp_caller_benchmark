@@ -228,11 +228,12 @@ carries an `M5` on every `@SQ`, and the reference's `.fai` must list the same
 contigs in the same order. Without `--pileup-arg`/`caller_args` the caller runs
 with its own defaults (BAQ and the DUST filter on, `--min-qual 30`).
 
-The HipSTR loci build (`type-regions`) and the INDEL error trace
-(`call-from-psps --explain-loci`, `inspect-psp`) use subcommands the current
-branch does not have. Both ask the binary's `--help` first and refuse
-(`HIPSTR_LOCI_CALLER_CLI_UNSUPPORTED`, `TRACE_CALLER_CLI_UNSUPPORTED`) before
-running anything.
+The INDEL error trace (`call-from-psps --explain-loci`, `inspect-psp`) uses
+subcommands the current branch does not have. It asks the binary's `--help`
+first and refuses (`TRACE_CALLER_CLI_UNSUPPORTED`) before running anything.
+The HipSTR loci build runs `type-regions` of the caller's experimental second
+binary, `pop_var_caller_exp`, and checks that binary's `--help` the same way
+(`HIPSTR_LOCI_CALLER_CLI_UNSUPPORTED`; [ssr_hipstr.md](ssr_hipstr.md)).
 
 ### GLnexus
 
@@ -250,9 +251,10 @@ the reference alone, and has no `repeat-catalog` subcommand. Its SSR pipeline
 builds its own catalog with `ssr-catalog`, which the toolkit does not run.
 
 `references.<name>.repeat_catalog` stays an optional key of the machine
-configuration, read only by the HipSTR loci build ([ssr_hipstr.md](ssr_hipstr.md)).
-That build is parked: it needs pop_var_caller's `type-regions`, which the
-current branch does not have.
+configuration, so a configuration that declares one still loads, and
+`project_config --check` still requires a declared one to exist. No stage reads
+it. The HipSTR loci build, which used to, now runs `pop_var_caller_exp
+type-regions`, which scans the reference itself ([ssr_hipstr.md](ssr_hipstr.md)).
 
 ## Checking contig compatibility
 

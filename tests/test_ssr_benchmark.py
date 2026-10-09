@@ -12,6 +12,7 @@ from __future__ import annotations
 import csv
 import gzip
 import hashlib
+import io
 import json
 import os
 import random
@@ -214,10 +215,14 @@ def test_another_layout_moves_the_full_coverage_runs_the_build_reads(
 
 
 def test_the_example_config_loads() -> None:
+    from snp_pipeline.project_config import RegionSource
+
     example = Path(__file__).resolve().parents[1] / "config" / "ssr_benchmark.example.yaml"
     config = load_ssr_benchmark_config(example)
     assert config.tools[0] == "hipstr"
     assert len(config.cells) == 1 + 6 * 3
+    assert config.schema_version == "ssr-benchmark-config-v3"
+    assert config.loci_regions == RegionSource(sample_field="confident_bed")
 
 
 # -- readers ----------------------------------------------------------------------------
@@ -643,6 +648,7 @@ def identity_normalizer(path: Path) -> str:
 
 
 def build(study: Study, **kwargs):
+    kwargs.setdefault("study_root", study.root)
     return build_ssr_benchmark(
         load_ssr_benchmark_config(study.config_path),
         load_machine_config(study.machine_path),
@@ -1019,3 +1025,835 @@ def test_the_cli_help_names_the_schema_version_the_loader_takes(capsys) -> None:
         ssr_main(["--help"])
 
     assert CONFIG_SCHEMA_VERSION in capsys.readouterr().out
+
+
+# -- v2 configs build what they built before ------------------------------------------------
+
+# Each table of the v2 fixture study, as the build wrote it before v3 existed, with
+# the temporary directory spelled <tmp> and the checksums of the fixture's gzip
+# files -- whose header carries the second they were written -- masked. A v2
+# config's single regions field still means both the loci regions and the
+# calling regions, and its strata still sum to hap.py's whole summary, so not
+# one other byte may move.
+V2_GOLDEN_TABLE_SHA256 = {
+    "ssr_loci.tsv": "a4ae3ba628410709b884671a41adeaae9efe106b5031ec8baeed941fc4358b19",
+    "ssr_typed_region_summary.tsv": (
+        "fe3871b71e37c9fc55b3749e666866a497eb9bc9e46f63d1c2b38b10bdc4673e"
+    ),
+    "ssr_input_runs.tsv": "da3babacdd2131d551d19ea65d0bc175745a65253c6334aecce6525fdcf54ed0",
+    "ssr_truth_genotypes.tsv": "585c4b85cfae899633ba8a245f671f34c14caf8ac206064825a072385670199d",
+    "ssr_locus_genotypes.tsv": "68b886736ca7c62942cce6a2fc8c2fd684648dbca1c0652e726638a191c0d48a",
+    "ssr_truth_concordance_summary.tsv": (
+        "877a2ecb08e8c0a45189d82a95b02fb8a8b5073ad12168fbe0a74db9c29175fe"
+    ),
+    "ssr_coverage_consistency_summary.tsv": (
+        "e562711bfae051cfe5eadbda4031ca236638a276dc9fa73350c7dfacdc53ca31"
+    ),
+    "ssr_tool_concordance_summary.tsv": (
+        "b851774c54ed6dabb6aaaf884628fa648576f0a30fbbee807f7ff1e7bdd61edc"
+    ),
+    "ssr_small_variant_accuracy_by_stratum.tsv": (
+        "a92d09c07534b0f04636f71856d6543fab66da5e5c552b8184cff084005ced77"
+    ),
+}
+# Columns holding the sha256 of a gzip file the fixture wrote: not the build's.
+FIXTURE_TIME_DEPENDENT_COLUMNS = ("genotype_vcf_sha256", "happy_vcf_sha256")
+
+
+def table_bytes(
+    study: Study, tmp_path: Path, *, also_masked: dict[str, str] | None = None
+) -> dict[str, bytes]:
+    """Every table as written, with the temporary directory spelled <tmp> and
+    the checksums of the fixture's gzip files masked; ``also_masked`` masks a
+    further column of one table (filename -> column)."""
+    tables = {}
+    for spec in SSR_TABLES.values():
+        text = (study.tables / spec.filename).read_text(encoding="utf-8")
+        rows = list(csv.reader(io.StringIO(text.replace(str(tmp_path), "<tmp>")), delimiter="\t"))
+        hidden = set(FIXTURE_TIME_DEPENDENT_COLUMNS)
+        if also_masked and spec.filename in also_masked:
+            hidden.add(also_masked[spec.filename])
+        masked = [i for i, name in enumerate(rows[0]) if name in hidden]
+        out = io.StringIO()
+        writer = csv.writer(out, delimiter="\t", lineterminator="\n")
+        for number, row in enumerate(rows):
+            writer.writerow(
+                "<sha256>" if number and index in masked and value else value
+                for index, value in enumerate(row)
+            )
+        tables[spec.filename] = out.getvalue().encode("utf-8")
+    return tables
+
+
+def test_a_v2_config_builds_the_tables_it_built_before(tmp_path: Path) -> None:
+    study = write_study(tmp_path)
+    assert load_ssr_benchmark_config(study.config_path).schema_version == "ssr-benchmark-config-v2"
+
+    build(study)
+
+    assert {
+        name: hashlib.sha256(content).hexdigest()
+        for name, content in table_bytes(study, tmp_path).items()
+    } == V2_GOLDEN_TABLE_SHA256
+
+
+# -- v3: the loci regions apart from the calling regions --------------------------------------
+
+V3 = "ssr-benchmark-config-v3"
+LOCI_FIELD = "confident_bed"  # the fixture machine's field naming HG002.bed
+STRATA_FILE = SSR_TABLES["small_variant_strata"].filename
+# Bases of the fixture contig outside the loci regions (chr1:1000-1200) and inside
+# the truth's confident regions (chr1:900-1250): what a whole-genome call and a
+# hap.py run over the confident BED see, and the SSR strata must not.
+
+
+def snp_at(position: int) -> str:
+    """A heterozygous SNP at a 1-based position of the fixture contig."""
+    ref = SEQUENCE[position - 1]
+    return f"chr1\t{position}\t.\t{ref}\t{'A' if ref != 'A' else 'C'}\t50\tPASS\t.\tGT\t0/1"
+
+
+OUTSIDE_FP = snp_at(951)
+OUTSIDE_FN = snp_at(1231)
+
+
+def v3_config_mapping(**overrides) -> dict:
+    mapping = config_mapping(schema_version=V3, loci_regions={"sample_field": LOCI_FIELD})
+    del mapping["regions_field"]
+    mapping.update(overrides)
+    return mapping
+
+
+def write_v3_loci_manifest(study: Study, sample: str = SAMPLE) -> None:
+    """The loci as the build writes them now: a hipstr-loci-v3 manifest, no catalog."""
+    path = study.root / "data" / "hipstr_loci" / sample / f"{sample}.loci_manifest.json"
+
+    def to_v3(payload: dict) -> None:
+        payload["schema_version"] = "hipstr-loci-v3"
+        provenance = payload["provenance"]
+        provenance.pop("repeat_catalog", None)
+        provenance["pop_var_caller"].update(
+            binary_container_path="/opt/pop_var_caller/target/release/pop_var_caller_exp",
+            version="pop_var_caller_exp 0.1.0",
+        )
+        payload["loci_regions"] = {"sample_field": LOCI_FIELD}
+        payload["type_regions"] = {
+            "tool": "pop_var_caller_exp type-regions",
+            "header": {"tool": "pop_var_caller_exp type-regions"},
+            "window_bp": {"value": 100000},
+        }
+
+    edit_json(path, to_v3)
+
+
+def record_calling_bed(run_metadata: Path, bed: Path, recorded_path: str | None = None) -> None:
+    """What run_caller records of the BED a run called over: path, size, mtime."""
+    stat = bed.stat()
+    edit_json(
+        run_metadata,
+        lambda payload: payload["inputs"].update(
+            intervals_bed={
+                "path": recorded_path or str(bed),
+                "size_bytes": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns,
+            }
+        ),
+    )
+
+
+def caller_runs(study: Study, sample: str = SAMPLE):
+    """(run directory, hap.py prefix) of every small-variant caller run of a sample."""
+    for coverage in (300.0, 5.0):
+        for caller in ("pop_var_caller", "gatk"):
+            run_dir = study.run_dir(caller, coverage)
+            prefix = study.happy_prefix(caller, coverage)
+            if sample != SAMPLE:
+                run_dir = Path(str(run_dir).replace(SAMPLE, sample).replace(
+                    SAMPLE.lower(), sample.lower()))
+                prefix = Path(str(prefix).replace(SAMPLE, sample).replace(
+                    SAMPLE.lower(), sample.lower()))
+            yield coverage, caller, run_dir, prefix
+
+
+def write_v3_study(
+    tmp_path: Path,
+    *,
+    calling_bed: str = "chr1\t0\t1300\n",
+    happy_bed: Path | None = None,
+    outside_records: bool = True,
+    **config_overrides,
+) -> Study:
+    """The fixture study as decision 6 runs it: callers over the whole contig,
+    hap.py over the truth's confident regions, the loci over HG002.bed inside both.
+
+    With ``outside_records`` every hap.py run also decides a false positive and a
+    false negative outside the loci regions: its summary counts them, its
+    restriction to the loci regions does not.
+    """
+    study = write_study(tmp_path)
+    source = study.root / "source"
+    calling = source / "calling.bed"
+    calling.write_text(calling_bed, encoding="utf-8")
+    happy_regions = happy_bed or source / "HG002.confident.bed"
+    write_config(study.config_path, v3_config_mapping(**config_overrides))
+    write_v3_loci_manifest(study)
+    truth = [*TRUTH, OUTSIDE_FN] if outside_records else TRUTH
+    for coverage, _caller, run_dir, prefix in caller_runs(study):
+        record_calling_bed(run_dir / "run_metadata.json", calling)
+        edit_json(
+            Path(f"{prefix}.runinfo.json"),
+            lambda payload: payload["final_args"].update(fp_bedfile=str(happy_regions)),
+        )
+        query = CALLER_RECORDS[(coverage, 42)]
+        if outside_records:
+            query = [*query, OUTSIDE_FP]
+        write_gz(Path(f"{prefix}.vcf.gz"), happy_text(truth, query))
+        Path(f"{prefix}.summary.csv").write_text(happy_summary(truth, query), encoding="utf-8")
+    return study
+
+
+def read_manifest(study: Study) -> dict:
+    return json.loads((study.tables / "ssr_build_manifest.json").read_text())
+
+
+def read_sidecar(study: Study, filename: str) -> dict:
+    return json.loads(Path(f"{study.tables / filename}.metadata.json").read_text())
+
+
+# -- the config
+
+
+def test_a_v3_config_names_its_loci_regions_and_restates_no_calling_regions(
+    tmp_path: Path,
+) -> None:
+    from snp_pipeline.project_config import RegionSource
+
+    config = load_ssr_benchmark_config(write_config(tmp_path / "c.yaml", v3_config_mapping()))
+
+    assert config.schema_version == V3
+    assert config.loci_regions == RegionSource(sample_field=LOCI_FIELD)
+    assert config.loci_inside_run_regions is True
+
+    interval = load_ssr_benchmark_config(
+        write_config(tmp_path / "c.yaml", v3_config_mapping(loci_regions={"interval": "ssr"}))
+    )
+    assert interval.loci_regions == RegionSource(interval="ssr")
+
+
+def test_a_v2_config_reads_its_regions_field_as_both_regions(tmp_path: Path) -> None:
+    from snp_pipeline.project_config import RegionSource
+
+    config = load_ssr_benchmark_config(write_config(tmp_path / "c.yaml", config_mapping()))
+
+    assert config.loci_regions == RegionSource(sample_field="confident_bed")
+    assert config.loci_inside_run_regions is False
+
+
+@pytest.mark.parametrize(
+    ("change", "named"),
+    [
+        (lambda m: m.update(regions_field="confident_bed"), "regions_field"),
+        (lambda m: m.pop("loci_regions"), "loci_regions"),
+        (lambda m: m.update(loci_regions={"sample_field": "a", "interval": "b"}), "loci_regions"),
+        (lambda m: m.update(loci_regions="confident_bed"), "loci_regions"),
+        (lambda m: m.update(calling_regions="grch38_chr1_22"), "calling_regions"),
+    ],
+)
+def test_a_v3_config_refuses_a_restated_or_ambiguous_region(
+    tmp_path: Path, change, named: str
+) -> None:
+    mapping = v3_config_mapping()
+    change(mapping)
+
+    with pytest.raises(InputValidationError) as error:
+        load_ssr_benchmark_config(write_config(tmp_path / "c.yaml", mapping))
+
+    assert error.value.code == "SSR_CONFIG_INVALID"
+    assert named in str(error.value)
+
+
+# -- a v3 build, and what it records
+
+
+def test_loci_inside_the_calling_and_the_confident_regions_build(tmp_path: Path) -> None:
+    study = write_v3_study(tmp_path)
+
+    build(study)
+
+    manifest = read_manifest(study)
+    assert manifest["schema_version"] == "ssr-build-manifest-v2"
+    assert manifest["loci_regions"] == {"sample_field": LOCI_FIELD}
+    assert manifest["study_root"] == str(study.root)
+    assert manifest["checks"]["loci_inside_calling_regions"]
+    assert manifest["checks"]["loci_inside_happy_regions"]
+    assert manifest["checks"]["happy_vcf_sums_to_happy_summary"]
+    # Two counts of one filtered list cannot disagree: no such check is claimed.
+    assert "strata_sum_to_happy_summary" not in manifest["checks"]
+    assert "strata_sum_to_restricted_happy_vcf" not in manifest["checks"]
+    calling = manifest["calling_regions"]
+    assert calling["read_from"].startswith("each caller run's run_metadata.json")
+    assert calling["coverage_benchmark_calling_regions"] is None
+    calling_bed = study.root / "source" / "calling.bed"
+    runs = calling["runs"][SAMPLE]
+    assert len(runs) == 4
+    assert {entry["intervals_bed_sha256"] for entry in runs} == {sha256(calling_bed)}
+    assert all("fp_bedfile" not in entry for entry in runs)
+    confident = study.root / "source" / "HG002.confident.bed"
+    happy = manifest["happy_regions"]["runs"][SAMPLE]
+    assert {entry["fp_bedfile_sha256"] for entry in happy} == {sha256(confident)}
+    assert all("intervals_bed" not in entry for entry in happy)
+    assert manifest["inputs"][str(calling_bed)]["role"] == "caller.intervals_bed"
+    assert manifest["loci"][SAMPLE]["loci_manifest"]["schema_version"] == "hipstr-loci-v3"
+    assert manifest["loci"][SAMPLE]["type_regions_tool"] == "pop_var_caller_exp type-regions"
+    assert "repeat_catalog" not in manifest["loci"][SAMPLE]
+
+
+def test_a_v3_build_versions_its_strata_table_and_says_what_it_counted(tmp_path: Path) -> None:
+    study = write_v3_study(tmp_path)
+
+    build(study)
+
+    strata = read_sidecar(study, STRATA_FILE)
+    assert strata["schema_version"] == "ssr-small-variant-accuracy-by-stratum-v3"
+    assert "inside the loci regions" in strata["description"]
+    assert strata["loci_regions"] == {"sample_field": LOCI_FIELD}
+    assert "REF" in strata["happy_records_counted"]
+    assert {row["schema_version"] for row in read_table(study, "small_variant_strata")} == {
+        "ssr-small-variant-accuracy-by-stratum-v3"
+    }
+    for spec in SSR_TABLES.values():
+        if spec.key == "small_variant_strata":
+            continue
+        sidecar = read_sidecar(study, spec.filename)
+        assert sidecar["schema_version"] == spec.schema_version
+        assert "loci_regions" not in sidecar
+
+
+def test_a_v2_build_keeps_its_versions_and_its_sidecars_gain_no_v3_keys(tmp_path: Path) -> None:
+    study = write_study(tmp_path)
+
+    build(study)
+
+    assert read_manifest(study)["schema_version"] == "ssr-build-manifest-v1"
+    for spec in SSR_TABLES.values():
+        sidecar = read_sidecar(study, spec.filename)
+        assert sidecar["schema_version"] == spec.schema_version
+        assert not {"loci_regions", "happy_records_counted", "strata_reconciled_against"} & set(
+            sidecar
+        )
+    assert read_sidecar(study, STRATA_FILE)["schema_version"] == (
+        "ssr-small-variant-accuracy-by-stratum-v2"
+    )
+
+
+def test_strata_count_only_hap_py_records_inside_the_loci_regions(tmp_path: Path) -> None:
+    """hap.py over the confident BED decides variants outside the loci regions;
+    its summary counts them, and the strata, which describe the loci regions,
+    must not."""
+    study = write_v3_study(tmp_path)
+    summary = parse_happy_summary(
+        Path(f"{study.happy_prefix('gatk', 300.0)}.summary.csv").read_text(), source="s"
+    )
+    assert (summary["SNP"].truth_fn, summary["SNP"].query_fp) == (1, 1)
+
+    build(study)
+
+    strata = read_table(study, "small_variant_strata")
+    (snp_all,) = rows_where(
+        strata, sample_id=SAMPLE, caller="gatk", coverage="300.0", variant_type="SNP",
+        stratum="ALL",
+    )
+    assert (snp_all["truth_tp"], snp_all["truth_fn"], snp_all["query_fp"]) == ("1", "0", "0")
+    (outside,) = rows_where(
+        strata, sample_id=SAMPLE, caller="gatk", coverage="300.0", variant_type="SNP",
+        stratum="outside_typed_regions",
+    )
+    assert (outside["truth_fn"], outside["query_fp"]) == ("0", "0")
+
+
+def test_a_v2_build_still_counts_every_hap_py_record_against_the_whole_summary(
+    tmp_path: Path,
+) -> None:
+    """v2: the regions are one BED, so a record outside it -- a query UNK or FP
+    hap.py still writes -- is counted, and the strata sum to the summary."""
+    study = write_study(tmp_path)
+    for coverage, _caller, _run_dir, prefix in caller_runs(study):
+        query = [*CALLER_RECORDS[(coverage, 42)], OUTSIDE_FP]
+        write_gz(Path(f"{prefix}.vcf.gz"), happy_text(TRUTH, query))
+        Path(f"{prefix}.summary.csv").write_text(happy_summary(TRUTH, query), encoding="utf-8")
+
+    build(study)
+
+    strata = read_table(study, "small_variant_strata")
+    (snp_all,) = rows_where(
+        strata, sample_id=SAMPLE, caller="gatk", coverage="300.0", variant_type="SNP",
+        stratum="ALL",
+    )
+    assert snp_all["query_fp"] == "1"
+
+
+def test_a_hap_py_vcf_that_disagrees_with_its_own_summary_is_still_refused(
+    tmp_path: Path,
+) -> None:
+    """The restriction does not drop the check that the per-variant VCF was read
+    as hap.py counted it: all of its records still sum to its summary."""
+    study = write_v3_study(tmp_path)
+    prefix = study.happy_prefix("gatk", 5.0)
+    Path(f"{prefix}.summary.csv").write_text(happy_summary(TRUTH, [SNP]), encoding="utf-8")
+
+    with pytest.raises(ComparisonError) as error:
+        build(study)
+
+    assert error.value.code == "SSR_HAPPY_VCF_DISAGREES_WITH_SUMMARY"
+    assert not study.tables.exists()
+
+
+def test_a_v3_config_whose_regions_are_all_one_bed_builds_the_v2_tables(tmp_path: Path) -> None:
+    """Equality is a special case of containment: over the v2 fixture, where the
+    callers, hap.py and the loci share one BED and hap.py decided nothing
+    outside it, the v3 build writes the v2 tables byte for byte, but for the
+    strata table's version."""
+    v2 = write_study(tmp_path / "v2")
+    build(v2)
+    v3 = write_study(tmp_path / "v3")
+    write_config(v3.config_path, v3_config_mapping())
+    for _coverage, _caller, run_dir, _prefix in caller_runs(v3):
+        record_calling_bed(run_dir / "run_metadata.json", v3.root / "source" / "HG002.bed")
+    build(v3)
+
+    masked = {STRATA_FILE: "schema_version"}
+    assert table_bytes(v3, tmp_path / "v3", also_masked=masked) == table_bytes(
+        v2, tmp_path / "v2", also_masked=masked
+    )
+
+
+# -- the checks v3 keeps from v2, on both fixtures
+
+
+def _other_query_vcf(study: Study) -> None:
+    edit_json(
+        Path(f"{study.happy_prefix('gatk', 5.0)}.runinfo.json"),
+        lambda payload: payload["final_args"].update(vcf2="somewhere/else.vcf.gz"),
+    )
+
+
+def _normalization_not_split(study: Study) -> None:
+    edit_json(
+        study.run_dir("gatk", 300.0) / "run_metadata.json",
+        lambda payload: payload["normalization"].update(split_multiallelic=False),
+    )
+
+
+def _happy_older_than_its_vcf(study: Study) -> None:
+    normalized = study.run_dir("gatk", 5.0) / "normalized.vcf.gz"
+    summary = Path(f"{study.happy_prefix('gatk', 5.0)}.summary.csv")
+    stamp = normalized.stat().st_mtime_ns
+    os.utime(summary, ns=(stamp - 10**9, stamp - 10**9))
+
+
+@pytest.mark.parametrize("fixture", ["v2", "v3"])
+@pytest.mark.parametrize(
+    ("spoil", "code"),
+    [
+        (_other_query_vcf, "SSR_HAPPY_INPUTS_MISMATCH"),
+        (_normalization_not_split, "SSR_CALLER_NORMALIZATION_UNEXPECTED"),
+        (_happy_older_than_its_vcf, "SSR_HAPPY_STALE"),
+    ],
+)
+def test_the_run_checks_v3_keeps_from_v2_refuse_on_both(
+    tmp_path: Path, fixture: str, spoil, code: str
+) -> None:
+    study = write_study(tmp_path) if fixture == "v2" else write_v3_study(tmp_path)
+    spoil(study)
+
+    with pytest.raises(InputValidationError) as error:
+        build(study)
+
+    assert error.value.code == code
+    assert not study.tables.exists()
+
+
+# -- containment, run by run
+
+
+def test_loci_outside_a_runs_calling_regions_are_refused_with_the_bases_uncovered(
+    tmp_path: Path,
+) -> None:
+    study = write_v3_study(tmp_path, calling_bed="chr1\t0\t1150\n")
+
+    with pytest.raises(InputValidationError) as error:
+        build(study)
+
+    assert error.value.code == "SSR_LOCI_OUTSIDE_CALLING_REGIONS"
+    assert error.value.context["uncovered_bases"] == 50
+    assert "50" in str(error.value) and "chr1:1150-1200" in str(error.value)
+    assert not study.tables.exists()
+
+
+def test_every_uncovered_interval_is_counted_and_named(tmp_path: Path) -> None:
+    study = write_v3_study(tmp_path, calling_bed="chr1\t0\t1010\nchr1\t1020\t1190\n")
+    # Overlapping and unsorted loci regions are one region first.
+    (study.root / "source" / "HG002.bed").write_text(
+        "chr1\t1100\t1200\nchr1\t1000\t1150\n", encoding="utf-8"
+    )
+    write_loci_manifest(study.loci_dir, study.root / "source" / "HG002.bed")
+    write_v3_loci_manifest(study)
+
+    with pytest.raises(InputValidationError) as error:
+        build(study)
+
+    assert error.value.code == "SSR_LOCI_OUTSIDE_CALLING_REGIONS"
+    assert error.value.context["uncovered_bases"] == 20
+    assert error.value.context["uncovered"] == ["chr1:1010-1020", "chr1:1190-1200"]
+    assert "chr1:1010-1020, chr1:1190-1200" in str(error.value)
+
+
+def test_one_runs_narrower_calling_regions_are_refused(tmp_path: Path) -> None:
+    """Every run is checked, not only a sample's first."""
+    study = write_v3_study(tmp_path)
+    narrow = study.root / "source" / "narrow.bed"
+    narrow.write_text("chr1\t0\t1150\n", encoding="utf-8")
+    record_calling_bed(study.run_dir("gatk", 5.0) / "run_metadata.json", narrow)
+
+    with pytest.raises(InputValidationError) as error:
+        build(study)
+
+    assert error.value.code == "SSR_LOCI_OUTSIDE_CALLING_REGIONS"
+    assert error.value.context["run"] == "gatk HG002 5x seed 42"
+
+
+def test_one_hap_py_runs_narrower_regions_are_refused(tmp_path: Path) -> None:
+    study = write_v3_study(tmp_path)
+    narrow = study.root / "source" / "narrow.bed"
+    narrow.write_text("chr1\t990\t1100\n", encoding="utf-8")
+    edit_json(
+        Path(f"{study.happy_prefix('pop_var_caller', 5.0)}.runinfo.json"),
+        lambda payload: payload["final_args"].update(fp_bedfile=str(narrow)),
+    )
+
+    with pytest.raises(InputValidationError) as error:
+        build(study)
+
+    assert error.value.code == "SSR_LOCI_OUTSIDE_HAPPY_REGIONS"
+    assert error.value.context["uncovered_bases"] == 100
+    assert error.value.context["run"] == "pop_var_caller HG002 5x seed 42"
+    assert not study.tables.exists()
+
+
+def test_a_v3_hap_py_run_with_no_confident_regions_is_refused(tmp_path: Path) -> None:
+    study = write_v3_study(tmp_path)
+    edit_json(
+        Path(f"{study.happy_prefix('gatk', 5.0)}.runinfo.json"),
+        lambda payload: payload["final_args"].pop("fp_bedfile"),
+    )
+
+    with pytest.raises(InputValidationError) as error:
+        build(study)
+
+    assert error.value.code == "SSR_HAPPY_INPUTS_MISMATCH"
+
+
+def test_loci_outside_the_truth_confident_regions_are_refused_with_the_bases_uncovered(
+    tmp_path: Path,
+) -> None:
+    study = write_v3_study(tmp_path)
+    (study.root / "source" / "HG002.confident.bed").write_text(
+        "chr1\t900\t1100\n", encoding="utf-8"
+    )
+
+    with pytest.raises(InputValidationError) as error:
+        build(study)
+
+    assert error.value.code == "SSR_BED_OUTSIDE_TRUTH_CONFIDENT"
+    assert error.value.context["uncovered_bases"] == 100
+    assert "100" in str(error.value)
+
+
+def test_a_gzipped_truth_confident_bed_is_read_as_its_intervals(tmp_path: Path) -> None:
+    study = write_v3_study(tmp_path)
+    confident = study.root / "source" / "HG002.confident.bed.gz"
+    write_gz(confident, "chr1\t900\t1100\n")
+    machine = yaml.safe_load(study.machine_path.read_text())
+    machine["datasets"]["giab_trio"]["samples"][SAMPLE]["truth_confident_bed"] = str(confident)
+    study.machine_path.write_text(yaml.safe_dump(machine), encoding="utf-8")
+
+    with pytest.raises(InputValidationError) as error:
+        build(study)
+
+    assert error.value.code == "SSR_BED_OUTSIDE_TRUTH_CONFIDENT"
+    assert error.value.context["uncovered_bases"] == 100
+
+
+# -- each run's calling BED: found where the run recorded it, as it was
+
+
+def test_a_caller_run_that_recorded_no_calling_regions_is_refused(tmp_path: Path) -> None:
+    study = write_v3_study(tmp_path)
+    edit_json(
+        study.run_dir("gatk", 5.0) / "run_metadata.json",
+        lambda payload: payload["inputs"].pop("intervals_bed"),
+    )
+
+    with pytest.raises(InputValidationError) as error:
+        build(study)
+
+    assert error.value.code == "SSR_CALLER_REGIONS_UNRECORDED"
+
+
+def relativize(study: Study, recorded_prefix: str) -> None:
+    """Record every run's calling BED and hap.py BED the way run_caller does: by
+    the path relative to the study root (or, inside the container, /workspace)."""
+    calling = study.root / "source" / "calling.bed"
+    for _coverage, _caller, run_dir, prefix in caller_runs(study):
+        record_calling_bed(
+            run_dir / "run_metadata.json", calling, f"{recorded_prefix}source/calling.bed"
+        )
+        edit_json(
+            Path(f"{prefix}.runinfo.json"),
+            lambda payload: payload["final_args"].update(
+                fp_bedfile=f"{recorded_prefix}source/HG002.confident.bed"
+            ),
+        )
+
+
+@pytest.mark.parametrize("recorded_prefix", ["", "/workspace/"])
+def test_recorded_paths_resolve_against_the_study_root_from_any_directory(
+    tmp_path: Path, monkeypatch, recorded_prefix: str
+) -> None:
+    study = write_v3_study(tmp_path)
+    relativize(study, recorded_prefix)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    build(study)
+
+    runs = read_manifest(study)["calling_regions"]["runs"][SAMPLE]
+    assert {entry["intervals_bed"] for entry in runs} == {
+        str(study.root / "source" / "calling.bed")
+    }
+
+
+def test_a_recorded_calling_bed_that_is_not_there_is_refused(tmp_path: Path) -> None:
+    study = write_v3_study(tmp_path)
+    relativize(study, "")
+
+    with pytest.raises(InputValidationError) as error:
+        build(study, study_root=tmp_path / "not_the_study")
+
+    assert error.value.code == "SSR_RUN_REGIONS_MISSING"
+
+
+def test_a_calling_bed_changed_since_its_run_is_refused(tmp_path: Path) -> None:
+    """Containment reads the BED as it is now; it must be the one the run used."""
+    study = write_v3_study(tmp_path)
+    calling = study.root / "source" / "calling.bed"
+    calling.write_text("chr1\t0\t1301\n", encoding="utf-8")
+
+    with pytest.raises(InputValidationError) as error:
+        build(study)
+
+    assert error.value.code == "SSR_RUN_REGIONS_CHANGED"
+    assert not study.tables.exists()
+
+
+def test_a_calling_bed_whose_recorded_checksum_differs_is_refused(tmp_path: Path) -> None:
+    study = write_v3_study(tmp_path)
+    edit_json(
+        study.run_dir("gatk", 5.0) / "run_metadata.json",
+        lambda payload: payload["inputs"]["intervals_bed"].update(
+            checksum={"algorithm": "md5", "value": "0" * 32}
+        ),
+    )
+
+    with pytest.raises(InputValidationError) as error:
+        build(study)
+
+    assert error.value.code == "SSR_RUN_REGIONS_CHANGED"
+
+
+# -- where the loci regions come from
+
+
+def test_loci_regions_may_be_one_interval_of_the_machine(tmp_path: Path) -> None:
+    """The interval is used even where the sample field names another file --
+    here one that does not exist."""
+    study = write_v3_study(tmp_path, loci_regions={"interval": "ssr_loci"})
+    other = study.root / "source" / "ssr_loci.bed"
+    other.write_text("chr1\t1000\t1200\n", encoding="utf-8")
+    machine = yaml.safe_load(study.machine_path.read_text())
+    machine["intervals"] = {"ssr_loci": str(other)}
+    machine["datasets"]["giab_trio"]["samples"][SAMPLE]["confident_bed"] = str(
+        study.root / "source" / "missing.bed"
+    )
+    study.machine_path.write_text(yaml.safe_dump(machine), encoding="utf-8")
+    edit_json(
+        study.loci_dir / f"{SAMPLE}.loci_manifest.json",
+        lambda payload: payload["provenance"]["regions_bed"].update(path=str(other)),
+    )
+
+    build(study)
+
+    assert read_manifest(study)["loci_regions"] == {"interval": "ssr_loci"}
+    assert read_manifest(study)["loci"][SAMPLE]["regions_bed"]["path"] == str(other)
+
+
+def test_a_sample_field_that_names_nothing_is_refused_with_the_machines_code(
+    tmp_path: Path,
+) -> None:
+    study = write_v3_study(tmp_path, loci_regions={"sample_field": "ssr_bed"})
+
+    with pytest.raises(InputValidationError) as error:
+        build(study)
+
+    assert error.value.code == "MACHINE_CONFIG_SAMPLE_FIELD_MISSING"
+
+
+def add_sample(study: Study, sample: str, *, loci_bed: str) -> None:
+    """A second sample: HG002's files under its own name, with its own loci regions."""
+
+    def renamed(text: str) -> str:
+        return text.replace(SAMPLE, sample).replace(SAMPLE.lower(), sample.lower())
+
+    def gunzip(path: Path) -> str:
+        with gzip.open(path, "rt", encoding="utf-8") as handle:
+            return handle.read()
+
+    source = study.root / "source"
+    bed = source / f"{sample}.bed"
+    bed.write_text(loci_bed, encoding="utf-8")
+    (source / f"{sample}.confident.bed").write_text(
+        (source / "HG002.confident.bed").read_text(), encoding="utf-8"
+    )
+    write_gz(source / f"{sample}.truth.vcf.gz", renamed(gunzip(source / "HG002.truth.vcf.gz")))
+    machine = yaml.safe_load(study.machine_path.read_text())
+    samples = machine["datasets"]["giab_trio"]["samples"]
+    samples[sample] = {key: renamed(value) for key, value in samples[SAMPLE].items()}
+    study.machine_path.write_text(yaml.safe_dump(machine), encoding="utf-8")
+
+    loci_dir = study.loci_dir.parent / sample
+    loci_dir.mkdir()
+    for suffix in ("typed_regions.tsv", "hipstr_regions.tsv"):
+        (loci_dir / f"{sample}.{suffix}").write_text(
+            (study.loci_dir / f"{SAMPLE}.{suffix}").read_text(), encoding="utf-8"
+        )
+    manifest = json.loads(renamed((study.loci_dir / f"{SAMPLE}.loci_manifest.json").read_text()))
+    manifest["provenance"]["regions_bed"] = {"path": str(bed), "sha256": sha256(bed)}
+    write_json(loci_dir / f"{sample}.loci_manifest.json", manifest)
+
+    for coverage in (300.0, 5.0):
+        hipstr_run = Path(renamed(str(study.run_dir("hipstr", coverage))))
+        original = study.run_dir("hipstr", coverage)
+        write_gz(hipstr_run / "raw.vcf.gz", renamed(gunzip(original / "raw.vcf.gz")))
+        for name in ("exit_status.json", "run_metadata.json"):
+            write_json(hipstr_run / name, json.loads(renamed((original / name).read_text())))
+    for _coverage, caller, run_dir, prefix in caller_runs(study, sample):
+        original = Path(str(run_dir).replace(sample, SAMPLE).replace(sample.lower(), "hg002"))
+        original_prefix = Path(
+            str(prefix).replace(sample, SAMPLE).replace(sample.lower(), "hg002")
+        )
+        normalized = write_gz(
+            run_dir / "normalized.vcf.gz", renamed(gunzip(original / "normalized.vcf.gz"))
+        )
+        write_gz(run_dir / "raw.vcf.gz", renamed(gunzip(original / "raw.vcf.gz")))
+        write_json(run_dir / "exit_status.json", {"success": True, "exit_code": 0})
+        metadata = json.loads(renamed((original / "run_metadata.json").read_text()))
+        metadata["outputs"]["normalized.vcf.gz"]["size_bytes"] = normalized.stat().st_size
+        metadata["inputs"]["intervals_bed"] = json.loads(
+            (original / "run_metadata.json").read_text()
+        )["inputs"]["intervals_bed"]
+        write_json(run_dir / "run_metadata.json", metadata)
+        write_gz(Path(f"{prefix}.vcf.gz"), gunzip(Path(f"{original_prefix}.vcf.gz")))
+        Path(f"{prefix}.summary.csv").write_text(
+            Path(f"{original_prefix}.summary.csv").read_text(), encoding="utf-8"
+        )
+        write_json(
+            Path(f"{prefix}.runinfo.json"),
+            json.loads(renamed(Path(f"{original_prefix}.runinfo.json").read_text())),
+        )
+    layout = yaml.safe_load((study.config_path.parent / "coverage_benchmark.yaml").read_text())
+    layout["samples"] = [SAMPLE, sample]
+    config = yaml.safe_load(study.config_path.read_text())
+    config["samples"] = [SAMPLE, sample]
+    write_config(study.config_path, config, layout=layout)
+
+
+def test_each_sample_counts_inside_its_own_loci_regions(tmp_path: Path) -> None:
+    """HG003's loci regions start after the SNP at 1020 that HG002's hold: its
+    strata must not count it."""
+    study = write_v3_study(tmp_path)
+    add_sample(study, "HG003", loci_bed="chr1\t1040\t1200\n")
+
+    build(study)
+
+    strata = read_table(study, "small_variant_strata")
+
+    def snp_all(sample: str) -> dict[str, str]:
+        (row,) = rows_where(
+            strata, sample_id=sample, caller="gatk", coverage="300.0", variant_type="SNP",
+            stratum="ALL",
+        )
+        return row
+
+    assert snp_all(SAMPLE)["truth_tp"] == "1"
+    assert snp_all("HG003")["truth_tp"] == "0"
+    assert read_manifest(study)["loci"]["HG003"]["regions_bed"]["path"] == str(
+        study.root / "source" / "HG003.bed"
+    )
+
+
+def test_loci_manifests_of_v2_and_v3_are_both_read(tmp_path: Path) -> None:
+    """Loci built before the experimental binary keep their v2 manifest."""
+    from snp_pipeline.ssr_benchmark import InputLedger, read_sample_loci
+
+    study = write_study(tmp_path)
+    arguments = dict(
+        data_root=study.root / "data",
+        loci_directory=Path("hipstr_loci"),
+        regions_bed=study.root / "source" / "HG002.bed",
+    )
+    v2 = read_sample_loci(SAMPLE, ledger=InputLedger(), **arguments)
+    assert v2.provenance["repeat_catalog"]["sha256"] == "c" * 64
+
+    write_v3_loci_manifest(study)
+    v3 = read_sample_loci(SAMPLE, ledger=InputLedger(), **arguments)
+    assert [locus.locus_id for locus in v3.loci] == [locus.locus_id for locus in v2.loci]
+    assert "repeat_catalog" not in v3.provenance
+    assert v3.provenance["type_regions_tool"] == "pop_var_caller_exp type-regions"
+
+    edit_json(
+        study.loci_dir / f"{SAMPLE}.loci_manifest.json",
+        lambda payload: payload.update(schema_version="hipstr-loci-v1"),
+    )
+    with pytest.raises(InputValidationError) as error:
+        read_sample_loci(SAMPLE, ledger=InputLedger(), **arguments)
+    assert error.value.code == "SSR_LOCI_MANIFEST_UNSUPPORTED"
+
+
+def test_hap_py_records_are_restricted_by_their_ref_span_as_bcftools_view_r_does() -> None:
+    """A record is in the regions when any base of its REF is: a deletion that
+    starts before an interval and reaches into it is kept, one that ends at
+    its first base is not; a record on another contig is not."""
+    from snp_pipeline.benchmark.stratifications import BedInterval
+    from snp_pipeline.benchmark.vcf_regions import index_by_chromosome
+    from snp_pipeline.ssr_benchmark import happy_records_in_regions
+
+    def record(chrom: str, pos: int, ref: str):
+        return parse_happy_vcf(
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tTRUTH\tQUERY\n"
+            f"{chrom}\t{pos}\t.\t{ref}\t{ref[0]}\t.\t.\t.\tGT:BD:BVT\t0/1:FN:INDEL\t./.:.:NOCALL\n",
+            source="r",
+        )[0]
+
+    index = index_by_chromosome([BedInterval("chr1", 100, 200)])
+    inside = record("chr1", 150, "AC")
+    reaching_in = record("chr1", 98, "ACGT")  # bases 97..100, 0-based: touches 100
+    ending_before = record("chr1", 98, "AC")  # bases 97..98: before 100
+    after = record("chr1", 201, "AC")  # base 200, 0-based: the interval's end
+    other_contig = record("chr2", 150, "AC")
+
+    kept = happy_records_in_regions(
+        [inside, reaching_in, ending_before, after, other_contig], index
+    )
+
+    assert kept == [inside, reaching_in]

@@ -27,6 +27,7 @@ from snp_pipeline.ssr_tables import (
     CallGenotype,
     HappyRecord,
     HappySummaryCounts,
+    count_happy_decisions,
     count_happy_records_by_stratum,
     f1_score,
     genotype_row,
@@ -467,6 +468,52 @@ def test_stratum_rows_sum_to_hap_py_own_summary_or_are_refused() -> None:
             caller="gatk",
         )
     assert error.value.code == "SSR_STRATA_DISAGREE_WITH_HAPPY"
+
+
+def test_hap_py_decisions_are_counted_per_variant_type_whatever_their_stratum() -> None:
+    """What the strata of a run must sum to: each side's decision under its own
+    variant type, with no placement and no stratum."""
+    records = [
+        happy(50, SEQUENCE[49], "G" if SEQUENCE[49] != "G" else "T"),
+        happy(106, "AA", "A", truth=("FN", "INDEL"), query=("FP", "SNP"), query_alt="AC"),
+        happy(150, "C", "G", truth=(".", "NOCALL"), query=("UNK", "SNP")),
+    ]
+
+    totals = count_happy_decisions(records)
+
+    assert totals == {
+        "SNP": HappySummaryCounts(truth_tp=1, query_tp=1, query_fp=1, query_unk=1),
+        "INDEL": HappySummaryCounts(truth_fn=1),
+    }
+    by_stratum = count(records)
+    for variant_type, total in totals.items():
+        summed = HappySummaryCounts()
+        for (kind, _stratum), bucket in by_stratum.items():
+            if kind == variant_type:
+                summed.add(bucket)
+        assert summed == total
+
+
+def test_strata_rows_without_a_summary_are_written_unreconciled() -> None:
+    """A v3 build's strata cover the loci regions only: no summary states their
+    totals, so none is invented to compare with."""
+    counts = count([happy(50, SEQUENCE[49], "G" if SEQUENCE[49] != "G" else "T")])
+
+    rows = small_variant_stratum_rows(
+        counts, summary=None, sample_id="HG002", coverage=300.0, seed=42, caller="gatk"
+    )
+
+    assert by(rows, variant_type="SNP", stratum="ALL")[0]["truth_tp"] == 1
+
+
+def test_the_v3_strata_table_is_the_v2_table_under_its_own_version() -> None:
+    from snp_pipeline.ssr_tables import STRATA_INSIDE_LOCI_REGIONS
+
+    v2 = SSR_TABLES["small_variant_strata"]
+    assert STRATA_INSIDE_LOCI_REGIONS.columns == v2.columns
+    assert STRATA_INSIDE_LOCI_REGIONS.filename == v2.filename
+    assert STRATA_INSIDE_LOCI_REGIONS.schema_version == "ssr-small-variant-accuracy-by-stratum-v3"
+    assert "inside the loci regions" in STRATA_INSIDE_LOCI_REGIONS.description
 
 
 def test_f1_is_the_count_form_and_defined_exactly_when_there_is_something_to_count() -> None:

@@ -29,7 +29,7 @@ import hashlib
 import io
 import json
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -289,6 +289,18 @@ SSR_TABLES: dict[str, SsrTableSpec] = {
         ),
     )
 }
+
+
+# The strata table of a v3 build: the same columns, counting only hap.py's
+# records inside the loci regions, so another version and its own description.
+STRATA_INSIDE_LOCI_REGIONS = replace(
+    SSR_TABLES["small_variant_strata"],
+    schema_version="ssr-small-variant-accuracy-by-stratum-v3",
+    description=(
+        "hap.py TP/FP/FN per typed-region stratum, summed back to hap.py's records inside "
+        "the loci regions."
+    ),
+)
 
 
 LENGTH_ONLY_CAVEAT = (
@@ -1007,22 +1019,80 @@ def count_happy_records_by_stratum(
     return counts
 
 
+def count_happy_decisions(records: Iterable[HappyRecord]) -> dict[str, HappySummaryCounts]:
+    """hap.py's decisions per variant type, as its summary counts them.
+
+    Each side's decision counts under its own variant type, exactly as
+    ``count_happy_records_by_stratum`` counts it, but with no placement and no
+    stratum: the total the strata of the same records must sum to.
+    """
+    totals = {variant_type: HappySummaryCounts() for variant_type in VARIANT_TYPES}
+    for record in records:
+        if record.truth_decision in TRUTH_DECISIONS:
+            bucket = totals[_variant_type(record.truth_decision, record.truth_type, record)]
+            if record.truth_decision == "TP":
+                bucket.truth_tp += 1
+            else:
+                bucket.truth_fn += 1
+        if record.query_decision in QUERY_DECISIONS:
+            bucket = totals[_variant_type(record.query_decision, record.query_type, record)]
+            if record.query_decision == "TP":
+                bucket.query_tp += 1
+            elif record.query_decision == "FP":
+                bucket.query_fp += 1
+            else:
+                bucket.query_unk += 1
+    return totals
+
+
+def verify_happy_vcf_against_summary(
+    totals: Mapping[str, HappySummaryCounts],
+    summary: Mapping[str, HappySummaryCounts],
+    *,
+    sample_id: str,
+    coverage: float,
+    seed: int,
+    caller: str,
+) -> None:
+    """Every record of hap.py's per-variant VCF must sum to its own summary.
+
+    What this proves is that the VCF was read the way hap.py counted it -- no
+    record lost, none counted twice -- before any of it is restricted to the
+    loci regions, whose totals no summary states.
+    """
+    for variant_type in VARIANT_TYPES:
+        if totals.get(variant_type) != summary.get(variant_type):
+            raise ComparisonError(
+                f"hap.py's per-variant VCF for {caller} {sample_id} {coverage:g}x seed {seed} "
+                f"holds {totals.get(variant_type)} {variant_type} decisions, and its summary "
+                f"says {summary.get(variant_type)}. The VCF is not the one the summary counted.",
+                code="SSR_HAPPY_VCF_DISAGREES_WITH_SUMMARY",
+                context={"caller": caller, "sample_id": sample_id, "variant_type": variant_type},
+            )
+
+
 def small_variant_stratum_rows(
     counts: Mapping[tuple[str, str], HappySummaryCounts],
     *,
-    summary: Mapping[str, HappySummaryCounts],
+    summary: Mapping[str, HappySummaryCounts] | None,
     sample_id: str,
     coverage: float,
     seed: int,
     caller: str,
 ) -> list[dict[str, object]]:
-    """One run's rows for every (variant type, stratum), refused unless they sum
-    to hap.py's own summary.
+    """One run's rows for every (variant type, stratum).
 
-    What the sum proves is that the per-variant VCF was read the way hap.py
-    counted it -- no record lost, none counted twice. It cannot prove the
-    strata are right: moving a decision between strata keeps the sum.
-    ``verify_truth_strata_invariant`` is the check that can.
+    With hap.py's own ``summary`` (a v2 build, whose strata cover every record
+    hap.py wrote) they are refused unless they sum to it. What the sum proves
+    is that the per-variant VCF was read the way hap.py counted it -- no record
+    lost, none counted twice. It cannot prove the strata are right: moving a
+    decision between strata keeps the sum. ``verify_truth_strata_invariant``
+    is the check that can.
+
+    With ``summary=None`` (a v3 build, whose strata cover only hap.py's records
+    inside the loci regions) there is nothing independent to sum to: no summary
+    states those records' totals, and recounting the same records would prove
+    nothing. ``verify_happy_vcf_against_summary`` checks the whole VCF instead.
     """
     rows: list[dict[str, object]] = []
     for variant_type in VARIANT_TYPES:
@@ -1033,8 +1103,8 @@ def small_variant_stratum_rows(
             rows.append(
                 _stratum_row(bucket, sample_id, coverage, seed, caller, variant_type, stratum)
             )
-        expected = summary.get(variant_type)
-        if expected is None or total != expected:
+        expected = None if summary is None else summary.get(variant_type)
+        if summary is not None and (expected is None or total != expected):
             raise ComparisonError(
                 f"hap.py's {variant_type} decisions for {caller} {sample_id} {coverage:g}x "
                 f"seed {seed} sum to {total} over the strata, and its summary says "

@@ -7,8 +7,10 @@ import yaml
 
 from snp_pipeline import hipstr_config
 from snp_pipeline.errors import InputValidationError
+from snp_pipeline.project_config import RegionSource
 
 DIGEST = "sha256:" + "ab" * 32
+BINARY_SHA256 = "9" * 64
 
 
 def config_mapping() -> dict:
@@ -18,7 +20,7 @@ def config_mapping() -> dict:
         "results_layout": "coverage_benchmark.yaml",
         "dataset": "giab_trio",
         "samples": ["HG002", "HG003"],
-        "regions_field": "confident_bed",
+        "loci_regions": {"sample_field": "confident_bed"},
         "full_coverage": {"coverage": 300, "seed": 42, "alignment_field": "source_alignment"},
         "downsampled": {
             "coverages": [5, 10],
@@ -27,12 +29,13 @@ def config_mapping() -> dict:
         },
         "loci": {
             "directory": "hipstr_loci",
-            "typed_regions_reference_directory": "repeat_catalogs/typed_regions",
             "pop_var_caller": {
                 "container_name": "snp-pipeline-dev",
                 "container_workspace": "/workspace",
-                "container_binary": "/opt/pvc/target/release/pop_var_caller",
+                "container_binary": "/opt/pvc/target/release/pop_var_caller_exp",
+                "binary_sha256": BINARY_SHA256,
             },
+            "window_bp": 100000,
             "type_regions": {
                 "min_period": 1,
                 "max_period": 6,
@@ -117,8 +120,11 @@ def test_a_complete_config_loads_with_every_value_as_written(tmp_path: Path) -> 
     assert config.image.tagged_reference == "quay.io/biocontainers/hipstr:0.7--hcf09f9e_1"
     assert config.hipstr_params["min_reads"] == 1
     assert config.type_regions_thresholds["flank_bp"] == 15
-    assert config.pop_var_caller.container_binary == "/opt/pvc/target/release/pop_var_caller"
+    assert config.pop_var_caller.container_binary == "/opt/pvc/target/release/pop_var_caller_exp"
     assert config.loci_directory == Path("hipstr_loci")
+    assert config.window_bp == 100000
+    assert config.loci_regions == RegionSource(sample_field="confident_bed")
+    assert config.schema_version == "hipstr-ssr-genotyping-config-v3"
 
 
 @pytest.mark.parametrize(
@@ -128,6 +134,12 @@ def test_a_complete_config_loads_with_every_value_as_written(tmp_path: Path) -> 
         (lambda m: m["hipstr"]["image"].pop("digest"), "hipstr.image.digest"),
         (lambda m: m["loci"]["type_regions"].pop("flank_bp"), "loci.type_regions"),
         (lambda m: m["hipstr"]["params"].pop("min_reads"), "hipstr.params"),
+        (lambda m: m["loci"].pop("window_bp"), "loci.window_bp"),
+        (
+            lambda m: m["loci"]["pop_var_caller"].pop("binary_sha256"),
+            "loci.pop_var_caller.binary_sha256",
+        ),
+        (lambda m: m.pop("loci_regions"), "loci_regions"),
     ],
 )
 def test_a_missing_value_is_an_error_naming_it_not_a_default(
@@ -263,8 +275,7 @@ def test_the_example_config_shipped_with_the_toolkit_loads() -> None:
 
 @pytest.mark.parametrize(
     ("section", "key"),
-    [("loci", "directory"), ("loci", "typed_regions_reference_directory"),
-     ("outputs", "matrix_directory")],
+    [("loci", "directory"), ("outputs", "matrix_directory")],
 )
 @pytest.mark.parametrize("value", ["../elsewhere", "/abs/path", "a/../../b"])
 def test_a_directory_that_climbs_out_of_its_root_is_refused(
@@ -346,3 +357,220 @@ def test_a_downsampled_block_that_is_there_must_be_complete(
 
     assert raised.value.code == "HIPSTR_CONFIG_INVALID"
     assert raised.value.context["field"] == field
+
+
+# -- v3: the loci come from pop_var_caller_exp type-regions ------------------------------
+
+
+def test_the_example_names_the_experimental_binary_and_every_knob() -> None:
+    example = Path(__file__).parents[1] / "config" / "hipstr_ssr_genotyping.example.yaml"
+
+    config = hipstr_config.load_hipstr_study_config(example)
+
+    assert config.schema_version == hipstr_config.CONFIG_SCHEMA_VERSION
+    assert config.pop_var_caller.container_binary.endswith("/pop_var_caller_exp")
+    assert config.window_bp == 100000
+    assert config.loci_regions == RegionSource(sample_field="confident_bed")
+    # The current pop_var_caller_exp --help defaults, every one stated.
+    assert config.type_regions_thresholds == {
+        "min_period": 1,
+        "max_period": 6,
+        "max_str_len": 100,
+        "flank_bp": 15,
+        "min_purity": 0.8,
+        "min_score": 0,
+        "min_copies": "8,6,6,6,5,4",
+        "scan_match_reward": 2,
+        "scan_mismatch_penalty": 7,
+        "scan_min_copies": 2,
+    }
+    assert "repeat_catalog" not in example.read_text()
+    assert "typed_regions_reference_directory" not in example.read_text()
+
+
+@pytest.mark.parametrize("value", [0, -1, 2.5, "100000", True])
+def test_a_window_that_is_not_a_positive_integer_is_refused(tmp_path: Path, value) -> None:
+    mapping = config_mapping()
+    mapping["loci"]["window_bp"] = value
+
+    with pytest.raises(InputValidationError) as raised:
+        hipstr_config.load_hipstr_study_config(write(tmp_path, mapping))
+
+    assert raised.value.code == "HIPSTR_CONFIG_INVALID"
+    assert "loci.window_bp" in str(raised.value)
+
+
+def test_the_window_is_not_one_of_the_thresholds(tmp_path: Path) -> None:
+    mapping = config_mapping()
+    mapping["loci"]["type_regions"]["window_bp"] = 100000
+
+    with pytest.raises(InputValidationError) as raised:
+        hipstr_config.load_hipstr_study_config(write(tmp_path, mapping))
+
+    assert "loci.type_regions" in str(raised.value)
+
+
+def test_the_loci_regions_may_name_one_interval_of_the_machine(tmp_path: Path) -> None:
+    mapping = config_mapping()
+    mapping["loci_regions"] = {"interval": "ssr_draw_union"}
+
+    config = hipstr_config.load_hipstr_study_config(write(tmp_path, mapping))
+
+    assert config.loci_regions == RegionSource(interval="ssr_draw_union")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "confident_bed",
+        {},
+        {"sample_field": "confident_bed", "interval": "x"},
+        {"field": "confident_bed"},
+        {"sample_field": ""},
+        {"interval": 3},
+    ],
+)
+def test_the_loci_regions_name_exactly_one_source(tmp_path: Path, value) -> None:
+    mapping = config_mapping()
+    mapping["loci_regions"] = value
+
+    with pytest.raises(InputValidationError) as raised:
+        hipstr_config.load_hipstr_study_config(write(tmp_path, mapping))
+
+    assert raised.value.code == "HIPSTR_CONFIG_INVALID"
+    assert "loci_regions" in str(raised.value)
+
+
+def test_the_catalog_link_directory_of_v2_is_refused_in_v3(tmp_path: Path) -> None:
+    """A key v3 no longer reads would look like it configures something."""
+    mapping = config_mapping()
+    mapping["loci"]["typed_regions_reference_directory"] = "repeat_catalogs/typed_regions"
+
+    with pytest.raises(InputValidationError) as raised:
+        hipstr_config.load_hipstr_study_config(write(tmp_path, mapping))
+
+    assert raised.value.code == "HIPSTR_CONFIG_INVALID"
+    assert "typed_regions_reference_directory" in str(raised.value)
+
+
+def test_regions_field_is_a_v2_key(tmp_path: Path) -> None:
+    mapping = config_mapping()
+    mapping["regions_field"] = "confident_bed"
+
+    with pytest.raises(InputValidationError) as raised:
+        hipstr_config.load_hipstr_study_config(write(tmp_path, mapping))
+
+    assert "regions_field" in str(raised.value)
+
+
+def v2_mapping() -> dict:
+    mapping = config_mapping()
+    mapping["schema_version"] = "hipstr-ssr-genotyping-config-v2"
+    del mapping["loci_regions"]
+    mapping["regions_field"] = "confident_bed"
+    del mapping["loci"]["window_bp"]
+    mapping["loci"]["typed_regions_reference_directory"] = "repeat_catalogs/typed_regions"
+    mapping["loci"]["pop_var_caller"]["container_binary"] = (
+        "/opt/pvc/target/release/pop_var_caller"
+    )
+    del mapping["loci"]["pop_var_caller"]["binary_sha256"]
+    return mapping
+
+
+def test_a_v2_config_still_loads_with_its_regions_field_as_the_loci_regions(
+    tmp_path: Path,
+) -> None:
+    """HipSTR runs over loci built under a v2 config keep reading it; only the
+    loci build needs v3."""
+    config = hipstr_config.load_hipstr_study_config(write(tmp_path, v2_mapping()))
+
+    assert config.schema_version == "hipstr-ssr-genotyping-config-v2"
+    assert config.loci_regions == RegionSource(sample_field="confident_bed")
+    assert config.window_bp is None
+    assert config.type_regions_thresholds["flank_bp"] == 15
+
+
+def test_a_v2_config_is_read_as_v2_was(tmp_path: Path) -> None:
+    mapping = v2_mapping()
+    del mapping["loci"]["typed_regions_reference_directory"]
+
+    with pytest.raises(InputValidationError) as raised:
+        hipstr_config.load_hipstr_study_config(write(tmp_path, mapping))
+
+    assert "loci.typed_regions_reference_directory" in str(raised.value)
+
+    mapping = v2_mapping()
+    mapping["loci_regions"] = {"sample_field": "confident_bed"}
+    with pytest.raises(InputValidationError) as raised:
+        hipstr_config.load_hipstr_study_config(write(tmp_path, mapping))
+    assert "loci_regions" in str(raised.value)
+
+
+@pytest.mark.parametrize("value", ["", "9" * 63, "G" * 64, 123])
+def test_the_binary_is_pinned_by_a_sha256(tmp_path: Path, value) -> None:
+    mapping = config_mapping()
+    mapping["loci"]["pop_var_caller"]["binary_sha256"] = value
+
+    with pytest.raises(InputValidationError) as raised:
+        hipstr_config.load_hipstr_study_config(write(tmp_path, mapping))
+
+    assert "loci.pop_var_caller.binary_sha256" in str(raised.value)
+
+
+def test_the_pinned_binary_sha256_is_read_lowercase(tmp_path: Path) -> None:
+    mapping = config_mapping()
+    mapping["loci"]["pop_var_caller"]["binary_sha256"] = "AB" * 32
+
+    config = hipstr_config.load_hipstr_study_config(write(tmp_path, mapping))
+
+    assert config.pop_var_caller.binary_sha256 == "ab" * 32
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("min_period", 1.0),
+        ("max_period", "6"),
+        ("max_str_len", True),
+        ("flank_bp", 15.5),
+        ("min_score", None),
+        ("scan_match_reward", "2"),
+        ("scan_mismatch_penalty", 7.0),
+        ("scan_min_copies", False),
+        ("min_purity", 1.5),
+        ("min_purity", -0.1),
+        ("min_purity", "0.8"),
+        ("min_purity", True),
+        ("min_copies", "8, 6,6,6,5,4"),
+        ("min_copies", "8,6,6,6,5"),
+        ("min_copies", [8, 6, 6, 6, 5, 4]),
+    ],
+)
+def test_every_threshold_is_typed_when_the_config_is_read(tmp_path: Path, key, value) -> None:
+    """A threshold of the wrong type would be refused only after a whole run,
+    by the header comparison; it is refused here instead."""
+    mapping = config_mapping()
+    mapping["loci"]["type_regions"][key] = value
+
+    with pytest.raises(InputValidationError) as raised:
+        hipstr_config.load_hipstr_study_config(write(tmp_path, mapping))
+
+    assert raised.value.code == "HIPSTR_CONFIG_INVALID"
+    assert key in str(raised.value)
+
+
+def test_a_purity_written_as_an_integer_is_a_purity(tmp_path: Path) -> None:
+    mapping = config_mapping()
+    mapping["loci"]["type_regions"]["min_purity"] = 1
+
+    config = hipstr_config.load_hipstr_study_config(write(tmp_path, mapping))
+
+    assert config.type_regions_thresholds["min_purity"] == 1.0
+
+
+def test_only_a_v3_config_describes_the_loci_build(tmp_path: Path) -> None:
+    v3 = hipstr_config.load_hipstr_study_config(write(tmp_path, config_mapping()))
+    v2 = hipstr_config.load_hipstr_study_config(write(tmp_path, v2_mapping()))
+
+    assert v3.describes_loci_build is True
+    assert v2.describes_loci_build is False

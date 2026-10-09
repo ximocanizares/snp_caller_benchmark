@@ -1,9 +1,27 @@
-"""The SSR loci HipSTR genotypes: the ones Pop_var_caller types itself.
+"""The SSR loci HipSTR genotypes: the ones pop_var_caller's typing finds.
 
-HipSTR and Pop_var_caller can only be compared locus by locus if they are
-asked about the same loci. So the loci are not taken from a HipSTR reference
-panel: they are the `ssr_locus` rows of `pop_var_caller type-regions`, run over
-each sample's own benchmark BED, and converted to HipSTR's region format.
+HipSTR and the small-variant callers can only be compared locus by locus if
+they are asked about the same loci. So the loci are not taken from a HipSTR
+reference panel: they are the `ssr_locus` rows of `type-regions`, run over each
+sample's loci regions, and converted to HipSTR's region format.
+
+`type-regions` is a subcommand of pop_var_caller's experimental second binary,
+`pop_var_caller_exp` (the main binary no longer has it). It reads no repeat
+catalog: it scans the reference itself, so it is handed the FASTA, whose `.fai`
+must already sit beside it. Its defaults are swept and move every few weeks,
+so nothing is left to them:
+
+* **pinned:** the binary, by the sha256 the run config states -- refused
+  before anything is typed if the file differs, and refused before a sample's
+  loci are published if it changed while the build ran;
+* **refused:** a file whose header states a threshold other than the run
+  config's (compared as numbers), echoes another window than the one passed,
+  states a knob the build does not pin (a new knob comes with its own
+  default), or does not say it was written by `type-regions`;
+* **recorded:** the binary's paths and sha256 inside and outside the
+  container, its --version, the checkout's commit and dirtiness, the header,
+  the tool's own counts, and the reference's own digests -- its file names no
+  reference digest by design.
 
 Two coordinate systems meet here, and the conversion lives in exactly one
 function (`hipstr_locus_from_typed_region`):
@@ -48,6 +66,7 @@ import json
 import math
 import os
 import re
+import struct
 import subprocess
 import sys
 from collections.abc import Iterable, Mapping, Sequence
@@ -66,10 +85,22 @@ from snp_pipeline.dev_container import (
 )
 from snp_pipeline.errors import CallerExecutionError, InputValidationError, PipelineError
 from snp_pipeline.pop_var_caller_cli import require_subcommands
-from snp_pipeline.project_config import POP_VAR_CALLER_REPO_CONTAINER_PATH, load_machine_config
+from snp_pipeline.project_config import (
+    POP_VAR_CALLER_REPO_CONTAINER_PATH,
+    Reference,
+    load_machine_config,
+    same_file,
+)
 
 # v2: the straddles_bed_boundary exclusion, bed_coverage and reference_check.
-LOCI_SCHEMA_VERSION = "hipstr-loci-v2"
+# v3: typed by `pop_var_caller_exp type-regions` from the FASTA alone: no
+# repeat_catalog provenance, the pinned binary sha256, the window it ran with,
+# the loci regions' source, and the reference's per-contig digests.
+V2_LOCI_SCHEMA_VERSION = "hipstr-loci-v2"
+LOCI_SCHEMA_VERSION = "hipstr-loci-v3"
+# Every loci manifest a reader accepts: v2 manifests, built before v3, keep the
+# keys every reader reads.
+READABLE_LOCI_SCHEMA_VERSIONS = (V2_LOCI_SCHEMA_VERSION, LOCI_SCHEMA_VERSION)
 
 # The column header `type-regions` writes (src/cli/typed_regions.rs COLUMNS).
 TYPED_REGIONS_COLUMNS = (
@@ -141,12 +172,13 @@ HIPSTR_CONSTRAINT_SOURCE = (
 HIPSTR_REGION_COLUMNS = ("chrom", "start", "end", "period", "num_copies", "name")
 HIPSTR_LOCUS_NAME_FORMAT = "{chrom}:{start}-{end}:{motif}"
 
-# `pop_var_caller` finds its catalog beside the FASTA, named by appending this
-# suffix (src/repeat_catalog/mod.rs CATALOG_SUFFIX, sibling_catalog_path).
-CATALOG_SIBLING_SUFFIX = ".repeats.parquet"
-# The parquet footer key holding the catalog header
-# (src/repeat_catalog/parquet_file.rs HEADER_KEY).
-CATALOG_HEADER_METADATA_KEY = b"ng_repeat_catalog"
+TYPE_REGIONS_SUBCOMMAND = "type-regions"
+# The `## tool:` header line type-regions writes is "<binary name> type-regions"
+# (src/cli/typed_regions.rs): `pop_var_caller_exp type-regions` today. Only the
+# subcommand is checked; the binary is identified by its pinned sha256, so a
+# versioned copy of it is the same binary.
+TYPE_REGIONS_TOOL_HEADER_KEY = "tool"
+TYPE_REGIONS_TOOL_SUFFIX = f" {TYPE_REGIONS_SUBCOMMAND}"
 
 # Every type-regions threshold, in the order the command line passes them. The
 # keys are also the `##` header keys the tool writes back, so one table both
@@ -163,6 +195,39 @@ TYPE_REGIONS_THRESHOLD_FLAGS = {
     "scan_mismatch_penalty": "--scan-mismatch-penalty",
     "scan_min_copies": "--scan-min-copies",
 }
+# How each threshold is typed and compared: integers as integers, the purity
+# as the f32 type-regions holds it, the copy floors as six integers.
+INTEGER_THRESHOLDS = (
+    "min_period",
+    "max_period",
+    "max_str_len",
+    "flank_bp",
+    "min_score",
+    "scan_match_reward",
+    "scan_mismatch_penalty",
+    "scan_min_copies",
+)
+PURITY_THRESHOLD = "min_purity"
+COPY_FLOORS_THRESHOLD = "min_copies"
+# One floor per period 1..6, comma-separated with no spaces, as type-regions
+# parses it and writes it back.
+COPY_FLOORS_PATTERN = re.compile(r"^\d+(,\d+){5}$")
+# Not a threshold: the window core type-regions holds in memory. Documented
+# ("a memory knob only; it must not change the output") not to change the
+# file, so it is stated and passed, its echo in the header checked, and never
+# compared with the output.
+WINDOW_BP_KEY = "window_bp"
+WINDOW_BP_FLAG = "--window-bp"
+WINDOW_BP_CHECK = (
+    "echo checked: the header must state the window passed. Not compared with the "
+    "output: a memory knob, documented by type-regions not to change it"
+)
+# Every `##` key a type-regions header may state: what it is, and every knob
+# the build pins. Any other is a knob the build does not pin, so it is refused.
+TYPED_REGIONS_HEADER_KEYS = frozenset(
+    {TYPE_REGIONS_TOOL_HEADER_KEY, "version", "reference", WINDOW_BP_KEY}
+    | set(TYPE_REGIONS_THRESHOLD_FLAGS)
+)
 
 # type-regions stderr summary counters, keyed by the kind whose rows they count.
 _SUMMARY_ROW_COUNTERS = {
@@ -515,11 +580,20 @@ class BedIntervals:
         return None
 
     def overlapping(self, chrom: str, start: int, end: int) -> list[tuple[int, int]]:
-        return [
-            (span_start, span_end)
-            for span_start, span_end in self.intervals.get(chrom, ())
-            if span_start < end and start < span_end
-        ]
+        """The intervals sharing a base with [start, end), found by bisection.
+
+        The intervals are merged, so sorted and disjoint: the first one that can
+        overlap is the last starting at or before ``start`` (if it reaches past
+        it), and the run ends at the first starting at or after ``end``.
+        """
+        spans = self.intervals.get(chrom, ())
+        index = max(bisect.bisect_right(spans, (start, math.inf)) - 1, 0)
+        found: list[tuple[int, int]] = []
+        while index < len(spans) and spans[index][0] < end:
+            if start < spans[index][1]:
+                found.append(spans[index])
+            index += 1
+        return found
 
     def intersection_length(self, chrom: str, start: int, end: int) -> int:
         return sum(
@@ -644,27 +718,94 @@ def parse_hipstr_regions(text: str, *, source: str) -> tuple[HipstrLocus, ...]:
 # -- type-regions: its command, its thresholds, its own counts -----------------
 
 
-def _format_threshold(key: str, value: object) -> str:
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        raise InputValidationError(
-            f"type-regions threshold {key} must be a number or string, got {value!r}.",
-            code="TYPE_REGIONS_THRESHOLDS_INVALID",
-            context={"threshold": key},
-        )
-    return str(value)
+def _thresholds_error(message: str, **context: object) -> InputValidationError:
+    return InputValidationError(
+        message, code="TYPE_REGIONS_THRESHOLDS_INVALID", context=dict(context)
+    )
 
 
-def _require_all_thresholds(thresholds: Mapping[str, object]) -> None:
+def validate_type_regions_thresholds(thresholds: Mapping[str, object]) -> dict[str, object]:
+    """Every threshold, and only those, each of its own type; the values to pass.
+
+    Integer knobs are integers (not booleans, not 1.0); ``min_purity`` is a
+    number in [0, 1], returned as a float; ``min_copies`` is six integers,
+    comma-separated with no spaces. A threshold of the wrong type would
+    otherwise be refused only after a whole run, by the header comparison.
+    """
     missing = sorted(set(TYPE_REGIONS_THRESHOLD_FLAGS) - set(thresholds))
     unknown = sorted(set(thresholds) - set(TYPE_REGIONS_THRESHOLD_FLAGS))
     if missing or unknown:
-        raise InputValidationError(
+        raise _thresholds_error(
             "type-regions thresholds must name every threshold, and only those: "
             f"missing {missing or 'none'}, unknown {unknown or 'none'}. A threshold "
             "left to the binary's default can change with the binary.",
-            code="TYPE_REGIONS_THRESHOLDS_INVALID",
-            context={"missing": missing, "unknown": unknown},
+            missing=missing,
+            unknown=unknown,
         )
+    validated: dict[str, object] = {}
+    for key in TYPE_REGIONS_THRESHOLD_FLAGS:
+        value = thresholds[key]
+        if key in INTEGER_THRESHOLDS:
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise _thresholds_error(
+                    f"type-regions threshold {key} must be an integer, not {value!r}.",
+                    threshold=key,
+                )
+        elif key == PURITY_THRESHOLD:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not 0 <= value <= 1
+            ):
+                raise _thresholds_error(
+                    f"type-regions threshold {key} must be a number in [0, 1], not {value!r}.",
+                    threshold=key,
+                )
+            value = float(value)
+        elif not isinstance(value, str) or not COPY_FLOORS_PATTERN.fullmatch(value):
+            raise _thresholds_error(
+                f"type-regions threshold {key} must be six comma-separated integers with no "
+                f"spaces, one copy floor per period 1-6 (for example \"8,6,6,6,5,4\"), not "
+                f"{value!r}.",
+                threshold=key,
+            )
+        validated[key] = value
+    return validated
+
+
+def validate_window_bp(window_bp: object) -> int:
+    """The window passed as --window-bp: a positive integer, never the default."""
+    if isinstance(window_bp, bool) or not isinstance(window_bp, int) or window_bp < 1:
+        raise InputValidationError(
+            f"type-regions window_bp must be a positive integer, got {window_bp!r}. It is "
+            "stated rather than left to the binary's default, whose value moves.",
+            code="TYPE_REGIONS_WINDOW_BP_INVALID",
+            context={"window_bp": repr(window_bp)},
+        )
+    return window_bp
+
+
+def _float32(value: float) -> float:
+    """``value`` rounded to the nearest f32, as type-regions parses its purity."""
+    return struct.unpack("f", struct.pack("f", value))[0]
+
+
+def _threshold_matches(key: str, requested: object, recorded: str | None) -> bool:
+    """Whether the header's value is the requested one, compared as its type."""
+    if recorded is None:
+        return False
+    try:
+        if key == PURITY_THRESHOLD:
+            # The header prints the f32 the tool used in its shortest form
+            # ("1" for 1.0), which parses back to that same f32.
+            return _float32(float(requested)) == _float32(float(recorded))  # type: ignore[arg-type]
+        if key == COPY_FLOORS_THRESHOLD:
+            return [int(part) for part in str(requested).split(",")] == [
+                int(part) for part in recorded.split(",")
+            ]
+        return int(recorded) == requested
+    except ValueError:
+        return False
 
 
 def build_type_regions_command(
@@ -674,33 +815,87 @@ def build_type_regions_command(
     regions_bed: Path,
     output: Path,
     thresholds: Mapping[str, object],
+    window_bp: int,
 ) -> list[str]:
-    """`pop_var_caller type-regions` with every threshold stated."""
-    _require_all_thresholds(thresholds)
+    """`<binary> type-regions` with the window and every threshold stated.
+
+    The FASTA is passed as it is: type-regions reads no catalog. It proves the
+    FASTA against its `.fai` on every run; --trust-reference-index, which
+    skips that, is never passed.
+    """
+    validated = validate_type_regions_thresholds(thresholds)
     command = [
         binary,
-        "type-regions",
+        TYPE_REGIONS_SUBCOMMAND,
         "--reference",
         str(reference_fasta),
         "--regions",
         str(regions_bed),
         "--output",
         str(output),
+        WINDOW_BP_FLAG,
+        str(validate_window_bp(window_bp)),
     ]
     for key, flag in TYPE_REGIONS_THRESHOLD_FLAGS.items():
-        command.extend([flag, _format_threshold(key, thresholds[key])])
+        command.extend([flag, str(validated[key])])
     return command
+
+
+def verify_typed_regions_tool(table: TypedRegionsTable) -> str:
+    """The file must say type-regions wrote it; returns the tool it names.
+
+    Which binary ran is not read from here: a versioned copy writes its own
+    file name, and the binary is identified by its pinned sha256.
+    """
+    recorded = table.header.get(TYPE_REGIONS_TOOL_HEADER_KEY)
+    if recorded is None or not recorded.endswith(TYPE_REGIONS_TOOL_SUFFIX):
+        raise InputValidationError(
+            f"{table.source} says it was written by {recorded!r}, not by "
+            f"`<binary>{TYPE_REGIONS_TOOL_SUFFIX}`. It is not the file the build asked for.",
+            code="TYPED_REGIONS_TOOL_MISMATCH",
+            context={"path": table.source, "recorded": recorded},
+        )
+    return recorded
+
+
+def verify_typed_regions_header_keys(table: TypedRegionsTable) -> None:
+    """Refuse a header stating a knob the build does not pin."""
+    unknown = sorted(set(table.header) - TYPED_REGIONS_HEADER_KEYS)
+    if unknown:
+        raise InputValidationError(
+            f"{table.source} states {unknown}, which the run config does not pin. A knob "
+            "the binary added comes with its own default, and that default would decide "
+            "the loci; pin it in the toolkit and the run config before building.",
+            code="TYPED_REGIONS_HEADER_KEY_UNKNOWN",
+            context={"path": table.source, "unknown": unknown},
+        )
+
+
+def verify_typed_regions_window(table: TypedRegionsTable, *, window_bp: int) -> None:
+    """The header must echo the window passed: the command and the file agree."""
+    recorded = table.header.get(WINDOW_BP_KEY)
+    if recorded != str(window_bp):
+        raise InputValidationError(
+            f"{table.source} says it ran with window_bp {recorded!r}; the build passed "
+            f"{window_bp}. The file is not the output of the command that was run.",
+            code="TYPED_REGIONS_WINDOW_BP_MISMATCH",
+            context={"path": table.source, "recorded": recorded, "passed": window_bp},
+        )
 
 
 def verify_typed_regions_thresholds(
     table: TypedRegionsTable, thresholds: Mapping[str, object]
 ) -> None:
-    """The file's own header must say it was built under these thresholds."""
-    _require_all_thresholds(thresholds)
+    """The file's own header must say it was built under these thresholds.
+
+    Compared as numbers: the purity as the f32 the tool holds, the copy floors
+    one by one, the others as integers.
+    """
+    validated = validate_type_regions_thresholds(thresholds)
     mismatches = {
-        key: {"requested": _format_threshold(key, value), "recorded": table.header.get(key)}
-        for key, value in thresholds.items()
-        if table.header.get(key) != _format_threshold(key, value)
+        key: {"requested": str(value), "recorded": table.header.get(key)}
+        for key, value in validated.items()
+        if not _threshold_matches(key, value, table.header.get(key))
     }
     if mismatches:
         raise InputValidationError(
@@ -749,14 +944,7 @@ def verify_counts_against_summary(
         )
 
 
-# -- the catalog describes this reference ---------------------------------------
-
-
-@dataclass(frozen=True)
-class CatalogHeader:
-    tool_version: str | None
-    reference_md5: str
-    contigs: tuple[tuple[str, int, str], ...]
+# -- the reference's own digests ------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -765,69 +953,22 @@ class ReferenceDigests:
     whole_reference_md5: str
     contigs: tuple[tuple[str, int, str], ...]
 
-
-def parse_catalog_header(text: str) -> CatalogHeader:
-    """The catalog's own account of its reference (name, length, MD5 per contig)."""
-    tool_version = None
-    reference_md5 = None
-    contigs: list[tuple[str, int, str]] = []
-    for line in text.splitlines():
-        fields = line.split("\t")
-        if fields[0] == "tool_version" and len(fields) >= 2:
-            tool_version = fields[1]
-        elif fields[0] == "reference_md5" and len(fields) >= 2:
-            reference_md5 = fields[1].lower()
-        elif fields[0] == "contig":
-            if len(fields) < 4:
-                raise InputValidationError(
-                    f"Catalog header contig line has {len(fields)} fields: {line!r}",
-                    code="REPEAT_CATALOG_HEADER_INVALID",
-                    context={"line": line},
-                )
-            contigs.append((fields[1], int(fields[2]), fields[3].lower()))
-    if reference_md5 is None or not contigs:
-        raise InputValidationError(
-            "The repeat catalog header has no reference_md5 or no contigs, so it "
-            "cannot be checked against the reference.",
-            code="REPEAT_CATALOG_HEADER_INVALID",
-            context={"has_reference_md5": reference_md5 is not None, "contigs": len(contigs)},
-        )
-    return CatalogHeader(tool_version, reference_md5, tuple(contigs))
-
-
-def compare_catalog_to_reference(
-    header: CatalogHeader, digests: ReferenceDigests
-) -> list[str]:
-    """Every way the catalog's contig table differs from the FASTA's."""
-    mismatches: list[str] = []
-    if len(header.contigs) != len(digests.contigs):
-        mismatches.append(
-            f"the catalog has {len(header.contigs)} contigs, the reference "
-            f"{len(digests.contigs)}"
-        )
-    for stored, actual in zip(header.contigs, digests.contigs, strict=False):
-        if stored != actual:
-            mismatches.append(
-                f"contig {stored[0]} is {stored[1]} bp with MD5 {stored[2]} in the "
-                f"catalog and {actual[0]} {actual[1]} bp with MD5 {actual[2]} in the "
-                "reference"
-            )
-    if header.reference_md5 != digests.whole_reference_md5:
-        mismatches.append(
-            f"the whole-reference MD5 is {header.reference_md5} in the catalog and "
-            f"{digests.whole_reference_md5} in the reference"
-        )
-    return mismatches
+    def contig_records(self) -> list[dict[str, object]]:
+        return [
+            {"name": name, "length": length, "md5": digest}
+            for name, length, digest in self.contigs
+        ]
 
 
 def compute_reference_digests(fasta: Path) -> ReferenceDigests:
-    """One pass over the FASTA: its file SHA-256 and the digests the catalog states.
+    """One pass over the FASTA: its file SHA-256 and its sequence digests.
 
-    Contig MD5s are over the uppercased bases (the SAM `M5` definition, and the
-    one Pop_var_caller writes into the catalog); the whole-reference MD5 is the
-    same bases concatenated in file order. A catalog check by type-regions that
-    reads the `.fai` compares names and lengths only, so this is what compares
-    digests.
+    Contig MD5s are over the uppercased bases (the SAM `M5` definition); the
+    whole-reference MD5 is the same bases concatenated in file order (the
+    definition pop_var_caller's own reference_md5 uses). type-regions proves
+    the FASTA against its `.fai`, which holds names, lengths and offsets only,
+    and its file records no digest by design, so these, recorded in the loci
+    manifest, are what bind the loci to the reference's bases.
     """
     file_digest = hashlib.sha256()
     whole = hashlib.md5(usedforsecurity=False)
@@ -972,99 +1113,6 @@ def verify_loci_against_reference(
     }
 
 
-def read_catalog_header(catalog: Path) -> str:
-    """The catalog header stored in the parquet footer."""
-    import pyarrow.parquet as parquet
-
-    try:
-        metadata = parquet.read_metadata(catalog).metadata or {}
-    except (OSError, ValueError) as exc:
-        raise InputValidationError(
-            f"Unable to read the repeat catalog footer {catalog}: {exc}",
-            code="REPEAT_CATALOG_UNREADABLE",
-            context={"path": str(catalog)},
-        ) from exc
-    if CATALOG_HEADER_METADATA_KEY not in metadata:
-        raise InputValidationError(
-            f"{catalog} has no {CATALOG_HEADER_METADATA_KEY.decode()} footer key; it is "
-            "not a Pop_var_caller repeat catalog.",
-            code="REPEAT_CATALOG_HEADER_INVALID",
-            context={"path": str(catalog)},
-        )
-    return metadata[CATALOG_HEADER_METADATA_KEY].decode("utf-8")
-
-
-# -- the reference directory type-regions is pointed at -------------------------
-
-
-def typed_regions_reference_links(
-    *,
-    reference_fasta: Path,
-    reference_fai: Path,
-    catalog: Path,
-    directory: Path,
-) -> dict[Path, Path]:
-    """Link path -> relative target, for a directory type-regions can open.
-
-    `type-regions` takes no --catalog: it opens `<fasta>.repeats.parquet`. The
-    catalog lives under data/ and the FASTA under the read-only source/, so a
-    directory of links gives the FASTA a sibling catalog without writing into
-    source/. Targets are relative so that the links resolve the same way on the
-    host and inside a container that mounts the study at another root.
-    """
-    fasta_name = reference_fasta.name
-    wanted = {
-        directory / fasta_name: reference_fasta,
-        directory / f"{fasta_name}.fai": reference_fai,
-        directory / f"{fasta_name}{CATALOG_SIBLING_SUFFIX}": catalog,
-    }
-    return {
-        link: Path(os.path.relpath(target, start=directory)) for link, target in wanted.items()
-    }
-
-
-def ensure_typed_regions_reference(
-    *,
-    reference_fasta: Path,
-    reference_fai: Path,
-    catalog: Path,
-    directory: Path,
-) -> Path:
-    """Create the linked reference directory, or verify the one already there."""
-    links = typed_regions_reference_links(
-        reference_fasta=reference_fasta,
-        reference_fai=reference_fai,
-        catalog=catalog,
-        directory=directory,
-    )
-    directory.mkdir(parents=True, exist_ok=True)
-    for link, target in links.items():
-        if link.is_symlink():
-            if Path(os.readlink(link)) != target:
-                raise InputValidationError(
-                    f"{link} already points at {os.readlink(link)}, not {target}. It is "
-                    "not repointed silently: a link to another catalog or reference is "
-                    "another experiment. Remove it if that is intended.",
-                    code="TYPED_REGIONS_REFERENCE_LINK_CONFLICT",
-                    context={"link": str(link), "found": os.readlink(link), "expected": str(target)},
-                )
-        elif link.exists():
-            raise InputValidationError(
-                f"{link} exists and is not a symbolic link.",
-                code="TYPED_REGIONS_REFERENCE_LINK_CONFLICT",
-                context={"link": str(link)},
-            )
-        else:
-            link.symlink_to(target)
-        if not link.exists():
-            raise InputValidationError(
-                f"{link} -> {target} does not resolve to a file.",
-                code="TYPED_REGIONS_REFERENCE_LINK_BROKEN",
-                context={"link": str(link), "target": str(target)},
-            )
-    return directory / reference_fasta.name
-
-
 # -- small file facts ----------------------------------------------------------
 
 
@@ -1108,6 +1156,8 @@ def build_loci_manifest(
     type_regions_command: Sequence[str],
     executed_command: Sequence[str],
     type_regions_summary: Mapping[str, object],
+    window_bp: int,
+    loci_regions: Mapping[str, str],
     hipstr_max_str_len: int,
     files: Mapping[str, object],
     provenance: Mapping[str, object],
@@ -1118,6 +1168,9 @@ def build_loci_manifest(
     return {
         "schema_version": LOCI_SCHEMA_VERSION,
         "sample_id": sample_id,
+        # Which region file of the machine the loci were typed over: a dataset
+        # sample field or an interval name (provenance.regions_bed is the file).
+        "loci_regions": dict(loci_regions),
         "kept": {
             "kind": SSR_LOCUS,
             "rows": len(selection.loci),
@@ -1147,7 +1200,9 @@ def build_loci_manifest(
         "type_regions": {
             "command": list(type_regions_command),
             "executed_command": list(executed_command),
+            "tool": table.header.get(TYPE_REGIONS_TOOL_HEADER_KEY),
             "thresholds": dict(thresholds),
+            "window_bp": {"value": window_bp, "checked": WINDOW_BP_CHECK},
             "header": dict(table.header),
             "summary": dict(type_regions_summary),
         },
@@ -1185,9 +1240,6 @@ class SampleLociPlan:
 class LociBuildPlan:
     reference_fasta: Path
     reference_fai: Path
-    catalog: Path
-    typed_regions_reference_directory: Path
-    linked_fasta: Path
     samples: tuple[SampleLociPlan, ...]
 
 
@@ -1219,39 +1271,63 @@ def workspace_relative(path: Path, workspace: Path) -> Path:
         ) from None
 
 
+def require_reference_index(reference: Reference) -> Path:
+    """The `.fai` type-regions reads must already sit beside the FASTA.
+
+    type-regions reads `<fasta>.fai`, and writes one when there is none. The
+    reference is read-only source data, so a missing index is refused here
+    rather than written there; and an index the machine declares elsewhere is
+    not the one type-regions would read.
+    """
+    sibling = Path(f"{reference.fasta}.fai")
+    if not same_file(reference.fai, sibling):
+        raise InputValidationError(
+            f"Reference {reference.name} declares its index at {reference.fai}, but "
+            f"type-regions reads {sibling}, beside the FASTA, and nothing else. Index the "
+            f"FASTA where it is (samtools faidx {reference.fasta}) and drop the fai key, "
+            "or point fasta at a copy beside that index.",
+            code="HIPSTR_LOCI_REFERENCE_INDEX_NOT_BESIDE_FASTA",
+            context={"reference": reference.name, "fai": str(reference.fai)},
+        )
+    if not sibling.is_file():
+        raise InputValidationError(
+            f"{reference.fasta} has no index {sibling}. type-regions would write one "
+            "beside the FASTA, and source data is read-only: index it first "
+            f"(samtools faidx {reference.fasta}), as the study's input preparation does.",
+            code="HIPSTR_LOCI_REFERENCE_INDEX_MISSING",
+            context={"reference": reference.name, "fai": str(sibling)},
+        )
+    return sibling
+
+
 def plan_loci_build(config, machine, *, workspace: Path) -> LociBuildPlan:
     """Every path of the build, from the machine's layout and the study's names."""
+    if not config.describes_loci_build:
+        raise InputValidationError(
+            f"{config.path} is {config.schema_version}, which describes the catalog-based "
+            "build of the main binary's type-regions. The loci build needs a config that "
+            "names the loci regions (loci_regions), pins the experimental binary "
+            "(loci.pop_var_caller.binary_sha256) and states loci.window_bp, as "
+            "hipstr-ssr-genotyping-config-v3 does. Copy those keys from the toolkit's "
+            "config/hipstr_ssr_genotyping.example.yaml.",
+            code="HIPSTR_LOCI_CONFIG_OUTDATED",
+            context={"path": str(config.path), "schema_version": config.schema_version},
+        )
     dataset = machine.dataset(config.dataset)
     reference = machine.reference(dataset.reference)
-    if reference.repeat_catalog is None:
-        raise InputValidationError(
-            f"Reference {reference.name} declares no repeat_catalog. Build one with "
-            "`pop_var_caller repeat-catalog --reference <fasta>` and declare it in the "
-            "machine configuration.",
-            code="REPEAT_CATALOG_NOT_CONFIGURED",
-            context={"reference": reference.name},
-        )
-    typed_directory = machine.data_root / config.typed_regions_reference_directory
-    linked_fasta = typed_directory / reference.fasta.name
+    reference_fai = require_reference_index(reference)
     samples: list[SampleLociPlan] = []
     for sample_id in config.samples:
-        fields = dataset.sample(sample_id)
-        if config.regions_field not in fields:
-            raise InputValidationError(
-                f"Sample {sample_id} of dataset {config.dataset} declares no "
-                f"{config.regions_field}.",
-                code="MACHINE_CONFIG_SAMPLE_FIELD_MISSING",
-                context={"sample_id": sample_id, "field": config.regions_field},
-            )
-        regions_bed = fields[config.regions_field]
+        regions_bed = config.loci_regions.bed(machine, dataset=config.dataset, sample_id=sample_id)
         paths = sample_loci_paths(machine.data_root, config.loci_directory, sample_id)
         staging = {key: staging_path(paths[key]) for key in STAGED_ARTIFACTS}
         command = build_type_regions_command(
             binary=config.pop_var_caller.container_binary,
-            reference_fasta=workspace_relative(linked_fasta, workspace),
+            reference_fasta=workspace_relative(reference.fasta, workspace),
             regions_bed=workspace_relative(regions_bed, workspace),
             output=workspace_relative(staging["typed_regions_tsv"], workspace),
             thresholds=config.type_regions_thresholds,
+            window_bp=config.window_bp,
         )
         samples.append(
             SampleLociPlan(
@@ -1268,10 +1344,7 @@ def plan_loci_build(config, machine, *, workspace: Path) -> LociBuildPlan:
         )
     return LociBuildPlan(
         reference_fasta=reference.fasta,
-        reference_fai=reference.fai,
-        catalog=reference.repeat_catalog,
-        typed_regions_reference_directory=typed_directory,
-        linked_fasta=linked_fasta,
+        reference_fai=reference_fai,
         samples=tuple(samples),
     )
 
@@ -1440,6 +1513,33 @@ def resolve_pop_var_caller_repository(
     return repository
 
 
+def require_pinned_binary(found: str, *, pinned: str, binary: str) -> None:
+    """The binary that will run must be the one the run config pins."""
+    if found != pinned:
+        raise InputValidationError(
+            f"{binary} has sha256 {found}; the run config pins "
+            f"loci.pop_var_caller.binary_sha256 {pinned}. It is another build of "
+            "pop_var_caller_exp, whose defaults and typing may differ. Pin this one in the "
+            "run config if it is meant (a new pin is a new experiment), or restore the "
+            "pinned build. Nothing was typed.",
+            code="TYPE_REGIONS_BINARY_NOT_PINNED",
+            context={"binary": binary, "sha256": found, "pinned": pinned},
+        )
+
+
+def require_unchanged_binary(host_binary: Path, *, pinned: str) -> None:
+    """The binary must still be the pinned one once a sample has been typed."""
+    found = sha256_of(host_binary)
+    if found != pinned:
+        raise InputValidationError(
+            f"{host_binary} changed while the loci build ran (sha256 {found}, pinned "
+            f"{pinned}): the checkout was rebuilt. This sample's loci were not "
+            "published; rerun the build once the binary is the pinned one.",
+            code="TYPE_REGIONS_BINARY_CHANGED_DURING_BUILD",
+            context={"binary": str(host_binary), "sha256": found, "pinned": pinned},
+        )
+
+
 def _run(command: Sequence[str], *, what: str, timeout: float | None = 120) -> str:
     try:
         result = subprocess.run(
@@ -1482,8 +1582,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Build each sample's HipSTR loci from the ssr_locus rows of "
-            "`pop_var_caller type-regions` over its benchmark BED. Run from the study "
-            "root on the host; type-regions itself runs in the development container."
+            "`pop_var_caller_exp type-regions` (the binary the run config's "
+            "loci.pop_var_caller.container_binary names) over its loci regions. Run from "
+            "the study root on the host; type-regions itself runs in the development "
+            "container."
         )
     )
     parser.add_argument("--run-config", required=True, type=Path)
@@ -1571,6 +1673,9 @@ def main(argv: list[str] | None = None) -> int:
                 code="CONTAINER_BINARY_MISMATCH",
                 context={"host": binary_sha256, "container": container_sha256},
             )
+        require_pinned_binary(
+            binary_sha256, pinned=settings.binary_sha256, binary=settings.container_binary
+        )
         version = _run(
             in_container(
                 [settings.container_binary, "--version"],
@@ -1578,7 +1683,7 @@ def main(argv: list[str] | None = None) -> int:
                 workdir=settings.container_workspace,
                 engine=args.engine,
             ),
-            what="ask pop_var_caller its version",
+            what=f"ask {settings.container_binary} its version",
         ).strip()
         require_subcommands(
             _run(
@@ -1588,10 +1693,10 @@ def main(argv: list[str] | None = None) -> int:
                     workdir=settings.container_workspace,
                     engine=args.engine,
                 ),
-                what="ask pop_var_caller its subcommands",
+                what=f"ask {settings.container_binary} its subcommands",
             ),
-            ("type-regions",),
-            workflow="The HipSTR loci build",
+            (TYPE_REGIONS_SUBCOMMAND,),
+            workflow=f"The HipSTR loci build ({settings.container_binary})",
             code="HIPSTR_LOCI_CALLER_CLI_UNSUPPORTED",
         )
         binary_mtime = datetime.fromtimestamp(host_binary.stat().st_mtime, UTC)
@@ -1602,6 +1707,7 @@ def main(argv: list[str] | None = None) -> int:
             "binary_container_path": settings.container_binary,
             "binary_sha256": binary_sha256,
             "binary_sha256_in_container": container_sha256,
+            "binary_sha256_pinned": settings.binary_sha256,
             "binary_mtime_utc": binary_mtime.isoformat().replace("+00:00", "Z"),
             "binary_built_from_commit": (
                 "not verifiable: the binary records no commit; compare binary_mtime_utc "
@@ -1609,34 +1715,14 @@ def main(argv: list[str] | None = None) -> int:
             ),
         }
         print(
-            f"pop_var_caller {version} at {pop_var_caller['commit']} "
+            f"{settings.container_binary} ({version}, sha256 {binary_sha256}) from "
+            f"{repository} at {pop_var_caller['commit']} "
             f"(clean={pop_var_caller['tracked_files_clean']})",
             flush=True,
         )
 
-        print(f"Hashing {plan.reference_fasta} and checking the catalog against it ...", flush=True)
+        print(f"Hashing {plan.reference_fasta} ...", flush=True)
         digests = compute_reference_digests(plan.reference_fasta)
-        header = parse_catalog_header(read_catalog_header(plan.catalog))
-        mismatches = compare_catalog_to_reference(header, digests)
-        if mismatches:
-            raise InputValidationError(
-                f"{plan.catalog} does not describe {plan.reference_fasta}: "
-                + "; ".join(mismatches[:5]),
-                code="REPEAT_CATALOG_REFERENCE_MISMATCH",
-                context={"mismatches": mismatches},
-            )
-        links = typed_regions_reference_links(
-            reference_fasta=plan.reference_fasta,
-            reference_fai=plan.reference_fai,
-            catalog=plan.catalog,
-            directory=plan.typed_regions_reference_directory,
-        )
-        ensure_typed_regions_reference(
-            reference_fasta=plan.reference_fasta,
-            reference_fai=plan.reference_fai,
-            catalog=plan.catalog,
-            directory=plan.typed_regions_reference_directory,
-        )
         shared_provenance = {
             "generator": "snp_pipeline.hipstr_loci",
             "toolkit": toolkit_revision(),
@@ -1659,22 +1745,10 @@ def main(argv: list[str] | None = None) -> int:
                     "MD5 of every contig's uppercased bases, concatenated in file order"
                 ),
                 "contigs": len(digests.contigs),
+                "contig_md5s": digests.contig_records(),
+                "contig_md5_definition": "MD5 of the contig's uppercased bases (SAM M5)",
                 "fai": str(plan.reference_fai),
                 "fai_sha256": sha256_of(plan.reference_fai),
-            },
-            "repeat_catalog": {
-                "path": str(plan.catalog),
-                "sha256": sha256_of(plan.catalog),
-                "header_tool_version": header.tool_version,
-                "header_reference_md5": header.reference_md5,
-                "matches_reference": True,
-                "contigs_compared": len(header.contigs),
-                "compared": "name, length and uppercased-base MD5 of every contig, and "
-                "the whole-reference MD5",
-            },
-            "typed_regions_reference": {
-                "directory": str(plan.typed_regions_reference_directory),
-                "links": {link.name: str(target) for link, target in links.items()},
             },
         }
 
@@ -1689,6 +1763,7 @@ def main(argv: list[str] | None = None) -> int:
                 engine=args.engine,
                 force=args.force,
                 reference=reference,
+                host_binary=host_binary,
                 provenance={
                     **shared_provenance,
                     "run_config": {
@@ -1711,9 +1786,15 @@ def _build_sample_loci(
     engine: str,
     force: bool,
     reference: IndexedFasta,
+    host_binary: Path,
     provenance: Mapping[str, object],
 ) -> None:
-    """One sample's loci: staged, checked, and published only if every check passes."""
+    """One sample's loci: staged, checked, and published only if every check passes.
+
+    The binary is hashed again after its run, before anything is published: a
+    rebuild of the checkout while the build ran would make these loci another
+    binary's.
+    """
     staging = sample.staging
     finals = {
         "typed_regions_tsv": sample.typed_regions_tsv,
@@ -1743,6 +1824,9 @@ def _build_sample_loci(
         summary = parse_type_regions_summary(completed.stderr)
         typed_text = staging["typed_regions_tsv"].read_text(encoding="utf-8")
         table = parse_typed_regions(typed_text, source=str(sample.typed_regions_tsv))
+        verify_typed_regions_tool(table)
+        verify_typed_regions_header_keys(table)
+        verify_typed_regions_window(table, window_bp=config.window_bp)
         verify_typed_regions_thresholds(table, config.type_regions_thresholds)
         max_str_len = int(config.hipstr_params["max_str_len"])
         bed_text = sample.regions_bed.read_text(encoding="utf-8")
@@ -1762,6 +1846,8 @@ def _build_sample_loci(
             type_regions_command=sample.command,
             executed_command=executed,
             type_regions_summary=summary,
+            window_bp=config.window_bp,
+            loci_regions=config.loci_regions.as_record(),
             hipstr_max_str_len=max_str_len,
             bed_coverage=coverage,
             reference_check=reference_check,
@@ -1799,6 +1885,7 @@ def _build_sample_loci(
         staging["loci_manifest"].write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         # The manifest last: it describes the files published before it.
         publish[staging["loci_manifest"]] = finals["loci_manifest"]
+        require_unchanged_binary(host_binary, pinned=settings.binary_sha256)
     except BaseException:
         discard_staged(staging.values())
         raise

@@ -1,4 +1,4 @@
-# HipSTR SSR genotyping over the loci Pop_var_caller types itself.
+# HipSTR SSR genotyping over the SSR loci of pop_var_caller_exp type-regions.
 #
 # Example only. A study copies this into its own config/ and pins the values
 # that define its experiment. No path to data appears here: samples, BEDs,
@@ -10,7 +10,7 @@
 #   build the loci:  python -m snp_pipeline.hipstr_loci --run-config <this file>
 #   run the matrix:  python -m snp_pipeline.hipstr_matrix --run-config <this file>
 
-schema_version: hipstr-ssr-genotyping-config-v2
+schema_version: hipstr-ssr-genotyping-config-v3
 
 # The study's coverage benchmark run config, relative to this file. Its
 # full_coverage block is where the study files its full-coverage runs; the
@@ -20,14 +20,21 @@ results_layout: coverage_benchmark.example.yaml
 study:
   id: example_hipstr_ssr
   description: >-
-    HipSTR genotypes of Pop_var_caller's ssr_locus rows over each sample's
-    benchmark BED, at full coverage and at each downsampled coverage.
+    HipSTR genotypes of the ssr_locus rows pop_var_caller_exp type-regions types
+    in each sample's loci regions, at full coverage and at each downsampled
+    coverage.
 
 # The machine-configuration dataset whose samples are genotyped.
 dataset: giab_trio
 samples: [HG002, HG003, HG004]
-# The per-sample field naming the BED the loci are typed over.
-regions_field: confident_bed
+# The regions whose loci are typed and genotyped: exactly one of
+#   sample_field: a per-sample field of the dataset (each sample its own BED), or
+#   interval:     a region file of the machine configuration's intervals (one BED
+#                 for every sample), as the coverage run config's calling_regions.
+# Not the regions the callers called over: the SSR benchmark reads those from
+# each caller run's own record, and requires these loci regions inside them.
+loci_regions:
+  sample_field: confident_bed
 
 # The undownsampled alignment. `coverage` and `seed` must be the results
 # layout's full_coverage ones: that is the cell the layout files under its run
@@ -48,18 +55,34 @@ downsampled:
 loci:
   # Under the machine's data root: <directory>/<SAMPLE>/...
   directory: hipstr_loci
-  # Under the machine's data root. `type-regions` has no --catalog flag and
-  # opens <fasta>.repeats.parquet; this directory holds links giving the
-  # reference FASTA that sibling without writing into source/.
-  typed_regions_reference_directory: repeat_catalogs/typed_regions
   pop_var_caller:
     # type-regions runs inside the development container, as every other
-    # pop_var_caller invocation in this toolkit does.
+    # pop_var_caller invocation in this toolkit does. It is a subcommand of the
+    # caller's experimental second binary, pop_var_caller_exp, built beside the
+    # main one by `cargo build --release`; the main binary has no type-regions.
+    # It reads no repeat catalog, only the reference FASTA and its .fai, which
+    # must already exist (source data is read-only).
     container_name: snp-pipeline-dev
     container_workspace: /workspace
-    container_binary: /opt/pop_var_caller/target/release/pop_var_caller
-  # Every threshold, passed explicitly and checked against the header of the
-  # file type-regions writes. These are Pop_var_caller's short-read defaults.
+    container_binary: /opt/pop_var_caller/target/release/pop_var_caller_exp
+    # The binary itself, pinned: the build refuses to type anything with
+    # another one, and refuses to publish a sample's loci if the binary changed
+    # while it ran. A rebuild is a new pin, so a new experiment. This is the
+    # sha256 of pop_var_caller_exp 0.1.0 as built from pop_var_caller a420c8b5
+    # (measured 2026-10-09 with `sha256sum <container_binary>` in the container);
+    # a study pins the build it measures.
+    binary_sha256: 9a21b3383f5569f16fd93acdfd08ef52bb000a1bf337aa08fe9e832431c5b4ab
+  # type-regions' window core (--window-bp): a memory knob only, documented not
+  # to change the output. Stated and passed; the build refuses a file whose
+  # header does not echo it, and never compares the output across windows.
+  window_bp: 100000
+  # Every threshold, passed explicitly and compared, as a number, with the
+  # header of the file type-regions writes; a header that states any other knob
+  # is refused too. These are pop_var_caller_exp type-regions' own --help
+  # defaults as of 2026-10. Those defaults are an experiment's knobs and move
+  # every few weeks; pinning them here makes a change visible rather than
+  # silent. Integers are integers, min_purity a number in [0, 1], min_copies
+  # six comma-separated integers (periods 1-6) with no spaces.
   type_regions:
     min_period: 1
     max_period: 6

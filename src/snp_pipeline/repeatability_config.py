@@ -5,8 +5,8 @@ Two files answer two questions, as for the coverage benchmark. The run config
 -- says what is run: the dataset, its samples, the callers, the one coverage
 and seed every replicate shares, and the params and arguments each caller is
 handed. It names no path to data. The machine configuration says where things
-are: the dataset's reference (with its repeat catalog, for pop_var_caller),
-each sample's ``confident_bed`` and ``truth_vcf``, and the dataset's
+are: the dataset's reference (no caller is handed a repeat catalog), each
+sample's ``confident_bed`` and ``truth_vcf``, and the dataset's
 ``coverage_alignment`` template.
 
 The runner used to copy hand-edited base manifests only one study had,

@@ -43,6 +43,7 @@ from snp_pipeline.ssr_genotypes import (
 from snp_pipeline.ssr_tables import (
     ALL_STRATA,
     SSR_TABLES,
+    STRATA_INSIDE_LOCI_REGIONS,
     TOOL_ORDER,
     SsrTableSpec,
     f1_score,
@@ -54,7 +55,8 @@ from snp_pipeline.ssr_tables import (
 SSR_DASHBOARD_ROOT_ENV = SSR_ROOT_ENV
 TABLES_SUBDIRECTORY = "tables"
 BUILD_MANIFEST_NAME = "ssr_build_manifest.json"
-READABLE_BUILD_MANIFEST_SCHEMA_VERSIONS = ("ssr-build-manifest-v1",)
+# v2: a build from an ssr-benchmark-config-v3, with the regions of each run.
+READABLE_BUILD_MANIFEST_SCHEMA_VERSIONS = ("ssr-build-manifest-v1", "ssr-build-manifest-v2")
 BUILD_COMMAND = "python -m snp_pipeline.ssr_benchmark --run-config <run config>"
 
 READ, ABSENT, EMPTY, REFUSED = "read", "absent", "empty", "refused"
@@ -64,6 +66,10 @@ READ, ABSENT, EMPTY, REFUSED = "read", "absent", "empty", "refused"
 READABLE_SSR_SCHEMA_VERSIONS: dict[str, tuple[str, ...]] = {
     key: (spec.schema_version,) for key, spec in SSR_TABLES.items()
 }
+# A v3 build's strata table: the same columns, counted inside the loci regions.
+READABLE_SSR_SCHEMA_VERSIONS["small_variant_strata"] += (
+    STRATA_INSIDE_LOCI_REGIONS.schema_version,
+)
 
 # The one table that grows with loci x cells x tools. Read whole or refused:
 # the locus explorer is a view of every locus, and a trimmed read would

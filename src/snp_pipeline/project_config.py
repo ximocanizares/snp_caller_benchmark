@@ -42,7 +42,10 @@ POP_VAR_CALLER_REPO_CONTAINER_PATH = "/opt/pop_var_caller"
 # Container paths a data root may neither cover nor lie inside: the workspace,
 # the toolkit beside it under its usual name, and the image's environment.
 # The pop_var_caller mount is checked as a mount of its own.
-RESERVED_CONTAINER_PATHS = ("/workspace", "/snp_caller_benchmark", "/opt/snp-pipeline-venv")
+# Where the development container mounts the study: a path a run records
+# from inside the container is relative to it.
+CONTAINER_WORKSPACE = "/workspace"
+RESERVED_CONTAINER_PATHS = (CONTAINER_WORKSPACE, "/snp_caller_benchmark", "/opt/snp-pipeline-venv")
 _UNPASSABLE = {"\t": "a tab", "\n": "a newline", "\0": "a NUL", ":": "a colon"}
 _CONTAINER_KEYS = frozenset({"pop_var_caller_repo", "data_mounts"})
 _DATA_MOUNT_KEYS = frozenset({"root", "writable"})
@@ -346,6 +349,80 @@ class MachineConfig:
             code="MACHINE_CONFIG_INPUT_MISSING",
             context={"config": str(self.path), "missing": [str(p) for _, p in missing]},
         )
+
+
+# The two ways a run config names a region file the machine resolves.
+REGION_SOURCE_KEYS = ("sample_field", "interval")
+
+
+@dataclass(frozen=True)
+class RegionSource:
+    """Which region file a run config means, named the machine-independent way.
+
+    Exactly one source: ``sample_field``, a per-sample field of the run
+    config's dataset (each sample its own BED: its confident BED, say), or
+    ``interval``, a region file of the machine's ``intervals`` (one BED for
+    every sample).
+
+    It is written as a one-key mapping (``{sample_field: ...}`` or
+    ``{interval: ...}``), where the coverage run config's ``calling_regions``
+    is a bare interval name, because it has two kinds of source and the key
+    is what says which: a bare name could be read as either. Absent,
+    ``calling_regions`` means each sample's confident BED; a RegionSource is
+    never absent, so nothing defaults.
+    """
+
+    sample_field: str | None = None
+    interval: str | None = None
+
+    def __post_init__(self) -> None:
+        if (self.sample_field is None) == (self.interval is None):
+            raise InputValidationError(
+                "A region source names exactly one of sample_field or interval.",
+                code="REGION_SOURCE_INVALID",
+                context={"sample_field": self.sample_field, "interval": self.interval},
+            )
+
+    def as_record(self) -> dict[str, str]:
+        if self.sample_field is not None:
+            return {"sample_field": self.sample_field}
+        return {"interval": str(self.interval)}
+
+    def bed(self, machine: MachineConfig, *, dataset: str, sample_id: str) -> Path:
+        """The region file for ``sample_id`` on this machine; the one way to resolve it."""
+        if self.interval is not None:
+            return machine.interval(self.interval)
+        fields = machine.dataset(dataset).sample(sample_id)
+        if self.sample_field not in fields:
+            raise InputValidationError(
+                f"Sample {sample_id} of dataset {dataset} in {machine.path} declares no "
+                f"{self.sample_field}. It has: {', '.join(sorted(fields)) or '(none)'}.",
+                code="MACHINE_CONFIG_SAMPLE_FIELD_MISSING",
+                context={"sample_id": sample_id, "field": self.sample_field},
+            )
+        return fields[str(self.sample_field)]
+
+
+def parse_region_source(value: object, *, key: str, fail) -> RegionSource:
+    """A run config's ``key``: a mapping with exactly one of REGION_SOURCE_KEYS.
+
+    ``fail(message, field)`` builds the calling loader's own error.
+    """
+    if (
+        not isinstance(value, dict)
+        or len(value) != 1
+        or next(iter(value)) not in REGION_SOURCE_KEYS
+    ):
+        raise fail(
+            f"{key} must be a mapping with exactly one key, sample_field (a per-sample "
+            "field of the dataset) or interval (a region file the machine configuration "
+            f"declares under intervals); found {value!r}.",
+            key,
+        )
+    ((source, name),) = value.items()
+    if not isinstance(name, str) or not name.strip():
+        raise fail(f"{key}.{source} must be a non-empty name, not {name!r}.", key)
+    return RegionSource(**{source: name})
 
 
 def resolve_config_path(project_root: Path | None = None) -> Path:

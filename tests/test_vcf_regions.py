@@ -239,7 +239,7 @@ def test_extraction_matches_the_scan_it_replaced_on_bed_boundary_cases(tmp_path:
         # chr3 is never mentioned by the BED, and is kept anyway: the overlap
         # test ignores the record's chromosome and applies chr1's intervals to
         # it. That is a pre-existing wrong answer, not something this change
-        # introduced -- see the note in _IntervalIndex -- and it is pinned here
+        # introduced -- see the note in IntervalIndex -- and it is pinned here
         # only so that fixing it has to be a deliberate act.
         "chr3\t15\t.\tA\tC\t60\tPASS\t.\n"
     )
@@ -407,3 +407,19 @@ def test_an_unsupported_overlap_mode_is_rejected(tmp_path: Path) -> None:
         )
 
     assert raised.value.code == "VCF_OVERLAP_MODE_INVALID"
+
+
+def test_an_index_by_chromosome_keeps_each_contigs_intervals_to_itself() -> None:
+    """Unlike one IntervalIndex over several contigs, a record is tested only
+    against its own contig's intervals."""
+    from snp_pipeline.benchmark.vcf_regions import index_by_chromosome, record_span
+
+    index = index_by_chromosome(
+        [BedInterval("chr2", 5, 9), BedInterval("chr1", 100, 200), BedInterval("chr1", 150, 300)]
+    )
+
+    assert sorted(index) == ["chr1", "chr2"]
+    assert index["chr1"].overlaps(*record_span(pos=300, ref="A", overlap_mode="ref-span"))
+    assert not index["chr1"].overlaps(*record_span(pos=301, ref="A", overlap_mode="ref-span"))
+    assert not index["chr2"].overlaps(100, 200)
+    assert index["chr2"].overlaps(*record_span(pos=4, ref="ACG", overlap_mode="ref-span"))

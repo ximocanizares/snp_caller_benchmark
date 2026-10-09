@@ -175,7 +175,7 @@ def load_bed_by_chromosome(path: Path) -> dict[str, list[BedInterval]]:
     return dict(by_chrom)
 
 
-def _record_span(*, pos: int, ref: str, overlap_mode: str) -> tuple[int, int]:
+def record_span(*, pos: int, ref: str, overlap_mode: str) -> tuple[int, int]:
     """Return the half-open zero-based span a VCF record occupies."""
     if overlap_mode == "pos":
         return pos - 1, pos
@@ -189,7 +189,7 @@ def _record_span(*, pos: int, ref: str, overlap_mode: str) -> tuple[int, int]:
     )
 
 
-class _IntervalIndex:
+class IntervalIndex:
     """A region set searchable by bisection rather than by scanning it.
 
     The overlap test used to compare each record against every interval of its
@@ -243,6 +243,15 @@ class _IntervalIndex:
         return index < len(self._starts) and self._starts[index] < end
 
 
+def index_by_chromosome(intervals: Iterable[BedInterval]) -> dict[str, IntervalIndex]:
+    """One IntervalIndex per contig, so a record is tested only against its own
+    contig's intervals (the limitation a single index has, noted above)."""
+    by_chrom: dict[str, list[BedInterval]] = defaultdict(list)
+    for interval in intervals:
+        by_chrom[interval.chrom].append(interval)
+    return {chrom: IntervalIndex(spans) for chrom, spans in by_chrom.items()}
+
+
 def extract_positions_from_vcf(
     vcf_path: Path,
     *,
@@ -250,7 +259,7 @@ def extract_positions_from_vcf(
     overlap_mode: str = "pos",
 ) -> list[VcfPositionRecord]:
     records: list[VcfPositionRecord] = []
-    index = _IntervalIndex(intervals)
+    index = IntervalIndex(intervals)
     with _open_vcf_text(vcf_path) as handle:
         for line_number, line in enumerate(handle, start=1):
             if not line or line.startswith("#"):
@@ -271,7 +280,7 @@ def extract_positions_from_vcf(
                     code="VCF_POSITION_INVALID",
                     context={"path": str(vcf_path), "line_number": line_number},
                 ) from exc
-            if index.overlaps(*_record_span(pos=pos, ref=ref, overlap_mode=overlap_mode)):
+            if index.overlaps(*record_span(pos=pos, ref=ref, overlap_mode=overlap_mode)):
                 records.append(
                     VcfPositionRecord(
                         source_vcf=str(vcf_path),

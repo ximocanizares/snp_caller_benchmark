@@ -75,9 +75,11 @@ references:
   grch38_giab:
     fasta: "${source}/genomes/GRCh38_GIABv3_no_alt_analysis_set.fasta"
     # fai defaults to <fasta>.fai; declare it only if it lives elsewhere.
-    # Optional: a tandem-repeat catalog of THIS fasta (repeat_catalog), read
-    # only by the HipSTR loci build, which the current pop_var_caller cannot
-    # serve (docs/callers.md#the-repeat-catalog). No caller reads one.
+    # Optional, and read by no stage: a tandem-repeat catalog of THIS fasta
+    # (repeat_catalog). Still accepted, so an older configuration loads, and
+    # `--check` still requires a declared one to exist; no caller, and not the
+    # HipSTR loci build, reads it (docs/callers.md#the-repeat-catalog). The loci
+    # build needs the fasta's .fai beside it instead.
     # The RTG SDF hap.py's vcfeval engine reads this reference as. The coverage
     # benchmark (run_coverage_benchmarks.py) builds it here on its first hap.py
     # run, so --check does not require it to exist; declare it only for a

@@ -929,3 +929,61 @@ def test_the_example_documents_the_execution_section() -> None:
     assert "#   max_threads:" in text and "#   max_memory_gb:" in text
     config = load_machine_config(example)
     assert (config.execution.max_threads, config.execution.max_memory_gb) == (None, None)
+
+
+# -- a named region source: a per-sample field or one interval -----------------------------
+
+
+def test_a_region_source_resolves_a_sample_field_or_one_interval(machine) -> None:
+    from snp_pipeline.project_config import RegionSource
+
+    by_field = RegionSource(sample_field="noinconsistent_bed")
+    by_interval = RegionSource(interval="fixture_regions")
+
+    assert by_field.bed(machine, dataset="giab_trio", sample_id="HG003") == (
+        machine.dataset("giab_trio").sample("HG003")["noinconsistent_bed"]
+    )
+    assert by_interval.bed(machine, dataset="giab_trio", sample_id="HG003") == (
+        machine.interval("fixture_regions")
+    )
+    assert by_field.as_record() == {"sample_field": "noinconsistent_bed"}
+    assert by_interval.as_record() == {"interval": "fixture_regions"}
+
+
+def test_a_region_source_names_exactly_one_source() -> None:
+    from snp_pipeline.project_config import RegionSource
+
+    for arguments in ({}, {"sample_field": "a", "interval": "b"}):
+        with pytest.raises(InputValidationError) as raised:
+            RegionSource(**arguments)
+        assert raised.value.code == "REGION_SOURCE_INVALID"
+
+
+def test_a_region_source_that_resolves_to_nothing_says_which_field(machine) -> None:
+    from snp_pipeline.project_config import RegionSource
+
+    with pytest.raises(InputValidationError) as raised:
+        RegionSource(sample_field="ssr_bed").bed(machine, dataset="giab_trio", sample_id="HG002")
+    assert raised.value.code == "MACHINE_CONFIG_SAMPLE_FIELD_MISSING"
+    assert "ssr_bed" in str(raised.value)
+
+    with pytest.raises(InputValidationError) as raised:
+        RegionSource(interval="nowhere").bed(machine, dataset="giab_trio", sample_id="HG002")
+    assert raised.value.code == "MACHINE_CONFIG_INTERVAL_UNKNOWN"
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["confident_bed", {}, {"sample_field": "a", "interval": "b"}, {"field": "a"},
+     {"sample_field": ""}, {"interval": 3}],
+)
+def test_a_region_source_is_read_from_a_mapping_with_one_key(value) -> None:
+    from snp_pipeline.project_config import parse_region_source
+
+    def fail(message: str, field: str) -> InputValidationError:
+        return InputValidationError(message, code="FIXTURE", context={"field": field})
+
+    with pytest.raises(InputValidationError) as raised:
+        parse_region_source(value, key="loci_regions", fail=fail)
+
+    assert "loci_regions" in str(raised.value)

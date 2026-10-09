@@ -31,13 +31,16 @@ THRESHOLDS = {
     "scan_min_copies": 2,
 }
 
+# What `pop_var_caller_exp type-regions` writes (src/cli/typed_regions.rs): the
+# tool, its version, the reference, then every knob, window_bp included.
 HEADER = """\
-## tool: pop_var_caller type-regions
+## tool: pop_var_caller_exp type-regions
 ## version: 0.1.0
 ## reference: data/ref/ref.fa
 ## min_period: 1
 ## max_period: 6
 ## max_str_len: 100
+## window_bp: 100000
 ## flank_bp: 15
 ## min_purity: 0.8
 ## min_score: 0
@@ -215,22 +218,29 @@ def test_a_locus_hipstr_would_refuse_or_skip_is_an_error_not_a_silent_drop(
     assert raised.value.context["constraint"] == constraint
 
 
-def test_type_regions_is_given_every_threshold_explicitly() -> None:
+EXP_BINARY = "/opt/pvc/target/release/pop_var_caller_exp"
+WINDOW_BP = 100000
+
+
+def test_type_regions_is_given_every_threshold_and_the_window_explicitly() -> None:
     """A threshold left to the binary's default is one a rebuilt binary can
-    change without anything here saying so."""
+    change without anything here saying so. The experimental binary's
+    defaults move every few weeks, so window_bp is stated too, though it is a
+    memory knob that must not change the output."""
     command = loci.build_type_regions_command(
-        binary="/opt/pvc/pop_var_caller",
-        reference_fasta=Path("data/ref/ref.fa"),
+        binary=EXP_BINARY,
+        reference_fasta=Path("source/genome/ref.fa"),
         regions_bed=Path("source/HG002.bed"),
         output=Path("data/loci/HG002/HG002.typed_regions.tsv"),
         thresholds=THRESHOLDS,
+        window_bp=WINDOW_BP,
     )
 
     assert command[:8] == [
-        "/opt/pvc/pop_var_caller",
+        EXP_BINARY,
         "type-regions",
         "--reference",
-        "data/ref/ref.fa",
+        "source/genome/ref.fa",
         "--regions",
         "source/HG002.bed",
         "--output",
@@ -238,6 +248,7 @@ def test_type_regions_is_given_every_threshold_explicitly() -> None:
     ]
     flags = dict(zip(command[8::2], command[9::2], strict=True))
     assert flags == {
+        "--window-bp": "100000",
         "--min-period": "1",
         "--max-period": "6",
         "--max-str-len": "100",
@@ -251,6 +262,38 @@ def test_type_regions_is_given_every_threshold_explicitly() -> None:
     }
 
 
+def test_type_regions_is_never_told_to_trust_the_reference_index() -> None:
+    """--trust-reference-index skips proving the FASTA matches its .fai, and
+    the tool's own help says not to use it for output anyone will believe;
+    nor is a catalog handed to it, since the experimental binary reads none."""
+    command = loci.build_type_regions_command(
+        binary=EXP_BINARY,
+        reference_fasta=Path("r.fa"),
+        regions_bed=Path("r.bed"),
+        output=Path("o.tsv"),
+        thresholds=THRESHOLDS,
+        window_bp=WINDOW_BP,
+    )
+
+    assert "--trust-reference-index" not in command
+    assert not any("catalog" in argument for argument in command)
+
+
+@pytest.mark.parametrize("window_bp", [0, -5, 1.5, "100000", True, None])
+def test_a_window_that_is_not_a_positive_integer_is_refused(window_bp: object) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        loci.build_type_regions_command(
+            binary=EXP_BINARY,
+            reference_fasta=Path("r.fa"),
+            regions_bed=Path("r.bed"),
+            output=Path("o.tsv"),
+            thresholds=THRESHOLDS,
+            window_bp=window_bp,  # type: ignore[arg-type]
+        )
+
+    assert raised.value.code == "TYPE_REGIONS_WINDOW_BP_INVALID"
+
+
 def test_a_missing_or_unknown_threshold_is_refused() -> None:
     incomplete = {key: value for key, value in THRESHOLDS.items() if key != "flank_bp"}
     with pytest.raises(InputValidationError) as raised:
@@ -260,6 +303,7 @@ def test_a_missing_or_unknown_threshold_is_refused() -> None:
             regions_bed=Path("r.bed"),
             output=Path("o.tsv"),
             thresholds=incomplete,
+            window_bp=WINDOW_BP,
         )
     assert raised.value.code == "TYPE_REGIONS_THRESHOLDS_INVALID"
 
@@ -270,7 +314,169 @@ def test_a_missing_or_unknown_threshold_is_refused() -> None:
             regions_bed=Path("r.bed"),
             output=Path("o.tsv"),
             thresholds={**THRESHOLDS, "flank": 3},
+            window_bp=WINDOW_BP,
         )
+
+    # window_bp is not a threshold: stated beside them, never among them.
+    with pytest.raises(InputValidationError) as raised:
+        loci.build_type_regions_command(
+            binary="pvc",
+            reference_fasta=Path("r.fa"),
+            regions_bed=Path("r.bed"),
+            output=Path("o.tsv"),
+            thresholds={**THRESHOLDS, "window_bp": 100000},
+            window_bp=WINDOW_BP,
+        )
+    assert raised.value.code == "TYPE_REGIONS_THRESHOLDS_INVALID"
+
+
+def test_a_window_the_header_records_differently_is_not_a_threshold_mismatch() -> None:
+    """window_bp is not a threshold: the thresholds pass whatever window the
+    header names, and the window's echo is checked on its own."""
+    table = loci.parse_typed_regions(
+        typed_regions_text(header=HEADER.replace("## window_bp: 100000", "## window_bp: 5000")),
+        source="fixture.tsv",
+    )
+
+    loci.verify_typed_regions_thresholds(table, THRESHOLDS)
+
+
+@pytest.mark.parametrize("tool", ["pop_var_caller_exp", "pop_var_caller_exp-a420c8b"])
+def test_a_type_regions_header_is_accepted_whatever_the_binary_is_called(tool: str) -> None:
+    """The binary is identified by its pinned sha256, not its file name: a
+    versioned copy writes its own name into the header."""
+    header = HEADER.replace("pop_var_caller_exp type-regions", f"{tool} type-regions")
+    table = loci.parse_typed_regions(typed_regions_text(header=header), source="fixture.tsv")
+
+    assert loci.verify_typed_regions_tool(table) == f"{tool} type-regions"
+
+
+@pytest.mark.parametrize(
+    "tool_line",
+    ["## tool: ssr-catalog\n", "## tool: pop_var_caller_exp type-regions-v2\n", ""],
+)
+def test_a_file_another_tool_wrote_is_refused(tool_line: str) -> None:
+    header = HEADER.replace("## tool: pop_var_caller_exp type-regions\n", tool_line)
+    table = loci.parse_typed_regions(typed_regions_text(header=header), source="fixture.tsv")
+
+    with pytest.raises(InputValidationError) as raised:
+        loci.verify_typed_regions_tool(table)
+
+    assert raised.value.code == "TYPED_REGIONS_TOOL_MISMATCH"
+    assert "type-regions" in str(raised.value)
+
+
+def test_a_header_knob_the_build_does_not_pin_is_refused() -> None:
+    """A knob a new binary adds comes with its own default; refusing the file
+    makes it visible instead of letting the default decide the loci."""
+    header = HEADER.replace("## flank_bp: 15\n", "## flank_bp: 15\n## bundle_radius: 15\n")
+    table = loci.parse_typed_regions(typed_regions_text(header=header), source="fixture.tsv")
+
+    with pytest.raises(InputValidationError) as raised:
+        loci.verify_typed_regions_header_keys(table)
+
+    assert raised.value.code == "TYPED_REGIONS_HEADER_KEY_UNKNOWN"
+    assert raised.value.context["unknown"] == ["bundle_radius"]
+    loci.verify_typed_regions_header_keys(
+        loci.parse_typed_regions(typed_regions_text(), source="fixture.tsv")
+    )
+
+
+def test_the_window_the_header_echoes_must_be_the_one_passed() -> None:
+    """Not an output comparison: the header must say the run used the window it
+    was given, or the command and the file disagree about what ran."""
+    table = loci.parse_typed_regions(typed_regions_text(), source="fixture.tsv")
+    loci.verify_typed_regions_window(table, window_bp=WINDOW_BP)
+
+    with pytest.raises(InputValidationError) as raised:
+        loci.verify_typed_regions_window(table, window_bp=5000)
+    assert raised.value.code == "TYPED_REGIONS_WINDOW_BP_MISMATCH"
+
+    silent = loci.parse_typed_regions(
+        typed_regions_text(header=HEADER.replace("## window_bp: 100000\n", "")),
+        source="fixture.tsv",
+    )
+    with pytest.raises(InputValidationError):
+        loci.verify_typed_regions_window(silent, window_bp=WINDOW_BP)
+
+
+# A value other than THRESHOLDS' for each key, written as the header writes it.
+OTHER_HEADER_VALUES = {
+    "min_period": "2",
+    "max_period": "5",
+    "max_str_len": "90",
+    "flank_bp": "10",
+    "min_purity": "0.9",
+    "min_score": "1",
+    "min_copies": "9,6,6,6,5,4",
+    "scan_match_reward": "3",
+    "scan_mismatch_penalty": "6",
+    "scan_min_copies": "3",
+}
+
+
+@pytest.mark.parametrize("key", list(THRESHOLDS))
+def test_every_threshold_is_compared_with_the_header(key: str) -> None:
+    import re
+
+    header = re.sub(rf"^## {key}: .*$", f"## {key}: {OTHER_HEADER_VALUES[key]}", HEADER, flags=re.M)
+    assert header != HEADER
+    table = loci.parse_typed_regions(typed_regions_text(header=header), source="f.tsv")
+
+    with pytest.raises(InputValidationError) as raised:
+        loci.verify_typed_regions_thresholds(table, THRESHOLDS)
+
+    assert raised.value.code == "TYPED_REGIONS_THRESHOLD_MISMATCH"
+    assert list(raised.value.context["mismatches"]) == [key]
+
+
+@pytest.mark.parametrize(
+    ("key", "requested", "recorded"),
+    [
+        # type-regions prints its f32 purity in the shortest form: 1.0 as "1".
+        ("min_purity", 1.0, "1"),
+        ("min_purity", 1, "1"),
+        ("min_purity", 0.8, "0.8"),
+        ("min_purity", 0.9166667, "0.9166667"),
+        ("min_period", 1, "1"),
+    ],
+)
+def test_thresholds_are_compared_as_numbers_not_as_text(key, requested, recorded) -> None:
+    header = HEADER.replace(f"## {key}: {THRESHOLDS[key]}", f"## {key}: {recorded}")
+    table = loci.parse_typed_regions(typed_regions_text(header=header), source="f.tsv")
+
+    loci.verify_typed_regions_thresholds(table, {**THRESHOLDS, key: requested})
+
+
+def test_a_purity_that_differs_below_float32_precision_is_the_same_purity() -> None:
+    """type-regions holds the purity as an f32: two requests that round to the
+    same f32 are the same threshold, and one that does not is another."""
+    header = HEADER.replace("## min_purity: 0.8", "## min_purity: 0.8")
+    table = loci.parse_typed_regions(typed_regions_text(header=header), source="f.tsv")
+
+    loci.verify_typed_regions_thresholds(table, {**THRESHOLDS, "min_purity": 0.80000001})
+    with pytest.raises(InputValidationError):
+        loci.verify_typed_regions_thresholds(table, {**THRESHOLDS, "min_purity": 0.8001})
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("min_period", 1.0),
+        ("max_str_len", "100"),
+        ("flank_bp", True),
+        ("min_purity", 1.2),
+        ("min_purity", "0.8"),
+        ("min_copies", "8, 6,6,6,5,4"),
+        ("min_copies", "8,6,6"),
+    ],
+)
+def test_a_threshold_of_the_wrong_type_is_refused_before_anything_runs(key, value) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        loci.validate_type_regions_thresholds({**THRESHOLDS, key: value})
+
+    assert raised.value.code == "TYPE_REGIONS_THRESHOLDS_INVALID"
+    assert key in str(raised.value)
 
 
 def test_type_regions_summary_counts_are_parsed() -> None:
@@ -279,18 +485,29 @@ def test_type_regions_summary_counts_are_parsed() -> None:
         "counts: spans=100 ssr_loci=335 ssr_bundles=17 ssr_bundle_bp=763 generic=453 "
         "satellites=1 satellite_bp=180 repeat_bp_with_no_locus=2214\n"
         "rejected_bp (does not partition repeat_bp_with_no_locus): copy_floor=142 "
-        "purity=143 compound=48 no_clean_trim=979\n"
+        "purity=143 compound=48 no_clean_trim=979 flank_clamped=3\n"
     )
 
     counts = loci.parse_type_regions_summary(stderr)
 
-    assert counts["counts"]["ssr_loci"] == 335
-    assert counts["counts"]["satellite_bp"] == 180
+    # The four row counters are what the build reconciles; every other key the
+    # experimental binary prints is kept, so the manifest records it.
+    assert counts["counts"] == {
+        "spans": 100,
+        "ssr_loci": 335,
+        "ssr_bundles": 17,
+        "ssr_bundle_bp": 763,
+        "generic": 453,
+        "satellites": 1,
+        "satellite_bp": 180,
+        "repeat_bp_with_no_locus": 2214,
+    }
     assert counts["rejected_bp"] == {
         "copy_floor": 142,
         "purity": 143,
         "compound": 48,
         "no_clean_trim": 979,
+        "flank_clamped": 3,
     }
 
 
@@ -316,17 +533,7 @@ def test_the_row_counts_must_agree_with_what_type_regions_reported() -> None:
     assert raised.value.code == "TYPED_REGIONS_COUNT_MISMATCH"
 
 
-# -- the catalog is the reference's -------------------------------------------
-
-CATALOG_HEADER = (
-    "format\t2\n"
-    "tool_version\t0.1.0\n"
-    "reference_md5\t{whole}\n"
-    "scan\t2\t7\t2\n"
-    "criteria\t1\t6\t5,5,4,4,4,3\t3\t0.8\t0\t15\t15\t500\n"
-    "contig\tc1\t8\t{c1}\t112\t70\t71\t731\n"
-    "contig\tc2\t4\t{c2}\t252\t70\t71\t731\n"
-)
+# -- the reference's own digests ------------------------------------------------
 
 
 def md5(data: bytes) -> str:
@@ -341,6 +548,8 @@ def write_fasta(path: Path) -> Path:
 def test_reference_digests_are_the_uppercased_bases_per_contig_and_in_file_order(
     tmp_path: Path,
 ) -> None:
+    """type-regions' file binds itself to no reference by design (no MD5 in its
+    header), so these digests, recorded in the loci manifest, are what does."""
     fasta = write_fasta(tmp_path / "ref.fa")
 
     digests = loci.compute_reference_digests(fasta)
@@ -348,100 +557,6 @@ def test_reference_digests_are_the_uppercased_bases_per_contig_and_in_file_order
     assert digests.contigs == (("c1", 8, md5(b"ACGTACGN")), ("c2", 4, md5(b"TTTT")))
     assert digests.whole_reference_md5 == md5(b"ACGTACGNTTTT")
     assert digests.file_sha256 == hashlib.sha256(fasta.read_bytes()).hexdigest()
-
-
-def test_a_catalog_built_for_this_reference_matches(tmp_path: Path) -> None:
-    digests = loci.compute_reference_digests(write_fasta(tmp_path / "ref.fa"))
-    header = loci.parse_catalog_header(
-        CATALOG_HEADER.format(
-            whole=md5(b"ACGTACGNTTTT"), c1=md5(b"ACGTACGN"), c2=md5(b"TTTT")
-        )
-    )
-
-    assert loci.compare_catalog_to_reference(header, digests) == []
-    assert header.tool_version == "0.1.0"
-
-
-def test_a_catalog_of_another_reference_names_the_contig_that_differs(
-    tmp_path: Path,
-) -> None:
-    digests = loci.compute_reference_digests(write_fasta(tmp_path / "ref.fa"))
-    header = loci.parse_catalog_header(
-        CATALOG_HEADER.format(whole=md5(b"other"), c1=md5(b"ACGTACGN"), c2=md5(b"AAAA"))
-    )
-
-    mismatches = loci.compare_catalog_to_reference(header, digests)
-
-    assert any("c2" in mismatch for mismatch in mismatches)
-    assert any("whole-reference" in mismatch for mismatch in mismatches)
-
-
-def test_a_catalog_header_without_a_reference_digest_is_refused() -> None:
-    with pytest.raises(InputValidationError) as raised:
-        loci.parse_catalog_header("format\t2\ncontig\tc1\t8\tabc\t1\t2\t3\t4\n")
-
-    assert raised.value.code == "REPEAT_CATALOG_HEADER_INVALID"
-
-
-# -- the reference directory type-regions is pointed at -------------------------
-
-
-def test_the_catalog_link_takes_the_name_pop_var_caller_derives_from_the_fasta(
-    tmp_path: Path,
-) -> None:
-    """`type-regions` has no --catalog: it opens `<fasta>.repeats.parquet`
-    (sibling_catalog_path). A directory of links gives it that name without
-    writing into the read-only source tree."""
-    links = loci.typed_regions_reference_links(
-        reference_fasta=Path("source/genomes/ref.fna"),
-        reference_fai=Path("source/genomes/ref.fna.fai"),
-        catalog=Path("data/repeat_catalogs/ref.repeats.parquet"),
-        directory=Path("data/repeat_catalogs/typed_regions"),
-    )
-
-    assert links == {
-        Path("data/repeat_catalogs/typed_regions/ref.fna"): Path(
-            "../../../source/genomes/ref.fna"
-        ),
-        Path("data/repeat_catalogs/typed_regions/ref.fna.fai"): Path(
-            "../../../source/genomes/ref.fna.fai"
-        ),
-        Path("data/repeat_catalogs/typed_regions/ref.fna.repeats.parquet"): Path(
-            "../ref.repeats.parquet"
-        ),
-    }
-
-
-def test_the_reference_directory_is_created_once_and_verified_after(tmp_path: Path) -> None:
-    (tmp_path / "source").mkdir()
-    (tmp_path / "data" / "cat").mkdir(parents=True)
-    fasta = tmp_path / "source" / "ref.fa"
-    fasta.write_text(">c1\nACGT\n")
-    Path(f"{fasta}.fai").write_text("c1\t4\t4\t4\t5\n")
-    catalog = tmp_path / "data" / "cat" / "ref.repeats.parquet"
-    catalog.write_text("parquet")
-    directory = tmp_path / "data" / "cat" / "typed_regions"
-
-    arguments = dict(
-        reference_fasta=fasta,
-        reference_fai=Path(f"{fasta}.fai"),
-        catalog=catalog,
-        directory=directory,
-    )
-    linked_fasta = loci.ensure_typed_regions_reference(**arguments)
-    assert linked_fasta == directory / "ref.fa"
-    assert (directory / "ref.fa.repeats.parquet").read_text() == "parquet"
-    assert (directory / "ref.fa").is_symlink()
-
-    # A second call finds the same links and leaves them.
-    assert loci.ensure_typed_regions_reference(**arguments) == linked_fasta
-
-    # A link that points somewhere else is not silently repointed.
-    (directory / "ref.fa.repeats.parquet").unlink()
-    (directory / "ref.fa.repeats.parquet").symlink_to("../elsewhere.parquet")
-    with pytest.raises(InputValidationError) as raised:
-        loci.ensure_typed_regions_reference(**arguments)
-    assert raised.value.code == "TYPED_REGIONS_REFERENCE_LINK_CONFLICT"
 
 
 def test_bed_extent_counts_intervals_and_bases() -> None:
@@ -462,6 +577,8 @@ def test_the_loci_manifest_records_counts_exclusions_command_and_thresholds() ->
         type_regions_command=["pvc", "type-regions"],
         executed_command=["podman", "exec", "dev", "pvc", "type-regions"],
         type_regions_summary={"counts": {"ssr_loci": 3}, "rejected_bp": {}},
+        window_bp=WINDOW_BP,
+        loci_regions={"sample_field": "confident_bed"},
         hipstr_max_str_len=100,
         files={"hipstr_regions": {"path": "data/loci/HG002.hipstr_regions.tsv"}},
         provenance={"pop_var_caller": {"commit": "abc"}},
@@ -469,7 +586,7 @@ def test_the_loci_manifest_records_counts_exclusions_command_and_thresholds() ->
         reference_check={"loci_checked": 3},
     )
 
-    assert manifest["schema_version"] == loci.LOCI_SCHEMA_VERSION
+    assert manifest["schema_version"] == loci.LOCI_SCHEMA_VERSION == "hipstr-loci-v3"
     assert manifest["sample_id"] == "HG002"
     assert manifest["kept"] == {
         "kind": "ssr_locus",
@@ -483,6 +600,13 @@ def test_the_loci_manifest_records_counts_exclusions_command_and_thresholds() ->
     assert manifest["type_regions"]["executed_command"][0] == "podman"
     assert manifest["type_regions"]["thresholds"] == THRESHOLDS
     assert manifest["type_regions"]["header"]["flank_bp"] == "15"
+    assert manifest["type_regions"]["header"]["tool"] == "pop_var_caller_exp type-regions"
+    assert manifest["type_regions"]["tool"] == "pop_var_caller_exp type-regions"
+    # Stated, passed and echoed; never compared with the output.
+    assert manifest["type_regions"]["window_bp"]["value"] == WINDOW_BP
+    assert "echo" in manifest["type_regions"]["window_bp"]["checked"]
+    assert manifest["loci_regions"] == {"sample_field": "confident_bed"}
+    assert "window_bp" not in manifest["type_regions"]["thresholds"]
     assert manifest["hipstr_regions_format"]["coordinates"].startswith("1-based")
     assert manifest["hipstr_constraints"]["max_period"] == loci.HIPSTR_MAX_PERIOD
     assert manifest["provenance"]["pop_var_caller"]["commit"] == "abc"
@@ -501,22 +625,26 @@ def study_config(tmp_path: Path):
     return hipstr_config.load_hipstr_study_config(example)
 
 
+def index_the_reference(machine) -> Path:
+    """The fixture machine's FASTA gains the .fai a real reference sits beside."""
+    fai = Path(f"{machine.reference('grch38_giab').fasta}.fai")
+    fai.write_text("chr1\t10\t6\t10\t11\n")
+    return fai
+
+
 def test_the_build_plan_takes_every_path_from_the_machine_configuration(
     machine, tmp_path: Path
 ) -> None:
     """No path in the toolkit names a location; the machine says where the
-    BED, the reference and the catalog are, and the study says only where
-    under the data root the loci go."""
+    BED and the reference are, and the study says only where under the data
+    root the loci go."""
     config = study_config(tmp_path)
+    index_the_reference(machine)
 
     plan = loci.plan_loci_build(config, machine, workspace=tmp_path)
 
     assert plan.reference_fasta == machine.reference("grch38_giab").fasta
-    assert plan.catalog == machine.reference("grch38_giab").repeat_catalog
-    assert plan.typed_regions_reference_directory == (
-        machine.data_root / "repeat_catalogs" / "typed_regions"
-    )
-    assert plan.linked_fasta == plan.typed_regions_reference_directory / "ref.fa"
+    assert plan.reference_fai == Path(f"{plan.reference_fasta}.fai")
     assert [sample.sample_id for sample in plan.samples] == ["HG002", "HG003", "HG004"]
 
     hg002 = plan.samples[0]
@@ -531,21 +659,43 @@ def test_the_build_plan_takes_every_path_from_the_machine_configuration(
     assert hg002.staging["typed_regions_tsv"] == directory / "HG002.typed_regions.tsv.staging"
 
     # type-regions runs in the container, which sees the study at its
-    # workspace, so every path it is handed is relative to that workspace.
+    # workspace, so every path it is handed is relative to that workspace. The
+    # FASTA is passed as it is: the experimental binary reads no catalog, so
+    # nothing has to sit beside it.
     assert list(hg002.command[:8]) == [
-        "/opt/pop_var_caller/target/release/pop_var_caller",
+        "/opt/pop_var_caller/target/release/pop_var_caller_exp",
         "type-regions",
         "--reference",
-        "data/repeat_catalogs/typed_regions/ref.fa",
+        "src/ref.fa",
         "--regions",
         "src/HG002.bed",
         "--output",
         "data/hipstr_loci/HG002/HG002.typed_regions.tsv.staging",
     ]
+    assert hg002.command[8:10] == ("--window-bp", str(config.window_bp))
+
+
+def test_the_loci_regions_may_be_one_interval_for_every_sample(machine, tmp_path: Path) -> None:
+    import dataclasses
+
+    from snp_pipeline.project_config import RegionSource
+
+    config = dataclasses.replace(
+        study_config(tmp_path), loci_regions=RegionSource(interval="fixture_regions")
+    )
+    index_the_reference(machine)
+
+    plan = loci.plan_loci_build(config, machine, workspace=tmp_path)
+
+    assert {sample.regions_bed for sample in plan.samples} == {
+        machine.interval("fixture_regions")
+    }
+    assert plan.samples[0].command[5] == "data/intervals/fixture.bed"
 
 
 def test_a_path_outside_the_container_workspace_is_refused(machine, tmp_path: Path) -> None:
     config = study_config(tmp_path)
+    index_the_reference(machine)
 
     with pytest.raises(InputValidationError) as raised:
         loci.plan_loci_build(config, machine, workspace=tmp_path / "elsewhere")
@@ -553,17 +703,116 @@ def test_a_path_outside_the_container_workspace_is_refused(machine, tmp_path: Pa
     assert raised.value.code == "PATH_OUTSIDE_CONTAINER_WORKSPACE"
 
 
-def test_a_reference_without_a_catalog_is_refused(machine, tmp_path: Path) -> None:
+def test_a_reference_without_its_fai_is_refused(machine, tmp_path: Path) -> None:
+    """The reference is read-only source data: type-regions would try to write
+    a missing .fai beside it, so the build refuses before running anything."""
+    config = study_config(tmp_path)
+
+    with pytest.raises(InputValidationError) as raised:
+        loci.plan_loci_build(config, machine, workspace=tmp_path)
+
+    assert raised.value.code == "HIPSTR_LOCI_REFERENCE_INDEX_MISSING"
+    assert "samtools faidx" in str(raised.value)
+    assert str(machine.reference("grch38_giab").fasta) in str(raised.value)
+
+
+def test_a_fai_declared_away_from_the_fasta_is_refused(machine, tmp_path: Path) -> None:
+    """type-regions reads <fasta>.fai and nothing else: an index declared
+    elsewhere is not the one it would verify the FASTA against."""
     import dataclasses
 
     config = study_config(tmp_path)
-    reference = dataclasses.replace(machine.reference("grch38_giab"), repeat_catalog=None)
+    index_the_reference(machine)
+    elsewhere = tmp_path / "data" / "ref.fa.fai"
+    elsewhere.write_text("chr1\t10\t6\t10\t11\n")
+    reference = dataclasses.replace(machine.reference("grch38_giab"), fai=elsewhere)
     machine = dataclasses.replace(machine, references={"grch38_giab": reference})
 
     with pytest.raises(InputValidationError) as raised:
         loci.plan_loci_build(config, machine, workspace=tmp_path)
 
-    assert raised.value.code == "REPEAT_CATALOG_NOT_CONFIGURED"
+    assert raised.value.code == "HIPSTR_LOCI_REFERENCE_INDEX_NOT_BESIDE_FASTA"
+
+
+def test_a_machine_that_still_declares_a_repeat_catalog_builds_the_same_plan(
+    machine, tmp_path: Path
+) -> None:
+    """repeat_catalog stays an optional machine key; the build neither needs
+    nor reads it, so declaring it or not changes nothing."""
+    import dataclasses
+
+    config = study_config(tmp_path)
+    index_the_reference(machine)
+    assert machine.reference("grch38_giab").repeat_catalog is not None
+    with_catalog = loci.plan_loci_build(config, machine, workspace=tmp_path)
+    reference = dataclasses.replace(machine.reference("grch38_giab"), repeat_catalog=None)
+    without = loci.plan_loci_build(
+        config,
+        dataclasses.replace(machine, references={"grch38_giab": reference}),
+        workspace=tmp_path,
+    )
+
+    assert with_catalog == without
+
+
+def test_a_v2_run_config_cannot_build_loci(machine, tmp_path: Path) -> None:
+    """A v2 config still loads, for the HipSTR runs over loci built before,
+    but it names no window_bp and describes the catalog-based build."""
+    import dataclasses
+
+    config = dataclasses.replace(
+        study_config(tmp_path), schema_version="hipstr-ssr-genotyping-config-v2", window_bp=None
+    )
+    index_the_reference(machine)
+
+    with pytest.raises(InputValidationError) as raised:
+        loci.plan_loci_build(config, machine, workspace=tmp_path)
+
+    assert raised.value.code == "HIPSTR_LOCI_CONFIG_OUTDATED"
+    assert "hipstr-ssr-genotyping-config-v3" in str(raised.value)
+
+
+def test_a_v2_run_config_cannot_build_loci_even_with_a_window(machine, tmp_path: Path) -> None:
+    """What refuses a v2 config is that it describes the catalog-based build,
+    not that it lacks one key: given a window, it is still refused."""
+    import dataclasses
+
+    config = dataclasses.replace(
+        study_config(tmp_path), schema_version="hipstr-ssr-genotyping-config-v2"
+    )
+    assert config.window_bp is not None
+    index_the_reference(machine)
+
+    with pytest.raises(InputValidationError) as raised:
+        loci.plan_loci_build(config, machine, workspace=tmp_path)
+
+    assert raised.value.code == "HIPSTR_LOCI_CONFIG_OUTDATED"
+
+
+def test_a_fasta_symlink_whose_fai_sits_only_beside_its_target_is_refused(
+    machine, tmp_path: Path
+) -> None:
+    """type-regions looks for <fasta as given>.fai; one beside the link's target
+    is not it, and the tool would write one beside the link."""
+    import dataclasses
+
+    config = study_config(tmp_path)
+    store = tmp_path / "store"
+    store.mkdir()
+    target = store / "real.fa"
+    target.write_text("x\n")
+    Path(f"{target}.fai").write_text("chr1\t10\t6\t10\t11\n")
+    link = tmp_path / "src" / "linked.fa"
+    link.symlink_to(target)
+    reference = dataclasses.replace(
+        machine.reference("grch38_giab"), fasta=link, fai=Path(f"{link}.fai")
+    )
+    machine = dataclasses.replace(machine, references={"grch38_giab": reference})
+
+    with pytest.raises(InputValidationError) as raised:
+        loci.plan_loci_build(config, machine, workspace=tmp_path)
+
+    assert raised.value.code == "HIPSTR_LOCI_REFERENCE_INDEX_MISSING"
 
 
 def test_the_command_is_wrapped_to_run_inside_the_named_container() -> None:
@@ -759,6 +1008,38 @@ def test_typed_rows_that_overlap_are_not_a_partition() -> None:
     assert raised.value.code == "TYPED_REGIONS_OVERLAP"
 
 
+def _overlapping_by_scan(bed, chrom: str, start: int, end: int) -> list[tuple[int, int]]:
+    """The scan BedIntervals.overlapping used to be: every interval of the contig."""
+    return [
+        (span_start, span_end)
+        for span_start, span_end in bed.intervals.get(chrom, ())
+        if span_start < end and start < span_end
+    ]
+
+
+def test_overlap_lookups_by_bisection_give_what_the_scan_gave() -> None:
+    """bed_coverage asks every typed row for its overlap with the BED; scanning
+    the contig per row took 8.9 s on chr21."""
+    import random
+
+    generator = random.Random(7)
+    lines = []
+    for _ in range(300):
+        start = generator.randrange(0, 50_000)
+        lines.append(f"chr1\t{start}\t{start + generator.randrange(1, 400)}")
+    lines.append("chr2\t10\t20")
+    bed = loci.parse_bed_intervals("\n".join(lines) + "\n", source="random.bed")
+    for _ in range(3000):
+        chrom = generator.choice(["chr1", "chr2", "chr3"])
+        start = generator.randrange(0, 51_000)
+        end = start + generator.randrange(1, 900)
+        expected = _overlapping_by_scan(bed, chrom, start, end)
+        assert bed.overlapping(chrom, start, end) == expected
+        assert bed.intersection_length(chrom, start, end) == sum(
+            min(end, span_end) - max(start, span_start) for span_start, span_end in expected
+        )
+
+
 # -- review follow-up: the conversion checked against the reference's bases ----------
 
 
@@ -905,36 +1186,6 @@ def test_a_non_finite_copy_number_or_purity_is_refused(field: str) -> None:
     assert raised.value.code == "TYPED_REGIONS_ROW_INVALID"
 
 
-def test_a_catalog_with_fewer_contigs_than_the_reference_is_named(tmp_path: Path) -> None:
-    digests = loci.compute_reference_digests(write_fasta(tmp_path / "ref.fa"))
-    header = loci.parse_catalog_header(
-        "reference_md5\t{whole}\ncontig\tc1\t8\t{c1}\t1\t2\t3\t4\n".format(
-            whole=md5(b"ACGTACGNTTTT"), c1=md5(b"ACGTACGN")
-        )
-    )
-
-    mismatches = loci.compare_catalog_to_reference(header, digests)
-
-    assert mismatches == ["the catalog has 1 contigs, the reference 2"]
-
-
-def test_a_link_to_a_file_that_does_not_exist_is_refused(tmp_path: Path) -> None:
-    (tmp_path / "source").mkdir()
-    fasta = tmp_path / "source" / "ref.fa"
-    fasta.write_text(">c1\nACGT\n")
-    Path(f"{fasta}.fai").write_text("c1\t4\t4\t4\t5\n")
-
-    with pytest.raises(InputValidationError) as raised:
-        loci.ensure_typed_regions_reference(
-            reference_fasta=fasta,
-            reference_fai=Path(f"{fasta}.fai"),
-            catalog=tmp_path / "data" / "absent.repeats.parquet",
-            directory=tmp_path / "data" / "typed_regions",
-        )
-
-    assert raised.value.code == "TYPED_REGIONS_REFERENCE_LINK_BROKEN"
-
-
 def test_no_error_message_names_a_path_relative_to_one_checkout() -> None:
     source = Path(loci.__file__).read_text(encoding="utf-8")
 
@@ -968,12 +1219,17 @@ if args[:1] == ["exec"]:
         print(hashlib.sha256(binary.read_bytes()).hexdigest() + "  " + command[1])
         sys.exit(0)
     if command[1:] == ["--version"]:
-        print("pop_var_caller 0.1.0")
+        print("pop_var_caller_exp 0.1.0")
         sys.exit(0)
     if command[1:] == ["--help"]:
-        print(behaviour.get("help", "Usage: pop_var_caller <COMMAND>\n\nCommands:\n  type-regions  Type a reference's regions\n"))
+        print(behaviour.get("help", EXP_HELP))
         sys.exit(0)
     if command[1] == "type-regions":
+        Path(behaviour["arguments_file"]).write_text(json.dumps(command))
+        if behaviour.get("rebuild_binary"):
+            # A rebuild of the checkout while the build runs.
+            with open(behaviour["rebuild_binary"], "ab") as binary:
+                binary.write(b"rebuilt")
         output = Path(command[command.index("--output") + 1])
         output.write_text(Path(behaviour["tsv_file"]).read_text())
         sys.stderr.write(behaviour["stderr"])
@@ -981,10 +1237,23 @@ if args[:1] == ["exec"]:
 sys.exit(2)
 '''
 
+# What `pop_var_caller_exp --help` lists: its one subcommand.
+EXP_HELP = (
+    "Top-level CLI for the `pop_var_caller_exp` binary\n\n"
+    "Usage: pop_var_caller_exp <COMMAND>\n\nCommands:\n"
+    "  type-regions  Run step 3's walk over a reference and write the typed-region "
+    "partition to a file\n"
+    "  help          Print this message or the help of the given subcommand(s)\n\n"
+    "Options:\n  -h, --help     Print help\n  -V, --version  Print version\n"
+)
+LOCI_FAKE_ENGINE = LOCI_FAKE_ENGINE.replace("EXP_HELP", repr(EXP_HELP))
+
+FAKE_BINARY = b"\x7fELF fake"
 LOCI_RUN_CONFIG_OVERRIDES = {
     "samples": ["HG002"],
     "container_name": "dev",
-    "container_binary": "/opt/pvc/target/release/pop_var_caller",
+    "container_binary": "/opt/pvc/target/release/pop_var_caller_exp",
+    "binary_sha256": hashlib.sha256(FAKE_BINARY).hexdigest(),
 }
 
 
@@ -1006,16 +1275,15 @@ def loci_rows(*, with_ac_locus: bool) -> str:
 def loci_stderr(*, with_ac_locus: bool) -> str:
     loci_count, generic = (3, 3) if with_ac_locus else (2, 2)
     return (
+        "type-regions: reference=src/ref.fa regions=src/HG002.bed output=o.tsv\n"
         f"counts: spans=1 ssr_loci={loci_count} ssr_bundles=0 ssr_bundle_bp=0 "
         f"generic={generic} satellites=0 satellite_bp=0 repeat_bp_with_no_locus=0\n"
         "rejected_bp (does not partition repeat_bp_with_no_locus): copy_floor=0 purity=0 "
-        "compound=0 no_clean_trim=0\n"
+        "compound=0 no_clean_trim=0 flank_clamped=0\n"
     )
 
 
 def build_loci_project(tmp_path: Path) -> dict[str, Path]:
-    import pyarrow as pa
-    import pyarrow.parquet as parquet
     import yaml
 
     study = tmp_path / "study"
@@ -1027,22 +1295,10 @@ def build_loci_project(tmp_path: Path) -> dict[str, Path]:
     sequence[290:310] = "AG" * 10
     sequence = "".join(sequence)
     fasta = write_indexed_fasta(study / "src" / "ref.fa", {"chr1": sequence}, width=60)
-    catalog_header = (
-        "format\t2\ntool_version\t0.1.0\n"
-        f"reference_md5\t{md5(sequence.encode())}\n"
-        f"contig\tchr1\t400\t{md5(sequence.encode())}\t6\t60\t61\t20\n"
-    )
-    parquet.write_table(
-        pa.table({"row": [1]}).replace_schema_metadata(
-            {"ng_repeat_catalog": catalog_header}
-        ),
-        study / "data" / "ref.repeats.parquet",
-    )
     (study / "src" / "HG002.bed").write_text("chr1\t50\t300\n")
     (study / "machine.yaml").write_text(
         "roots: {source: src, data: data, results: out}\n"
         "references:\n  grch38_giab:\n    fasta: ${source}/ref.fa\n"
-        "    repeat_catalog: ${data}/ref.repeats.parquet\n"
         "datasets:\n  giab_trio:\n    reference: grch38_giab\n    samples:\n"
         "      HG002:\n"
         '        confident_bed: "${source}/HG002.bed"\n'
@@ -1056,6 +1312,7 @@ def build_loci_project(tmp_path: Path) -> dict[str, Path]:
     pop_var_caller = run_config["loci"]["pop_var_caller"]
     pop_var_caller["container_name"] = LOCI_RUN_CONFIG_OVERRIDES["container_name"]
     pop_var_caller["container_binary"] = LOCI_RUN_CONFIG_OVERRIDES["container_binary"]
+    pop_var_caller["binary_sha256"] = LOCI_RUN_CONFIG_OVERRIDES["binary_sha256"]
     (study / "run.yaml").write_text(yaml.safe_dump(run_config))
     # The coverage benchmark config the run config names for its results layout.
     (study / run_config["results_layout"]).write_bytes(
@@ -1064,7 +1321,7 @@ def build_loci_project(tmp_path: Path) -> dict[str, Path]:
 
     repository = tmp_path / "pvc"
     (repository / "target" / "release").mkdir(parents=True)
-    (repository / "target" / "release" / "pop_var_caller").write_bytes(b"\x7fELF fake")
+    (repository / "target" / "release" / "pop_var_caller_exp").write_bytes(FAKE_BINARY)
     subprocess.run(["git", "init", "-q", str(repository)], check=True)
     subprocess.run(
         ["git", "-C", str(repository), "-c", "user.email=t@example.org", "-c", "user.name=t",
@@ -1084,6 +1341,7 @@ def build_loci_project(tmp_path: Path) -> dict[str, Path]:
         "tsv_file": tsv_file,
         "behaviour": behaviour,
         "engine": engine,
+        "arguments_file": tmp_path / "type_regions_arguments.json",
     }
 
 
@@ -1107,6 +1365,7 @@ def set_type_regions_output(
                 },
                 "repository": str(project["repository"]),
                 "tsv_file": str(project["tsv_file"]),
+                "arguments_file": str(project["arguments_file"]),
                 "stderr": loci_stderr(with_ac_locus=with_ac_locus),
             }
         )
@@ -1159,10 +1418,247 @@ def test_the_build_writes_the_loci_and_lists_what_it_excluded(
 
 
 @needs_git
-def test_a_pop_var_caller_without_type_regions_is_refused_before_anything_is_typed(
+def test_the_build_records_the_experimental_binary_and_the_reference_it_typed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """type-regions' file names no reference digest and its defaults move, so
+    the manifest pins what ran: the binary by path inside and outside the
+    container, its sha256 both ways, its --version, the checkout's commit and
+    dirtiness, every threshold, the window, and the reference's own digests."""
+    import json
+
+    project = build_loci_project(tmp_path)
+    set_type_regions_output(project, with_ac_locus=True)
+    monkeypatch.chdir(project["study"])
+
+    assert run_loci_main(project) == 0
+
+    directory = project["study"] / "data" / "hipstr_loci" / "HG002"
+    manifest = json.loads((directory / "HG002.loci_manifest.json").read_text())
+    assert manifest["schema_version"] == "hipstr-loci-v3"
+
+    binary = project["repository"] / "target" / "release" / "pop_var_caller_exp"
+    binary_sha256 = hashlib.sha256(binary.read_bytes()).hexdigest()
+    pop_var_caller = manifest["provenance"]["pop_var_caller"]
+    assert pop_var_caller["binary_container_path"] == "/opt/pvc/target/release/pop_var_caller_exp"
+    assert pop_var_caller["binary_host_path"] == str(binary)
+    assert pop_var_caller["binary_sha256"] == binary_sha256
+    assert pop_var_caller["binary_sha256_in_container"] == binary_sha256
+    assert pop_var_caller["version"] == "pop_var_caller_exp 0.1.0"
+    assert len(pop_var_caller["commit"]) == 40
+    assert pop_var_caller["tracked_files_clean"] is True
+
+    reference = manifest["provenance"]["reference"]
+    sequence_md5 = loci.compute_reference_digests(project["fasta"]).contigs[0][2]
+    # As the machine configuration names it, which is what HipSTR's run compares.
+    assert reference["fasta"] == "src/ref.fa"
+    assert reference["fasta_sha256"] == hashlib.sha256(project["fasta"].read_bytes()).hexdigest()
+    assert reference["fai_sha256"] == hashlib.sha256(
+        Path(f"{project['fasta']}.fai").read_bytes()
+    ).hexdigest()
+    assert reference["whole_reference_md5"] == sequence_md5
+    assert reference["contig_md5s"] == [{"name": "chr1", "length": 400, "md5": sequence_md5}]
+    assert "repeat_catalog" not in manifest["provenance"]
+    assert "typed_regions_reference" not in manifest["provenance"]
+
+    type_regions = manifest["type_regions"]
+    assert type_regions["thresholds"] == THRESHOLDS
+    assert type_regions["window_bp"]["value"] == WINDOW_BP
+    assert type_regions["tool"] == "pop_var_caller_exp type-regions"
+    assert manifest["loci_regions"] == {"sample_field": "confident_bed"}
+    assert pop_var_caller["binary_sha256_pinned"] == binary_sha256
+    assert type_regions["summary"]["rejected_bp"]["flank_clamped"] == 0
+    executed = json.loads(project["arguments_file"].read_text())
+    assert executed == type_regions["command"]
+    assert executed[executed.index("--reference") + 1] == "src/ref.fa"
+    assert executed[executed.index("--window-bp") + 1] == str(WINDOW_BP)
+    assert "--trust-reference-index" not in executed
+
+    # HipSTR's run reads a v3 manifest as it read v2: the keys it checks are kept.
+    from snp_pipeline import hipstr
+
+    regions = directory / "HG002.hipstr_regions.tsv"
+    hipstr.verify_loci_manifest(
+        manifest,
+        sample_id="HG002",
+        regions_sha256=hashlib.sha256(regions.read_bytes()).hexdigest(),
+        path="HG002.loci_manifest.json",
+    )
+    hipstr.verify_reference_matches_loci_manifest(
+        manifest,
+        fasta_as_given="src/ref.fa",
+        fasta_sha256=reference["fasta_sha256"],
+        fai_sha256=reference["fai_sha256"],
+    )
+
+
+@needs_git
+def test_a_threshold_the_file_disagrees_with_is_refused_and_nothing_is_published(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    """The caller's current branch has no type-regions: the build is parked, and says so."""
+    project = build_loci_project(tmp_path)
+    set_type_regions_output(project, with_ac_locus=True)
+    project["tsv_file"].write_text(
+        typed_regions_text(
+            rows=loci_rows(with_ac_locus=True),
+            header=HEADER.replace("## min_copies: 8,6,6,6,5,4", "## min_copies: 6,4,4,3,3,3"),
+        )
+    )
+    monkeypatch.chdir(project["study"])
+
+    assert run_loci_main(project) == InputValidationError.default_exit_code
+
+    assert "TYPED_REGIONS_THRESHOLD_MISMATCH" in capsys.readouterr().err
+    directory = project["study"] / "data" / "hipstr_loci" / "HG002"
+    assert sorted(path.name for path in directory.iterdir()) == []
+
+
+def edit_behaviour(project: dict[str, Path], **changes) -> None:
+    import json
+
+    behaviour = json.loads(project["behaviour"].read_text())
+    behaviour.update(changes)
+    project["behaviour"].write_text(json.dumps(behaviour))
+
+
+def edit_run_config(project: dict[str, Path], change) -> None:
+    import yaml
+
+    path = project["study"] / "run.yaml"
+    run_config = yaml.safe_load(path.read_text())
+    change(run_config)
+    path.write_text(yaml.safe_dump(run_config))
+
+
+@needs_git
+def test_a_binary_other_than_the_pinned_one_is_refused_before_anything_is_typed(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    project = build_loci_project(tmp_path)
+    set_type_regions_output(project, with_ac_locus=True)
+    edit_run_config(
+        project, lambda c: c["loci"]["pop_var_caller"].update(binary_sha256="0" * 64)
+    )
+    monkeypatch.chdir(project["study"])
+
+    assert run_loci_main(project) == InputValidationError.default_exit_code
+
+    error = capsys.readouterr().err
+    assert "TYPE_REGIONS_BINARY_NOT_PINNED" in error
+    assert hashlib.sha256(FAKE_BINARY).hexdigest() in error
+    assert not project["arguments_file"].exists()
+    assert not (project["study"] / "data" / "hipstr_loci").exists()
+
+
+@needs_git
+def test_a_binary_rebuilt_during_the_build_is_refused_and_nothing_is_published(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    project = build_loci_project(tmp_path)
+    set_type_regions_output(project, with_ac_locus=True)
+    edit_behaviour(
+        project,
+        rebuild_binary=str(project["repository"] / "target" / "release" / "pop_var_caller_exp"),
+    )
+    monkeypatch.chdir(project["study"])
+
+    assert run_loci_main(project) == InputValidationError.default_exit_code
+
+    assert "TYPE_REGIONS_BINARY_CHANGED" in capsys.readouterr().err
+    directory = project["study"] / "data" / "hipstr_loci" / "HG002"
+    assert sorted(path.name for path in directory.iterdir()) == []
+
+
+@needs_git
+@pytest.mark.parametrize(
+    ("old", "new", "code"),
+    [
+        ("## tool: pop_var_caller_exp type-regions", "## tool: ssr-catalog",
+         "TYPED_REGIONS_TOOL_MISMATCH"),
+        ("## window_bp: 100000", "## window_bp: 5000", "TYPED_REGIONS_WINDOW_BP_MISMATCH"),
+        ("## flank_bp: 15", "## flank_bp: 15\n## bundle_radius: 15",
+         "TYPED_REGIONS_HEADER_KEY_UNKNOWN"),
+    ],
+)
+def test_a_typed_file_whose_header_disagrees_with_the_run_is_refused(
+    tmp_path: Path, monkeypatch, capsys, old: str, new: str, code: str
+) -> None:
+    project = build_loci_project(tmp_path)
+    set_type_regions_output(project, with_ac_locus=True)
+    project["tsv_file"].write_text(
+        typed_regions_text(rows=loci_rows(with_ac_locus=True), header=HEADER.replace(old, new))
+    )
+    monkeypatch.chdir(project["study"])
+
+    assert run_loci_main(project) == InputValidationError.default_exit_code
+
+    assert code in capsys.readouterr().err
+    directory = project["study"] / "data" / "hipstr_loci" / "HG002"
+    assert sorted(path.name for path in directory.iterdir()) == []
+
+
+@needs_git
+def test_each_sample_is_typed_over_its_own_loci_regions(tmp_path: Path, monkeypatch) -> None:
+    import json
+
+    project = build_loci_project(tmp_path)
+    set_type_regions_output(project, with_ac_locus=True)
+    study = project["study"]
+    # HG003's loci regions end before the AG locus; the same typing covers them.
+    (study / "src" / "HG003.bed").write_text("chr1\t50\t290\n")
+    machine = study / "machine.yaml"
+    machine.write_text(
+        machine.read_text().replace(
+            "    templates:\n",
+            "      HG003:\n"
+            '        confident_bed: "${source}/HG003.bed"\n'
+            '        source_alignment: "${source}/y.bam"\n'
+            "    templates:\n",
+        )
+    )
+    edit_run_config(project, lambda c: c.update(samples=["HG002", "HG003"]))
+    monkeypatch.chdir(study)
+
+    assert run_loci_main(project) == 0
+
+    for sample, bed in (("HG002", "src/HG002.bed"), ("HG003", "src/HG003.bed")):
+        manifest = json.loads(
+            (study / "data" / "hipstr_loci" / sample / f"{sample}.loci_manifest.json").read_text()
+        )
+        assert manifest["provenance"]["regions_bed"]["path"] == bed
+        assert manifest["provenance"]["regions_bed"]["sha256"] == hashlib.sha256(
+            (study / bed).read_bytes()
+        ).hexdigest()
+        assert manifest["type_regions"]["command"][5] == bed
+    hg003 = json.loads(
+        (study / "data" / "hipstr_loci" / "HG003" / "HG003.loci_manifest.json").read_text()
+    )
+    assert hg003["bed_coverage"]["bed_bases"] == 240
+
+
+@needs_git
+def test_a_reference_without_its_fai_is_refused_before_anything_is_typed(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    project = build_loci_project(tmp_path)
+    set_type_regions_output(project, with_ac_locus=True)
+    Path(f"{project['fasta']}.fai").unlink()
+    monkeypatch.chdir(project["study"])
+
+    assert run_loci_main(project) == InputValidationError.default_exit_code
+
+    assert "HIPSTR_LOCI_REFERENCE_INDEX_MISSING" in capsys.readouterr().err
+    assert not project["arguments_file"].exists()
+    assert not Path(f"{project['fasta']}.fai").exists()
+    assert not (project["study"] / "data" / "hipstr_loci").exists()
+
+
+@needs_git
+def test_a_binary_without_type_regions_is_refused_before_anything_is_typed(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """The subcommand check runs on the binary the run config names: the
+    caller's main binary has no type-regions, so naming it is refused."""
     import json
 
     project = build_loci_project(tmp_path)
@@ -1336,7 +1832,7 @@ def mount_the_repository_at_the_pop_var_caller_path(project: dict[str, Path]) ->
     run_config_path = project["study"] / "run.yaml"
     run_config = yaml.safe_load(run_config_path.read_text())
     run_config["loci"]["pop_var_caller"]["container_binary"] = (
-        f"{POP_VAR_CALLER_REPO_DESTINATION}/target/release/pop_var_caller"
+        f"{POP_VAR_CALLER_REPO_DESTINATION}/target/release/pop_var_caller_exp"
     )
     run_config_path.write_text(yaml.safe_dump(run_config))
     set_type_regions_output(

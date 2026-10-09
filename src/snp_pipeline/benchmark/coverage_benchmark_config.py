@@ -41,8 +41,10 @@ from snp_pipeline.benchmark.run_paths import (
 )
 from snp_pipeline.benchmark.stratifications import (
     BedInterval,
+    describe_intervals,
     load_bed,
-    subtract_intervals,
+    total_bases,
+    uncovered,
 )
 from snp_pipeline.benchmark.trio import DEFAULT_TRIO, Trio, trio_from_mapping
 from snp_pipeline.resources import is_memory_gb, is_thread_count
@@ -79,8 +81,6 @@ CONFIDENT_BED_FIELD = "confident_bed"
 TRUTH_FIELD = "truth_vcf"
 # The replicate number of the full-coverage arm: one run, not drawn.
 FULL_COVERAGE_REPLICATE = 1
-# How many uncovered confident intervals a refusal lists per sample.
-UNCOVERED_INTERVALS_SHOWN = 3
 
 
 @dataclass(frozen=True)
@@ -639,15 +639,6 @@ def _calling_interval(config: CoverageBenchmarkConfig, machine: MachineConfig) -
     return interval
 
 
-def _describe(intervals: Sequence[BedInterval]) -> str:
-    shown = ", ".join(
-        f"{interval.chrom}:{interval.start}-{interval.end}"
-        for interval in intervals[:UNCOVERED_INTERVALS_SHOWN]
-    )
-    more = len(intervals) - UNCOVERED_INTERVALS_SHOWN
-    return f"{shown}, and {more} more" if more > 0 else shown
-
-
 def _refuse_uncovered_confident_beds(
     config: CoverageBenchmarkConfig, calling_interval: Path, confident_beds: Mapping[str, Path]
 ) -> None:
@@ -658,21 +649,20 @@ def _refuse_uncovered_confident_beds(
     the tables would say why.
     """
     calling = load_bed(calling_interval)
-    uncovered: dict[str, list[BedInterval]] = {}
+    outside_by_sample: dict[str, list[BedInterval]] = {}
     for sample_id, bed in confident_beds.items():
-        outside = subtract_intervals(load_bed(bed), calling)
+        outside = uncovered(load_bed(bed), calling)
         if outside:
-            uncovered[sample_id] = outside
-    if not uncovered:
+            outside_by_sample[sample_id] = outside
+    if not outside_by_sample:
         return
     bases = {
-        sample_id: sum(interval.end - interval.start for interval in intervals)
-        for sample_id, intervals in uncovered.items()
+        sample_id: total_bases(intervals) for sample_id, intervals in outside_by_sample.items()
     }
     listing = "\n".join(
         f"  {sample_id}: {bases[sample_id]} confident bases outside it "
-        f"({_describe(intervals)}) in {confident_beds[sample_id]}"
-        for sample_id, intervals in uncovered.items()
+        f"({describe_intervals(intervals)}) in {confident_beds[sample_id]}"
+        for sample_id, intervals in outside_by_sample.items()
     )
     raise InputValidationError(
         f"The run config {config.path} calls over calling_regions: {config.calling_regions} "

@@ -5,8 +5,10 @@ reference come from the machine's own configuration (`project_config`), by the
 dataset, field and template names declared here; the directories this stage
 writes are named relative to the machine's data and results roots. What the
 file does pin is what makes one experiment comparable to another: the pinned
-HipSTR image, every HipSTR option, and every type-regions threshold the loci
-are built under. Nothing has a default: a missing value is an error naming it.
+HipSTR image, every HipSTR option, the pop_var_caller_exp binary by its sha256,
+and every type-regions threshold the loci are built under (each typed here),
+with the window type-regions runs with. Nothing has a default: a missing value
+is an error naming it.
 The one block that may be left out is ``downsampled``: a study without a
 downsampled arm -- a run of its own, called once at full coverage -- has none.
 
@@ -15,10 +17,18 @@ the study's coverage benchmark run config (relative to this file), whose
 ``full_coverage`` block is the study's one declaration of its results layout;
 ``full_coverage.coverage`` and ``seed`` below must be that layout's, so the
 HipSTR cell of the full-coverage arm lands beside the callers' runs of it.
+
+v3 names the loci regions as ``loci_regions`` (a dataset sample field or a
+machine interval, `hipstr_loci.LociRegions`) and states ``loci.window_bp``; the
+loci come from `pop_var_caller_exp type-regions`, which reads no catalog, so
+``loci.typed_regions_reference_directory`` is gone. A v2 config still loads,
+its ``regions_field`` read as the loci regions, so HipSTR runs over loci built
+under it keep reading it; only the loci build refuses it.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -32,24 +42,47 @@ from snp_pipeline.benchmark.coverage_benchmark_config import (
 from snp_pipeline.benchmark.run_paths import ResultsLayout
 from snp_pipeline.errors import InputValidationError
 from snp_pipeline.hipstr import DIGEST_PATTERN, validate_hipstr_params
-from snp_pipeline.hipstr_loci import TYPE_REGIONS_THRESHOLD_FLAGS
+from snp_pipeline.hipstr_loci import (
+    TYPE_REGIONS_THRESHOLD_FLAGS,
+    validate_type_regions_thresholds,
+    validate_window_bp,
+)
+from snp_pipeline.project_config import RegionSource, parse_region_source
 
 # v2: names the study's results layout (results_layout) instead of assuming
 # one; v1 configs lack the key.
-CONFIG_SCHEMA_VERSION = "hipstr-ssr-genotyping-config-v2"
-TOP_LEVEL_KEYS = (
+# v3: loci_regions instead of regions_field, loci.window_bp, and no
+# loci.typed_regions_reference_directory (the loci come from
+# pop_var_caller_exp type-regions, which reads no catalog).
+V2_CONFIG_SCHEMA_VERSION = "hipstr-ssr-genotyping-config-v2"
+CONFIG_SCHEMA_VERSION = "hipstr-ssr-genotyping-config-v3"
+READABLE_CONFIG_SCHEMA_VERSIONS = (V2_CONFIG_SCHEMA_VERSION, CONFIG_SCHEMA_VERSION)
+_COMMON_TOP_LEVEL_KEYS = (
     "schema_version",
     "study",
     "results_layout",
     "dataset",
     "samples",
-    "regions_field",
     "full_coverage",
     "downsampled",
     "loci",
     "hipstr",
     "outputs",
 )
+TOP_LEVEL_KEYS_BY_VERSION = {
+    V2_CONFIG_SCHEMA_VERSION: (*_COMMON_TOP_LEVEL_KEYS, "regions_field"),
+    CONFIG_SCHEMA_VERSION: (*_COMMON_TOP_LEVEL_KEYS, "loci_regions"),
+}
+SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
+LOCI_KEYS_BY_VERSION = {
+    V2_CONFIG_SCHEMA_VERSION: (
+        "directory",
+        "typed_regions_reference_directory",
+        "pop_var_caller",
+        "type_regions",
+    ),
+    CONFIG_SCHEMA_VERSION: ("directory", "pop_var_caller", "window_bp", "type_regions"),
+}
 
 
 @dataclass(frozen=True)
@@ -100,6 +133,9 @@ class PopVarCallerSettings:
     container_name: str
     container_workspace: str
     container_binary: str
+    # The sha256 the binary must have (v3); None for a v2 config, which cannot
+    # build loci.
+    binary_sha256: str | None
 
 
 @dataclass(frozen=True)
@@ -109,13 +145,16 @@ class HipstrStudyConfig:
     description: str
     dataset: str
     samples: tuple[str, ...]
-    regions_field: str
+    # The regions each sample's loci are typed over and genotyped in.
+    loci_regions: RegionSource
     full_coverage: FullCoverage
     downsampled: Downsampled
     loci_directory: Path
-    typed_regions_reference_directory: Path
     pop_var_caller: PopVarCallerSettings
     type_regions_thresholds: dict[str, object]
+    # type-regions' window (--window-bp); None for a v2 config, which cannot
+    # build loci.
+    window_bp: int | None
     image: HipstrImage
     hipstr_params: dict[str, object]
     resources: dict[str, object]
@@ -125,6 +164,18 @@ class HipstrStudyConfig:
     # The coverage benchmark run config results_layout names, whose layout
     # this is.
     coverage_benchmark: CoverageBenchmarkConfig
+    schema_version: str
+
+    @property
+    def describes_loci_build(self) -> bool:
+        """Whether this config can build loci: it pins the experimental binary
+        and states the window. A v2 config describes the catalog-based build
+        of the main binary's type-regions, whatever else it states."""
+        return (
+            self.schema_version != V2_CONFIG_SCHEMA_VERSION
+            and self.window_bp is not None
+            and self.pop_var_caller.binary_sha256 is not None
+        )
 
 
 def _fail(path: Path, message: str, field: str) -> InputValidationError:
@@ -228,15 +279,23 @@ def load_hipstr_study_config(path: Path) -> HipstrStudyConfig:
         ) from exc
     if not isinstance(raw, dict):
         raise _fail(path, "the configuration must be a mapping.", "")
-    unknown = sorted(set(raw) - set(TOP_LEVEL_KEYS))
+    schema_version = raw.get("schema_version")
+    if schema_version not in READABLE_CONFIG_SCHEMA_VERSIONS:
+        raise _fail(
+            path,
+            f"schema_version must be {CONFIG_SCHEMA_VERSION} (or {V2_CONFIG_SCHEMA_VERSION}, "
+            "read for HipSTR runs over loci built before).",
+            "schema_version",
+        )
+    top_level_keys = TOP_LEVEL_KEYS_BY_VERSION[schema_version]
+    unknown = sorted(set(raw) - set(top_level_keys))
     if unknown:
         raise _fail(
             path,
-            f"unknown top-level keys {unknown}; expected only {list(TOP_LEVEL_KEYS)}.",
+            f"unknown top-level keys {unknown} for {schema_version}; expected only "
+            f"{list(top_level_keys)}.",
             ",".join(unknown),
         )
-    if raw.get("schema_version") != CONFIG_SCHEMA_VERSION:
-        raise _fail(path, f"schema_version must be {CONFIG_SCHEMA_VERSION}.", "schema_version")
 
     study = _get(raw, "study", path=path, prefix="")
     samples = _get(raw, "samples", path=path, prefix="")
@@ -259,8 +318,47 @@ def load_hipstr_study_config(path: Path) -> HipstrStudyConfig:
     check_full_coverage_cell(layout, coverage=full_coverage_value, seed=full_seed, fail=fail)
 
     downsampled = _downsampled_arm(raw, path=path, full_coverage=layout.full_coverage)
+    if schema_version == V2_CONFIG_SCHEMA_VERSION:
+        loci_regions = RegionSource(sample_field=_text(raw, "regions_field", path=path, prefix=""))
+    else:
+        loci_regions = parse_region_source(
+            _get(raw, "loci_regions", path=path, prefix=""), key="loci_regions", fail=fail
+        )
     loci = _get(raw, "loci", path=path, prefix="")
+    loci_keys = LOCI_KEYS_BY_VERSION[schema_version]
+    unknown_loci = sorted(set(loci) - set(loci_keys)) if isinstance(loci, dict) else []
+    if unknown_loci:
+        raise _fail(
+            path,
+            f"unknown loci keys {unknown_loci} for {schema_version}; expected only "
+            f"{list(loci_keys)}.",
+            "loci",
+        )
+    if schema_version == V2_CONFIG_SCHEMA_VERSION:
+        # Read and checked as v2 read it; nothing uses it any more.
+        _relative_directory(loci, "typed_regions_reference_directory", path=path, prefix="loci")
+        window_bp = None
+    else:
+        stated = _get(loci, "window_bp", path=path, prefix="loci")
+        try:
+            window_bp = validate_window_bp(stated)
+        except InputValidationError as exc:
+            raise _fail(path, f"loci.window_bp: {exc}", "loci.window_bp") from exc
     pop_var_caller = _get(loci, "pop_var_caller", path=path, prefix="loci")
+    binary_sha256 = None
+    if schema_version != V2_CONFIG_SCHEMA_VERSION:
+        pinned = _get(
+            pop_var_caller, "binary_sha256", path=path, prefix="loci.pop_var_caller"
+        )
+        if not isinstance(pinned, str) or not SHA256_PATTERN.fullmatch(pinned.lower()):
+            raise _fail(
+                path,
+                "loci.pop_var_caller.binary_sha256 must be the 64-hex sha256 of the "
+                f"binary type-regions is run from, not {pinned!r} "
+                "(sha256sum <container_binary> inside the container).",
+                "loci.pop_var_caller.binary_sha256",
+            )
+        binary_sha256 = pinned.lower()
     thresholds = _get(loci, "type_regions", path=path, prefix="loci")
     if not isinstance(thresholds, dict) or set(thresholds) != set(TYPE_REGIONS_THRESHOLD_FLAGS):
         present = sorted(thresholds) if isinstance(thresholds, dict) else []
@@ -270,6 +368,10 @@ def load_hipstr_study_config(path: Path) -> HipstrStudyConfig:
             f"{list(TYPE_REGIONS_THRESHOLD_FLAGS)}; found {present}.",
             "loci.type_regions",
         )
+    try:
+        thresholds = validate_type_regions_thresholds(thresholds)
+    except InputValidationError as exc:
+        raise _fail(path, f"loci.type_regions: {exc}", "loci.type_regions") from exc
 
     hipstr = _get(raw, "hipstr", path=path, prefix="")
     image = _get(hipstr, "image", path=path, prefix="hipstr")
@@ -303,7 +405,7 @@ def load_hipstr_study_config(path: Path) -> HipstrStudyConfig:
         description=_text(study, "description", path=path, prefix="study"),
         dataset=_text(raw, "dataset", path=path, prefix=""),
         samples=tuple(samples),
-        regions_field=_text(raw, "regions_field", path=path, prefix=""),
+        loci_regions=loci_regions,
         full_coverage=FullCoverage(
             coverage=float(full_coverage_value),
             seed=full_seed,
@@ -311,9 +413,6 @@ def load_hipstr_study_config(path: Path) -> HipstrStudyConfig:
         ),
         downsampled=downsampled,
         loci_directory=_relative_directory(loci, "directory", path=path, prefix="loci"),
-        typed_regions_reference_directory=_relative_directory(
-            loci, "typed_regions_reference_directory", path=path, prefix="loci"
-        ),
         pop_var_caller=PopVarCallerSettings(
             container_name=_text(
                 pop_var_caller, "container_name", path=path, prefix="loci.pop_var_caller"
@@ -324,8 +423,10 @@ def load_hipstr_study_config(path: Path) -> HipstrStudyConfig:
             container_binary=_text(
                 pop_var_caller, "container_binary", path=path, prefix="loci.pop_var_caller"
             ),
+            binary_sha256=binary_sha256,
         ),
         type_regions_thresholds={key: thresholds[key] for key in TYPE_REGIONS_THRESHOLD_FLAGS},
+        window_bp=window_bp,
         image=HipstrImage(
             repository=_text(image, "repository", path=path, prefix="hipstr.image"),
             tag=_text(image, "tag", path=path, prefix="hipstr.image"),
@@ -340,4 +441,5 @@ def load_hipstr_study_config(path: Path) -> HipstrStudyConfig:
         matrix_directory=_relative_directory(
             outputs, "matrix_directory", path=path, prefix="outputs"
         ),
+        schema_version=schema_version,
     )

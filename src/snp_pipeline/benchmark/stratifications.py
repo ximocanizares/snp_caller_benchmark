@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Sequence
 
 import yaml
 
@@ -19,10 +20,23 @@ class BedInterval:
     end: int
 
 
+# How many intervals a refusal that lists uncovered regions names.
+INTERVALS_SHOWN = 3
+
+
+def _open_bed(path: Path):
+    """A BED as text, gzip- or bgzip-compressed when its name ends in .gz."""
+    if path.name.endswith(".gz"):
+        return gzip.open(path, "rt", encoding="utf-8")
+    return path.open(encoding="utf-8")
+
+
 def load_bed(path: Path) -> list[BedInterval]:
+    """Every interval of a BED, plain or gzip-compressed (``.gz``)."""
+    path = Path(path)
     intervals: list[BedInterval] = []
     try:
-        with path.open(encoding="utf-8") as handle:
+        with _open_bed(path) as handle:
             for line_number, line in enumerate(handle, start=1):
                 if not line.strip() or line.startswith(("#", "track", "browser")):
                     continue
@@ -53,7 +67,7 @@ def load_bed(path: Path) -> list[BedInterval]:
                         },
                     )
                 intervals.append(BedInterval(fields[0], start, end))
-    except OSError as exc:
+    except (OSError, EOFError, UnicodeDecodeError) as exc:
         raise InputValidationError(
             f"Unable to read BED file {path}: {exc}",
             code="STRATIFICATION_BED_UNREADABLE",
@@ -158,6 +172,26 @@ def subtract_intervals(
             if cursor < interval.end:
                 remainder.append(BedInterval(chrom, cursor, interval.end))
     return remainder
+
+
+def uncovered(inner: Iterable[BedInterval], outer: Iterable[BedInterval]) -> list[BedInterval]:
+    """The bases of ``inner`` that ``outer`` leaves out: empty when it contains them."""
+    return subtract_intervals(inner, outer)
+
+
+def total_bases(intervals: Iterable[BedInterval]) -> int:
+    """How many bases the intervals hold, counted as written (merge first if they overlap)."""
+    return sum(interval.end - interval.start for interval in intervals)
+
+
+def describe_intervals(intervals: Sequence[BedInterval]) -> str:
+    """The first ``INTERVALS_SHOWN`` intervals as chrom:start-end, and how many more."""
+    shown = ", ".join(
+        f"{interval.chrom}:{interval.start}-{interval.end}"
+        for interval in intervals[:INTERVALS_SHOWN]
+    )
+    more = len(intervals) - INTERVALS_SHOWN
+    return f"{shown}, and {more} more" if more > 0 else shown
 
 
 def _write_bed(path: Path, intervals: Iterable[BedInterval]) -> tuple[int, int]:
