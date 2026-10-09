@@ -144,6 +144,26 @@ def coverage_label(coverage: float) -> str:
     return f"{coverage:g}x".replace(".", "p")
 
 
+def coverage_metadata_path(alignment: Path) -> Path:
+    """The coverage record written beside a downsampled alignment.
+
+    ``<name>.cram`` has ``<name>.coverage.json`` and ``<name>.bam`` has
+    ``<name>.bam.coverage.json``: what this module writes, and, for the
+    ``.regions.cram`` files ``scripts/prepare_giab_regional_coverage_crams.sh``
+    writes, that script's ``.regions.coverage.json``.
+    """
+    alignment = Path(alignment)
+    if alignment.suffix == ".cram":
+        return alignment.with_suffix(".coverage.json")
+    if alignment.suffix == ".bam":
+        return alignment.with_name(f"{alignment.name}.coverage.json")
+    raise InputValidationError(
+        f"{alignment} is neither a .bam nor a .cram, so it has no coverage record.",
+        code="COVERAGE_OUTPUT_FORMAT_INVALID",
+        context={"alignment": str(alignment)},
+    )
+
+
 def planned_coverage_outputs(
     *,
     output_dir: Path,
@@ -167,11 +187,6 @@ def planned_coverage_outputs(
         for target in targets:
             label = coverage_label(target)
             output_alignment = output_dir / f"{sample_id}.{label}.seed{seed}.{output_format}"
-            metadata_name = (
-                f"{sample_id}.{label}.seed{seed}.coverage.json"
-                if output_format == "cram"
-                else f"{sample_id}.{label}.seed{seed}.bam.coverage.json"
-            )
             records.append(
                 {
                     "sample_id": sample_id,
@@ -180,7 +195,7 @@ def planned_coverage_outputs(
                     "output_format": output_format,
                     "output_alignment": output_alignment,
                     "output_index": alignment_index_path(output_alignment),
-                    "metadata_path": output_dir / metadata_name,
+                    "metadata_path": coverage_metadata_path(output_alignment),
                 }
             )
     return records

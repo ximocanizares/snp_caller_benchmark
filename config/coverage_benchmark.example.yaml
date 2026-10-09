@@ -6,8 +6,8 @@
 # confident_bed (the regions hap.py evaluates inside) and truth_vcf, and the
 # dataset's reference with its vcfeval_sdf, come from the machine configuration
 # (config/machine.local.yaml). Nothing has a default but full_coverage.run_id,
-# trio and caller_settings, and only the downsampled arm may be left out -- any
-# other missing value is an error.
+# trio, caller_settings and calling_regions, and only the downsampled arm may be
+# left out -- any other missing value is an error.
 #
 #   python <toolkit>/scripts/run_coverage_benchmarks.py --config <this file>
 #
@@ -50,6 +50,30 @@ trio:
 # The region_stratum label every accuracy row carries: name the regions, so a
 # table over other regions cannot be mistaken for this one.
 region_stratum: GIAB_CONFIDENT
+# Optional. The regions every sample is called over: the name of an interval
+# the machine configuration declares under intervals -- whole autosomes, say,
+# written with scripts/build_contig_bed.py. Left out, each sample is called over
+# its own confident_bed. Either way hap.py evaluates each sample inside its
+# confident_bed, which every manifest still names as confident_bed.
+#
+# It applies only to the downsampled cells run_coverage_robustness_callers.py
+# writes: each manifest's intervals_bed is the interval, and a missing
+# alignment is drawn to its coverage measured over it -- whole contigs, N gaps
+# included, so a "30x" is 30x averaged over the whole interval. The study calls
+# its full-coverage arm itself, and must call it over the same interval for
+# the two arms to be comparable.
+#
+# Refused before anything is written: an interval the machine does not
+# declare, or whose file is absent; one that leaves a confident base of any
+# sample outside it (hap.py would count it a false negative); a run with no
+# config/intervals.manifest.yaml in its working directory, or whose manifest
+# pins the interval with another checksum or extent; and an existing
+# alignment whose coverage record does not say it was drawn over the interval
+# (a regional CRAM drawn over the confident BED, say) -- point
+# coverage_alignment elsewhere or pass --force-alignments. With
+# --skip-existing-success, a cell that succeeded over another intervals_bed is
+# called again.
+# calling_regions: grch38_autosomes
 
 downsampled:
   # Run under results/coverage_<label>.seed<seed>/ for every seed. A run

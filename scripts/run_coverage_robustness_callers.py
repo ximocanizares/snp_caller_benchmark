@@ -9,6 +9,15 @@ caller_args each caller's manifest carries. A run config without that block
 gets this runner's ``DEFAULT_CALLER_SETTINGS``. Where the inputs are comes from
 the machine configuration (``--machine-config``). ``--sample``, ``--caller``,
 ``--coverage`` and ``--seed`` narrow the run config's matrix, never beyond it.
+
+Each sample is called over the BED the plan resolves
+(`CoverageBenchmarkPlan.calling_bed`): its ``confident_bed``, or, when the run
+config names ``calling_regions``, that interval of the machine configuration.
+A missing downsampled alignment is drawn over the same BED. The manifests'
+``confident_bed`` stays the sample's, where hap.py evaluates. With
+``calling_regions``, the interval is checked against the study's interval
+manifest, and an existing alignment drawn over other regions is refused,
+before anything is written.
 """
 from __future__ import annotations
 
@@ -33,10 +42,17 @@ from snp_pipeline.benchmark.coverage_benchmark_config import (
 from snp_pipeline.coverage import (
     alignment_index_path,
     coverage_label,
+    coverage_metadata_path,
     planned_coverage_outputs,
 )
 from snp_pipeline.errors import InputValidationError, PipelineError
-from snp_pipeline.project_config import MachineConfig, load_machine_config
+from snp_pipeline.project_config import (
+    INTERVALS_MANIFEST_PATH,
+    MachineConfig,
+    load_machine_config,
+    same_file,
+    verify_region_files,
+)
 from snp_pipeline.toolkit_scripts import caller_wrapper
 
 # The manifest params every caller starts from (the common caller interface's).
@@ -90,6 +106,8 @@ class CallerJob:
     manifest_path: Path
     output_dir: Path
     command: tuple[str, ...]
+    # The BED its manifest calls over (inputs.intervals_bed).
+    intervals_bed: Path
 
 
 def build_manifest(
@@ -103,8 +121,10 @@ def build_manifest(
     force: bool,
     threads: int,
     settings: Mapping[str, Any],
+    calling_bed: Path,
     execution_lock: bool = True,
 ) -> dict[str, object]:
+    """One cell's manifest, calling over ``calling_bed`` (the plan's)."""
     label = coverage_label(coverage)
     reads_alignment = alignment_path(machine, dataset, sample_id, coverage, seed)
     machine_dataset = machine.dataset(dataset)
@@ -126,7 +146,7 @@ def build_manifest(
             # names, but the caller interface accepts BAM or CRAM alignments.
             "reads_bam": str(reads_alignment),
             "reads_bam_bai": str(alignment_index_path(reads_alignment)),
-            "intervals_bed": str(sample["confident_bed"]),
+            "intervals_bed": str(calling_bed),
             "truth_vcf": str(sample["truth_vcf"]),
             "truth_vcf_tbi": f'{sample["truth_vcf"]}.tbi',
             "confident_bed": str(sample["confident_bed"]),
@@ -161,6 +181,7 @@ def write_jobs(
     force: bool,
     threads: int,
     caller_settings: Mapping[str, Mapping[str, Any]],
+    calling_beds: Mapping[str, Path],
     execution_lock: bool = True,
 ) -> list[CallerJob]:
     jobs: list[CallerJob] = []
@@ -184,6 +205,7 @@ def write_jobs(
                         threads=threads,
                         settings=caller_settings[caller],
                         execution_lock=execution_lock,
+                        calling_bed=calling_beds[sample_id],
                     )
                     manifest_path.parent.mkdir(parents=True, exist_ok=True)
                     manifest_path.write_text(
@@ -207,6 +229,7 @@ def write_jobs(
                                 "--output-dir",
                                 str(output_dir),
                             ),
+                            intervals_bed=calling_beds[sample_id],
                         )
                     )
     return jobs
@@ -222,6 +245,7 @@ def ensure_alignment(
     threads: int,
     container_name: str,
     force_alignments: bool,
+    calling_bed: Path,
 ) -> None:
     alignment = alignment_path(machine, dataset, sample_id, coverage, seed)
     index = alignment_index_path(alignment)
@@ -235,6 +259,7 @@ def ensure_alignment(
         seed=seed,
         threads=threads,
         force=force_alignments,
+        calling_bed=calling_bed,
     )
 
     inside_container = (
@@ -269,6 +294,7 @@ def alignment_preparation_args(
     seed: int,
     threads: int,
     force: bool,
+    calling_bed: Path,
 ) -> list[str]:
     """`-m snp_pipeline.coverage ...`, writing the alignment the template names.
 
@@ -280,6 +306,10 @@ def alignment_preparation_args(
     the confident BED only to measure coverage, which is how the alignments
     this runner reads were built. Its output name is its own, so a template
     that names another file is refused rather than prepared beside it.
+
+    Coverage is measured over ``calling_bed``, the plan's: the run config's
+    calling_regions, so the alignment is drawn to its coverage over what is
+    called, or the sample's confident_bed.
     """
     alignment = alignment_path(machine, dataset, sample_id, coverage, seed)
     output_format = alignment.suffix.lstrip(".")
@@ -317,7 +347,7 @@ def alignment_preparation_args(
         "--reference-fasta",
         str(machine.reference(machine_dataset.reference).fasta),
         "--regions-bed",
-        str(sample["confident_bed"]),
+        str(calling_bed),
         "--output-dir",
         str(alignment.parent),
         "--sample-id",
@@ -398,6 +428,10 @@ class Selection:
     coverages: tuple[float, ...]
     seeds: tuple[int, ...]
     caller_settings: Mapping[str, Mapping[str, Any]]
+    # Per sample, the BED it is called over (the plan's calling_bed).
+    calling_beds: Mapping[str, Path]
+    # The run config's calling_regions, or None when it names none.
+    calling_regions: str | None = None
 
 
 def resolve_selection(
@@ -419,12 +453,14 @@ def resolve_selection(
             context={"config": str(config.path)},
         )
     # Every sample of the run config must be one the machine's dataset
-    # declares, with the regions and truth a manifest names.
-    resolve_coverage_benchmark_plan(config, machine)
+    # declares, with the regions and truth a manifest names, and the calling
+    # interval, if the run config names one, one the machine declares.
+    plan = resolve_coverage_benchmark_plan(config, machine)
+    selected_samples = narrow(samples, config.samples, "sample", config=config.path)
     selected_callers = narrow(callers, config.callers, "caller", config=config.path)
     return Selection(
         dataset=config.dataset,
-        samples=narrow(samples, config.samples, "sample", config=config.path),
+        samples=selected_samples,
         callers=selected_callers,
         coverages=narrow(
             [float(value) for value in coverages] if coverages else None,
@@ -434,7 +470,127 @@ def resolve_selection(
         ),
         seeds=narrow(seeds, config.seeds, "seed", config=config.path),
         caller_settings=resolve_caller_settings(config, selected_callers),
+        calling_beds={sample_id: plan.calling_bed(sample_id) for sample_id in selected_samples},
+        calling_regions=config.calling_regions,
     )
+
+
+def check_pinned_calling_regions(selection: Selection, machine: MachineConfig) -> None:
+    """The run config's calling interval must be the file the study pinned.
+
+    Checked, as run_coverage_benchmarks.py checks the confident BEDs, against
+    the study's interval manifest (config/intervals.manifest.yaml, inside the
+    working directory) when it pins that interval: a changed file is refused
+    before an alignment is built or a manifest written, since calls over it
+    would not be over the regions the study recorded. With no manifest there,
+    nothing could check it, and the run is refused. A run config without
+    calling_regions calls over the confident BEDs, as it always has, and checks
+    nothing here.
+    """
+    if selection.calling_regions is None:
+        return
+    if not INTERVALS_MANIFEST_PATH.is_file():
+        raise InputValidationError(
+            f"The run config names calling_regions: {selection.calling_regions}, and there is "
+            f"no interval manifest at {INTERVALS_MANIFEST_PATH.absolute()} to check it against. "
+            "Run from the study's root, whose config/intervals.manifest.yaml pins the region "
+            "files it calls over (see scripts/build_contig_bed.py, which prints the entry).",
+            code="INTERVAL_MANIFEST_MISSING",
+            context={
+                "path": str(INTERVALS_MANIFEST_PATH.absolute()),
+                "calling_regions": selection.calling_regions,
+            },
+        )
+    beds = sorted(set(selection.calling_beds.values()))
+    for bed, name in verify_region_files(beds, intervals=machine.intervals).items():
+        if name is None:
+            print(
+                f"NOTE calling BED {selection.calling_regions} {bed} is not pinned: "
+                f"{INTERVALS_MANIFEST_PATH} has no entry {selection.calling_regions}",
+                flush=True,
+            )
+        else:
+            print(
+                f"PINNED calling BED {bed} is {name}, as {INTERVALS_MANIFEST_PATH} pins it",
+                flush=True,
+            )
+
+
+def _recorded_regions(alignment: Path) -> tuple[Path | None, str]:
+    """The regions_bed an alignment's coverage record names, or None and why not."""
+    record = coverage_metadata_path(alignment)
+    if not record.is_file():
+        return None, f"it has no coverage record {record}"
+    try:
+        regions = json.loads(record.read_text(encoding="utf-8")).get("regions_bed")
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, AttributeError) as exc:
+        return None, f"its coverage record {record} is unreadable ({exc})"
+    if not isinstance(regions, str) or not regions:
+        return None, f"its coverage record {record} names no regions_bed"
+    return Path(regions), f"its coverage record {record} says it was drawn over {regions}"
+
+
+def refuse_alignments_drawn_elsewhere(
+    selection: Selection,
+    machine: MachineConfig,
+    *,
+    prepare_alignments: bool,
+    force_alignments: bool,
+) -> None:
+    """With calling_regions, an existing alignment must have been drawn over them.
+
+    An alignment is reused whatever regions it was drawn over, and a study's
+    may hold only the reads inside each confident BED (``regional_only``):
+    calling whole autosomes over it would call the confident BED again, at a
+    coverage measured there. So every existing alignment of the selection is
+    checked against its coverage record before anything is written, and one
+    whose record is missing or names another BED is refused. One that
+    --force-alignments will draw again is not checked; under
+    --no-prepare-alignments nothing is drawn, so every one is. A run config
+    without calling_regions reuses its alignments as it always has.
+    """
+    if selection.calling_regions is None:
+        return
+    if prepare_alignments and force_alignments:
+        return
+    refused: list[str] = []
+    for sample_id in selection.samples:
+        calling_bed = selection.calling_beds[sample_id]
+        for coverage in selection.coverages:
+            for seed in selection.seeds:
+                alignment = alignment_path(machine, selection.dataset, sample_id, coverage, seed)
+                if not (alignment.exists() and alignment_index_path(alignment).exists()):
+                    continue
+                regions, why = _recorded_regions(alignment)
+                if regions is None or not same_file(regions, calling_bed):
+                    refused.append(f"  {alignment}: {why}")
+    if refused:
+        listing = "\n".join(refused)
+        raise InputValidationError(
+            f"The run config calls over calling_regions: {selection.calling_regions} "
+            f"({selection.calling_beds[selection.samples[0]]}), and these alignments were not "
+            f"drawn over it:\n{listing}\nReusing them would call over the regions they were "
+            "drawn over, at a coverage measured there. Point the machine configuration's "
+            f"datasets.{selection.dataset}.templates.coverage_alignment at a new location, or "
+            "pass --force-alignments to draw them again over the calling regions.",
+            code="COVERAGE_ROBUSTNESS_ALIGNMENT_REGIONS_MISMATCH",
+            context={
+                "calling_regions": selection.calling_regions,
+                "alignments": len(refused),
+            },
+        )
+
+
+def _recorded_intervals_bed(output_dir: Path) -> tuple[Path | None, str]:
+    """The intervals_bed a cell's last run recorded, or None and why not."""
+    metadata_path = output_dir / "run_metadata.json"
+    try:
+        recorded = json.loads(metadata_path.read_text(encoding="utf-8"))["inputs"][
+            "intervals_bed"
+        ]["path"]
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
+        return None, f"{metadata_path} records no inputs.intervals_bed ({exc!r})"
+    return Path(recorded), f"it was called over intervals_bed {recorded}"
 
 
 def run_jobs(jobs: Iterable[CallerJob], *, skip_existing_success: bool) -> None:
@@ -443,12 +599,20 @@ def run_jobs(jobs: Iterable[CallerJob], *, skip_existing_success: bool) -> None:
         if skip_existing_success and exit_status_path.exists():
             payload = json.loads(exit_status_path.read_text(encoding="utf-8"))
             if payload.get("success") is True:
+                cell = (
+                    f"{job.caller} {job.sample_id} {coverage_label(job.coverage)} seed{job.seed}"
+                )
+                # A success over other regions is not this cell's: a run config
+                # that gained calling_regions calls it again.
+                recorded, why = _recorded_intervals_bed(job.output_dir)
+                if recorded is not None and same_file(recorded, job.intervals_bed):
+                    print(f"SKIP {cell}", flush=True)
+                    continue
                 print(
-                    f"SKIP {job.caller} {job.sample_id} "
-                    f"{coverage_label(job.coverage)} seed{job.seed}",
+                    f"RERUN {cell}, which succeeded, but {why}, and its manifest now names "
+                    f"intervals_bed {job.intervals_bed}",
                     flush=True,
                 )
-                continue
         print("RUN " + " ".join(job.command), flush=True)
         subprocess.run(job.command, check=True)
 
@@ -523,6 +687,13 @@ def main(argv: list[str] | None = None) -> int:
             coverages=args.coverage,
             seeds=args.seed,
         )
+        check_pinned_calling_regions(selection, machine)
+        refuse_alignments_drawn_elsewhere(
+            selection,
+            machine,
+            prepare_alignments=not args.no_prepare_alignments,
+            force_alignments=args.force_alignments,
+        )
     except PipelineError as error:
         print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)
         return error.exit_code
@@ -540,6 +711,7 @@ def main(argv: list[str] | None = None) -> int:
                         threads=args.threads,
                         container_name=args.container_name,
                         force_alignments=args.force_alignments,
+                        calling_bed=selection.calling_beds[sample_id],
                     )
 
     jobs = write_jobs(
@@ -553,6 +725,7 @@ def main(argv: list[str] | None = None) -> int:
         execution_lock=not args.no_execution_lock,
         threads=args.threads,
         caller_settings=selection.caller_settings,
+        calling_beds=selection.calling_beds,
     )
     print(f"Prepared {len(jobs)} caller jobs.", flush=True)
     if args.manifests_only:

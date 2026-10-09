@@ -28,10 +28,10 @@ From the machine configuration (`config/machine.local.yaml`):
 | `datasets.<dataset>.reference` | the reference name below |
 | `references.<name>.fasta` (and `fai`) | every caller and hap.py |
 | `references.<name>.vcfeval_sdf` | hap.py's vcfeval engine; built on the first hap.py run if missing |
-| `datasets.<dataset>.samples.<sample>.confident_bed` | the regions called, and the regions hap.py evaluates in |
+| `datasets.<dataset>.samples.<sample>.confident_bed` | the regions hap.py evaluates in, and the regions called unless the run config names `calling_regions` |
 | `datasets.<dataset>.samples.<sample>.truth_vcf` | the truth hap.py compares with (tabix-indexed) |
 | `datasets.<dataset>.templates.coverage_alignment` | the downsampled alignment of `{sample}`, `{label}` (e.g. `30x`) and `{seed}` |
-| `intervals.<name>` | a pinned BED; `run_coverage_benchmarks.py` checks a sample's `confident_bed` that an interval names against `config/intervals.manifest.yaml` before any hap.py work (the caller runners do not) |
+| `intervals.<name>` | a pinned BED; `run_coverage_benchmarks.py` checks a sample's `confident_bed` that an interval names against `config/intervals.manifest.yaml` before any hap.py work, and `run_coverage_robustness_callers.py` checks the interval the run config's `calling_regions` names before anything is written (the full-coverage caller runs do not) |
 
 From the study's run config, made from the toolkit's
 [`config/coverage_benchmark.example.yaml`](../config/coverage_benchmark.example.yaml)
@@ -47,7 +47,7 @@ trio_benchmark/tables`.
 The samples are any the machine's dataset declares -- HG001, the Han Chinese
 trio HG005-HG007, as well as the Ashkenazi trio -- and the callers any whose
 runs are there: the tables put the callers the toolkit knows first, in its
-order, and any other after them by name. Two keys are optional:
+order, and any other after them by name. Three keys are optional:
 
 - `trio` (`child`, `father`, `mother`) says whose child and parents the
   samples are, and so the `family_role` of every accuracy row; a sample
@@ -56,6 +56,23 @@ order, and any other after them by name. Two keys are optional:
 - `caller_settings` gives each caller's manifest `params` and `caller_args`
   for `run_coverage_robustness_callers.py` (below); `run_coverage_benchmarks.py`
   does not read it.
+- `calling_regions` names an interval of the machine configuration's
+  `intervals` -- whole autosomes, say, written with `build_contig_bed.py`
+  ([input_preparation.md](input_preparation.md#a-calling-bed-of-whole-contigs))
+  -- that every sample is called over by `run_coverage_robustness_callers.py`
+  (below). Left out, each sample is called over its own `confident_bed`. It
+  applies only to the downsampled cells that runner writes: the study calls
+  its full-coverage arm itself, and must call it over the same interval for
+  the two arms to be comparable. Both runners refuse, when resolving the run
+  config, an interval the machine does not declare
+  (`COVERAGE_BENCHMARK_CALLING_REGIONS_UNKNOWN`) or whose file is absent
+  (`COVERAGE_BENCHMARK_CALLING_REGIONS_MISSING`; the runners' up-front check
+  of the machine's inputs, `MACHINE_CONFIG_INPUT_MISSING`, usually says so
+  first), and one that leaves any sample's confident base outside it, naming
+  the uncovered bases (`COVERAGE_BENCHMARK_CALLING_REGIONS_UNCOVERED`): hap.py
+  would count those bases as false negatives. hap.py and the tables do not
+  otherwise read it: `run_coverage_benchmarks.py` always evaluates each sample
+  inside its `confident_bed`.
 
 ## Calling the downsampled matrix
 
@@ -80,6 +97,23 @@ uv run python ../snp_caller_benchmark/scripts/run_coverage_robustness_callers.py
   (`COVERAGE_ROBUSTNESS_NO_DOWNSAMPLED_ARM`). `--machine-config` names the
   machine configuration (default `config/machine.local.yaml`); a machine
   configuration given as `--config` is refused, naming the right flag.
+- Each manifest's `inputs.intervals_bed`, the regions called, is the
+  interval the run config's `calling_regions` names, or, without it, the
+  sample's `confident_bed`; `inputs.confident_bed` is always the sample's.
+  With `calling_regions`, before an alignment is built or a manifest written:
+  - the run needs the study's `config/intervals.manifest.yaml` in its working
+    directory (`INTERVAL_MANIFEST_MISSING` without it); when it pins the
+    interval, a file whose checksum or extent changed is refused
+    (`INTERVAL_CHECKSUM_MISMATCH`, `INTERVAL_EXTENT_MISMATCH`), and the run
+    prints `PINNED`, or `NOTE` when the manifest has no entry for it;
+  - every existing alignment of the selection must have been drawn over the
+    interval, as its coverage record (`<name>.coverage.json` beside a
+    `<name>.cram`, `<name>.bam.coverage.json` beside a `<name>.bam`) says in
+    `regions_bed`. One without a record, or drawn over another BED -- a
+    regional CRAM holding only the reads inside the confident BED, say -- is
+    refused (`COVERAGE_ROBUSTNESS_ALIGNMENT_REGIONS_MISMATCH`), also under
+    `--no-prepare-alignments`: point `coverage_alignment` at a new location,
+    or pass `--force-alignments` to draw them again.
 - Each caller's manifest `params` and `caller_args` come from the run
   config's `caller_settings`, copied as written, with `{threads}` in an
   argument replaced by `--threads` (default 4). A run config without the block
@@ -96,12 +130,17 @@ uv run python ../snp_caller_benchmark/scripts/run_coverage_robustness_callers.py
 - `--manifests-only` writes the manifests and runs no caller, but still tries
   to build every missing alignment unless `--no-prepare-alignments` is given
   too; `--skip-existing-success` skips a cell whose `exit_status.json` says
-  success.
+  success and whose `run_metadata.json` records the `inputs.intervals_bed` its
+  new manifest names (the same file, however spelled). A cell that succeeded
+  over other regions, or that records none, is run again, saying why, and the
+  wrapper's own reuse check decides from there.
 - Without `--no-prepare-alignments` it builds a missing alignment (or every
   one, with `--force-alignments`) with `snp_pipeline.coverage`
   ([input_preparation.md](input_preparation.md#deterministic-target-coverages)):
   the sample's `source_alignment` in the run config's dataset, downsampled
-  whole, with coverage measured over its `confident_bed`, into the file the
+  whole, with coverage measured over the regions called (its `confident_bed`,
+  or the `calling_regions` interval -- whole contigs, N gaps included, so the
+  target coverage is averaged over all of it), into the file the
   `coverage_alignment` template names -- in the container, through `podman
   exec`, from the host. A template that names a file the module does not
   write (it writes `<dir>/{sample}.{label}.seed{seed}.<bam|cram>`) is refused.

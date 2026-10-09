@@ -18,7 +18,7 @@ import yaml
 from snp_pipeline.benchmark.coverage_benchmark_config import (
     CONFIG_SCHEMA_VERSION,
     EXAMPLE_CONFIG_NAME,
-    REGIONS_FIELD,
+    CONFIDENT_BED_FIELD,
     TRUTH_FIELD,
     CoverageBenchmarkConfig,
     load_coverage_benchmark_config,
@@ -318,7 +318,7 @@ def test_every_path_of_the_plan_comes_from_the_machine(tmp_path: Path, machine) 
     assert plan.reference_fasta == machine.reference(dataset.reference).fasta
     assert plan.results_root == machine.results_root
     for sample_id in config.samples:
-        assert plan.region_bed(sample_id) == dataset.sample(sample_id)[REGIONS_FIELD]
+        assert plan.confident_bed(sample_id) == dataset.sample(sample_id)[CONFIDENT_BED_FIELD]
         assert plan.truth_vcf(sample_id) == dataset.sample(sample_id)[TRUTH_FIELD]
     assert plan.query_vcf("HG002", "gatk", 300.0, 42) == (
         machine.results_root / "hg002_full" / "gatk" / "HG002" / "normalized.vcf.gz"
@@ -386,7 +386,7 @@ def test_another_study_s_samples_layout_and_machine_flow_through_the_plan(
     results = tmp_path / "elsewhere"
     assert plan.reference_fasta == tmp_path / "disk" / "ref.fa"
     assert plan.vcfeval_sdf == tmp_path / "derived" / "ref.sdf"
-    assert plan.region_bed("NA24385") == tmp_path / "disk" / "NA24385.bed"
+    assert plan.confident_bed("NA24385") == tmp_path / "disk" / "NA24385.bed"
     assert plan.query_vcf("NA24385", "gatk", 100.0, 9) == (
         results / "full_arm" / "gatk" / "NA24385" / "normalized.vcf.gz"
     )
@@ -420,7 +420,7 @@ def test_a_machine_without_an_sdf_still_plans_and_leaves_it_unset(tmp_path: Path
     assert plan.vcfeval_sdf is None
 
 
-@pytest.mark.parametrize("field", [REGIONS_FIELD, TRUTH_FIELD])
+@pytest.mark.parametrize("field", [CONFIDENT_BED_FIELD, TRUTH_FIELD])
 def test_a_sample_the_machine_gives_no_regions_or_truth_is_refused_naming_it(
     tmp_path: Path, field: str
 ) -> None:
@@ -450,6 +450,81 @@ def test_a_dataset_or_sample_the_machine_does_not_declare_is_refused(
             load_coverage_benchmark_config(write(tmp_path, mapping)), machine
         )
     assert raised.value.code == "MACHINE_CONFIG_SAMPLE_UNKNOWN"
+
+
+
+# -- the regions the callers call over -------------------------------------------------
+
+
+def test_without_calling_regions_each_sample_is_called_over_its_confident_bed(
+    tmp_path: Path, machine
+) -> None:
+    """The key is optional and additive: a run config without it reads and
+    plans exactly as before, calling where hap.py evaluates."""
+    config = load_coverage_benchmark_config(write(tmp_path, config_mapping()))
+
+    plan = resolve_coverage_benchmark_plan(config, machine)
+
+    assert config.calling_regions is None
+    for sample_id in config.samples:
+        assert plan.calling_bed(sample_id) == plan.confident_bed(sample_id)
+
+
+def _confident_beds(machine, beds: dict[str, str]) -> None:
+    """Give the fixture machine's samples confident BEDs with these contents."""
+    dataset = machine.dataset("giab_trio")
+    for sample_id, text in beds.items():
+        dataset.sample(sample_id)[CONFIDENT_BED_FIELD].write_text(text, encoding="utf-8")
+
+
+def test_calling_regions_names_an_interval_every_sample_is_called_over(
+    tmp_path: Path, machine
+) -> None:
+    """Whole autosomes, say: one interval for every sample, while hap.py keeps
+    evaluating each in its own confident BED."""
+    # The calling interval, fixture_regions, is chr1:0-10.
+    _confident_beds(machine, {"HG002": "chr1\t0\t4\nchr1\t6\t10\n", "HG003": "chr1\t2\t8\n"})
+    mapping = config_mapping()
+    mapping["calling_regions"] = "fixture_regions"
+    config = load_coverage_benchmark_config(write(tmp_path, mapping))
+
+    plan = resolve_coverage_benchmark_plan(config, machine)
+
+    assert config.calling_regions == "fixture_regions"
+    dataset = machine.dataset("giab_trio")
+    for sample_id in config.samples:
+        assert plan.calling_bed(sample_id) == machine.interval("fixture_regions")
+        assert plan.confident_bed(sample_id) == dataset.sample(sample_id)[CONFIDENT_BED_FIELD]
+
+
+@pytest.mark.parametrize("value", [None, "", "  ", 5, ["fixture_regions"]])
+def test_calling_regions_must_be_an_interval_name(tmp_path: Path, value: object) -> None:
+    mapping = config_mapping()
+    mapping["calling_regions"] = value
+
+    with pytest.raises(InputValidationError) as raised:
+        load_coverage_benchmark_config(write(tmp_path, mapping))
+
+    assert raised.value.code == "COVERAGE_BENCHMARK_CONFIG_INVALID"
+    assert "calling_regions" in str(raised.value)
+
+
+def test_calling_regions_the_machine_does_not_declare_is_refused_naming_both(
+    tmp_path: Path, machine
+) -> None:
+    mapping = config_mapping()
+    mapping["calling_regions"] = "autosomes"
+    config = load_coverage_benchmark_config(write(tmp_path, mapping))
+
+    with pytest.raises(InputValidationError) as raised:
+        resolve_coverage_benchmark_plan(config, machine)
+
+    message = str(raised.value)
+    assert raised.value.code == "COVERAGE_BENCHMARK_CALLING_REGIONS_UNKNOWN"
+    assert "calling_regions" in message and "autosomes" in message
+    assert str(machine.path) in message and str(config.path) in message
+    # What the machine does declare, so the fix is one of them or a new one.
+    assert "fixture_regions" in message
 
 
 # -- the run config owns its outputs -------------------------------------------------
@@ -622,3 +697,59 @@ def test_the_full_coverage_run_id_style_is_read_from_the_run_config(
     assert plan.truth_analysis_bcf_path("HG002") == (
         machine.results_root / "analysis_cache" / "truth" / "cohort_run" / "HG002.analysis_norm.bcf"
     )
+
+
+def test_a_confident_bed_the_calling_regions_do_not_cover_is_refused_naming_the_bases(
+    tmp_path: Path, machine
+) -> None:
+    """hap.py evaluates in the confident BED: a confident base outside the
+    regions called would count as a false negative, and nothing would say why."""
+    _confident_beds(
+        machine,
+        {"HG002": "chr1\t0\t10\n", "HG003": "chr1\t5\t20\nchr2\t0\t3\n"},
+    )
+    mapping = config_mapping()
+    mapping["calling_regions"] = "fixture_regions"
+    config = load_coverage_benchmark_config(write(tmp_path, mapping))
+
+    with pytest.raises(InputValidationError) as raised:
+        resolve_coverage_benchmark_plan(config, machine)
+
+    message = str(raised.value)
+    assert raised.value.code == "COVERAGE_BENCHMARK_CALLING_REGIONS_UNCOVERED"
+    assert raised.value.context["uncovered_bases"] == {"HG003": 13}
+    assert "HG003" in message and "13" in message and "HG002" not in message
+    assert "fixture_regions" in message and "chr1:10-20" in message
+
+
+def test_a_calling_interval_whose_file_is_absent_is_refused_with_its_own_code(
+    tmp_path: Path, machine
+) -> None:
+    machine.interval("fixture_regions").unlink()
+    mapping = config_mapping()
+    mapping["calling_regions"] = "fixture_regions"
+    config = load_coverage_benchmark_config(write(tmp_path, mapping))
+
+    with pytest.raises(InputValidationError) as raised:
+        resolve_coverage_benchmark_plan(config, machine)
+
+    assert raised.value.code == "COVERAGE_BENCHMARK_CALLING_REGIONS_MISSING"
+    assert str(machine.interval("fixture_regions")) in str(raised.value)
+    assert "calling_regions" in str(raised.value)
+
+
+def test_a_plan_names_the_bed_each_sample_is_called_over(tmp_path: Path, machine) -> None:
+    """The fallback to the confident BED is the resolver's alone: a plan built
+    without its calling BEDs is an error, not a silent copy of the confident ones."""
+    import dataclasses
+
+    from snp_pipeline.benchmark.coverage_benchmark_config import CoverageBenchmarkPlan
+
+    plan = resolve_coverage_benchmark_plan(
+        load_coverage_benchmark_config(write(tmp_path, config_mapping())), machine
+    )
+    fields = {field.name: getattr(plan, field.name) for field in dataclasses.fields(plan)}
+    del fields["calling_beds"]
+
+    with pytest.raises(TypeError, match="calling_beds"):
+        CoverageBenchmarkPlan(**fields)

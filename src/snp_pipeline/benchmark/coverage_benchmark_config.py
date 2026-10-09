@@ -9,13 +9,17 @@ rows carry, and the study's results layout for the full-coverage arm
 names no path to data. The
 machine configuration says where things are: the dataset's reference (and the
 vcfeval SDF built from it), and each sample's ``confident_bed`` and
-``truth_vcf`` -- the fields `run_coverage_robustness_callers.py` hands the
-callers, read here the same way, so hap.py measures the calls over the regions
-they were made in.
+``truth_vcf``: hap.py evaluates each sample inside its ``confident_bed``. The
+callers call over the same BED, unless the run config names a region file of
+the machine's ``intervals`` as ``calling_regions`` -- whole autosomes, say --
+which every sample is then called over instead;
+`run_coverage_robustness_callers.py` reads that choice from the plan.
 
 `resolve_coverage_benchmark_plan` joins the two into the plan the runner
-executes: every path it names is the machine's or the layout's. Nothing has a
-default: a missing value is an error naming it.
+executes: every path it names is the machine's or the layout's. Only the
+optional keys -- ``trio``, ``caller_settings``, ``calling_regions``, the
+``downsampled`` arm and ``full_coverage.run_id`` -- may be left out, each with
+the meaning documented beside it; any other missing value is an error naming it.
 """
 
 from __future__ import annotations
@@ -35,6 +39,11 @@ from snp_pipeline.benchmark.run_paths import (
     coverage_run_root,
     recorded_results_layout,
 )
+from snp_pipeline.benchmark.stratifications import (
+    BedInterval,
+    load_bed,
+    subtract_intervals,
+)
 from snp_pipeline.benchmark.trio import DEFAULT_TRIO, Trio, trio_from_mapping
 from snp_pipeline.errors import InputValidationError, PipelineError
 from snp_pipeline.project_config import MachineConfig
@@ -51,6 +60,7 @@ TOP_LEVEL_KEYS = (
     "downsampled",
     "full_coverage",
     "caller_settings",
+    "calling_regions",
     "outputs",
 )
 DOWNSAMPLED_KEYS = ("coverages", "seeds")
@@ -59,11 +69,14 @@ CALLER_SETTING_KEYS = ("params", "caller_args")
 MACHINE_CONFIG_KEYS = frozenset({"machine", "roots", "references", "datasets"})
 OUTPUT_KEYS = ("tables_directory", "matrix")
 # The per-sample fields of the machine's dataset this benchmark reads: the
-# regions the calls were made over and hap.py evaluates inside, and the truth.
-REGIONS_FIELD = "confident_bed"
+# regions hap.py evaluates inside (and the calls are made over, unless the run
+# config names calling_regions), and the truth.
+CONFIDENT_BED_FIELD = "confident_bed"
 TRUTH_FIELD = "truth_vcf"
 # The replicate number of the full-coverage arm: one run, not drawn.
 FULL_COVERAGE_REPLICATE = 1
+# How many uncovered confident intervals a refusal lists per sample.
+UNCOVERED_INTERVALS_SHOWN = 3
 
 
 @dataclass(frozen=True)
@@ -90,6 +103,10 @@ class CoverageBenchmarkConfig:
     # run_coverage_robustness_callers.py writes; None when the run config
     # leaves them to that runner's own (its DEFAULT_CALLER_SETTINGS).
     caller_settings: Mapping[str, Mapping[str, Any]] | None = None
+    # The machine configuration's interval every sample is called over; None
+    # when the run config names none, and each sample is called over its own
+    # confident_bed. hap.py evaluates in the confident_bed either way.
+    calling_regions: str | None = None
 
     @property
     def coverages(self) -> tuple[float, ...]:
@@ -206,6 +223,25 @@ def _downsampled_arm(raw: Mapping, *, path: Path) -> tuple[list, list]:
         kind="integer seeds",
     )
     return coverages, seeds
+
+
+def _calling_regions(raw: Mapping, *, path: Path) -> str | None:
+    """The interval name every sample is called over, or None when not given.
+
+    Given, it must be a name; one left empty is refused rather than read as
+    the confident BEDs, which is what leaving the key out says.
+    """
+    if "calling_regions" not in raw:
+        return None
+    value = raw["calling_regions"]
+    if not _is_name(value):
+        raise _invalid(
+            path,
+            "calling_regions",
+            f"must name an interval of the machine configuration's intervals, not {value!r}; "
+            "leave it out to call each sample over its confident_bed.",
+        )
+    return value
 
 
 def _trio(raw: Mapping, *, path: Path) -> Trio:
@@ -325,6 +361,7 @@ def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig
     )
     trio = _trio(raw, path=path)
     caller_settings = _caller_settings(raw, callers, path=path)
+    calling_regions = _calling_regions(raw, path=path)
     region_stratum = _text(raw, "region_stratum", path=path)
     coverages, seeds = _downsampled_arm(raw, path=path)
     layout = ResultsLayout.from_mapping(
@@ -375,6 +412,7 @@ def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig
         matrix_output=path.parent / matrix,
         trio=trio,
         caller_settings=caller_settings,
+        calling_regions=calling_regions,
     )
 
 
@@ -389,8 +427,13 @@ class CoverageBenchmarkPlan:
     # declares none; only a hap.py run needs it.
     vcfeval_sdf: Path | None
     reference_name: str
-    region_beds: Mapping[str, Path]
+    # Per sample, the confident BED hap.py evaluates inside.
+    confident_beds: Mapping[str, Path]
     truth_vcfs: Mapping[str, Path]
+    # Per sample, the BED the callers call over and a missing downsampled
+    # alignment is drawn over: the run config's calling_regions, or the
+    # sample's confident BED, as resolve_coverage_benchmark_plan decides.
+    calling_beds: Mapping[str, Path]
 
     @property
     def layout(self) -> ResultsLayout:
@@ -401,8 +444,13 @@ class CoverageBenchmarkPlan:
         """Where the run config's tables go on this machine."""
         return self.results_root / self.config.tables_directory
 
-    def region_bed(self, sample_id: str) -> Path:
-        return self.region_beds[sample_id]
+    def confident_bed(self, sample_id: str) -> Path:
+        """The confident BED hap.py evaluates the sample's calls inside."""
+        return self.confident_beds[sample_id]
+
+    def calling_bed(self, sample_id: str) -> Path:
+        """The BED the sample is called over."""
+        return self.calling_beds[sample_id]
 
     def truth_vcf(self, sample_id: str) -> Path:
         return self.truth_vcfs[sample_id]
@@ -477,17 +525,23 @@ def resolve_coverage_benchmark_plan(
 ) -> CoverageBenchmarkPlan:
     """Join a run config to a machine, the way the robustness callers do.
 
-    The dataset's reference, and each sample's ``confident_bed`` and
-    ``truth_vcf``: an unknown dataset or sample, or a sample without one of the
-    two fields, fails here naming it rather than as a missing file mid-run.
+    The dataset's reference, each sample's ``confident_bed`` and
+    ``truth_vcf``, and the BED each sample is called over: the interval the
+    run config's ``calling_regions`` names, or, when it names none, the
+    sample's ``confident_bed`` -- decided here and nowhere else. An unknown
+    dataset or sample, a sample without one of the two fields, or
+    ``calling_regions`` naming an interval the machine does not declare, whose
+    file is absent, or that leaves part of a sample's confident BED uncalled,
+    fails here naming it rather than as a missing file mid-run.
     """
     dataset = machine.dataset(config.dataset)
     reference = machine.reference(dataset.reference)
-    region_beds: dict[str, Path] = {}
+    calling_interval = _calling_interval(config, machine)
+    confident_beds: dict[str, Path] = {}
     truth_vcfs: dict[str, Path] = {}
     for sample_id in config.samples:
         fields = dataset.sample(sample_id)
-        for field, found in ((REGIONS_FIELD, region_beds), (TRUTH_FIELD, truth_vcfs)):
+        for field, found in ((CONFIDENT_BED_FIELD, confident_beds), (TRUTH_FIELD, truth_vcfs)):
             if field not in fields:
                 raise InputValidationError(
                     f"Sample {sample_id} of dataset {config.dataset} in {machine.path} "
@@ -502,14 +556,106 @@ def resolve_coverage_benchmark_plan(
                     },
                 )
             found[sample_id] = fields[field]
+    if calling_interval is not None:
+        _refuse_uncovered_confident_beds(config, calling_interval, confident_beds)
+    calling_beds = {
+        sample_id: confident_beds[sample_id] if calling_interval is None else calling_interval
+        for sample_id in config.samples
+    }
     return CoverageBenchmarkPlan(
         config=config,
         results_root=machine.results_root,
         reference_fasta=reference.fasta,
         vcfeval_sdf=reference.vcfeval_sdf,
         reference_name=reference.name,
-        region_beds=region_beds,
+        confident_beds=confident_beds,
         truth_vcfs=truth_vcfs,
+        calling_beds=calling_beds,
+    )
+
+
+def _calling_interval(config: CoverageBenchmarkConfig, machine: MachineConfig) -> Path | None:
+    """The file the run config's calling_regions names on this machine, if any."""
+    if config.calling_regions is None:
+        return None
+    try:
+        interval = machine.interval(config.calling_regions)
+    except InputValidationError as error:
+        raise InputValidationError(
+            f"The run config {config.path} has calling_regions: {config.calling_regions}, "
+            f"but the machine configuration {machine.path} declares no such interval (it has: "
+            f"{', '.join(sorted(machine.intervals)) or '(none)'}). Declare the region file "
+            f"under intervals.{config.calling_regions} in {machine.path}, or name one it has.",
+            code="COVERAGE_BENCHMARK_CALLING_REGIONS_UNKNOWN",
+            context={
+                "calling_regions": config.calling_regions,
+                "run_config": str(config.path),
+                "config": str(machine.path),
+            },
+        ) from error
+    if not interval.is_file():
+        raise InputValidationError(
+            f"The run config {config.path} has calling_regions: {config.calling_regions}, "
+            f"which the machine configuration {machine.path} names {interval}, and there is "
+            "no such file. Build or restore it (and check its pin with "
+            "`python -m snp_pipeline.project_config --check`).",
+            code="COVERAGE_BENCHMARK_CALLING_REGIONS_MISSING",
+            context={
+                "calling_regions": config.calling_regions,
+                "path": str(interval),
+                "config": str(machine.path),
+            },
+        )
+    return interval
+
+
+def _describe(intervals: Sequence[BedInterval]) -> str:
+    shown = ", ".join(
+        f"{interval.chrom}:{interval.start}-{interval.end}"
+        for interval in intervals[:UNCOVERED_INTERVALS_SHOWN]
+    )
+    more = len(intervals) - UNCOVERED_INTERVALS_SHOWN
+    return f"{shown}, and {more} more" if more > 0 else shown
+
+
+def _refuse_uncovered_confident_beds(
+    config: CoverageBenchmarkConfig, calling_interval: Path, confident_beds: Mapping[str, Path]
+) -> None:
+    """Every confident base must lie inside the regions called.
+
+    hap.py evaluates each sample inside its confident BED: a confident base
+    the callers never called over is counted a false negative, and nothing in
+    the tables would say why.
+    """
+    calling = load_bed(calling_interval)
+    uncovered: dict[str, list[BedInterval]] = {}
+    for sample_id, bed in confident_beds.items():
+        outside = subtract_intervals(load_bed(bed), calling)
+        if outside:
+            uncovered[sample_id] = outside
+    if not uncovered:
+        return
+    bases = {
+        sample_id: sum(interval.end - interval.start for interval in intervals)
+        for sample_id, intervals in uncovered.items()
+    }
+    listing = "\n".join(
+        f"  {sample_id}: {bases[sample_id]} confident bases outside it "
+        f"({_describe(intervals)}) in {confident_beds[sample_id]}"
+        for sample_id, intervals in uncovered.items()
+    )
+    raise InputValidationError(
+        f"The run config {config.path} calls over calling_regions: {config.calling_regions} "
+        f"({calling_interval}), which does not cover every confident base hap.py evaluates:\n"
+        f"{listing}\nhap.py would count those bases as false negatives. Name a calling "
+        "interval that contains each sample's confident BED, or leave calling_regions out "
+        "to call over the confident BEDs.",
+        code="COVERAGE_BENCHMARK_CALLING_REGIONS_UNCOVERED",
+        context={
+            "calling_regions": config.calling_regions,
+            "path": str(calling_interval),
+            "uncovered_bases": bases,
+        },
     )
 
 

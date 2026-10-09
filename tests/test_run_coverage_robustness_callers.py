@@ -60,13 +60,29 @@ datasets:
         truth_vcf: ${{source}}/HG005.truth.vcf.gz
     templates:
       coverage_alignment: ${{source}}/chinese/{{sample}}.{{label}}.seed{{seed}}.bam
+intervals:
+  autosomes: ${{data}}/intervals/autosomes.bed
 """
+# The machine's calling interval: whole contigs, as build_contig_bed.py writes them.
+AUTOSOMES_BED = "chr1\t0\t248956422\nchr2\t0\t242193529\n"
 DEFAULT_PARAMS = {
     "model_type": None,
     "emit_gvcf": False,
     "min_base_quality": None,
     "min_mapping_quality": None,
 }
+
+
+@pytest.fixture(autouse=True)
+def study_directory(tmp_path: Path, monkeypatch) -> Path:
+    """Every test runs from a study of its own, whose interval manifest pins
+    nothing: whatever directory pytest is started from, and whatever its
+    manifest pins, cannot change what a test sees."""
+    study = tmp_path / "workdir"
+    (study / "config").mkdir(parents=True)
+    (study / "config" / "intervals.manifest.yaml").write_text("intervals: {}\n", encoding="utf-8")
+    monkeypatch.chdir(study)
+    return study
 
 
 @pytest.fixture()
@@ -86,11 +102,19 @@ def machine(tmp_path: Path):
         "HG005.bed",
         "HG005.truth.vcf.gz",
     ):
-        (tmp_path / "src" / name).write_text("x\n")
+        # Region files are BEDs inside the calling interval; the rest are stand-ins.
+        (tmp_path / "src" / name).write_text("chr1\t0\t10\n" if name.endswith(".bed") else "x\n")
     (tmp_path / "data" / "ref.repeats.parquet").write_text("x\n")
+    (tmp_path / "data" / "intervals").mkdir()
+    (tmp_path / "data" / "intervals" / "autosomes.bed").write_text(AUTOSOMES_BED)
     path = tmp_path / "machine.yaml"
     path.write_text(CONFIG.format(root=tmp_path))
     return load_machine_config(path)
+
+
+def confident_bed(machine, sample_id: str, dataset: str = "giab_trio") -> Path:
+    """What a run config without calling_regions calls the sample over."""
+    return machine.dataset(dataset).sample(sample_id)["confident_bed"]
 
 
 def run_config(tmp_path: Path, **overrides) -> Path:
@@ -152,6 +176,7 @@ def test_manifest_paths_come_from_the_machine_configuration(machine) -> None:
         force=False,
         threads=2,
         settings=RUNNER.DEFAULT_CALLER_SETTINGS["freebayes"],
+        calling_bed=confident_bed(machine, "HG003"),
     )
 
     inputs = manifest["inputs"]
@@ -185,6 +210,7 @@ def test_a_cram_coverage_alignment_is_indexed_by_its_crai(
         force=False,
         threads=2,
         settings=RUNNER.DEFAULT_CALLER_SETTINGS[caller],
+        calling_bed=confident_bed(machine, "HG003"),
     )
 
     inputs = manifest["inputs"]
@@ -205,6 +231,7 @@ def test_a_manifest_takes_the_caller_lock_unless_told_otherwise(machine) -> None
             force=False,
             threads=2,
             settings=RUNNER.DEFAULT_CALLER_SETTINGS["freebayes"],
+            calling_bed=confident_bed(machine, "HG003"),
             **extra,
         )
 
@@ -232,6 +259,7 @@ def test_a_sample_the_machine_does_not_declare_is_refused(machine) -> None:
             force=False,
             threads=2,
             settings=RUNNER.DEFAULT_CALLER_SETTINGS["freebayes"],
+            calling_bed=machine.interval("autosomes"),
         )
 
     assert raised.value.code == "MACHINE_CONFIG_SAMPLE_UNKNOWN"
@@ -277,6 +305,7 @@ def test_each_job_runs_the_toolkits_wrapper_from_a_study_without_scripts(
         force=False,
         threads=2,
         caller_settings=RUNNER.DEFAULT_CALLER_SETTINGS,
+        calling_beds={"HG003": confident_bed(machine, "HG003")},
     )
 
     toolkit = Path(__file__).resolve().parents[1]
@@ -525,3 +554,331 @@ def test_a_run_config_sample_the_machine_does_not_declare_is_refused_up_front(
     assert run_main(config, machine) == 2
     assert "MACHINE_CONFIG_SAMPLE_UNKNOWN" in capsys.readouterr().err
     assert written_manifests(machine) == {}
+
+
+# -- the regions called over ----------------------------------------------------------
+
+
+# One cell's manifest as the runner wrote it before a run config could name the
+# regions to call over: every sample called inside its confident BED.
+TODAY_S_MANIFEST = """\
+run:
+  run_id: coverage_hg003_5x_seed42_deepvariant
+  sample_id: HG003
+  caller: deepvariant
+inputs:
+  reference_build: GRCh38
+  reference_fasta: {root}/src/ref.fa
+  reference_fasta_fai: {root}/src/ref.fa.fai
+  reads_bam: {root}/src/coverage/HG003/HG003.5x.seed42.bam
+  reads_bam_bai: {root}/src/coverage/HG003/HG003.5x.seed42.bam.bai
+  intervals_bed: {root}/src/HG003.bed
+  truth_vcf: {root}/src/HG003.truth.vcf.gz
+  truth_vcf_tbi: {root}/src/HG003.truth.vcf.gz.tbi
+  confident_bed: {root}/src/HG003.bed
+resources:
+  threads: 6
+  memory_gb: 16
+runtime:
+  telemetry_sampling_interval_seconds: 1
+  calculate_output_checksums: false
+  existing_output_policy: reuse
+params:
+  model_type: WGS
+  emit_gvcf: true
+  min_base_quality: null
+  min_mapping_quality: null
+caller_args:
+- --num_shards=6
+"""
+
+
+def test_without_calling_regions_a_manifest_is_byte_for_byte_today_s(
+    tmp_path: Path, machine
+) -> None:
+    """Even on a machine that declares a calling interval: absent from the run
+    config, nothing about the manifests changes."""
+    config = run_config(
+        tmp_path, samples=["HG003"], callers=["deepvariant"],
+        downsampled={"coverages": [5], "seeds": [42]},
+    )
+
+    assert run_main(config, machine, "--threads", "6") == 0
+
+    written = machine.results_root / "coverage_5x.seed42/manifests/HG003/deepvariant.yaml"
+    assert written.read_text(encoding="utf-8") == TODAY_S_MANIFEST.format(root=tmp_path)
+
+
+def test_calling_regions_is_every_manifest_s_intervals_bed(tmp_path: Path, machine) -> None:
+    """Every sample and caller calls over the named interval; hap.py's
+    confident BED, and everything else, is what it was."""
+    without = run_main(run_config(tmp_path), machine)
+    before = written_manifests(machine)
+    for path in machine.results_root.rglob("manifests/*/*.yaml"):
+        path.unlink()
+
+    assert without == 0
+    assert run_main(run_config(tmp_path, calling_regions="autosomes"), machine) == 0
+
+    after = written_manifests(machine)
+    assert set(after) == set(before) and len(after) == 2 * 4 * 2 * 2
+    calling_bed = str(machine.interval("autosomes"))
+    for path, manifest in after.items():
+        sample_id = manifest["run"]["sample_id"]
+        assert manifest["inputs"]["intervals_bed"] == calling_bed, path
+        assert manifest["inputs"]["confident_bed"] == f"{machine.source_root}/{sample_id}.bed"
+        changed = {
+            key for key, value in manifest["inputs"].items()
+            if before[path]["inputs"][key] != value
+        }
+        assert changed == {"intervals_bed"}, path
+        assert {k: v for k, v in manifest.items() if k != "inputs"} == {
+            k: v for k, v in before[path].items() if k != "inputs"
+        }
+
+
+def test_build_manifest_calls_over_the_calling_bed_it_is_given(machine) -> None:
+    manifest = RUNNER.build_manifest(
+        machine=machine,
+        dataset="giab_trio",
+        sample_id="HG004",
+        caller="gatk",
+        coverage=30,
+        seed=43,
+        force=False,
+        threads=2,
+        settings=RUNNER.DEFAULT_CALLER_SETTINGS["gatk"],
+        calling_bed=machine.interval("autosomes"),
+    )
+
+    assert manifest["inputs"]["intervals_bed"] == str(machine.interval("autosomes"))
+    assert manifest["inputs"]["confident_bed"] == f"{machine.source_root}/HG004.bed"
+
+
+def test_calling_regions_the_machine_does_not_declare_is_refused_before_anything_is_written(
+    tmp_path: Path, machine, capsys
+) -> None:
+    config = run_config(tmp_path, calling_regions="whole_genome")
+
+    assert run_main(config, machine) == 2
+
+    error = capsys.readouterr().err
+    assert "ERROR [COVERAGE_BENCHMARK_CALLING_REGIONS_UNKNOWN]" in error
+    assert "whole_genome" in error and "calling_regions" in error
+    assert written_manifests(machine) == {}
+
+
+def _pin(study: Path, name: str, sha256: str) -> None:
+    (study / "config").mkdir(parents=True, exist_ok=True)
+    (study / "config" / "intervals.manifest.yaml").write_text(
+        yaml.safe_dump({"intervals": {name: {"sha256": sha256}}}), encoding="utf-8"
+    )
+
+
+def test_a_pinned_calling_interval_that_changed_is_refused_before_anything_is_written(
+    tmp_path: Path, machine, capsys, monkeypatch
+) -> None:
+    study = tmp_path / "study"
+    _pin(study, "autosomes", "0" * 64)
+    monkeypatch.chdir(study)
+    config = run_config(tmp_path, calling_regions="autosomes")
+
+    assert run_main(config, machine) == 2
+
+    error = capsys.readouterr().err
+    assert "ERROR [INTERVAL_CHECKSUM_MISMATCH]" in error
+    assert "autosomes" in error
+    assert written_manifests(machine) == {}
+
+
+def test_a_pinned_calling_interval_that_matches_is_named_and_called_over(
+    tmp_path: Path, machine, capsys, monkeypatch
+) -> None:
+    import hashlib
+
+    study = tmp_path / "study"
+    _pin(study, "autosomes", hashlib.sha256(AUTOSOMES_BED.encode()).hexdigest())
+    monkeypatch.chdir(study)
+    config = run_config(tmp_path, samples=["HG003"], calling_regions="autosomes")
+
+    assert run_main(config, machine) == 0
+
+    assert "PINNED calling BED" in capsys.readouterr().out
+    assert written_manifests(machine)
+
+
+def test_a_calling_interval_with_no_manifest_to_check_it_against_is_refused(
+    tmp_path: Path, machine, capsys, monkeypatch
+) -> None:
+    """calling_regions names a region file the study must pin: run from where
+    there is no config/intervals.manifest.yaml, nothing could check it."""
+    elsewhere = tmp_path / "not_a_study"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    assert run_main(run_config(tmp_path, calling_regions="autosomes"), machine) == 2
+
+    error = capsys.readouterr().err
+    assert "ERROR [INTERVAL_MANIFEST_MISSING]" in error
+    assert "config/intervals.manifest.yaml" in error and "calling_regions" in error
+    assert written_manifests(machine) == {}
+
+
+def test_a_calling_interval_the_manifest_does_not_pin_is_noted_as_such(
+    tmp_path: Path, machine, capsys, monkeypatch
+) -> None:
+    study = tmp_path / "study"
+    _pin(study, "another_region", "0" * 64)
+    monkeypatch.chdir(study)
+
+    assert run_main(run_config(tmp_path, samples=["HG003"], calling_regions="autosomes"), machine) == 0
+
+    out = capsys.readouterr().out
+    assert "NOTE calling BED" in out
+    assert "config/intervals.manifest.yaml has no entry autosomes" in out
+    assert written_manifests(machine)
+
+
+def test_without_calling_regions_a_wrong_pin_on_a_confident_bed_changes_nothing(
+    tmp_path: Path, machine, capsys, monkeypatch
+) -> None:
+    """The confident BEDs are run_coverage_benchmarks.py's to check: without
+    calling_regions this runner checks no pin and prints what it always has."""
+    from snp_pipeline.project_config import load_machine_config
+
+    naming = tmp_path / "machine.naming.yaml"
+    naming.write_text(
+        machine.path.read_text(encoding="utf-8")
+        + f"  hg003_confident: {confident_bed(machine, 'HG003')}\n",
+        encoding="utf-8",
+    )
+    machine = load_machine_config(naming)
+    study = tmp_path / "study"
+    _pin(study, "hg003_confident", "0" * 64)
+    monkeypatch.chdir(study)
+    config = run_config(
+        tmp_path, samples=["HG003"], callers=["gatk"], downsampled={"coverages": [5], "seeds": [42]}
+    )
+
+    assert run_main(config, machine) == 0
+
+    assert capsys.readouterr().out == "Prepared 1 caller jobs.\n"
+
+
+def test_the_calling_bed_is_always_named_explicitly() -> None:
+    """Which BED a cell is called over is decided once, in the plan; no
+    function down the line falls back to the confident BED on its own."""
+    import inspect
+
+    for function, parameter in (
+        (RUNNER.build_manifest, "calling_bed"),
+        (RUNNER.write_jobs, "calling_beds"),
+        (RUNNER.ensure_alignment, "calling_bed"),
+        (RUNNER.alignment_preparation_args, "calling_bed"),
+    ):
+        declared = inspect.signature(function).parameters[parameter]
+        assert declared.default is inspect.Parameter.empty, function.__name__
+        assert declared.kind is inspect.Parameter.KEYWORD_ONLY, function.__name__
+
+
+# -- --skip-existing-success and the regions a cell was called over ---------------------
+
+
+@pytest.fixture()
+def ran(monkeypatch) -> list[tuple[str, ...]]:
+    commands: list[tuple[str, ...]] = []
+    monkeypatch.setattr(RUNNER.subprocess, "run", lambda command, check: commands.append(command))
+    return commands
+
+
+def _succeeded_cell(tmp_path: Path, *, recorded_intervals_bed: str | None):
+    """A cell whose last run succeeded, recording the intervals_bed it called over."""
+    import json
+
+    output_dir = tmp_path / "out" / "gatk" / "HG003"
+    output_dir.mkdir(parents=True)
+    (output_dir / "exit_status.json").write_text(json.dumps({"success": True}), encoding="utf-8")
+    if recorded_intervals_bed is not None:
+        (output_dir / "run_metadata.json").write_text(
+            json.dumps({"inputs": {"intervals_bed": {"path": recorded_intervals_bed}}}),
+            encoding="utf-8",
+        )
+    return output_dir
+
+
+def _job(output_dir: Path, intervals_bed: Path):
+    return RUNNER.CallerJob(
+        sample_id="HG003",
+        caller="gatk",
+        coverage=5.0,
+        seed=42,
+        manifest_path=output_dir / "manifest.yaml",
+        output_dir=output_dir,
+        command=("run_gatk.sh",),
+        intervals_bed=intervals_bed,
+    )
+
+
+def test_a_succeeded_cell_called_over_the_same_regions_is_skipped(
+    tmp_path: Path, ran, capsys
+) -> None:
+    bed = tmp_path / "HG003.bed"
+    bed.write_text("chr1\t0\t10\n", encoding="utf-8")
+    (tmp_path / "link.bed").symlink_to(bed)
+    output_dir = _succeeded_cell(tmp_path, recorded_intervals_bed=str(tmp_path / "link.bed"))
+
+    RUNNER.run_jobs([_job(output_dir, bed)], skip_existing_success=True)
+
+    assert ran == []
+    assert "SKIP gatk HG003 5x seed42" in capsys.readouterr().out
+
+
+def test_a_succeeded_cell_called_over_other_regions_is_run_again_saying_why(
+    tmp_path: Path, ran, capsys
+) -> None:
+    """A run config that gained calling_regions: the cell's success was over
+    the confident BED, and is not this cell's."""
+    confident = tmp_path / "HG003.bed"
+    calling = tmp_path / "autosomes.bed"
+    for bed in (confident, calling):
+        bed.write_text("chr1\t0\t10\n", encoding="utf-8")
+    output_dir = _succeeded_cell(tmp_path, recorded_intervals_bed=str(confident))
+
+    RUNNER.run_jobs([_job(output_dir, calling)], skip_existing_success=True)
+
+    assert ran == [("run_gatk.sh",)]
+    out = capsys.readouterr().out
+    assert "SKIP" not in out
+    assert str(confident) in out and str(calling) in out and "intervals_bed" in out
+
+
+def test_a_succeeded_cell_with_no_record_of_its_regions_is_run_again(
+    tmp_path: Path, ran, capsys
+) -> None:
+    bed = tmp_path / "HG003.bed"
+    bed.write_text("chr1\t0\t10\n", encoding="utf-8")
+    output_dir = _succeeded_cell(tmp_path, recorded_intervals_bed=None)
+
+    RUNNER.run_jobs([_job(output_dir, bed)], skip_existing_success=True)
+
+    assert ran == [("run_gatk.sh",)]
+    assert "run_metadata.json" in capsys.readouterr().out
+
+
+def test_a_written_job_carries_the_bed_its_manifest_calls_over(tmp_path: Path, machine) -> None:
+    (job,) = RUNNER.write_jobs(
+        machine=machine,
+        dataset="giab_trio",
+        samples=["HG004"],
+        callers=["gatk"],
+        coverages=[30.0],
+        seeds=[42],
+        force=False,
+        threads=2,
+        caller_settings=RUNNER.DEFAULT_CALLER_SETTINGS,
+        calling_beds={"HG004": machine.interval("autosomes")},
+    )
+
+    manifest = yaml.safe_load(job.manifest_path.read_text(encoding="utf-8"))
+    assert job.intervals_bed == machine.interval("autosomes")
+    assert manifest["inputs"]["intervals_bed"] == str(job.intervals_bed)

@@ -81,8 +81,10 @@ def fixture_plan(
         reference_fasta=Path("source/reference.fa"),
         vcfeval_sdf=Path("data/reference.sdf"),
         reference_name="fixture_reference",
-        region_beds={sample: Path(f"source/{sample}.bed") for sample in samples},
+        confident_beds={sample: Path(f"source/{sample}.bed") for sample in samples},
         truth_vcfs={sample: Path(f"source/{sample}.truth.vcf.gz") for sample in samples},
+        # Called over the confident BEDs, as a run config without calling_regions is.
+        calling_beds={sample: Path(f"source/{sample}.bed") for sample in samples},
     )
 
 
@@ -515,7 +517,7 @@ def test_quality_table_uses_analysis_bcf_caches(
     query_vcf = FIXTURE_PLAN.query_vcf(sample_id, caller, coverage, seed)
     truth_vcf = FIXTURE_PLAN.truth_vcf(sample_id)
     reference_fasta = FIXTURE_PLAN.reference_fasta
-    regions_bed = FIXTURE_PLAN.region_bed(sample_id)
+    regions_bed = FIXTURE_PLAN.confident_bed(sample_id)
     write_text_file(
         query_vcf,
         "##fileformat=VCFv4.2\n"
@@ -1558,6 +1560,69 @@ def test_the_hap_py_command_passes_workspace_paths_as_written(tmp_path: Path) ->
     ]
 
 
+def test_hap_py_and_the_quality_tables_evaluate_in_the_confident_bed_not_the_calling_one(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A run config's calling_regions is where the callers call -- whole
+    autosomes, say -- and nothing here: hap.py's -f, the quality caches'
+    dependencies, and the regions the truth and query analysis BCFs are cut to
+    stay each sample's confident BED."""
+    monkeypatch.chdir(tmp_path)
+    calling_bed = Path("data/intervals/autosomes.bed")
+    plan = dataclasses.replace(
+        FIXTURE_PLAN, calling_beds={sample: calling_bed for sample in _PLAN_SAMPLES}
+    )
+    job = coverage_benchmarks.BenchmarkJob(sample_id="HG003", caller="gatk", coverage=10.0, seed=42)
+
+    command = coverage_benchmarks.build_happy_command(
+        plan=plan, job=job, happy_image="image", sdf_dir=Path("data/reference.sdf"), threads=1,
+        workspace=tmp_path,
+    )
+    inputs = coverage_benchmarks.quality_dependency_inputs(
+        plan=plan, job=job, query_bcf=Path("q.bcf"), truth_bcf=Path("t.bcf")
+    )
+
+    assert plan.calling_bed("HG003") == calling_bed
+    assert command[command.index("-f") + 1] == "source/HG003.bed"
+    assert str(calling_bed) not in command
+    assert Path("source/HG003.bed") in inputs and calling_bed not in inputs
+
+    # The truth's analysis BCF, then the query's: each cut to the confident BED.
+    query_vcf = plan.query_vcf("HG003", "gatk", 10.0, 42)
+    query_vcf.parent.mkdir(parents=True)
+    query_vcf.write_text("vcf\n", encoding="utf-8")
+    cut_to: list[tuple[Path, Path]] = []
+
+    class Stop(Exception):
+        pass
+
+    def analysis_bcf(*, input_vcf: Path, regions_bed: Path, **_kwargs) -> Path:
+        cut_to.append((input_vcf, regions_bed))
+        if input_vcf == query_vcf:
+            raise Stop
+        return Path("truth.analysis.bcf")
+
+    monkeypatch.setattr(coverage_benchmarks, "load_or_build_analysis_bcf", analysis_bcf)
+    monkeypatch.setattr(coverage_benchmarks, "load_normalized_bcf", lambda *_a, **_k: [])
+    with pytest.raises(Stop):
+        coverage_benchmarks.build_quality_table(
+            plan=plan,
+            samples=("HG003",),
+            callers=("gatk",),
+            coverages=(10.0,),
+            seeds=(42,),
+            output_path=tmp_path / "quality.tsv",
+            bcftools="bcftools",
+            force_quality=True,
+            force_analysis_cache=False,
+        )
+
+    assert cut_to == [
+        (plan.truth_vcf("HG003"), Path("source/HG003.bed")),
+        (query_vcf, Path("source/HG003.bed")),
+    ]
+
+
 def test_the_hap_py_command_mounts_data_outside_the_workspace(tmp_path: Path, machine) -> None:
     """A machine may keep its data on another disk. hap.py's container sees the
     workspace only, so each directory outside it is mounted at its own path --
@@ -1603,7 +1668,7 @@ def test_the_hap_py_command_mounts_data_outside_the_workspace(tmp_path: Path, ma
     for path in (
         plan.truth_vcf("HG002"),
         plan.query_vcf("HG002", "gatk", 10.0, 42),
-        plan.region_bed("HG002"),
+        plan.confident_bed("HG002"),
         plan.reference_fasta,
         sdf,
         prefix,
@@ -1648,7 +1713,7 @@ def absolute_plan(root: Path, plan: CoverageBenchmarkPlan = FIXTURE_PLAN) -> Cov
         results_root=root / plan.results_root,
         reference_fasta=root / plan.reference_fasta,
         vcfeval_sdf=root / plan.vcfeval_sdf,
-        region_beds={s: root / p for s, p in plan.region_beds.items()},
+        confident_beds={s: root / p for s, p in plan.confident_beds.items()},
         truth_vcfs={s: root / p for s, p in plan.truth_vcfs.items()},
     )
 
@@ -1699,7 +1764,7 @@ def test_quality_caches_are_reused_whatever_the_spelling_of_their_paths(
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG002\n"
         "chr1\t10\t.\tA\tC\t50\tPASS\t.\tGT:GQ:DP\t0/1:99:30\n",
     )
-    for path in (FIXTURE_PLAN.reference_fasta, FIXTURE_PLAN.region_bed(sample_id)):
+    for path in (FIXTURE_PLAN.reference_fasta, FIXTURE_PLAN.confident_bed(sample_id)):
         write_text_file(tmp_path / path)
     builds: list[tuple[Path, Path]] = []
     monkeypatch.setattr(
@@ -2163,7 +2228,7 @@ def test_a_directory_named_run_s_quality_and_genotypes_use_its_own_caches(
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG002\n"
         "chr1\t10\t.\tA\tC\t50\tPASS\t.\tGT:GQ:DP\t0/1:99:30\n",
     )
-    for path in (plan.reference_fasta, plan.region_bed(sample_id)):
+    for path in (plan.reference_fasta, plan.confident_bed(sample_id)):
         write_text_file(path)
     builds: list[tuple[Path, Path]] = []
     monkeypatch.setattr(
@@ -2270,7 +2335,7 @@ def test_samples_sharing_one_pinned_bed_are_named_together(
     pinning = _machine_pinning(machine, tmp_path, sha256="")
     bed = pinning.dataset("giab_trio").sample("HG002")["confident_bed"]
     plan = dataclasses.replace(
-        fixture_plan(), region_beds={sample: bed for sample in _PLAN_SAMPLES}
+        fixture_plan(), confident_beds={sample: bed for sample in _PLAN_SAMPLES}
     )
 
     coverage_benchmarks.check_pinned_regions(plan, _PLAN_SAMPLES, pinning)

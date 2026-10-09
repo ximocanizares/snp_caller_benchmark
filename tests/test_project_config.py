@@ -797,3 +797,65 @@ def test_the_machine_check_compares_the_extent_too(tmp_path: Path) -> None:
         verify_intervals({"shared": bed}, manifest_path=manifest)
 
     assert raised.value.code == "INTERVAL_EXTENT_MISMATCH"
+
+
+def test_a_region_pin_is_the_checksum_and_extent_a_manifest_records(tmp_path: Path) -> None:
+    """One computation for what a manifest pins, shared by whoever writes or
+    checks an entry."""
+    from snp_pipeline.project_config import region_pin, region_sha256
+
+    bed = tmp_path / "regions.bed"
+    bed.write_text(_BED)
+
+    assert region_sha256(bed) == _sha256(_BED)
+    assert region_pin(bed) == {"sha256": _sha256(_BED), "intervals": 3, "contigs": 2, "bases": 160}
+    assert list(region_pin(bed)) == ["sha256", "intervals", "contigs", "bases"]
+
+
+def test_a_pin_written_from_region_pin_passes_the_check(tmp_path: Path) -> None:
+    from snp_pipeline.project_config import region_pin, verify_intervals
+
+    bed = tmp_path / "regions.bed"
+    bed.write_text(_BED)
+    pin = region_pin(bed)
+    manifest = _pin(
+        tmp_path / "intervals.manifest.yaml",
+        "shared",
+        sha256=pin["sha256"],
+        intervals=pin["intervals"],
+        bases=pin["bases"],
+        contigs=pin["contigs"],
+    )
+
+    verify_intervals({"shared": bed}, manifest_path=manifest)
+
+
+def test_a_changed_file_that_is_not_a_bed_is_still_reported_as_a_checksum_mismatch(
+    tmp_path: Path,
+) -> None:
+    """The checksum is compared first, so a file that is no longer a BED at all
+    is named as changed rather than failing to parse."""
+    from snp_pipeline.project_config import verify_intervals
+
+    bed = tmp_path / "regions.bed"
+    bed.write_text("not a bed\n")
+    manifest = _pin(tmp_path / "intervals.manifest.yaml", "shared", sha256=_sha256(_BED))
+
+    with pytest.raises(InputValidationError) as raised:
+        verify_intervals({"shared": bed}, manifest_path=manifest)
+
+    assert raised.value.code == "INTERVAL_CHECKSUM_MISMATCH"
+
+
+def test_same_file_sees_through_another_spelling(tmp_path: Path, monkeypatch) -> None:
+    from snp_pipeline.project_config import same_file
+
+    bed = tmp_path / "regions.bed"
+    bed.write_text(_BED)
+    (tmp_path / "link.bed").symlink_to(bed)
+    monkeypatch.chdir(tmp_path)
+
+    assert same_file(Path("link.bed"), bed)
+    assert not same_file(bed, tmp_path / "other.bed")
+    # Two spellings of one absent file are the same path.
+    assert same_file(Path("absent.bed"), tmp_path / "absent.bed")

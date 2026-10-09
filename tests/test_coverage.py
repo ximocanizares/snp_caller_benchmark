@@ -261,3 +261,39 @@ def test_multi_seed_preparation_accepts_a_one_shot_target_iterable(
 def test_an_alignment_is_indexed_by_the_index_its_format_takes() -> None:
     assert alignment_index_path(Path("x/s.30x.seed42.cram")) == Path("x/s.30x.seed42.cram.crai")
     assert alignment_index_path(Path("x/s.30x.seed42.bam")) == Path("x/s.30x.seed42.bam.bai")
+
+
+@pytest.mark.parametrize("output_format", ["bam", "cram"])
+def test_an_alignment_s_coverage_record_is_the_one_its_preparation_plans(
+    tmp_path: Path, output_format: str
+) -> None:
+    from snp_pipeline.coverage import coverage_metadata_path
+
+    (planned,) = planned_coverage_outputs(
+        output_dir=tmp_path,
+        sample_id="HG003",
+        target_coverages=(30,),
+        seeds=(42,),
+        output_format=output_format,
+    )
+
+    assert coverage_metadata_path(planned["output_alignment"]) == planned["metadata_path"]
+
+
+def test_a_regional_cram_s_coverage_record_sits_beside_it() -> None:
+    """scripts/prepare_giab_regional_coverage_crams.sh writes
+    <sample>.<label>.seed<seed>.regions.cram with .regions.coverage.json."""
+    from snp_pipeline.coverage import coverage_metadata_path
+
+    assert coverage_metadata_path(Path("d/HG003.30x.seed42.regions.cram")) == Path(
+        "d/HG003.30x.seed42.regions.coverage.json"
+    )
+
+
+def test_an_alignment_that_is_neither_bam_nor_cram_has_no_coverage_record() -> None:
+    from snp_pipeline.coverage import coverage_metadata_path
+
+    with pytest.raises(InputValidationError) as raised:
+        coverage_metadata_path(Path("d/HG003.30x.seed42.sam"))
+
+    assert raised.value.code == "COVERAGE_OUTPUT_FORMAT_INVALID"

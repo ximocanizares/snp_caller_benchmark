@@ -561,6 +561,19 @@ def region_extent(path: Path) -> dict[str, int]:
     return {"intervals": intervals, "contigs": len(contigs), "bases": bases}
 
 
+def region_sha256(path: Path) -> str:
+    """The checksum a manifest entry pins a region file by."""
+    import hashlib
+
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def region_pin(path: Path) -> dict[str, object]:
+    """Everything a manifest entry records for a region file: its sha256, then
+    its extent (`region_extent`), in the order an entry lists them."""
+    return {"sha256": region_sha256(path), **region_extent(path)}
+
+
 def _read_interval_manifest(path: Path) -> dict[str, dict]:
     if not path.exists():
         raise InputValidationError(
@@ -593,13 +606,11 @@ def _check_pinned(
     only contradict if the entry itself was written wrong -- and then nothing
     says which regions a run over it measured.
     """
-    import hashlib
-
     checksums: list[str] = []
     extents: list[str] = []
     for name, location in named:
         declared = pinned[name]
-        digest = hashlib.sha256(location.read_bytes()).hexdigest()
+        digest = region_sha256(location)
         expected = str(declared.get("sha256", ""))
         if digest != expected:
             checksums.append(
@@ -655,7 +666,9 @@ def verify_intervals(
     _check_pinned(pinned, named, manifest=path)
 
 
-def _same_file(left: Path, right: Path) -> bool:
+def same_file(left: Path, right: Path) -> bool:
+    """Whether two paths name one file, however each is spelled; two paths of
+    which one does not exist are compared as absolute paths."""
     try:
         return os.path.samefile(left, right)
     except OSError:
@@ -688,7 +701,7 @@ def verify_region_files(
         names = [
             name
             for name in sorted(pinned)
-            if name in intervals and item.is_file() and _same_file(item, intervals[name])
+            if name in intervals and item.is_file() and same_file(item, intervals[name])
         ]
         found[item] = names[0] if names else None
         named.extend((name, item) for name in names)

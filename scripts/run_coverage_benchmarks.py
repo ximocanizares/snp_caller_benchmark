@@ -873,7 +873,7 @@ def build_happy_command(
     workspace = Path.cwd() if workspace is None else workspace
     truth_vcf = plan.truth_vcf(job.sample_id)
     vcf_path = plan.query_vcf(job.sample_id, job.caller, job.coverage, job.seed)
-    regions_bed = plan.region_bed(job.sample_id)
+    regions_bed = plan.confident_bed(job.sample_id)
     prefix = plan.happy_prefix(job.sample_id, job.caller, job.coverage, job.seed)
 
     def argument(path: Path) -> str:
@@ -1381,7 +1381,7 @@ def quality_dependency_inputs(
         plan.query_vcf(job.sample_id, job.caller, job.coverage, job.seed),
         plan.truth_vcf(job.sample_id),
         plan.reference_fasta,
-        plan.region_bed(job.sample_id),
+        plan.confident_bed(job.sample_id),
         query_bcf,
         normalized_bcf_index_path(query_bcf),
         truth_bcf,
@@ -2208,7 +2208,7 @@ def load_or_build_quality_cache(
         input_vcf=query_path,
         output_bcf=query_bcf,
         reference_fasta=plan.reference_fasta,
-        regions_bed=plan.region_bed(job.sample_id),
+        regions_bed=plan.confident_bed(job.sample_id),
         bcftools=bcftools,
         force_cache=force_analysis_cache,
     )
@@ -2303,7 +2303,7 @@ def build_quality_table(
                 input_vcf=plan.truth_vcf(job.sample_id),
                 output_bcf=plan.truth_analysis_bcf_path(job.sample_id),
                 reference_fasta=plan.reference_fasta,
-                regions_bed=plan.region_bed(job.sample_id),
+                regions_bed=plan.confident_bed(job.sample_id),
                 bcftools=bcftools,
                 force_cache=force_analysis_cache,
             )
@@ -2383,15 +2383,15 @@ def check_pinned_regions(
     """The regions hap.py evaluates inside must be the ones the study pinned.
 
     Each selected sample's confident BED is checked against the study's
-    interval manifest (config/intervals.manifest.yaml, beside the working
+    interval manifest (config/intervals.manifest.yaml, inside the working
     directory) when an interval of the machine configuration names that file:
     a changed BED is refused before any work, since numbers over it would not
-    be about the regions the calls were made in. A BED nothing pins is named,
-    and read as it is.
+    be about the regions the study pinned for hap.py to evaluate in. A BED
+    nothing pins is named, and read as it is.
     """
     beds: dict[Path, list[str]] = defaultdict(list)
     for sample_id in samples:
-        beds[plan.region_bed(sample_id)].append(sample_id)
+        beds[plan.confident_bed(sample_id)].append(sample_id)
     pinned = verify_region_files(beds, intervals=machine.intervals)
     for bed, name in pinned.items():
         owners = ", ".join(beds[bed])

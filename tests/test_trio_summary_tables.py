@@ -1218,8 +1218,9 @@ def test_a_cohort_run_benchmarked_by_its_directory_is_where_the_pareto_looks(
         reference_fasta=tmp_path / "ref.fa",
         vcfeval_sdf=None,
         reference_name="ref",
-        region_beds={},
+        confident_beds={},
         truth_vcfs={},
+        calling_beds={},
     )
 
     assert default_trio_summary_inputs(tables_dir).pareto_accuracy == (

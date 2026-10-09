@@ -27,6 +27,13 @@ The run config is checked against the machine configuration -- every sample
 in the dataset with both fields -- before the container is asked anything or a
 file is written.
 
+Repeatability always calls, and draws a missing alignment, over each sample's
+`confident_bed`: it does not follow a coverage benchmark run config's
+`calling_regions`
+([giab_coverage_benchmark.md](giab_coverage_benchmark.md#inputs)), yet it
+shares the `coverage_alignment` path with the coverage runner, which refuses
+to reuse an alignment drawn over other regions than the ones it calls over.
+
 ## Run
 
 From the study root, on the host, with the development container up and

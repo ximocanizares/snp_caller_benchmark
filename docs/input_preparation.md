@@ -39,13 +39,47 @@ name that the machine configuration also declares under `intervals`, with an
 existing file, against that file, and refuses a changed checksum
 (`INTERVAL_CHECKSUM_MISMATCH`) or extent (`INTERVAL_EXTENT_MISMATCH`). A
 pinned name the machine does not declare, or whose file is absent, is not
-checked. Among the runners, only the coverage benchmark
+checked. Among the runners, the coverage benchmark
 (`run_coverage_benchmarks.py`) checks the BEDs it reads the same way, before
-any hap.py work, and prints a `NOTE` for a BED no interval names; the
+any hap.py work, and prints a `NOTE` for a BED no interval names; the coverage
+robustness callers (`run_coverage_robustness_callers.py`) check the interval a
+run config's `calling_regions` names, before anything is written. The
 repeatability runner and the HipSTR loci build do not (the loci build records
 each BED's sha256), so run `--check` before them. A region file whose checksum
 changes is a different experiment: bump its entry in the same commit as
 whatever regenerated it.
+
+### A calling BED of whole contigs
+
+A study that calls whole chromosomes rather than each sample's confident
+regions writes them as a region file like any other, from the reference's
+`.fai`: one line `<contig> 0 <length>` per selected contig, in the `.fai`'s
+order. Select the contigs with exactly one of `--contigs <name> [<name> ...]`
+or `--contig-regex <regex>`, which must match a whole contig name (so
+`chr([1-9]|1[0-9]|2[0-2])` takes `chr1` to `chr22` and leaves
+`chr2_KI270715v1_random`, `chrX` and `chrM`):
+
+```bash
+uv run python ../snp_caller_benchmark/scripts/build_contig_bed.py \
+  --fai <reference.fa.fai> \
+  --contig-regex 'chr([1-9]|1[0-9]|2[0-2])' \
+  --output data/intervals/<name>.bed
+```
+
+It prints the file's `config/intervals.manifest.yaml` entry -- its sha256 and
+extent, as `--check` computes them -- to paste under `intervals:`, keyed by the
+output's name without `.bed` unless `--interval-name` says otherwise; then
+declare the file under `intervals.<name>` in the machine configuration. A
+contig the `.fai` lacks (`CONTIG_BED_CONTIG_UNKNOWN`), a selection that
+matches nothing (`CONTIG_BED_SELECTION_EMPTY`), a regex that does not compile
+(`CONTIG_BED_REGEX_INVALID`), a missing or unreadable `.fai` or a malformed
+line in it (`CONTIG_BED_FAI_INVALID`, naming the line) and an existing output
+without `--force` (`CONTIG_BED_OUTPUT_EXISTS`) are refused before anything is
+written; an output that cannot be written, such as a directory, is refused
+too (`CONTIG_BED_OUTPUT_UNWRITABLE`). The
+same module runs as `python -m snp_pipeline.contig_bed`. A coverage benchmark
+run config calls over it with `calling_regions: <name>`
+([giab_coverage_benchmark.md](giab_coverage_benchmark.md#inputs)).
 
 ## GIAB regions
 
