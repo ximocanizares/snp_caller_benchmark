@@ -26,7 +26,9 @@ from snp_pipeline.benchmark.quality import (
     GQ_HISTOGRAM_CAP,
     GenotypeQualityRecord,
     QualityRecord,
+    write_quality_tsv,
 )
+from snp_pipeline.benchmark.genotype_quality import NonPassAltGenotypes
 from snp_pipeline.benchmark.run_paths import RunPaths
 from snp_pipeline.errors import ComparisonError
 from snp_pipeline.reporting.genotype_quality_tables import (
@@ -63,7 +65,10 @@ from test_coverage_benchmarks import (  # noqa: E402
     _FIXTURE_VARIANTS,
     FIXTURE_LAYOUT,
     FIXTURE_PLAN,
+    classify_streamed_genotypes,
     coverage_benchmarks,
+    fixture_jobs,
+    write_fixture_fragments,
     write_genotype_quality_fixture,
 )
 
@@ -79,7 +84,7 @@ def materialize_fixture_table() -> tuple[list[QualityRecord], list]:
     rather than two lists that happen to be typed the same today.
     """
     records = write_genotype_quality_fixture()
-    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records, plan=FIXTURE_PLAN)
+    genotypes, _inputs = classify_streamed_genotypes(records)
     table_path = genotype_quality_histogram_path(TABLES_DIR)
     coverage_benchmarks.write_dict_tsv(
         coverage_benchmarks.genotype_quality_histogram_rows(genotypes),
@@ -464,7 +469,7 @@ def test_the_depth_view_skips_genotypes_that_never_had_a_gq(
     monkeypatch.chdir(tmp_path)
     quality_records = write_genotype_quality_fixture()
     rewrite_caller_vcf("HG002", "gatk", 30.0, drop_gq)
-    genotypes, _inputs = coverage_benchmarks.classify_genotypes(quality_records, plan=FIXTURE_PLAN)
+    genotypes, _inputs = classify_streamed_genotypes(quality_records)
     table_path = genotype_quality_histogram_path(TABLES_DIR)
     coverage_benchmarks.write_dict_tsv(
         coverage_benchmarks.genotype_quality_histogram_rows(genotypes),
@@ -516,7 +521,7 @@ def test_a_gq_above_the_cap_is_reported_rather_than_guessed(
     monkeypatch.chdir(tmp_path)
     quality_records = write_genotype_quality_fixture()
     rewrite_caller_vcf("HG002", "gatk", 30.0, raise_gq_above_cap)
-    genotypes, _inputs = coverage_benchmarks.classify_genotypes(quality_records, plan=FIXTURE_PLAN)
+    genotypes, _inputs = classify_streamed_genotypes(quality_records)
     table_path = genotype_quality_histogram_path(TABLES_DIR)
     coverage_benchmarks.write_dict_tsv(
         coverage_benchmarks.genotype_quality_histogram_rows(genotypes),
@@ -619,10 +624,12 @@ def materialize_all(records, tables_dir: Path) -> None:
     quality_table_path = tables_dir / "quality.tsv"
     if not quality_table_path.is_file():
         # The manifests fingerprint it as their input, so it has to be there.
-        coverage_benchmarks.write_quality_tsv(records, quality_table_path)
-    coverage_benchmarks.write_dashboard_materialized_quality_tables(
+        write_quality_tsv(records, quality_table_path)
+    jobs = fixture_jobs(records)
+    write_fixture_fragments(records, jobs)
+    coverage_benchmarks.write_streamed_dashboard_tables(
         plan=FIXTURE_PLAN,
-        records=records,
+        jobs=jobs,
         quality_table_path=quality_table_path,
         tables_dir=tables_dir,
     )
@@ -640,7 +647,7 @@ def test_the_walk_records_the_filter_but_does_not_judge_it(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    """`classify_genotypes` carries FILTER through; it no longer decides on it.
+    """The genotype walk carries FILTER through; it does not decide on it.
 
     The decision belongs to the thing that publishes the two tables, because
     three of the five that run beside them are built from the quality records
@@ -652,17 +659,17 @@ def test_the_walk_records_the_filter_but_does_not_judge_it(
 
     # The fixture as written passes: the invariant is not vacuous here, it is
     # simply true, as it is of the study.
-    genotypes, _inputs = coverage_benchmarks.classify_genotypes(quality_records, plan=FIXTURE_PLAN)
+    genotypes, _inputs = classify_streamed_genotypes(quality_records)
     assert genotypes
-    assert coverage_benchmarks.non_pass_alt_genotypes(genotypes) == []
+    assert not NonPassAltGenotypes.of(genotypes)
 
     break_the_filter_invariant()
-    broken, _inputs = coverage_benchmarks.classify_genotypes(quality_records, plan=FIXTURE_PLAN)
+    broken, _inputs = classify_streamed_genotypes(quality_records)
     assert len(broken) == len(genotypes)
-    offenders = coverage_benchmarks.non_pass_alt_genotypes(broken)
-    assert offenders
-    assert {genotype.caller for genotype in offenders} == {"gatk"}
-    assert {genotype.filter_value for genotype in offenders} == {"LowQual"}
+    offenders = NonPassAltGenotypes.of(broken)
+    assert offenders.count == sum(genotype.filter_value == "LowQual" for genotype in broken) > 0
+    assert offenders.callers == {"gatk"}
+    assert {genotype.filter_value for _site, _order, genotype in offenders.shown} == {"LowQual"}
 
 
 def test_a_broken_filter_invariant_refuses_only_the_genotype_tables(

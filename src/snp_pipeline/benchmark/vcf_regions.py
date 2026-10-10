@@ -8,10 +8,11 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import ClassVar, Iterable, TextIO
+from typing import ClassVar, Iterable, Iterator, TextIO
 
 from snp_pipeline.benchmark.stratifications import BedInterval, load_bed, merge_intervals
-from snp_pipeline.errors import InputValidationError
+from snp_pipeline.command_stream import stream_command_lines
+from snp_pipeline.errors import ComparisonError, InputValidationError
 
 
 VCF_POSITION_SCHEMA_VERSION = "vcf-position-in-bed-v1"
@@ -59,6 +60,53 @@ def _open_vcf_text(path: Path) -> TextIO:
     if path.suffix == ".gz":
         return gzip.open(path, mode="rt", encoding="utf-8")
     return path.open(encoding="utf-8")
+
+
+# -- one contig of a VCF ------------------------------------------------------------
+
+
+def vcf_index_path(vcf_path: Path) -> Path | None:
+    """The tabix or CSI index beside a VCF, or None when it has neither."""
+    for suffix in (".tbi", ".csi"):
+        index = Path(f"{vcf_path}{suffix}")
+        if index.exists():
+            return index
+    return None
+
+
+def htslib_region(contig: str) -> str:
+    """A whole contig as an htslib region: its name, braced when it holds a
+    colon, which htslib would otherwise read as a position (``ctg:1`` is
+    position 1 of ``ctg`` when both contigs exist). Braces need htslib 1.10."""
+    return f"{{{contig}}}" if ":" in contig else contig
+
+
+def vcf_contig_lines(vcf_path: Path, contig: str, *, tabix: str = "tabix") -> Iterator[str]:
+    """The data lines of one contig of a VCF, as written.
+
+    Through tabix when the VCF has an index, which reads only that contig;
+    otherwise by scanning the whole file, which costs a read of all of it for
+    each contig asked for -- a reader of a multi-contig VCF should have it
+    indexed. The lines are the file's own, so a parser sees the text it would
+    reading the whole file; any line of another contig is dropped either way.
+    """
+    prefix = f"{contig}\t"
+    if vcf_index_path(vcf_path) is None:
+        with _open_vcf_text(vcf_path) as handle:
+            yield from (line for line in handle if line.startswith(prefix))
+        return
+    lines = stream_command_lines(
+        [tabix, str(vcf_path), htslib_region(contig)],
+        error=ComparisonError,
+        start_failure=("Unable to start tabix", "TABIX_UNAVAILABLE"),
+        exit_failure=(
+            lambda code: f"tabix failed with exit code {code} reading {contig} of {vcf_path}.",
+            "TABIX_FAILED",
+        ),
+        context={"vcf": str(vcf_path), "contig": contig},
+        error_marker="[E::",
+    )
+    yield from (line for line in lines if line.startswith(prefix))
 
 
 def _chrom_aliases(chrom: str) -> set[str]:

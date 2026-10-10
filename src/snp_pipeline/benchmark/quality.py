@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import argparse
 import csv
-import shutil
+import os
 import subprocess
 import tempfile
 from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
-from typing import ClassVar, Iterable
+from collections.abc import Callable, Mapping
+from typing import ClassVar, Iterable, Iterator, Sequence
 
+from snp_pipeline.command_stream import stream_command_lines
 from snp_pipeline.errors import ComparisonError, NormalizationError, PipelineError
+from snp_pipeline.tables_io import scratch_prefix
 
 
 QUALITY_SCHEMA_VERSION = "giab-allele-quality-v2"
@@ -258,18 +261,35 @@ def qual_sweep_thresholds(
     rather than repeating the guard at each call site and letting the rule
     drift.
     """
+    return ranked_qual_thresholds(
+        sorted(float(qual) for qual in quals), points=points, error=error
+    )
+
+
+def ranked_qual_thresholds(
+    ordered: Sequence[float],
+    *,
+    points: int = DEFAULT_QUAL_SWEEP_POINTS,
+    error: type[PipelineError] = ComparisonError,
+) -> tuple[float, ...]:
+    """`qual_sweep_thresholds` over values already sorted ascending.
+
+    ``ordered`` may be a list or a numpy array: the streaming quality builder
+    keeps a run's QUALs as one array of doubles rather than a list of float
+    objects, and sorts it there. The thresholds come back as Python floats
+    either way, because the TSV writers spell a numpy scalar differently.
+    """
     if points < 2:
         raise error(
             f"A QUAL sweep needs at least two grid points, got {points}",
         )
-    ordered = sorted(float(qual) for qual in quals)
-    if not ordered:
+    if not len(ordered):
         return ()
     last_index = len(ordered) - 1
     selected = {
-        ordered[round(index * last_index / (points - 1))] for index in range(points)
+        float(ordered[round(index * last_index / (points - 1))]) for index in range(points)
     }
-    selected.update((ordered[0], ordered[-1]))
+    selected.update((float(ordered[0]), float(ordered[-1])))
     return tuple(sorted(selected))
 
 
@@ -299,8 +319,14 @@ def anchored_qual_sweep_grid(
 
 
 def parse_normalized_vcf(text: str) -> list[NormalizedVariant]:
-    variants: list[NormalizedVariant] = []
-    for line in text.splitlines():
+    return list(iter_normalized_vcf(text.splitlines()))
+
+
+def iter_normalized_vcf(lines: Iterable[str]) -> Iterator[NormalizedVariant]:
+    """`parse_normalized_vcf`, one line at a time: what a stream of VCF text
+    holds, without the list."""
+    for line in lines:
+        line = line.rstrip("\r\n")
         if not line or line.startswith("#"):
             continue
         fields = line.split("\t")
@@ -313,16 +339,13 @@ def parse_normalized_vcf(text: str) -> list[NormalizedVariant]:
         chrom, pos, _identifier, ref, alt, qual = fields[:6]
         if alt.startswith("<") or alt == "*" or qual == ".":
             continue
-        variants.append(
-            NormalizedVariant(
-                chrom=chrom,
-                pos=int(pos),
-                ref=ref,
-                alt=alt,
-                qual=float(qual),
-            )
+        yield NormalizedVariant(
+            chrom=chrom,
+            pos=int(pos),
+            ref=ref,
+            alt=alt,
+            qual=float(qual),
         )
-    return variants
 
 
 def _run_normalization_command(command: list[str], **kwargs: object) -> subprocess.CompletedProcess:
@@ -342,26 +365,6 @@ def _run_normalization_command(command: list[str], **kwargs: object) -> subproce
         ) from exc
 
 
-def normalize_vcf(
-    vcf_path: Path,
-    *,
-    reference_fasta: Path,
-    regions_bed: Path,
-    bcftools: str = "bcftools",
-) -> list[NormalizedVariant]:
-    with tempfile.TemporaryDirectory(prefix="snp-pipeline-quality-") as temp_dir:
-        normalized_bcf = Path(temp_dir) / "normalized.bcf"
-        write_normalized_bcf(
-            vcf_path,
-            normalized_bcf,
-            reference_fasta=reference_fasta,
-            regions_bed=regions_bed,
-            bcftools=bcftools,
-            index=False,
-        )
-        return load_normalized_bcf(normalized_bcf, bcftools=bcftools)
-
-
 def normalized_bcf_index_path(bcf_path: Path) -> Path:
     return Path(f"{bcf_path}.csi")
 
@@ -376,7 +379,13 @@ def write_normalized_bcf(
     index: bool = True,
 ) -> None:
     output_bcf.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="snp-pipeline-normalized-bcf-") as temp_dir:
+    # Beside the output, on its filesystem: the filtered and normalized
+    # intermediates of a whole-genome callset are most of a gigabyte each,
+    # and several workers write theirs at once. Named as `tables_io` names
+    # scratch, so a sweep finds what a killed build left.
+    with tempfile.TemporaryDirectory(
+        prefix=scratch_prefix(output_bcf), dir=output_bcf.parent
+    ) as temp_dir:
         temp_dir_path = Path(temp_dir)
         filtered_bcf = temp_dir_path / "filtered.bcf"
         temp_bcf = temp_dir_path / "normalized.bcf"
@@ -408,7 +417,7 @@ def write_normalized_bcf(
                 str(filtered_bcf),
             ],
         )
-        shutil.move(str(temp_bcf), output_bcf)
+        os.replace(temp_bcf, output_bcf)
     if index:
         _run_normalization_command(
             [
@@ -426,18 +435,97 @@ def load_normalized_bcf(
     bcftools: str = "bcftools",
 ) -> list[NormalizedVariant]:
     result = _run_normalization_command(
-        [
-            bcftools,
-            "view",
-            "-i",
-            'GT="alt"',
-            "-Ov",
-            str(bcf_path),
-        ],
+        normalized_bcf_view_command(bcf_path, bcftools=bcftools),
         capture_output=True,
         text=True,
     )
     return parse_normalized_vcf(result.stdout)
+
+
+def normalized_bcf_view_command(
+    bcf_path: Path,
+    *,
+    bcftools: str = "bcftools",
+    region: str | None = None,
+) -> list[str]:
+    """The ``bcftools view`` that reads a normalized BCF's ALT-carrying calls,
+    over one ``region`` (``-r``, which needs the BCF's index) or all of it."""
+    regions = [] if region is None else ["-r", region]
+    return [bcftools, "view", "-i", 'GT="alt"', *regions, "-Ov", str(bcf_path)]
+
+
+def iter_normalized_bcf(
+    bcf_path: Path,
+    *,
+    bcftools: str = "bcftools",
+    region: str | None = None,
+) -> Iterator[NormalizedVariant]:
+    """`load_normalized_bcf` as a stream: one variant at a time, as bcftools
+    writes them.
+
+    A whole-genome truth is about four million variants, which as a list cost
+    8.1 GB; read this way a reader holds what it keeps of them. ``region``
+    reads one contig, say, through the BCF's index (`vcf_regions.htslib_region`
+    spells a contig as one). bcftools' messages are kept and handed back in
+    the error when it fails; a reader that stops early stops bcftools with it,
+    and that is not a failure.
+    """
+    command = normalized_bcf_view_command(bcf_path, bcftools=bcftools, region=region)
+    yield from iter_normalized_vcf(
+        stream_command_lines(
+            command,
+            error=NormalizationError,
+            start_failure=(
+                "Unable to start normalization command",
+                "NORMALIZATION_TOOL_UNAVAILABLE",
+            ),
+            exit_failure=(
+                lambda code: f"Normalization command failed with exit code {code}.",
+                "NORMALIZATION_COMMAND_FAILED",
+            ),
+            error_marker="[E::",
+        )
+    )
+
+
+def classify_quality_stream(
+    query_variants: Iterable[NormalizedVariant],
+    *,
+    truth_keys: Callable[[str], set[tuple[int, str, str]]],
+    truth_totals: Mapping[str, int],
+    caller: str,
+    run_id: str,
+    sample_id: str,
+    coverage: float,
+) -> Iterator[QualityRecord]:
+    """Each query variant's record, holding one contig of the truth at a time.
+
+    ``truth_keys(contig)`` returns the truth's ``(pos, ref, alt)`` on that
+    contig, and is asked again whenever the query moves to another one; the
+    previous contig's keys are released first. ``truth_totals`` counts the
+    whole truth per variant type.
+    """
+    contig: str | None = None
+    keys: set[tuple[int, str, str]] = set()
+    for variant in query_variants:
+        if variant.chrom != contig:
+            contig = variant.chrom
+            keys = set()
+            keys = truth_keys(contig)
+        yield QualityRecord(
+            run_id=run_id,
+            caller=caller,
+            sample_id=sample_id,
+            coverage=coverage,
+            variant_type=variant.variant_type,
+            status="TP" if (variant.pos, variant.ref, variant.alt) in keys else "FP",
+            qual=variant.qual,
+            truth_total=truth_totals[variant.variant_type],
+            chrom=contig,
+            pos=variant.pos,
+            ref=variant.ref,
+            alt=variant.alt,
+        )
 
 
 def classify_quality_records(
@@ -449,31 +537,23 @@ def classify_quality_records(
     sample_id: str,
     coverage: float,
 ) -> list[QualityRecord]:
-    truth_variants = list(truth_variants)
-    truth_keys = {variant.key for variant in truth_variants}
-    truth_totals = {
-        variant_type: sum(
-            variant.variant_type == variant_type for variant in truth_variants
-        )
-        for variant_type in ("SNP", "INDEL")
-    }
-    return [
-        QualityRecord(
-            run_id=run_id,
+    """`classify_quality_stream` over a truth held in memory, as a list."""
+    keys_by_contig: dict[str, set[tuple[int, str, str]]] = {}
+    totals = {"SNP": 0, "INDEL": 0}
+    for variant in truth_variants:
+        keys_by_contig.setdefault(variant.chrom, set()).add((variant.pos, variant.ref, variant.alt))
+        totals[variant.variant_type] += 1
+    return list(
+        classify_quality_stream(
+            query_variants,
+            truth_keys=lambda contig: keys_by_contig.get(contig, set()),
+            truth_totals=totals,
             caller=caller,
+            run_id=run_id,
             sample_id=sample_id,
             coverage=coverage,
-            variant_type=variant.variant_type,
-            status="TP" if variant.key in truth_keys else "FP",
-            qual=variant.qual,
-            truth_total=truth_totals[variant.variant_type],
-            chrom=variant.chrom,
-            pos=variant.pos,
-            ref=variant.ref,
-            alt=variant.alt,
         )
-        for variant in query_variants
-    ]
+    )
 
 
 def write_quality_tsv(records: Iterable[QualityRecord], output_path: Path) -> None:
@@ -510,7 +590,22 @@ def parse_query_argument(value: str) -> tuple[str, Path]:
     return caller, Path(path)
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None) -> int:
+    """One quality table from one truth and some callers' VCFs.
+
+    The same streaming builder as the coverage runner's: each VCF normalized
+    to a BCF beside the output, each caller's calls classified against the
+    truth one contig at a time into a fragment, and the table the stable
+    merge of the fragments in the order the callers were given -- the bytes
+    one sort of every caller's records wrote, without holding them.
+    """
+    from snp_pipeline.benchmark.quality_stream import (  # noqa: PLC0415
+        count_variant_types,
+        merge_quality_fragments,
+        truth_contig_keys,
+        write_quality_fragment,
+    )
+
     parser = argparse.ArgumentParser(
         description="Build exact normalized-allele TP/FP quality table"
     )
@@ -523,32 +618,47 @@ def main() -> int:
     parser.add_argument("--sample-id", required=True)
     parser.add_argument("--coverage", required=True, type=float)
     parser.add_argument("--bcftools", default="bcftools")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    truth_variants = normalize_vcf(
-        args.truth_vcf,
-        reference_fasta=args.reference_fasta,
-        regions_bed=args.regions_bed,
-        bcftools=args.bcftools,
-    )
-    records = [
-        record
-        for caller, query_path in args.query
-        for record in classify_quality_records(
-            truth_variants=truth_variants,
-            query_variants=normalize_vcf(
-                query_path,
-                reference_fasta=args.reference_fasta,
-                regions_bed=args.regions_bed,
-                bcftools=args.bcftools,
-            ),
-            caller=caller,
-            run_id=args.run_id,
-            sample_id=args.sample_id,
-            coverage=args.coverage,
+    def normalized(vcf_path: Path, name: str) -> Path:
+        bcf = Path(scratch) / f"{name}.bcf"
+        write_normalized_bcf(
+            vcf_path,
+            bcf,
+            reference_fasta=args.reference_fasta,
+            regions_bed=args.regions_bed,
+            bcftools=args.bcftools,
+            index=True,
         )
-    ]
-    write_quality_tsv(records, args.output)
+        return bcf
+
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        prefix=scratch_prefix(args.output), dir=args.output.parent
+    ) as scratch:
+        truth_bcf = normalized(args.truth_vcf, "truth")
+        totals = count_variant_types(iter_normalized_bcf(truth_bcf, bcftools=args.bcftools))
+        fragments = []
+        for index, (caller, query_path) in enumerate(args.query):
+            fragment = Path(scratch) / f"fragment{index}.tsv"
+            write_quality_fragment(
+                classify_quality_stream(
+                    iter_normalized_bcf(
+                        normalized(query_path, f"query{index}"), bcftools=args.bcftools
+                    ),
+                    truth_keys=lambda contig: truth_contig_keys(
+                        truth_bcf, contig, bcftools=args.bcftools
+                    ),
+                    truth_totals=totals,
+                    caller=caller,
+                    run_id=args.run_id,
+                    sample_id=args.sample_id,
+                    coverage=args.coverage,
+                ),
+                fragment,
+            )
+            fragments.append(fragment)
+        merge_quality_fragments(fragments, args.output)
     return 0
 
 

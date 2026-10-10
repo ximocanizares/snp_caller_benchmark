@@ -27,6 +27,12 @@ class PipelineError(ValueError):
         )
         self.context = context or {}
 
+    def __reduce__(self):
+        # Rebuilt from the message alone, as an exception is by default, the
+        # code, stage, exit code and context would be lost on the way back
+        # from a worker process; the attributes travel with it instead.
+        return (type(self), self.args[:1], dict(self.__dict__))
+
 
 class InputValidationError(PipelineError):
     default_code = "INPUT_VALIDATION_FAILED"

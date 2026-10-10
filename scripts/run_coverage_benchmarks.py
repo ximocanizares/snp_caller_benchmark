@@ -22,19 +22,23 @@ from __future__ import annotations
 
 import argparse
 import csv
+import dataclasses
+import fcntl
 import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from functools import cache
+from functools import cache, partial
 from pathlib import Path
 
 import yaml
@@ -49,7 +53,6 @@ from snp_pipeline.benchmark.accuracy_by_stratum import (
 from snp_pipeline.benchmark.accuracy import (
     AccuracyRecord,
     load_accuracy_tsv,
-    ordered_callers,
     write_accuracy_tsv,
 )
 from snp_pipeline.benchmark.coverage_benchmark_config import (
@@ -57,6 +60,21 @@ from snp_pipeline.benchmark.coverage_benchmark_config import (
     attach_stratification,
     load_coverage_benchmark_config,
     resolve_coverage_benchmark_plan,
+)
+# The genotype tables' pieces, imported by the names the runner's readers and
+# tests have always found them under here.
+from snp_pipeline.benchmark.genotype_quality import (
+    GENOTYPE_QUALITY_SUMMARY_FIELDNAMES as GENOTYPE_QUALITY_SUMMARY_FIELDNAMES,
+    GENOTYPE_QUALITY_SUMMARY_SCHEMA_VERSION as GENOTYPE_QUALITY_SUMMARY_SCHEMA_VERSION,
+    ClassifiedGenotype as ClassifiedGenotype,
+    GenotypeQualityCounts as GenotypeQualityCounts,
+    NonPassAltGenotypes,
+    _dp_bin as _dp_bin,
+    _gq_bin as _gq_bin,
+    check_truth_task,
+    genotype_quality_histogram_rows as genotype_quality_histogram_rows,
+    genotype_quality_summary_rows as genotype_quality_summary_rows,
+    run_genotype_paths,
 )
 from snp_pipeline.benchmark.happy import (
     HappyStratificationFile,
@@ -70,50 +88,71 @@ from snp_pipeline.benchmark.happy import (
     write_happy_stratification_file,
     write_happy_stratification_record,
 )
-from snp_pipeline.benchmark.mendelian import (
-    VariantQuality,
-    load_vcf_qualities,
-    parse_diploid_gt,
-)
 from snp_pipeline.benchmark.quality import (
-    DP_HISTOGRAM_CAP,
-    GQ_HISTOGRAM_CAP,
-    NormalizedVariant,
-    QualityRecord,
-    classify_quality_records,
-    integer_histogram_bin,
-    load_normalized_bcf,
-    load_quality_tsv,
+    DP_HISTOGRAM_CAP as DP_HISTOGRAM_CAP,
+    GQ_HISTOGRAM_CAP as GQ_HISTOGRAM_CAP,
+    iter_normalized_bcf,
     normalized_bcf_index_path,
     write_normalized_bcf,
-    write_quality_tsv,
+)
+from snp_pipeline.benchmark.quality_stream import (
+    QUALITY_HEADER,
+    classify_quality_stream,
+    count_variant_types,
+    merge_quality_fragments,
+    truth_contig_keys,
+    write_quality_fragment,
+)
+from snp_pipeline.benchmark.quality_tables import (
+    CALLER_OVERLAP_BASE_FIELDNAMES as CALLER_OVERLAP_BASE_FIELDNAMES,
+    CALLER_OVERLAP_SCHEMA_VERSION as CALLER_OVERLAP_SCHEMA_VERSION,
+    CELL_RECORD_NAME,
+    GENOTYPE_TABLE_FILENAMES,
+    QUAL_HISTOGRAM_BINS,
+    QUAL_HISTOGRAM_FIELDNAMES as QUAL_HISTOGRAM_FIELDNAMES,
+    QUAL_HISTOGRAM_SCHEMA_VERSION as QUAL_HISTOGRAM_SCHEMA_VERSION,
+    QUAL_SWEEP_FIELDNAMES as QUAL_SWEEP_FIELDNAMES,
+    QUAL_SWEEP_SCHEMA_VERSION as QUAL_SWEEP_SCHEMA_VERSION,
+    CellBlocks,
+    CellRun,
+    CellSpec,
+    DashboardTable,
+    build_cell_blocks,
+    caller_overlap_fieldnames as caller_overlap_fieldnames,
+    cell_quality_rows as cell_quality_rows,
+    dashboard_table_fieldnames,
+    publish_dashboard_tables,
+    quality_cells,
+    read_cell_blocks,
 )
 from snp_pipeline.benchmark.run_paths import (
     RESULTS_LAYOUT_KEY,
     ResultsLayout,
-    RunPaths,
 )
+from snp_pipeline.benchmark.vcf_regions import vcf_index_path
 from snp_pipeline.coverage import coverage_label
-from snp_pipeline.errors import ComparisonError, InputValidationError, PipelineError
+from snp_pipeline.errors import (
+    ComparisonError,
+    InputValidationError,
+    PipelineError,
+)
+from snp_pipeline.process_pool import call, ordered_results
 from snp_pipeline.project_config import (
     INTERVALS_MANIFEST_PATH,
     MachineConfig,
     load_machine_config,
     verify_region_files,
 )
-from snp_pipeline.reporting.accuracy import summarize_caller_overlap
-
-# The genotype histogram's schema version and columns are imported from the
-# module that reads the table, not restated here. Their values are the ones
-# the table was merged with; what changes is that there is one spelling of
-# them, so a column renamed on the writing side cannot pass a reader that
-# still expects the old name.
 from snp_pipeline.reporting.genotype_quality_tables import (
-    GENOTYPE_QUALITY_HISTOGRAM_FIELDNAMES,
-    GENOTYPE_QUALITY_HISTOGRAM_SCHEMA_VERSION,
-    PASS_FILTER_VALUES,
+    GENOTYPE_QUALITY_HISTOGRAM_FIELDNAMES as GENOTYPE_QUALITY_HISTOGRAM_FIELDNAMES,
+    GENOTYPE_QUALITY_HISTOGRAM_SCHEMA_VERSION as GENOTYPE_QUALITY_HISTOGRAM_SCHEMA_VERSION,
 )
-from snp_pipeline.reporting.quality import quality_sweep
+from snp_pipeline.tables_io import (
+    RowSpool,
+    require_free_space,
+    scratch_prefix,
+    sweep_stale_scratch,
+)
 
 
 # The callers are the run config's, any it names: hap.py reads their VCFs
@@ -128,78 +167,6 @@ DEFAULT_HAPPY_IMAGE = "docker.io/jmcdani20/hap.py:v0.3.12"
 # Where hap.py's container sees the working directory.
 WORKSPACE_MOUNT = "/workspace"
 DEPENDENCY_MANIFEST_SCHEMA_VERSION = "giab-dependency-manifest-v1"
-QUAL_HISTOGRAM_SCHEMA_VERSION = "giab-qual-histogram-v1"
-# v2: threshold is a bounded grid taken at ranks of the variants, where v1
-# carried every distinct observed QUAL. Same columns, different meaning, so a
-# v1 and a v2 table cannot be concatenated and counted.
-QUAL_SWEEP_SCHEMA_VERSION = "giab-qual-threshold-sweep-v2"
-CALLER_OVERLAP_SCHEMA_VERSION = "giab-caller-overlap-v1"
-GENOTYPE_QUALITY_SUMMARY_SCHEMA_VERSION = "giab-genotype-quality-summary-v1"
-QUAL_HISTOGRAM_FIELDNAMES = (
-    "schema_version",
-    "run_id",
-    "sample_id",
-    "coverage",
-    "variant_type",
-    "caller",
-    "status",
-    "bin_index",
-    "bin_start",
-    "bin_end",
-    "count",
-    "qual_max",
-)
-QUAL_SWEEP_FIELDNAMES = (
-    "schema_version",
-    "run_id",
-    "sample_id",
-    "coverage",
-    "variant_type",
-    "caller",
-    "caller_label",
-    "threshold",
-    "tp",
-    "fp",
-    "precision",
-    "recall",
-    "f1",
-)
-CALLER_OVERLAP_BASE_FIELDNAMES = (
-    "schema_version",
-    "run_id",
-    "sample_id",
-    "coverage",
-    "variant_type",
-    "intersection_id",
-    "intersection_label",
-    "caller_count",
-    "allele_count",
-    "tp_count",
-    "fp_count",
-    "tp_fraction",
-)
-GENOTYPE_QUALITY_SUMMARY_FIELDNAMES = (
-    "schema_version",
-    "run_id",
-    "sample_id",
-    "coverage",
-    "caller",
-    "variant_type",
-    "genotype_status",
-    "zygosity",
-    "gq_source",
-    "gq_bin",
-    "dp_bin",
-    "genotype_count",
-    "gq_observed_count",
-    "dp_observed_count",
-    "gq_native_count",
-    "gq_estimated_from_gl_count",
-    "gq_estimated_from_pl_count",
-    "gq_missing_count",
-    "mean_gq",
-    "mean_dp",
-)
 RUN_SUMMARY_SCHEMA_VERSION = "giab-coverage-benchmark-run-summary-v1"
 ACCURACY_BY_STRATUM_TABLE_NAME = "accuracy_by_stratum.tsv"
 # How many refused jobs a refusal names.
@@ -403,6 +370,7 @@ def write_run_summary(
     status: str,
     run_config: Path | None = None,
     results_layout: ResultsLayout | None = None,
+    quality_jobs: int | None = None,
 ) -> None:
     history_path = tables_dir / "coverage_benchmark_run_history.tsv"
     previous_duration = latest_success_duration(history_path)
@@ -453,6 +421,13 @@ def write_run_summary(
         }
     if results_layout is not None:
         summary[RESULTS_LAYOUT_KEY] = results_layout.as_record()
+    if quality_jobs is not None:
+        # In the summary only: the history's columns are fixed by its header.
+        summary["quality_builder"] = {
+            "jobs": quality_jobs,
+            "threads_per_job": QUALITY_WORKER_THREADS,
+            "memory_per_job_gb": QUALITY_WORKER_MEMORY_GB,
+        }
     tables_dir.mkdir(parents=True, exist_ok=True)
     (tables_dir / RUN_SUMMARY_NAME).write_text(
         json.dumps(summary, indent=2, sort_keys=True) + "\n",
@@ -695,6 +670,38 @@ def describe_resource_budget(budget: ResourceBudget) -> str:
     if budget.max_memory_gb is not None:
         parts.append(f"max_memory_gb={budget.max_memory_gb:g}")
     return ", ".join(parts)
+
+
+def resolve_quality_jobs(requested: int | None, budget: ResourceBudget) -> int:
+    """The quality builder's worker processes: ``--quality-jobs``, or
+    ``--jobs`` when it is not given, checked against the declared budget.
+
+    hap.py's jobs are sized by ``--threads-per-job`` and
+    ``--memory-per-job-gb``; a builder worker is not a hap.py job, so it is
+    counted at its own size (`QUALITY_WORKER_THREADS`,
+    `QUALITY_WORKER_MEMORY_GB`). The builder runs after hap.py in a sitting,
+    so the two are checked against the budget each on its own. Neither
+    reserves caller slots: a caller campaign running beside a sitting must
+    leave room for both.
+    """
+    jobs = budget.jobs if requested is None else requested
+    if jobs < 1:
+        raise SystemExit("--quality-jobs must be at least 1")
+    threads = jobs * QUALITY_WORKER_THREADS
+    if budget.max_total_threads is not None and threads > budget.max_total_threads:
+        raise SystemExit(
+            "Requested quality builder parallelism exceeds --max-total-threads: "
+            f"quality_jobs({jobs}) x {QUALITY_WORKER_THREADS} threads per worker = "
+            f"{threads} > {budget.max_total_threads}"
+        )
+    memory = jobs * QUALITY_WORKER_MEMORY_GB
+    if budget.max_memory_gb is not None and memory > budget.max_memory_gb:
+        raise SystemExit(
+            "Requested quality builder memory exceeds --max-memory-gb: "
+            f"quality_jobs({jobs}) x {QUALITY_WORKER_MEMORY_GB:g} GB per worker = "
+            f"{memory:g} > {budget.max_memory_gb:g}"
+        )
+    return jobs
 
 
 def selected_jobs(
@@ -1750,750 +1757,325 @@ def is_fresh_quality_cache(
     )
 
 
-def write_quality_cache(records: Iterable[QualityRecord], cache_path: Path) -> None:
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    write_quality_tsv(records, cache_path)
+# -- the dashboard tables, a cell at a time -----------------------------------------------
+
+# Under the tables directory, what the quality builder keeps between sittings:
+# each cell's blocks of the dashboard tables (`quality_tables.build_cell_blocks`)
+# and each truth's check (`genotype_quality.check_truth_vcf`), each with its
+# dependency manifest, so a sitting rebuilds only what changed.
+QUALITY_CACHE_DIRECTORY = "quality_cache"
+# A cell's blocks being written, or the old ones being replaced, are in a
+# directory named so beside the cells; a killed sitting's are swept at the next.
+CELL_SCRATCH_PREFIX = ".cell-"
+# What a cell's blocks and a truth's check are: bumped when the code writes
+# other bytes from the same inputs, which makes every cached one stale.
+CELL_CACHE_VERSION = 1
+TRUTH_CHECK_VERSION = 1
+# The tables the quality builder writes in the tables directory.
+QUALITY_TABLE_NAMES = (
+    "quality.tsv",
+    "qual_histograms.tsv",
+    "qual_threshold_sweeps.tsv",
+    "caller_overlap.tsv",
+    *GENOTYPE_TABLE_FILENAMES.values(),
+)
+# The spool directories an earlier builder wrote beside the tables.
+LEGACY_TABLE_SCRATCH_PREFIX = ".quality-tables-"
+QUALITY_LOCK_NAME = ".quality.lock"
+# Each process of the quality builder runs Python and one bcftools or tabix
+# reading for it, and holds one run's sort chunk, one cell's QUALs or one
+# contig of a truth: measured at most about 500 MB over a whole-genome cell
+# of four runs, so 1 GB leaves room for a larger contig or callset.
+QUALITY_WORKER_THREADS = 2
+QUALITY_WORKER_MEMORY_GB = 1.0
+# Free space wanted for quality.tsv over the sum of its fragments' sizes: the
+# merge copies their rows, and only the header differs.
+QUALITY_TABLE_SPACE_MARGIN = 1.05
 
 
-def _quality_group_key(record: QualityRecord) -> tuple[str, str, float, str]:
-    return (record.run_id, record.sample_id, record.coverage, record.variant_type)
+def dashboard_manifest_recorder(quality_table_path: Path) -> Callable[[str, DashboardTable], None]:
+    """What writes a published dashboard table's dependency manifest."""
 
-
-def build_qual_histogram_rows(
-    records: Iterable[QualityRecord],
-    *,
-    bins: int = 50,
-) -> list[dict[str, object]]:
-    records = list(records)
-    if bins < 1:
-        raise SystemExit("QUAL histogram bins must be at least one")
-    grouped: dict[tuple[str, str, float, str], list[QualityRecord]] = defaultdict(list)
-    for record in records:
-        grouped[_quality_group_key(record)].append(record)
-
-    rows: list[dict[str, object]] = []
-    for (run_id_value, sample_id, coverage, variant_type), group_records in sorted(
-        grouped.items()
-    ):
-        quals = sorted(record.qual for record in group_records)
-        if not quals:
-            continue
-        qual_max = max(1.0, quals[min(len(quals) - 1, int(0.99 * len(quals)))])
-        bin_width = qual_max / bins
-        counts: dict[tuple[str, str, int], int] = defaultdict(int)
-        for record in group_records:
-            clipped_qual = min(record.qual, qual_max)
-            bin_index = min(bins - 1, int(clipped_qual / bin_width))
-            counts[(record.caller, record.status, bin_index)] += 1
-        for caller in ordered_callers(record.caller for record in group_records):
-            for status in ("TP", "FP"):
-                for bin_index in range(bins):
-                    count = counts.get((caller, status, bin_index), 0)
-                    if count == 0:
-                        continue
-                    rows.append(
-                        {
-                            "schema_version": QUAL_HISTOGRAM_SCHEMA_VERSION,
-                            "run_id": run_id_value,
-                            "sample_id": sample_id,
-                            "coverage": coverage,
-                            "variant_type": variant_type,
-                            "caller": caller,
-                            "status": status,
-                            "bin_index": bin_index,
-                            "bin_start": bin_index * bin_width,
-                            "bin_end": (bin_index + 1) * bin_width,
-                            "count": count,
-                            "qual_max": qual_max,
-                        }
-                    )
-    return rows
-
-
-def build_qual_sweep_rows(records: Iterable[QualityRecord]) -> list[dict[str, object]]:
-    grouped: dict[tuple[str, str, float, str], list[QualityRecord]] = defaultdict(list)
-    for record in records:
-        grouped[_quality_group_key(record)].append(record)
-
-    rows: list[dict[str, object]] = []
-    for (run_id_value, sample_id, coverage, variant_type), group_records in sorted(
-        grouped.items()
-    ):
-        for row in quality_sweep(group_records):
-            rows.append(
-                {
-                    "schema_version": QUAL_SWEEP_SCHEMA_VERSION,
-                    "run_id": run_id_value,
-                    "sample_id": sample_id,
-                    "coverage": coverage,
-                    "variant_type": variant_type,
-                    **row,
-                }
-            )
-    return rows
-
-
-def caller_overlap_fieldnames(callers: Iterable[str]) -> tuple[str, ...]:
-    """The caller-overlap table's columns: one per caller, known callers first."""
-    return (*CALLER_OVERLAP_BASE_FIELDNAMES, *ordered_callers(callers))
-
-
-def build_caller_overlap_rows(records: Iterable[QualityRecord]) -> list[dict[str, object]]:
-    grouped: dict[tuple[str, str, float, str], list[QualityRecord]] = defaultdict(list)
-    for record in records:
-        grouped[_quality_group_key(record)].append(record)
-
-    rows: list[dict[str, object]] = []
-    for (run_id_value, sample_id, coverage, variant_type), group_records in sorted(
-        grouped.items()
-    ):
-        for row in summarize_caller_overlap(group_records, variant_type=variant_type):
-            rows.append(
-                {
-                    "schema_version": CALLER_OVERLAP_SCHEMA_VERSION,
-                    "run_id": run_id_value,
-                    "sample_id": sample_id,
-                    "coverage": coverage,
-                    **row,
-                }
-            )
-    return rows
-
-
-def _normalized_gt(genotype: str) -> tuple[int, int] | None:
-    alleles, _reason = parse_diploid_gt(genotype)
-    return tuple(sorted(alleles)) if alleles is not None else None
-
-
-def _genotype_status(
-    allele_status: str,
-    caller_genotype: str,
-    truth_record: VariantQuality | None,
-) -> str:
-    if allele_status == "FP" or truth_record is None:
-        return "caller_only"
-    caller_gt = _normalized_gt(caller_genotype)
-    truth_gt = _normalized_gt(truth_record.genotype)
-    if caller_gt is None or truth_gt is None:
-        return "discordant"
-    return "concordant" if caller_gt == truth_gt else "discordant"
-
-
-def _genotype_zygosity(genotype: str) -> str:
-    gt = _normalized_gt(genotype)
-    if gt is None:
-        return "unknown"
-    return "homozygous" if gt[0] == gt[1] else "heterozygous"
-
-
-def _gq_bin(gq: int | None) -> str:
-    if gq is None:
-        return "missing"
-    if gq == 0:
-        return "0"
-    if gq < 10:
-        return "1-9"
-    if gq < 20:
-        return "10-19"
-    if gq < 30:
-        return "20-29"
-    if gq < 50:
-        return "30-49"
-    if gq < 100:
-        return "50-99"
-    return "100+"
-
-
-def _dp_bin(depth: int | None) -> str:
-    if depth is None:
-        return "missing"
-    if depth == 0:
-        return "0"
-    if depth < 5:
-        return "1-4"
-    if depth < 10:
-        return "5-9"
-    if depth < 20:
-        return "10-19"
-    if depth < 30:
-        return "20-29"
-    if depth < 50:
-        return "30-49"
-    return "50+"
-
-
-def _mean_or_empty(values: list[int]) -> float | str:
-    return (sum(values) / len(values)) if values else ""
-
-
-def _genotype_quality_summary_keys(
-    *,
-    run_id_value: str,
-    sample_id: str,
-    coverage: float,
-    caller: str,
-    variant_type: str,
-    genotype_status: str,
-    zygosity: str,
-    gq_source: str,
-    gq_bin: str,
-    dp_bin: str,
-) -> tuple[tuple[str, str, float, str, str, str, str, str, str, str], ...]:
-    return (
-        (
-            run_id_value,
-            sample_id,
-            coverage,
-            caller,
-            variant_type,
-            genotype_status,
-            zygosity,
-            gq_source,
-            gq_bin,
-            dp_bin,
-        ),
-        (
-            run_id_value,
-            sample_id,
-            coverage,
-            caller,
-            variant_type,
-            genotype_status,
-            zygosity,
-            gq_source,
-            "ALL",
-            "ALL",
-        ),
-        (
-            run_id_value,
-            sample_id,
-            coverage,
-            caller,
-            variant_type,
-            genotype_status,
-            "ALL",
-            "ALL",
-            "ALL",
-            "ALL",
-        ),
-        (
-            run_id_value,
-            sample_id,
-            coverage,
-            caller,
-            variant_type,
-            "ALL",
-            "ALL",
-            "ALL",
-            "ALL",
-            "ALL",
-        ),
-        (
-            run_id_value,
-            sample_id,
-            coverage,
-            caller,
-            "ALL",
-            "ALL",
-            "ALL",
-            "ALL",
-            "ALL",
-            "ALL",
-        ),
-    )
-
-
-@dataclass(frozen=True)
-class ClassifiedGenotype:
-    """One caller genotype, with the truth comparison already made."""
-
-    run_id: str
-    sample_id: str
-    coverage: float
-    caller: str
-    variant_type: str
-    genotype_status: str
-    zygosity: str
-    gq_source: str
-    gq: int | None
-    depth: int | None
-    # Neither genotype table publishes these three, and they are here because
-    # of that rather than in spite of it. `non_pass_alt_genotypes` decides
-    # whether those tables may be built at all, and it runs over genotypes
-    # rather than over a VCF, so the one walk that sees a FILTER has to carry
-    # it out; the site is what lets the refusal name a call somebody can go
-    # and look at instead of a count.
-    filter_value: str
-    chrom: str
-    pos: int
-
-
-def classify_genotypes(
-    records: Iterable[QualityRecord],
-    *,
-    plan: CoverageBenchmarkPlan,
-) -> tuple[list[ClassifiedGenotype], tuple[Path, ...]]:
-    """Read the caller and truth VCFs once and compare their genotypes.
-
-    Both published genotype tables are built from the result, so the VCF walk
-    -- the expensive part -- happens once per run of the materializer rather
-    than once per table.
-
-    Each genotype carries the FILTER it was called under. Neither table has a
-    column for it, and that is the point: `non_pass_alt_genotypes` reads it to
-    decide whether the two genotype tables may be built at all, and this walk
-    is the only thing that sees a FILTER. The decision is not taken here --
-    `write_dashboard_materialized_quality_tables` takes it, because three of
-    the five tables it writes are built from the quality records and have no
-    stake in the answer.
-    """
-    records = list(records)
-    status_by_key = {
-        (
-            record.run_id,
-            record.caller,
-            record.sample_id,
-            record.chrom,
-            record.pos,
-            record.ref,
-            record.alt,
-        ): record.status
-        for record in records
-    }
-    run_keys = sorted(
-        {
-            (record.run_id, record.caller, record.sample_id, record.coverage)
-            for record in records
-        }
-    )
-    truth_cache: dict[str, dict[tuple[str, int, str, str], VariantQuality]] = {}
-    query_cache: dict[tuple[str, str, float, int], list[VariantQuality]] = {}
-    input_paths: set[Path] = set()
-    genotypes: list[ClassifiedGenotype] = []
-
-    for run_id_value, caller, sample_id, coverage in run_keys:
-        # Resolved as every reader resolves a row, so a full-coverage run id
-        # that spells no seed -- one named by its run directory -- still finds
-        # its run; a downsampled one without a seed names no run.
-        paths = RunPaths.for_run_id(
-            run_id=run_id_value,
-            sample_id=sample_id,
-            coverage=coverage,
-            layout=plan.layout,
-            results_root=plan.results_root,
-            caller=caller,
-        )
-        seed = paths.seed
-        if seed is None:
-            continue
-        truth_path = plan.truth_vcf(sample_id)
-        query_path = paths.query_vcf(caller)
-        if not truth_path.exists() or not query_path.exists():
-            continue
-        input_paths.update((truth_path, query_path))
-        if sample_id not in truth_cache:
-            truth_cache[sample_id] = {
-                record.key: record
-                for record in load_vcf_qualities(truth_path, sample_id=sample_id)
-            }
-        query_key = (sample_id, caller, coverage, seed)
-        if query_key not in query_cache:
-            query_cache[query_key] = load_vcf_qualities(query_path, sample_id=sample_id)
-
-        for variant in query_cache[query_key]:
-            allele_status = status_by_key.get(
-                (
-                    run_id_value,
-                    caller,
-                    sample_id,
-                    variant.chrom,
-                    variant.pos,
-                    variant.ref,
-                    variant.alt,
-                )
-            )
-            if allele_status is None:
-                continue
-            genotypes.append(
-                ClassifiedGenotype(
-                    run_id=run_id_value,
-                    sample_id=sample_id,
-                    coverage=coverage,
-                    caller=caller,
-                    variant_type=variant.variant_type,
-                    genotype_status=_genotype_status(
-                        allele_status,
-                        variant.genotype,
-                        truth_cache[sample_id].get(variant.key),
-                    ),
-                    zygosity=_genotype_zygosity(variant.genotype),
-                    gq_source=variant.gq_source if variant.gq is not None else "missing",
-                    gq=variant.gq,
-                    depth=variant.depth,
-                    filter_value=variant.filter_value,
-                    chrom=variant.chrom,
-                    pos=variant.pos,
-                )
-            )
-    return genotypes, tuple(sorted(input_paths))
-
-
-def genotype_quality_summary_rows(
-    genotypes: Iterable[ClassifiedGenotype],
-) -> list[dict[str, object]]:
-    """Per-group counts and means, cross-classified by coarse GQ and DP bins.
-
-    The coarse bins are what this table is for: they cross GQ against DP in one
-    cell, which the per-value histogram beside it cannot do without publishing
-    the whole joint distribution. Read one bin at a time, they are too wide --
-    three of the four callers put two thirds of their genotypes in 50-99 and
-    the 300x arm puts 99.6% in 50+ -- which is what
-    `genotype_quality_histogram_rows` answers.
-    """
-    stats: dict[
-        tuple[str, str, float, str, str, str, str, str, str, str],
-        dict[str, object],
-    ] = {}
-    for genotype in genotypes:
-        for key in _genotype_quality_summary_keys(
-            run_id_value=genotype.run_id,
-            sample_id=genotype.sample_id,
-            coverage=genotype.coverage,
-            caller=genotype.caller,
-            variant_type=genotype.variant_type,
-            genotype_status=genotype.genotype_status,
-            zygosity=genotype.zygosity,
-            gq_source=genotype.gq_source,
-            gq_bin=_gq_bin(genotype.gq),
-            dp_bin=_dp_bin(genotype.depth),
-        ):
-            row_stats = stats.setdefault(
-                key,
-                {
-                    "genotype_count": 0,
-                    "gq_values": [],
-                    "dp_values": [],
-                    "gq_native_count": 0,
-                    "gq_estimated_from_gl_count": 0,
-                    "gq_estimated_from_pl_count": 0,
-                    "gq_missing_count": 0,
-                },
-            )
-            row_stats["genotype_count"] = int(row_stats["genotype_count"]) + 1
-            if genotype.gq is not None:
-                gq_values = row_stats["gq_values"]
-                assert isinstance(gq_values, list)
-                gq_values.append(genotype.gq)
-            if genotype.depth is not None:
-                dp_values = row_stats["dp_values"]
-                assert isinstance(dp_values, list)
-                dp_values.append(genotype.depth)
-            row_stats["gq_native_count"] = int(row_stats["gq_native_count"]) + int(
-                genotype.gq_source == "native"
-            )
-            row_stats["gq_estimated_from_gl_count"] = int(
-                row_stats["gq_estimated_from_gl_count"]
-            ) + int(genotype.gq_source == "estimated_from_GL")
-            row_stats["gq_estimated_from_pl_count"] = int(
-                row_stats["gq_estimated_from_pl_count"]
-            ) + int(genotype.gq_source == "estimated_from_PL")
-            row_stats["gq_missing_count"] = int(row_stats["gq_missing_count"]) + int(
-                genotype.gq_source == "missing"
-            )
-
-    rows: list[dict[str, object]] = []
-    for (
-        run_id_value,
-        sample_id,
-        coverage,
-        caller,
-        variant_type,
-        genotype_status,
-        zygosity,
-        gq_source,
-        gq_bin,
-        dp_bin,
-    ), row_stats in sorted(stats.items()):
-        gq_values = row_stats["gq_values"]
-        dp_values = row_stats["dp_values"]
-        assert isinstance(gq_values, list)
-        assert isinstance(dp_values, list)
-        rows.append(
-            {
-                "schema_version": GENOTYPE_QUALITY_SUMMARY_SCHEMA_VERSION,
-                "run_id": run_id_value,
-                "sample_id": sample_id,
-                "coverage": coverage,
-                "caller": caller,
-                "variant_type": variant_type,
-                "genotype_status": genotype_status,
-                "zygosity": zygosity,
-                "gq_source": gq_source,
-                "gq_bin": gq_bin,
-                "dp_bin": dp_bin,
-                "genotype_count": row_stats["genotype_count"],
-                "gq_observed_count": len(gq_values),
-                "dp_observed_count": len(dp_values),
-                "gq_native_count": row_stats["gq_native_count"],
-                "gq_estimated_from_gl_count": row_stats["gq_estimated_from_gl_count"],
-                "gq_estimated_from_pl_count": row_stats["gq_estimated_from_pl_count"],
-                "gq_missing_count": row_stats["gq_missing_count"],
-                "mean_gq": _mean_or_empty(gq_values),
-                "mean_dp": _mean_or_empty(dp_values),
-            }
-        )
-    return rows
-
-
-def genotype_quality_histogram_rows(
-    genotypes: Iterable[ClassifiedGenotype],
-) -> list[dict[str, object]]:
-    """One row per group, metric and observed integer value.
-
-    GQ resolves per value over its own domain, 0..99 plus an overflow; DP
-    resolves per value up to `DP_HISTOGRAM_CAP` and then overflows, which keeps
-    the table bounded by the grid rather than by the callset -- at most
-    `GQ_HISTOGRAM_CAP + DP_HISTOGRAM_CAP + 4` rows per group however many
-    genotypes a group holds.
-
-    DP rows are keyed by `gq_source` as well, which reads as redundant on a
-    metric that has nothing to do with GQ and is not. `trio_dashboard.py`
-    builds a `GenotypeQualityRecord` only when the variant's GQ is present, so
-    its depth view is drawn over the genotypes that have a GQ, and a genotype
-    with a DP and no GQ belongs in this table but not in that figure.
-    `gq_source` is `missing` for exactly those genotypes, so a DP view rewired
-    onto these rows reproduces the dashboard's record set by filtering
-    `gq_source != "missing"`. Without the key in the row it could not be made
-    to match, and the rewired view would quietly draw a different population
-    than the one it replaced.
-
-    Every row is a disjoint cell. There are deliberately no `ALL` rollups, as
-    the summary table has: with one bin per value the coarser views are exact
-    sums over these rows, and rollup rows in the same file would let a reader
-    who did not filter them count each genotype several times. Genotypes whose
-    GQ or DP is absent contribute no row for that metric, so a group's counts
-    sum to its observed count, not to its genotype count; the missing mass is
-    published in `genotype_quality_summary.tsv`.
-    """
-    counts: dict[tuple[str, str, float, str, str, str, str, str, str, int, str], int] = (
-        defaultdict(int)
-    )
-    for genotype in genotypes:
-        measurements = (
-            ("GQ", genotype.gq, GQ_HISTOGRAM_CAP),
-            ("DP", genotype.depth, DP_HISTOGRAM_CAP),
-        )
-        for metric, value, cap in measurements:
-            if value is None:
-                continue
-            bin_start, bin_label = integer_histogram_bin(value, cap=cap)
-            counts[
-                (
-                    genotype.run_id,
-                    genotype.sample_id,
-                    genotype.coverage,
-                    genotype.caller,
-                    genotype.variant_type,
-                    genotype.genotype_status,
-                    genotype.zygosity,
-                    genotype.gq_source,
-                    metric,
-                    bin_start,
-                    bin_label,
-                )
-            ] += 1
-
-    return [
-        {
-            "schema_version": GENOTYPE_QUALITY_HISTOGRAM_SCHEMA_VERSION,
-            "run_id": run_id_value,
-            "sample_id": sample_id,
-            "coverage": coverage,
-            "caller": caller,
-            "variant_type": variant_type,
-            "genotype_status": genotype_status,
-            "zygosity": zygosity,
-            "gq_source": gq_source,
-            "metric": metric,
-            "bin": bin_label,
-            "bin_start": bin_start,
-            "genotype_count": count,
-        }
-        for (
-            run_id_value,
-            sample_id,
-            coverage,
-            caller,
-            variant_type,
-            genotype_status,
-            zygosity,
-            gq_source,
-            metric,
-            bin_start,
-            bin_label,
-        ), count in sorted(counts.items())
-    ]
-
-
-# The two of the five dashboard tables that are built from classified
-# genotypes rather than from the quality records, and so the two the FILTER
-# invariant below decides.
-GENOTYPE_TABLE_FILENAMES = {
-    "genotype_quality_summary": "genotype_quality_summary.tsv",
-    "genotype_quality_histograms": "genotype_quality_histograms.tsv",
-}
-
-
-def non_pass_alt_genotypes(
-    genotypes: Iterable[ClassifiedGenotype],
-) -> list[ClassifiedGenotype]:
-    """The ALT-carrying genotypes that did not pass their caller's filters.
-
-    Empty on this caller set, and that is what makes the two genotype tables
-    publishable without a FILTER dimension. The trio dashboard's GQ and DP
-    panels used to apply its filter selector while walking the VCFs; reading
-    the tables instead, they cannot, and it changes no figure because the
-    selector is already a no-op on them: `load_normalized_bcf` selects on
-    `GT="alt"`, and over the study's 305 normalized VCFs all 231,372
-    ALT-carrying genotypes are PASS -- DeepVariant's 3,414 non-PASS records
-    carry no ALT allele, and the other three callers emit none at all.
-
-    A property of this caller set, not of the design. Add one with VQSR or
-    hard filters and a non-PASS ALT call would land in the same
-    undifferentiated row as a PASS one, with no control on the page able to
-    separate them.
-    """
-    return [
-        genotype
-        for genotype in genotypes
-        if genotype.filter_value not in PASS_FILTER_VALUES
-    ]
-
-
-def non_pass_alt_error(
-    offenders: Sequence[ClassifiedGenotype],
-    *,
-    published: Sequence[Path],
-    refused: Sequence[Path],
-) -> ComparisonError:
-    """The refusal, naming what it cost and what it did not.
-
-    A run that writes three of five tables and then raises is a run somebody
-    has to reconstruct afterwards, so the error says which files are new and
-    which were left exactly as they were, rather than leaving that to be
-    inferred from a traceback and a directory listing.
-    """
-    sites = ", ".join(
-        f"{genotype.caller} {genotype.sample_id} "
-        f"{genotype.chrom}:{genotype.pos} FILTER={genotype.filter_value}"
-        for genotype in sorted(
-            offenders,
-            key=lambda genotype: (
-                genotype.caller,
-                genotype.sample_id,
-                genotype.chrom,
-                genotype.pos,
-            ),
-        )[:5]
-    )
-    return ComparisonError(
-        f"{len(offenders)} ALT-carrying genotypes are not PASS, for example "
-        f"{sites}. The genotype tables carry no FILTER dimension, and the "
-        "trio dashboard's GQ and DP panels read them without one, so "
-        "publishing these would mix filtered and unfiltered genotypes into "
-        "the same rows. Give the tables a filter dimension, or stop the "
-        "filter selector claiming those panels, before rebuilding.\n\n"
-        "Nothing else in this run was held back: "
-        + ", ".join(path.name for path in published)
-        + " published as usual. "
-        + ", ".join(path.name for path in refused)
-        + " were not written, and their dependency manifests were left "
-        "untouched, so whatever version of them is on disk is the one the "
-        "last successful run wrote.",
-        code="GENOTYPE_TABLE_NON_PASS_ALT",
-        context={
-            "non_pass_genotypes": len(offenders),
-            "callers": sorted({genotype.caller for genotype in offenders}),
-            "published": [str(path) for path in published],
-            "refused": [str(path) for path in refused],
-        },
-    )
-
-
-def write_dashboard_materialized_quality_tables(
-    *,
-    plan: CoverageBenchmarkPlan,
-    records: list[QualityRecord],
-    quality_table_path: Path,
-    tables_dir: Path,
-) -> None:
-    """Write the dashboard's five tables, refusing only the two a break costs.
-
-    Three of the five are built from the quality records and are read by no
-    control that claims to filter them, so a callset that breaks the genotype
-    tables' FILTER invariant is not their problem and does not hold them back.
-    The two that are built from classified genotypes are refused whole --
-    neither the table nor its dependency manifest is rewritten -- and the run
-    then fails, because a caller whose non-PASS ALT calls have started
-    reaching these tables is a thing to decide about, not to warn about.
-    """
-    genotypes, genotype_quality_inputs = classify_genotypes(records, plan=plan)
-    offenders = non_pass_alt_genotypes(genotypes)
-    outputs = {
-        "qual_histograms": (
-            tables_dir / "qual_histograms.tsv",
-            build_qual_histogram_rows(records),
-            QUAL_HISTOGRAM_FIELDNAMES,
-            (),
-        ),
-        "qual_threshold_sweeps": (
-            tables_dir / "qual_threshold_sweeps.tsv",
-            build_qual_sweep_rows(records),
-            QUAL_SWEEP_FIELDNAMES,
-            (),
-        ),
-        "caller_overlap": (
-            tables_dir / "caller_overlap.tsv",
-            build_caller_overlap_rows(records),
-            caller_overlap_fieldnames(plan.config.callers),
-            (),
-        ),
-    }
-    if not offenders:
-        outputs["genotype_quality_summary"] = (
-            tables_dir / GENOTYPE_TABLE_FILENAMES["genotype_quality_summary"],
-            genotype_quality_summary_rows(genotypes),
-            GENOTYPE_QUALITY_SUMMARY_FIELDNAMES,
-            genotype_quality_inputs,
-        )
-        outputs["genotype_quality_histograms"] = (
-            tables_dir / GENOTYPE_TABLE_FILENAMES["genotype_quality_histograms"],
-            genotype_quality_histogram_rows(genotypes),
-            GENOTYPE_QUALITY_HISTOGRAM_FIELDNAMES,
-            genotype_quality_inputs,
-        )
-    published: list[Path] = []
-    for artifact_name, (output_path, rows, fieldnames, extra_inputs) in outputs.items():
-        write_dict_tsv(rows, output_path, fieldnames=fieldnames)
+    def record(artifact_name: str, table: DashboardTable) -> None:
         write_dependency_manifest(
-            manifest_path=dependency_manifest_path(output_path),
+            manifest_path=dependency_manifest_path(table.path),
             artifact_type=f"dashboard_{artifact_name}",
-            inputs=(quality_table_path, *extra_inputs),
-            outputs=(output_path,),
+            inputs=(quality_table_path, *table.extra_inputs),
+            outputs=(table.path,),
             parameters={
                 "source_table": cache_key(quality_table_path),
                 "materialization": artifact_name,
             },
             command=["materialize_dashboard_quality_table", artifact_name],
         )
-        published.append(output_path)
-    if offenders:
-        refused = [tables_dir / name for name in GENOTYPE_TABLE_FILENAMES.values()]
-        for output_path in published:
-            print(f"PUBLISHED {output_path}", flush=True)
-        for output_path in refused:
-            print(f"REFUSED {output_path}", flush=True)
-        raise non_pass_alt_error(offenders, published=published, refused=refused)
+
+    return record
+
+
+@dataclass(frozen=True)
+class PlannedCell:
+    """A cell of this sitting: what its blocks are built from, where they are
+    kept, and what their dependency manifest says they depend on."""
+
+    spec: CellSpec
+    inputs: tuple[Path, ...]
+    parameters: dict[str, object]
+    tool_versions: dict[str, str | None]
+
+    @property
+    def directory(self) -> Path:
+        return self.spec.directory
+
+    @property
+    def record(self) -> Path:
+        return self.spec.directory / CELL_RECORD_NAME
+
+
+def _has_rows(fragment: Path) -> bool:
+    return fragment.stat().st_size > len(QUALITY_HEADER)
+
+
+def plan_cell(
+    plan: CoverageBenchmarkPlan,
+    cell_key: tuple[str, str, float],
+    cell_jobs: Sequence[BenchmarkJob],
+    *,
+    cells_dir: Path,
+    overlap_fieldnames: tuple[str, ...],
+    tabix: str,
+) -> PlannedCell:
+    """One cell's blocks as this sitting would build them.
+
+    They depend on the cell's fragments, the caller VCFs and the truth its
+    genotypes are read from -- the truth's index too, which the walk reads it
+    through -- and on the overlap table's columns, which the plan's callers
+    give; the cell's directory is named by its key.
+    """
+    run_id_value, sample_id, coverage = cell_key
+    runs = []
+    for job in cell_jobs:
+        genotype_paths = run_genotype_paths(plan, job)
+        runs.append(
+            CellRun(
+                caller=job.caller,
+                fragment=plan.quality_cache_path(job.sample_id, job.caller, job.coverage, job.seed),
+                query_vcf=None if genotype_paths is None else genotype_paths[1],
+            )
+        )
+    truth = plan.truth_vcf(sample_id)
+    reads_genotypes = any(run.query_vcf is not None for run in runs)
+    inputs = [run.fragment for run in runs]
+    inputs += [run.query_vcf for run in runs if run.query_vcf is not None]
+    if reads_genotypes:
+        inputs.append(truth)
+        index = vcf_index_path(truth)
+        if index is not None:
+            inputs.append(index)
+    digest = hashlib.sha256(json.dumps(list(cell_key)).encode("utf-8")).hexdigest()[:24]
+    spec = CellSpec(
+        run_id=run_id_value,
+        sample_id=sample_id,
+        coverage=coverage,
+        runs=tuple(runs),
+        truth_vcf=truth,
+        overlap_fieldnames=overlap_fieldnames,
+        directory=cells_dir / digest,
+        tabix=tabix,
+    )
+    return PlannedCell(
+        spec=spec,
+        inputs=tuple(inputs),
+        parameters={
+            "version": CELL_CACHE_VERSION,
+            "cell": list(cell_key),
+            "runs": [
+                [
+                    run.caller,
+                    cache_key(run.fragment),
+                    None if run.query_vcf is None else cache_key(run.query_vcf),
+                ]
+                for run in runs
+            ],
+            "truth_vcf": cache_key(truth),
+            "overlap_fieldnames": list(overlap_fieldnames),
+            "qual_histogram_bins": QUAL_HISTOGRAM_BINS,
+        },
+        tool_versions={tabix: first_tool_version_line(tabix)} if reads_genotypes else {},
+    )
+
+
+def _cell_manifest(cell: PlannedCell, blocks: CellBlocks) -> dict[str, object]:
+    return {
+        "manifest_path": dependency_manifest_path(cell.record),
+        "artifact_type": "quality_cell_blocks",
+        "inputs": cell.inputs,
+        "outputs": (cell.record, *blocks.files()),
+        "parameters": cell.parameters,
+        "command": ["build_cell_blocks", cache_key(cell.directory)],
+        "tool_versions": cell.tool_versions,
+    }
+
+
+def is_fresh_cell(cell: PlannedCell) -> bool:
+    try:
+        blocks = read_cell_blocks(cell.directory)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return dependency_manifest_is_fresh(**_cell_manifest(cell, blocks))
+
+
+def commit_cell(built: Path, cell: PlannedCell) -> None:
+    """Put a cell's freshly built blocks in place of its old ones, then
+    record what they were built from. Until the manifest is written the cell
+    reads as stale, so a sitting killed in between rebuilds it."""
+    final = cell.directory
+    if final.exists():
+        retired = Path(tempfile.mkdtemp(prefix=CELL_SCRATCH_PREFIX, dir=final.parent))
+        final.rename(retired / "retired")
+        built.rename(final)
+        shutil.rmtree(retired, ignore_errors=True)
+    else:
+        built.rename(final)
+    write_dependency_manifest(**_cell_manifest(cell, read_cell_blocks(final)))
+
+
+def check_truths(
+    plan: CoverageBenchmarkPlan,
+    samples: Iterable[str],
+    *,
+    cache_dir: Path,
+    processes: int,
+) -> None:
+    """Check each sample's truth VCF whole, once per version of it.
+
+    A check is kept beside the cells with a dependency manifest on the truth
+    and its index; a truth already checked as it is now is not read again.
+    The checks that are due run up to ``processes`` at once.
+    """
+    due = []
+    for sample_id in samples:
+        truth = plan.truth_vcf(sample_id)
+        index = vcf_index_path(truth)
+        record = cache_dir / "truth" / f"{sample_id}.json"
+        manifest = {
+            "manifest_path": dependency_manifest_path(record),
+            "artifact_type": "truth_vcf_check",
+            "inputs": (truth, *(() if index is None else (index,))),
+            "outputs": (record,),
+            "parameters": {"version": TRUTH_CHECK_VERSION, "sample_id": sample_id},
+            "command": ["check_truth_vcf", cache_key(truth)],
+        }
+        if dependency_manifest_is_fresh(**manifest):
+            continue
+        due.append((truth, sample_id, record, manifest))
+    checks = ordered_results(
+        check_truth_task, [(truth, sample_id) for truth, sample_id, _r, _m in due],
+        processes=processes,
+    )
+    for (truth, _sample_id, record, manifest), check in zip(due, checks):
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_text(
+            json.dumps({"contigs": list(check.contigs), "records": check.records}, indent=1)
+            + "\n",
+            encoding="utf-8",
+        )
+        write_dependency_manifest(**manifest)
+        print(
+            f"CHECKED truth VCF {truth}: {check.records} records on "
+            f"{len(set(check.contigs))} contigs",
+            flush=True,
+        )
+
+
+def write_streamed_dashboard_tables(
+    *,
+    plan: CoverageBenchmarkPlan,
+    jobs: Sequence[BenchmarkJob],
+    quality_table_path: Path,
+    tables_dir: Path,
+    processes: int = 1,
+    tabix: str = "tabix",
+) -> None:
+    """The dashboard's five tables from the runs' quality fragments.
+
+    Each cell's blocks are kept under the tables directory
+    (``quality_cache/cells``) with a dependency manifest, and only the cells
+    whose fragments, VCFs or truth changed are built again
+    (`quality_tables.build_cell_blocks`), up to ``processes`` at once. Before
+    any is, the truth of each sample they read genotypes of is checked whole,
+    once per version of it (`check_truths`). The tables are then every
+    cell's blocks, sorted by key, so their bytes do not depend on which cell
+    was built when -- in this sitting, in an earlier one, or by which process.
+    """
+    tables_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = tables_dir / QUALITY_CACHE_DIRECTORY
+    cells_dir = cache_dir / "cells"
+    cells_dir.mkdir(parents=True, exist_ok=True)
+    sweep_stale_scratch(cells_dir, (CELL_SCRATCH_PREFIX,))
+    fieldnames = dashboard_table_fieldnames(plan.config.callers)
+    cells = [
+        plan_cell(
+            plan,
+            cell_key,
+            cell_jobs,
+            cells_dir=cells_dir,
+            overlap_fieldnames=fieldnames["caller_overlap"],
+            tabix=tabix,
+        )
+        for cell_key, cell_jobs in quality_cells(plan, jobs).items()
+    ]
+    stale = [cell for cell in cells if not is_fresh_cell(cell)]
+    print(
+        f"QUALITY CELLS {len(cells) - len(stale)} reused, {len(stale)} to build",
+        flush=True,
+    )
+    check_truths(
+        plan,
+        sorted(
+            {
+                cell.spec.sample_id
+                for cell in stale
+                for run in cell.spec.runs
+                if run.query_vcf is not None and _has_rows(run.fragment)
+            }
+        ),
+        cache_dir=cache_dir,
+        processes=processes,
+    )
+
+    def specs() -> Iterator[CellSpec]:
+        for cell in stale:
+            built = Path(tempfile.mkdtemp(prefix=CELL_SCRATCH_PREFIX, dir=cells_dir))
+            yield dataclasses.replace(cell.spec, directory=built)
+
+    for cell, built in zip(stale, ordered_results(build_cell_blocks, specs(), processes=processes)):
+        commit_cell(built, cell)
+
+    spools = {name: RowSpool(None, names) for name, names in fieldnames.items()}
+    offenders = NonPassAltGenotypes()
+    genotype_inputs: set[Path] = set()
+    for cell in cells:
+        blocks = read_cell_blocks(cell.directory)
+        for name, entries in blocks.blocks.items():
+            for key, path in entries:
+                spools[name].add_file(key, path)
+        offenders.merge(blocks.offenders)
+        genotype_inputs.update(blocks.genotype_inputs)
+    inputs = tuple(sorted(genotype_inputs))
+    tables = {
+        name: DashboardTable(
+            path=tables_dir / f"{name}.tsv",
+            write=spool.write,
+            extra_inputs=inputs if name in GENOTYPE_TABLE_FILENAMES else (),
+        )
+        for name, spool in spools.items()
+    }
+    publish_dashboard_tables(
+        tables,
+        offenders=offenders,
+        tables_dir=tables_dir,
+        record=dashboard_manifest_recorder(quality_table_path),
+    )
 
 
 def load_or_build_quality_cache(
@@ -2501,11 +2083,18 @@ def load_or_build_quality_cache(
     plan: CoverageBenchmarkPlan,
     job: BenchmarkJob,
     truth_bcf: Path,
-    truth_variants: list[NormalizedVariant],
+    truth_totals: Mapping[str, int],
     bcftools: str,
     force_quality: bool,
     force_analysis_cache: bool,
-) -> list[QualityRecord]:
+) -> Path:
+    """The run's quality fragment: reused when fresh, else classified again.
+
+    The run's calls are classified against its truth one contig at a time
+    and written sorted in bounded chunks, so neither the truth nor the run is
+    ever held whole; the fragment's bytes are the ones the in-memory
+    classification wrote.
+    """
     cache_path = plan.quality_cache_path(job.sample_id, job.caller, job.coverage, job.seed)
     query_path = plan.query_vcf(job.sample_id, job.caller, job.coverage, job.seed)
     query_bcf = plan.analysis_bcf_path(
@@ -2534,7 +2123,7 @@ def load_or_build_quality_cache(
         )
     ):
         print(f"REUSE quality cache {cache_path}", flush=True)
-        return load_quality_tsv(cache_path)
+        return cache_path
     if not query_path.exists():
         raise SystemExit(f"Missing caller VCF for quality cache: {query_path}")
     print(f"BUILD quality cache {cache_path}", flush=True)
@@ -2546,15 +2135,18 @@ def load_or_build_quality_cache(
         bcftools=bcftools,
         force_cache=force_analysis_cache,
     )
-    records = classify_quality_records(
-        truth_variants=truth_variants,
-        query_variants=load_normalized_bcf(query_bcf, bcftools=bcftools),
-        caller=job.caller,
-        run_id=plan.run_id(job.sample_id, job.caller, job.coverage, job.seed),
-        sample_id=job.sample_id,
-        coverage=job.coverage,
+    write_quality_fragment(
+        classify_quality_stream(
+            iter_normalized_bcf(query_bcf, bcftools=bcftools),
+            truth_keys=lambda contig: truth_contig_keys(truth_bcf, contig, bcftools=bcftools),
+            truth_totals=truth_totals,
+            caller=job.caller,
+            run_id=plan.run_id(job.sample_id, job.caller, job.coverage, job.seed),
+            sample_id=job.sample_id,
+            coverage=job.coverage,
+        ),
+        cache_path,
     )
-    write_quality_cache(records, cache_path)
     write_dependency_manifest(
         manifest_path=dependency_manifest_path(cache_path),
         artifact_type="quality_fragment",
@@ -2569,7 +2161,108 @@ def load_or_build_quality_cache(
         command=quality_cache_command(query_bcf=query_bcf, truth_bcf=truth_bcf),
         tool_versions={bcftools: first_tool_version_line(bcftools)},
     )
-    return records
+    return cache_path
+
+
+@contextmanager
+def quality_build_lock(tables_dir: Path) -> Iterator[None]:
+    """One quality build at a time per tables directory: a second sitting
+    would sweep the first one's scratch, and both would write the tables."""
+    tables_dir.mkdir(parents=True, exist_ok=True)
+    lock = tables_dir / QUALITY_LOCK_NAME
+    with lock.open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ComparisonError(
+                f"Another sitting is building the quality tables in {tables_dir} "
+                f"(it holds {lock}).",
+                code="QUALITY_TABLES_BUSY",
+                context={"tables_dir": str(tables_dir), "lock": str(lock)},
+            ) from None
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def sweep_quality_scratch(
+    plan: CoverageBenchmarkPlan, jobs: Iterable[BenchmarkJob], tables_dir: Path
+) -> None:
+    """Remove what a killed quality build left: the partial tables beside
+    the tables, and beside each fragment and analysis BCF of this sitting
+    its partial file and sort spills. Only names those writers give their
+    scratch are matched (`tables_io.scratch_prefix`)."""
+    removed = sweep_stale_scratch(
+        tables_dir,
+        (
+            LEGACY_TABLE_SCRATCH_PREFIX,
+            *(scratch_prefix(tables_dir / name) for name in QUALITY_TABLE_NAMES),
+        ),
+    )
+    by_directory: dict[Path, set[str]] = defaultdict(set)
+    samples = set()
+    for job in jobs:
+        samples.add(job.sample_id)
+        for target in (
+            plan.quality_cache_path(job.sample_id, job.caller, job.coverage, job.seed),
+            plan.analysis_bcf_path(job.sample_id, job.caller, job.coverage, job.seed),
+        ):
+            by_directory[target.parent].add(scratch_prefix(target))
+    for sample_id in samples:
+        truth_bcf = plan.truth_analysis_bcf_path(sample_id)
+        by_directory[truth_bcf.parent].add(scratch_prefix(truth_bcf))
+    for directory, prefixes in sorted(by_directory.items()):
+        removed += sweep_stale_scratch(directory, sorted(prefixes))
+    for path in removed:
+        print(f"REMOVE stale scratch {path}", flush=True)
+
+
+def quality_table_parameters(
+    *,
+    samples: Sequence[str],
+    callers: Sequence[str],
+    coverages: Sequence[float],
+    seeds: Sequence[int],
+) -> dict[str, object]:
+    return {
+        "callers": list(callers),
+        "coverages": list(coverages),
+        "samples": list(samples),
+        "seeds": list(seeds),
+    }
+
+
+def is_fresh_quality_table(
+    output_path: Path,
+    fragments: Sequence[Path],
+    *,
+    plan: CoverageBenchmarkPlan,
+    parameters: dict[str, object],
+) -> bool:
+    """Whether ``quality.tsv`` is the merge of these fragments as they are.
+
+    Its manifest fingerprints every fragment and the table, and records the
+    selection, the results layout and the run config, which together give
+    the job order the merge followed (`selected_jobs`).
+    """
+    manifest_path = dependency_manifest_path(output_path)
+    if not dependency_manifest_is_fresh(
+        manifest_path=manifest_path,
+        artifact_type="quality_table",
+        inputs=fragments,
+        outputs=(output_path,),
+        parameters=parameters,
+        command=["aggregate_quality_fragments", cache_key(output_path)],
+    ):
+        return False
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return manifest.get(RESULTS_LAYOUT_KEY) == plan.layout.as_record() and manifest.get(
+        RUN_CONFIG_KEY
+    ) == {"path": cache_key(plan.config.path)}
 
 
 def build_quality_table(
@@ -2583,32 +2276,120 @@ def build_quality_table(
     bcftools: str,
     force_quality: bool,
     force_analysis_cache: bool,
+    processes: int = 1,
+    tabix: str = "tabix",
 ) -> None:
-    records = []
-    quality_fragment_paths = []
+    """``quality.tsv`` and the five dashboard tables, one run at a time.
+
+    Each run's quality fragment is reused or built, up to ``processes`` at
+    once; ``quality.tsv`` is their stable merge in job order
+    (`quality_stream.merge_quality_fragments`), skipped when it already is
+    the merge of these fragments, and refused before it starts when the
+    space for it is not free; the dashboard tables are counted from the
+    fragments cell by cell, only the cells that changed
+    (`write_streamed_dashboard_tables`). Nothing holds more than one run,
+    one cell or one contig of a truth per process, and every table is the
+    bytes the in-memory builder wrote, whatever ``processes`` is.
+
+    A sample's truth is prepared here, before any of its runs is handed out:
+    its analysis BCF, built when the first run that needs it is reached, so
+    the runs checked after it see it as rebuilt; and its variant counts.
+    Each sitting first sweeps the scratch a killed one left, under a lock on
+    the tables directory.
+    """
+    jobs = list(
+        selected_jobs(
+            plan=plan,
+            samples=samples,
+            callers=callers,
+            coverages=coverages,
+            seeds=seeds,
+        )
+    )
+    tables_dir = output_path.parent
+    with quality_build_lock(tables_dir):
+        sweep_quality_scratch(plan, jobs, tables_dir)
+        quality_fragment_paths = [
+            plan.quality_cache_path(job.sample_id, job.caller, job.coverage, job.seed)
+            for job in jobs
+        ]
+        # The plan a worker is handed: its strata are hap.py's business.
+        worker_plan = dataclasses.replace(plan, stratification=None)
+        builds = stale_fragment_builds(
+            plan=plan,
+            worker_plan=worker_plan,
+            jobs=jobs,
+            bcftools=bcftools,
+            force_quality=force_quality,
+            force_analysis_cache=force_analysis_cache,
+        )
+        for _fragment in ordered_results(
+            call,
+            builds,
+            processes=processes,
+            import_paths=(str(Path(__file__).resolve().parent),),
+        ):
+            pass
+        parameters = quality_table_parameters(
+            samples=samples, callers=callers, coverages=coverages, seeds=seeds
+        )
+        if not force_quality and is_fresh_quality_table(
+            output_path, quality_fragment_paths, plan=plan, parameters=parameters
+        ):
+            print(f"REUSE quality table {output_path}", flush=True)
+        else:
+            require_free_space(
+                tables_dir,
+                int(
+                    sum(path.stat().st_size for path in quality_fragment_paths)
+                    * QUALITY_TABLE_SPACE_MARGIN
+                ),
+                error=ComparisonError,
+                code="QUALITY_DISK_SPACE_INSUFFICIENT",
+                what=f"{output_path.name}, the merge of {len(quality_fragment_paths)} "
+                "quality fragments,",
+            )
+            print(f"BUILD quality table {output_path}", flush=True)
+            merge_quality_fragments(quality_fragment_paths, output_path)
+            write_dependency_manifest(
+                manifest_path=dependency_manifest_path(output_path),
+                artifact_type="quality_table",
+                inputs=quality_fragment_paths,
+                outputs=(output_path,),
+                parameters=parameters,
+                command=["aggregate_quality_fragments", cache_key(output_path)],
+                results_layout=plan.layout,
+                run_config=plan.config.path,
+            )
+        write_streamed_dashboard_tables(
+            plan=plan,
+            jobs=jobs,
+            quality_table_path=output_path,
+            tables_dir=tables_dir,
+            processes=processes,
+            tabix=tabix,
+        )
+
+
+def stale_fragment_builds(
+    *,
+    plan: CoverageBenchmarkPlan,
+    worker_plan: CoverageBenchmarkPlan,
+    jobs: Sequence[BenchmarkJob],
+    bcftools: str,
+    force_quality: bool,
+    force_analysis_cache: bool,
+) -> Iterator[Callable[[], Path]]:
+    """The fragment builds this sitting needs, as calls for a worker: one per
+    run whose fragment is not fresh, made as the jobs are reached so the
+    workers start on the first while the parent prepares the next sample's
+    truth."""
     truth_bcf_cache: dict[str, Path] = {}
-    truth_variants_cache: dict[str, list[NormalizedVariant]] = {}
-    for job in selected_jobs(
-        plan=plan,
-        samples=samples,
-        callers=callers,
-        coverages=coverages,
-        seeds=seeds,
-    ):
-        cache_path = plan.quality_cache_path(
-            job.sample_id,
-            job.caller,
-            job.coverage,
-            job.seed,
-        )
-        quality_fragment_paths.append(cache_path)
+    truth_totals_cache: dict[str, dict[str, int]] = {}
+    for job in jobs:
+        cache_path = plan.quality_cache_path(job.sample_id, job.caller, job.coverage, job.seed)
         query_path = plan.query_vcf(job.sample_id, job.caller, job.coverage, job.seed)
-        query_bcf = plan.analysis_bcf_path(
-            job.sample_id,
-            job.caller,
-            job.coverage,
-            job.seed,
-        )
+        query_bcf = plan.analysis_bcf_path(job.sample_id, job.caller, job.coverage, job.seed)
         truth_bcf = plan.truth_analysis_bcf_path(job.sample_id)
         quality_inputs = quality_dependency_inputs(
             plan=plan,
@@ -2630,7 +2411,6 @@ def build_quality_table(
             )
         ):
             print(f"REUSE quality cache {cache_path}", flush=True)
-            records.extend(load_quality_tsv(cache_path))
             continue
         if job.sample_id not in truth_bcf_cache:
             truth_bcf_cache[job.sample_id] = load_or_build_analysis_bcf(
@@ -2641,44 +2421,20 @@ def build_quality_table(
                 bcftools=bcftools,
                 force_cache=force_analysis_cache,
             )
-        if job.sample_id not in truth_variants_cache:
-            truth_variants_cache[job.sample_id] = load_normalized_bcf(
-                truth_bcf_cache[job.sample_id],
-                bcftools=bcftools,
+        if job.sample_id not in truth_totals_cache:
+            truth_totals_cache[job.sample_id] = count_variant_types(
+                iter_normalized_bcf(truth_bcf_cache[job.sample_id], bcftools=bcftools)
             )
-        records.extend(
-            load_or_build_quality_cache(
-                plan=plan,
-                job=job,
-                truth_bcf=truth_bcf_cache[job.sample_id],
-                truth_variants=truth_variants_cache[job.sample_id],
-                bcftools=bcftools,
-                force_quality=force_quality,
-                force_analysis_cache=force_analysis_cache,
-            )
+        yield partial(
+            load_or_build_quality_cache,
+            plan=worker_plan,
+            job=job,
+            truth_bcf=truth_bcf_cache[job.sample_id],
+            truth_totals=truth_totals_cache[job.sample_id],
+            bcftools=bcftools,
+            force_quality=force_quality,
+            force_analysis_cache=force_analysis_cache,
         )
-    write_quality_tsv(records, output_path)
-    write_dependency_manifest(
-        manifest_path=dependency_manifest_path(output_path),
-        artifact_type="quality_table",
-        inputs=quality_fragment_paths,
-        outputs=(output_path,),
-        parameters={
-            "callers": list(callers),
-            "coverages": list(coverages),
-            "samples": list(samples),
-            "seeds": list(seeds),
-        },
-        command=["aggregate_quality_fragments", cache_key(output_path)],
-        results_layout=plan.layout,
-        run_config=plan.config.path,
-    )
-    write_dashboard_materialized_quality_tables(
-        plan=plan,
-        records=records,
-        quality_table_path=output_path,
-        tables_dir=output_path.parent,
-    )
 
 
 def resolve_selection(
@@ -2793,6 +2549,25 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--force-quality", action="store_true")
     parser.add_argument("--force-analysis-cache", action="store_true")
     parser.add_argument("--bcftools", default="bcftools")
+    parser.add_argument(
+        "--tabix",
+        default="tabix",
+        help=(
+            "tabix, which the quality builder reads each truth VCF's contigs through "
+            "for the genotype tables (default: tabix on PATH)."
+        ),
+    )
+    parser.add_argument(
+        "--quality-jobs",
+        type=int,
+        default=None,
+        help=(
+            "Worker processes of the quality builder (default: --jobs). Each is "
+            f"counted as {QUALITY_WORKER_THREADS} threads and "
+            f"{QUALITY_WORKER_MEMORY_GB:g} GB against --max-total-threads and "
+            "--max-memory-gb. Neither it nor hap.py reserves caller slots."
+        ),
+    )
     parser.add_argument("--happy-image", default=DEFAULT_HAPPY_IMAGE)
     parser.add_argument(
         "--sdf-dir",
@@ -2873,6 +2648,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         memory_per_job_gb=args.memory_per_job_gb,
         max_memory_gb=args.max_memory_gb,
     )
+    quality_jobs = resolve_quality_jobs(args.quality_jobs, resource_budget)
 
     if not args.skip_happy:
         sdf_dir = args.sdf_dir if args.sdf_dir is not None else plan.vcfeval_sdf
@@ -2960,17 +2736,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)
                 return error.exit_code
     if not args.skip_quality:
-        build_quality_table(
-            plan=plan,
-            samples=samples,
-            callers=callers,
-            coverages=coverages,
-            seeds=seeds,
-            output_path=tables_dir / "quality.tsv",
-            bcftools=args.bcftools,
-            force_quality=args.force_quality,
-            force_analysis_cache=args.force_analysis_cache,
-        )
+        try:
+            build_quality_table(
+                plan=plan,
+                samples=samples,
+                callers=callers,
+                coverages=coverages,
+                seeds=seeds,
+                output_path=tables_dir / "quality.tsv",
+                bcftools=args.bcftools,
+                force_quality=args.force_quality,
+                force_analysis_cache=args.force_analysis_cache,
+                processes=quality_jobs,
+                tabix=args.tabix,
+            )
+        except PipelineError as error:
+            print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)
+            return error.exit_code
     finished_at = datetime.now(timezone.utc)
     write_run_summary(
         tables_dir=tables_dir,
@@ -2985,6 +2767,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         status="success",
         run_config=config.path,
         results_layout=plan.layout,
+        quality_jobs=None if args.skip_quality else quality_jobs,
     )
     return 0
 

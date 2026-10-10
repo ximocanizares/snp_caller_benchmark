@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from math import isfinite
 from pathlib import Path
-from typing import ClassVar, Iterable, Sequence
+from typing import ClassVar, Iterable, Iterator, Sequence
 
 import yaml
 
@@ -572,72 +572,92 @@ def load_vcf_qualities(vcf_path: Path, *, sample_id: str) -> list[VariantQuality
     records: list[VariantQuality] = []
     seen: set[tuple[str, int, str, str]] = set()
     with opener(vcf_path, mode="rt", encoding="utf-8") as handle:
-        for line in handle:
-            if not line or line.startswith("#"):
-                continue
-            fields = line.rstrip("\n").split("\t")
-            if len(fields) < 10:
-                raise ComparisonError(f"Invalid VCF row in {vcf_path}")
-            chrom, pos_text, _, ref, alt, qual_text, filter_value = fields[:7]
-            format_keys = fields[8].split(":")
-            sample_values = fields[9].split(":")
-            if "GT" not in format_keys:
-                raise ComparisonError(f"VCF row has no GT in {vcf_path}")
-            gt_index = format_keys.index("GT")
-            genotype = sample_values[gt_index] if gt_index < len(sample_values) else "."
-            depth = None
-            if "DP" in format_keys:
-                dp_index = format_keys.index("DP")
-                depth = parse_depth(
-                    sample_values[dp_index] if dp_index < len(sample_values) else "."
-                )
-            gq = None
-            gq_source = "missing"
-            if "GQ" in format_keys:
-                gq_index = format_keys.index("GQ")
-                gq = parse_gq(sample_values[gq_index] if gq_index < len(sample_values) else ".")
-                if gq is not None:
-                    gq_source = "native"
-            if gq is None and "GL" in format_keys:
-                gl_index = format_keys.index("GL")
-                gq = estimate_gq_from_gl(
-                    sample_values[gl_index] if gl_index < len(sample_values) else "."
-                )
-                if gq is not None:
-                    gq_source = "estimated_from_GL"
-            if gq is None and "PL" in format_keys:
-                pl_index = format_keys.index("PL")
-                gq = estimate_gq_from_pl(
-                    sample_values[pl_index] if pl_index < len(sample_values) else "."
-                )
-                if gq is not None:
-                    gq_source = "estimated_from_PL"
-            try:
-                pos = int(pos_text)
-                qual = None if qual_text == "." else float(qual_text)
-            except ValueError as exc:
-                raise ComparisonError(f"Invalid POS or QUAL in {vcf_path}") from exc
-            if qual is not None and (not isfinite(qual) or qual < 0):
-                raise ComparisonError(f"Invalid QUAL in {vcf_path}: {qual_text}")
-            record = VariantQuality(
-                sample_id=sample_id,
-                chrom=chrom,
-                pos=pos,
-                ref=ref,
-                alt=alt,
-                filter_value=filter_value,
-                variant_type=classify_variant_type(ref, alt),
-                qual=qual,
-                genotype=genotype,
-                gq=gq,
-                gq_source=gq_source,
-                depth=depth,
-            )
+        for record in iter_vcf_qualities(handle, sample_id=sample_id, vcf_path=vcf_path):
             if record.key in seen:
                 raise ComparisonError(f"Duplicate normalized allele in {vcf_path}: {record.key}")
             seen.add(record.key)
             records.append(record)
     return records
+
+
+def iter_vcf_qualities(
+    lines: Iterable[str], *, sample_id: str, vcf_path: Path
+) -> Iterator[VariantQuality]:
+    """`load_vcf_qualities` one VCF line at a time, without its duplicate check.
+
+    ``lines`` are the VCF's, or a part of them -- one contig from tabix, say;
+    ``vcf_path`` names the file in errors. A reader that streams a VCF checks
+    duplicates over what it holds.
+    """
+    for line in lines:
+        if not line or line.startswith("#"):
+            continue
+        fields = line.rstrip("\n").split("\t")
+        if len(fields) < 10:
+            raise ComparisonError(f"Invalid VCF row in {vcf_path}")
+        chrom, pos_text, _, ref, alt, qual_text, filter_value = fields[:7]
+        format_keys = fields[8].split(":")
+        sample_values = fields[9].split(":")
+        if "GT" not in format_keys:
+            raise ComparisonError(f"VCF row has no GT in {vcf_path}")
+        genotype, depth, gq, gq_source = vcf_genotype_values(format_keys, sample_values)
+        try:
+            pos = int(pos_text)
+            qual = None if qual_text == "." else float(qual_text)
+        except ValueError as exc:
+            raise ComparisonError(f"Invalid POS or QUAL in {vcf_path}") from exc
+        if qual is not None and (not isfinite(qual) or qual < 0):
+            raise ComparisonError(f"Invalid QUAL in {vcf_path}: {qual_text}")
+        yield VariantQuality(
+            sample_id=sample_id,
+            chrom=chrom,
+            pos=pos,
+            ref=ref,
+            alt=alt,
+            filter_value=filter_value,
+            variant_type=classify_variant_type(ref, alt),
+            qual=qual,
+            genotype=genotype,
+            gq=gq,
+            gq_source=gq_source,
+            depth=depth,
+        )
+
+
+def vcf_genotype_values(
+    format_keys: Sequence[str], sample_values: Sequence[str]
+) -> tuple[str, int | None, int | None, str]:
+    """A VCF sample's ``(genotype, depth, gq, gq_source)``, as
+    `iter_vcf_qualities` reads them: GT, then DP, then GQ -- native, or else
+    estimated from GL, or else from PL. ``format_keys`` must hold GT.
+
+    Apart from the line's other checks, so a reader that wants the genotype
+    of only some lines can skip the parsing and the estimates for the rest.
+    """
+    gt_index = format_keys.index("GT")
+    genotype = sample_values[gt_index] if gt_index < len(sample_values) else "."
+    depth = None
+    if "DP" in format_keys:
+        dp_index = format_keys.index("DP")
+        depth = parse_depth(sample_values[dp_index] if dp_index < len(sample_values) else ".")
+    gq = None
+    gq_source = "missing"
+    if "GQ" in format_keys:
+        gq_index = format_keys.index("GQ")
+        gq = parse_gq(sample_values[gq_index] if gq_index < len(sample_values) else ".")
+        if gq is not None:
+            gq_source = "native"
+    if gq is None and "GL" in format_keys:
+        gl_index = format_keys.index("GL")
+        gq = estimate_gq_from_gl(sample_values[gl_index] if gl_index < len(sample_values) else ".")
+        if gq is not None:
+            gq_source = "estimated_from_GL"
+    if gq is None and "PL" in format_keys:
+        pl_index = format_keys.index("PL")
+        gq = estimate_gq_from_pl(sample_values[pl_index] if pl_index < len(sample_values) else ".")
+        if gq is not None:
+            gq_source = "estimated_from_PL"
+    return genotype, depth, gq, gq_source
 
 
 def filter_calls_to_regions(

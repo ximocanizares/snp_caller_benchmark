@@ -350,24 +350,45 @@ def quality_sweep(
             raise ReportingError(f"Inconsistent truth_total values for {caller}.")
         truth_total = truth_totals.pop()
         for threshold in thresholds:
-            tp = len(tp_quals) - bisect.bisect_left(tp_quals, threshold)
-            fp = len(fp_quals) - bisect.bisect_left(fp_quals, threshold)
-            precision = tp / (tp + fp) if tp + fp else 1.0
-            recall = tp / truth_total if truth_total else 0.0
-            denominator = precision + recall
             sweep_rows.append(
-                {
-                    "caller": caller,
-                    "caller_label": caller_label(caller),
-                    "threshold": threshold,
-                    "tp": tp,
-                    "fp": fp,
-                    "precision": precision,
-                    "recall": recall,
-                    "f1": 2 * precision * recall / denominator if denominator else 0.0,
-                }
+                quality_sweep_row(
+                    caller,
+                    threshold,
+                    tp=len(tp_quals) - bisect.bisect_left(tp_quals, threshold),
+                    fp=len(fp_quals) - bisect.bisect_left(fp_quals, threshold),
+                    truth_total=truth_total,
+                )
             )
     return sweep_rows
+
+
+def quality_sweep_row(
+    caller: str,
+    threshold: float,
+    *,
+    tp: int,
+    fp: int,
+    truth_total: int,
+) -> dict[str, object]:
+    """One point of a caller's sweep: the calls at or above ``threshold``.
+
+    The arithmetic of every published sweep row, here once, so the streaming
+    builder, which counts from arrays rather than from records, writes the
+    same floats as ``quality_sweep``.
+    """
+    precision = tp / (tp + fp) if tp + fp else 1.0
+    recall = tp / truth_total if truth_total else 0.0
+    denominator = precision + recall
+    return {
+        "caller": caller,
+        "caller_label": caller_label(caller),
+        "threshold": threshold,
+        "tp": tp,
+        "fp": fp,
+        "precision": precision,
+        "recall": recall,
+        "f1": 2 * precision * recall / denominator if denominator else 0.0,
+    }
 
 
 def quality_sweep_by_run(

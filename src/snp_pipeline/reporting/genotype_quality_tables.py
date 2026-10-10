@@ -37,9 +37,10 @@ And there is no FILTER dimension, because the table has none. The dashboard's
 filter selector still drives the accuracy panels; on these four it is now a
 no-op. It was already a no-op on the study's data -- every one of the 231,372
 ALT-carrying genotypes in its 305 normalized VCFs is PASS -- but that is a
-property of this caller set, not of the design, so `classify_genotypes`
-refuses to build the table from a callset where it stops holding rather than
-letting these panels quietly change meaning.
+property of this caller set, not of the design, so the coverage runner
+(`quality_tables.publish_dashboard_tables`) refuses to build the table from a
+callset where it stops holding rather than letting these panels quietly change
+meaning.
 """
 
 from __future__ import annotations
@@ -92,8 +93,9 @@ DEPTH_PANEL_STATUSES = frozenset({"concordant", "discordant"})
 
 # What the dashboard's PASS filter mode has always kept. Named here because
 # this module is what depends on the filter being a no-op over these
-# genotypes: `classify_genotypes` guards the invariant with this set, and a
-# second spelling of it elsewhere would be a second thing to keep in step.
+# genotypes: `genotype_quality.NonPassAltGenotypes` guards the invariant with
+# this set, and a second spelling of it elsewhere would be a second thing to
+# keep in step.
 PASS_FILTER_VALUES = frozenset({"PASS", "."})
 
 METRIC_CAPS = {"GQ": GQ_HISTOGRAM_CAP, "DP": DP_HISTOGRAM_CAP}

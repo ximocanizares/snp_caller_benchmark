@@ -29,7 +29,7 @@ From the machine configuration (`config/machine.local.yaml`):
 | `references.<name>.fasta` (and `fai`) | every caller and hap.py |
 | `references.<name>.vcfeval_sdf` | hap.py's vcfeval engine; built on the first hap.py run if missing |
 | `datasets.<dataset>.samples.<sample>.confident_bed` | the regions hap.py evaluates in, and the regions called unless the run config names `calling_regions` |
-| `datasets.<dataset>.samples.<sample>.truth_vcf` | the truth hap.py compares with (tabix-indexed) |
+| `datasets.<dataset>.samples.<sample>.truth_vcf` | the truth hap.py compares with, and the quality builder reads genotypes from one contig at a time (bgzipped and tabix-indexed: the builder refuses a multi-contig truth without its `.tbi` or `.csi`) |
 | `datasets.<dataset>.templates.coverage_alignment` | the downsampled alignment of `{sample}`, `{label}` (e.g. `30x`) and `{seed}` |
 | `intervals.<name>` | a pinned BED; `run_coverage_benchmarks.py` checks a sample's `confident_bed` that an interval names against `config/intervals.manifest.yaml` before any hap.py work, and `run_coverage_robustness_callers.py` checks the interval the run config's `calling_regions` names before anything is written (the full-coverage caller runs do not) |
 | `stratification_sources.<name>.index` (and optional `.reference`) | a release of stratification BEDs, by its hap.py-format index, that the run config's `stratification_set` selects strata from ([input_preparation.md](input_preparation.md#stratification-sets)) |
@@ -295,13 +295,123 @@ Options worth knowing:
 - `--jobs` and `--threads-per-job` set the parallel hap.py jobs.
   `--max-total-threads`, `--memory-per-job-gb` and `--max-memory-gb` declare a
   budget, and a request exceeding it is refused; no memory limit is applied to
-  the jobs. `--happy-image` and `--bcftools` name the tools.
+  the jobs.
+- `--quality-jobs` (default: `--jobs`) is how many worker processes the
+  quality builder runs ([below](#how-the-quality-tables-are-built)). Each is
+  counted as 2 threads (Python and the bcftools or tabix it reads) and 1 GB
+  (about twice the 0.5 GB measured over a whole-genome cell of four runs)
+  against `--max-total-threads` and `--max-memory-gb`, apart from hap.py's
+  jobs, which run before it; a request beyond the budget is refused. The run
+  summary records it under `quality_builder`. Neither hap.py nor the builder
+  reserves caller slots: a caller campaign running beside a sitting must
+  leave room for both.
+- `--happy-image`, `--bcftools` and `--tabix` name the tools; `tabix` (htslib
+  1.10 or later, which reads a braced contig name such as `{ctg:1}`) is
+  required by the quality builder.
 - `--machine-config` names the machine configuration; `--tables-dir` and
   `--matrix-output` override the run config's outputs.
 
 A tables directory belongs to the run config that first wrote it: another run
 config aimed at it is refused, since each run rebuilds its tables from its own
 matrix alone. The same holds for a full-coverage query cache directory.
+
+### How the quality tables are built
+
+`quality.tsv` and the five tables made from it are built one run, one cell
+or one contig at a time, so the builder's memory does not grow with the
+matrix: a whole-genome callset is millions of calls a run, and holding every
+run's calls at once, as the builder once did, costs about half a kilobyte a
+call -- terabytes over a matrix of a few hundred whole-genome runs.
+
+1. **A fragment per run.** Each run's PASS calls, normalized into its query
+   analysis BCF, are classified TP or FP against the sample's truth analysis
+   BCF one contig at a time (the truth's keys on that contig are read through
+   its index, `bcftools view -r`), and written to the run's quality fragment
+   (`<cell>/quality/<sample>/<caller>.tsv`) sorted as `quality.tsv` is. The
+   sort holds at most 250,000 calls and spills sorted chunks beside the
+   fragment, merged back in the order they were filled. A fragment is
+   reused while its dependency manifest matches its inputs (the run's VCF and
+   analysis BCF, the truth's, the reference and the confident BED), so a
+   changed input rebuilds only its run's fragment, and only a sample with a
+   stale fragment has its truth analysis BCF checked and its variants counted.
+2. **`quality.tsv`** is the stable k-way merge of every run's fragment in job
+   order (coverage, seed, sample, caller): a call several runs of one caller
+   share keeps that order, exactly as a stable sort of all of them did. The
+   rows are copied as the fragments hold them, and a fragment found unsorted
+   is refused (`QUALITY_FRAGMENT_UNSORTED`). The merge is skipped when the
+   table's dependency manifest already matches every fragment, the selection,
+   the results layout and the run config -- which fix the job order -- so a
+   sitting with no new fragment does not rewrite it.
+3. **The truth, checked whole once.** Before any cell reads genotypes, each
+   sample's truth VCF is read once, whole, in a streaming pass holding one
+   contig's alleles: a malformed record, or an allele repeated on a contig
+   (`Duplicate normalized allele`), is refused as it always was. The check is
+   kept under `quality_cache/truth/` with a dependency manifest on the truth
+   and its index, so it runs once per version of the truth, not per run. A
+   truth of more than one contig without an index is refused
+   (`TRUTH_VCF_INDEX_MISSING`); a single-contig one is read by scanning it.
+4. **A cell at a time.** A cell is the runs sharing a run id, sample and
+   coverage, one per caller: the group the QUAL histograms, sweeps and caller
+   overlap are counted over. The cell's fragments are merged on the allele,
+   which counts the overlap with no table of alleles, and keep one double per
+   call for the QUAL histogram's scale and the sweep's grid; the QUALs are
+   dropped once the cell's rows are made. Then the cell's caller VCFs are read
+   side by side, a contig at a time: one read of the truth's genotypes on that
+   contig (through its index with `tabix`; a contig named with a colon is
+   braced, `{ctg:1}`) serves every caller of the cell, each run's allele
+   statuses there come back from its fragment's byte range for the contig,
+   and only a line whose allele the fragment classified has its GQ and DP
+   parsed. GQ and DP are counted into running sums.
+5. **Kept between sittings.** Each cell's rows of the five tables are
+   written as blocks under `quality_cache/cells/` in the tables directory,
+   with a dependency manifest on the cell's fragments, its caller VCFs, the
+   truth and its index, the overlap table's columns and the builder's
+   version. A sitting rebuilds only the cells whose manifest no longer
+   matches, and writes every table from all the cells' blocks, sorted by key,
+   so the bytes do not depend on which cell was built when, or by which
+   process. A sitting over an unchanged study reuses every fragment, keeps
+   `quality.tsv` and builds no cell.
+
+`--quality-jobs` builds fragments, checks truths and builds cells in that
+many processes. The workers are spawned, not forked, and hand their results
+back in order, at most twice as many in flight as there are workers.
+
+**Disk.** The fragments and `quality.tsv` are both kept, at about 110 bytes a
+call each: `quality.tsv` is the fragments' rows merged, so it is about as large
+as all of them together. Before the merge the builder checks that the
+fragments' size, plus 5%, is free in the tables directory, and refuses with
+`QUALITY_DISK_SPACE_INSUFFICIENT` (naming what is needed and what is free)
+otherwise; the old table is still there until the new one replaces it, and
+the free space already leaves it out. Every table, fragment and cell is
+written beside its target and moved over it when complete, so a failure --
+a refusal halfway, a full disk, a kill -- leaves the previous one as it was.
+Scratch goes beside what it is for, on the same filesystem, never to the
+system's temporary directory: a fragment's sort spills and partial file
+(`.<fragment>.tsv.*`), an analysis BCF's filtered and normalized
+intermediates (`.<name>.analysis_norm.bcf.*`, most of a gigabyte each for a
+whole-genome callset), a table's partial file (`.<table>.tsv.*`) and a cell's
+blocks being written (`quality_cache/cells/.cell-*`). A sitting takes a lock
+on the tables directory (`.quality.lock`) and first removes what a killed one
+left under exactly those names, and nothing else.
+
+**Memory.** What a builder process holds is one run's sort chunk, one cell's
+QUALs (8 bytes a call), or one contig's truth keys or genotypes and each run's
+statuses there -- bounded by the largest contig's variant count, not by the
+number of runs. Over whole-genome September per-sample callsets, each called
+over the sample's confident BED, with the HG002 truth: a cell of four runs
+(FreeBayes, GATK, DeepVariant, and the HG003 truth as a fourth "caller") took
+744 s and peaked at 497 MB, where holding every run had taken 1017 s and
+22.8 GB; the HG003 truth alone as the query, 183 s and 290 MB against 287 s and
+9.9 GB. The builder's own thread time is about 186 s a run. A cell of three
+of those runs (no truth as query) with `--quality-jobs 3` took 590 s, its
+largest process 422 MB, against 1108 s and 18.8 GB; the next sitting over the
+unchanged study took 0.6 s.
+
+The tables are the bytes the in-memory builder wrote:
+`tests/test_coverage_quality_golden.py` rebuilds a synthetic study of 45 runs
+and compares every table with files that builder wrote, and the fragments
+with their digests, with the bcftools, bgzip and tabix versions recorded
+beside them.
 
 ### The results layout
 
@@ -482,7 +592,11 @@ another trio; a run of a sample outside the trio has no `family_role`.
 
 ## The exact-allele quality table by hand
 
-`run_coverage_benchmarks.py` builds `quality.tsv`. For one cell outside it:
+`run_coverage_benchmarks.py` builds `quality.tsv`. For one cell outside it,
+through the same streaming builder (each VCF normalized to an indexed BCF in
+a scratch directory beside the output, each caller's calls classified a
+contig at a time, the table the merge of the callers' fragments in the order
+given):
 
 ```bash
 podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build_quality_table.py \

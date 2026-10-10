@@ -209,9 +209,29 @@ def summarize_caller_overlap(
         else:
             grouped[caller_tuple]["fp_count"] += 1
 
-    rows: list[dict[str, object]] = []
     selected_variant_types = sorted({record.variant_type for record in selected})
     variant_type_label = selected_variant_types[0] if len(selected_variant_types) == 1 else "mixed"
+    return caller_overlap_rows(
+        grouped, present_callers=present_callers, variant_type_label=variant_type_label
+    )
+
+
+def caller_overlap_rows(
+    grouped: dict[tuple[str, ...], dict[str, int]],
+    *,
+    present_callers: Iterable[str],
+    variant_type_label: str,
+) -> list[dict[str, object]]:
+    """The overlap rows of counted intersections, largest first.
+
+    ``grouped`` maps each intersection -- its callers in ``present_callers``
+    order -- to its ``allele_count``, ``tp_count`` and ``fp_count``. Every row
+    has a column per present caller and none for a caller absent from the
+    group. The streaming builder counts intersections from a merge of sorted
+    fragments rather than from records, and its rows are these.
+    """
+    present_callers = tuple(present_callers)
+    rows: list[dict[str, object]] = []
     for callers, counts in grouped.items():
         allele_count = counts["allele_count"]
         row: dict[str, object] = {

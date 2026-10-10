@@ -121,6 +121,14 @@ def test_write_normalized_bcf_builds_indexed_cache(
     ]
     assert output_bcf.exists()
     assert quality_module.normalized_bcf_index_path(output_bcf).exists()
+    # The intermediates go beside the output, on its filesystem, under a name
+    # a sweep of a killed build finds -- not to the system's temporary
+    # directory -- and are gone once it is built.
+    intermediates = [Path(command[command.index("-o") + 1]) for command in commands[:2]]
+    for path in intermediates:
+        assert path.parent.parent == output_bcf.parent
+        assert path.parent.name.startswith(f".{output_bcf.name}.")
+    assert not any(path.parent.exists() for path in intermediates)
 
 
 @pytest.mark.parametrize("qual", [float("nan"), float("inf"), -1.0])

@@ -12,6 +12,7 @@ import random
 import sys
 from collections import defaultdict
 from datetime import datetime, timezone
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -26,7 +27,9 @@ from snp_pipeline.benchmark.quality import (
     NormalizedVariant,
     QualityRecord,
     load_quality_tsv,
+    write_quality_tsv,
 )
+from snp_pipeline.benchmark import quality_stream
 from snp_pipeline.benchmark.run_paths import ResultsLayout, recorded_results_layout
 
 
@@ -524,14 +527,14 @@ def test_quality_table_uses_analysis_bcf_caches(
         query_vcf,
         "##fileformat=VCFv4.2\n"
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG002\n"
-        "chr1\t10\t.\tA\tC\t30\tPASS\t.\tGT:GQ:DP\t0/1:61:22\n"
-        "chr1\t20\t.\tG\tT\t10\tPASS\t.\tGT:GL:DP\t0/1:-3.0,0,-2.0:5\n",
+        "ctg1\t10\t.\tA\tC\t30\tPASS\t.\tGT:GQ:DP\t0/1:61:22\n"
+        "ctg1\t20\t.\tG\tT\t10\tPASS\t.\tGT:GL:DP\t0/1:-3.0,0,-2.0:5\n",
     )
     write_text_file(
         truth_vcf,
         "##fileformat=VCFv4.2\n"
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG002\n"
-        "chr1\t10\t.\tA\tC\t50\tPASS\t.\tGT:GQ:DP\t0/1:99:30\n",
+        "ctg1\t10\t.\tA\tC\t50\tPASS\t.\tGT:GQ:DP\t0/1:99:30\n",
     )
     for path in (reference_fasta, regions_bed):
         write_text_file(path)
@@ -550,26 +553,26 @@ def test_quality_table_uses_analysis_bcf_caches(
         seed,
     )
 
-    def fake_load_normalized_bcf(
+    def fake_iter_normalized_bcf(
         bcf_path: Path,
         *,
         bcftools: str = "bcftools",
-    ) -> list[NormalizedVariant]:
+        region: str | None = None,
+    ) -> Iterator[NormalizedVariant]:
         assert bcftools
         if bcf_path == truth_bcf:
-            return [NormalizedVariant("chr1", 10, "A", "C", 50.0)]
-        if bcf_path == query_bcf:
-            return [
-                NormalizedVariant("chr1", 10, "A", "C", 30.0),
-                NormalizedVariant("chr1", 20, "G", "T", 10.0),
+            variants = [NormalizedVariant("ctg1", 10, "A", "C", 50.0)]
+        elif bcf_path == query_bcf:
+            variants = [
+                NormalizedVariant("ctg1", 10, "A", "C", 30.0),
+                NormalizedVariant("ctg1", 20, "G", "T", 10.0),
             ]
-        raise AssertionError(f"Unexpected normalized BCF path: {bcf_path}")
+        else:
+            raise AssertionError(f"Unexpected normalized BCF path: {bcf_path}")
+        return iter([variant for variant in variants if region in (None, variant.chrom)])
 
-    monkeypatch.setattr(
-        coverage_benchmarks,
-        "load_normalized_bcf",
-        fake_load_normalized_bcf,
-    )
+    for module in (coverage_benchmarks, quality_stream):
+        monkeypatch.setattr(module, "iter_normalized_bcf", fake_iter_normalized_bcf)
     output_path = tmp_path / "tables" / "quality.tsv"
 
     coverage_benchmarks.build_quality_table(
@@ -744,11 +747,13 @@ def write_genotype_quality_fixture(
     callers: tuple[str, ...] = _FIXTURE_CALLERS,
     coverages: tuple[float, ...] = _FIXTURE_COVERAGES,
     variants: int = _FIXTURE_VARIANTS,
+    plan: CoverageBenchmarkPlan = FIXTURE_PLAN,
 ) -> list[QualityRecord]:
     """Truth and caller VCFs whose GQ/DP shapes differ by caller and coverage.
 
     Returns the matching allele-level quality records, which is what the
-    genotype tables are keyed against.
+    genotype tables are keyed against. ``plan`` places them; its samples must
+    hold ``samples``.
     """
     records: list[QualityRecord] = []
     for sample_id in samples:
@@ -761,7 +766,7 @@ def write_genotype_quality_fixture(
                 f"{chrom}\t{pos}\t.\t{ref}\t{alt}\t50\tPASS\t.\tGT:GQ:DP\t0/1:99:40"
             )
         write_text_file(
-            FIXTURE_PLAN.truth_vcf(sample_id),
+            plan.truth_vcf(sample_id),
             "##fileformat=VCFv4.2\n"
             f"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample_id}\n"
             + "\n".join(truth_lines)
@@ -790,7 +795,7 @@ def write_genotype_quality_fixture(
                     )
                     records.append(
                         QualityRecord(
-                            run_id=FIXTURE_PLAN.run_id(sample_id, caller, coverage, seed),
+                            run_id=plan.run_id(sample_id, caller, coverage, seed),
                             caller=caller,
                             sample_id=sample_id,
                             coverage=coverage,
@@ -805,7 +810,7 @@ def write_genotype_quality_fixture(
                         )
                     )
                 write_text_file(
-                    FIXTURE_PLAN.query_vcf(sample_id, caller, coverage, seed),
+                    plan.query_vcf(sample_id, caller, coverage, seed),
                     "##fileformat=VCFv4.2\n"
                     "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t"
                     f"{sample_id}\n"
@@ -813,6 +818,110 @@ def write_genotype_quality_fixture(
                     + "\n",
                 )
     return records
+
+
+def fixture_jobs(records: list[QualityRecord]) -> list:
+    """The runs the fixture's records are of, as the runner's jobs, in the
+    order the records first name them."""
+    seen = dict.fromkeys((record.sample_id, record.caller, record.coverage) for record in records)
+    return [
+        coverage_benchmarks.BenchmarkJob(
+            sample_id=sample_id,
+            caller=caller,
+            coverage=coverage,
+            seed=FIXTURE_LAYOUT.full_coverage_seed,
+        )
+        for sample_id, caller, coverage in seen
+    ]
+
+
+def write_fixture_fragments(records: list[QualityRecord], jobs, plan=FIXTURE_PLAN) -> None:
+    """Each run's quality fragment, where the runner would have written it."""
+    for job in jobs:
+        write_quality_tsv(
+            [
+                record
+                for record in records
+                if (record.sample_id, record.caller, record.coverage)
+                == (job.sample_id, job.caller, job.coverage)
+            ],
+            plan.quality_cache_path(job.sample_id, job.caller, job.coverage, job.seed),
+        )
+
+
+def classify_streamed_genotypes(records: list[QualityRecord], *, plan=FIXTURE_PLAN):
+    """The genotypes the runner's walk classifies for the fixture's runs.
+
+    Each run's fragment is written, and each cell's runs are walked side by
+    side (`genotype_quality.walk_cell_genotypes`), as the runner walks them;
+    the genotypes come back run by run, in run order, each run's as its VCF
+    holds them -- the list the batch walk returned. Also returns the VCFs
+    read, as that walk did.
+    """
+    from snp_pipeline.benchmark.genotype_quality import (  # noqa: PLC0415
+        GenotypeRun,
+        run_genotype_paths,
+        walk_cell_genotypes,
+    )
+    from snp_pipeline.benchmark.quality_stream import TsvQualityFragment  # noqa: PLC0415
+
+    jobs = fixture_jobs(records)
+    write_fixture_fragments(records, jobs, plan)
+    by_run: dict[tuple, list] = {}
+    inputs: set[Path] = set()
+    for (run_id, sample_id, coverage), cell_jobs in coverage_benchmarks.quality_cells(
+        plan, jobs
+    ).items():
+        runs = []
+        for job in cell_jobs:
+            paths = run_genotype_paths(plan, job)
+            if paths is None:
+                continue
+            inputs.update(paths)
+            runs.append(
+                GenotypeRun(
+                    run_id=run_id,
+                    caller=job.caller,
+                    coverage=coverage,
+                    query_vcf=paths[1],
+                    fragment=TsvQualityFragment(
+                        plan.quality_cache_path(job.sample_id, job.caller, job.coverage, job.seed)
+                    ),
+                )
+            )
+        for run in runs:
+            by_run[(run_id, run.caller, sample_id, coverage)] = []
+        if not runs:
+            continue
+        for index, genotype in walk_cell_genotypes(
+            runs, sample_id=sample_id, truth_path=plan.truth_vcf(sample_id)
+        ):
+            by_run[(run_id, runs[index].caller, sample_id, coverage)].append(genotype)
+    genotypes = [genotype for key in sorted(by_run) for genotype in by_run[key]]
+    return genotypes, tuple(sorted(inputs))
+
+
+def streamed_qual_sweep_rows(records: list[QualityRecord], directory: Path) -> list[dict]:
+    """The sweep rows the runner publishes for these records: each cell's
+    fragments written under ``directory``, read in one pass, its rows built
+    (`quality_tables.cell_quality_rows`), cells in key order."""
+    from snp_pipeline.benchmark.quality_stream import read_cell  # noqa: PLC0415
+
+    cells: dict[tuple, dict[str, list[QualityRecord]]] = defaultdict(lambda: defaultdict(list))
+    for record in records:
+        cells[(record.run_id, record.sample_id, record.coverage)][record.caller].append(record)
+    rows = []
+    for index, ((run_id, sample_id, coverage), by_caller) in enumerate(sorted(cells.items())):
+        fragments = []
+        for caller, caller_records in by_caller.items():
+            path = directory / f"cell{index}" / f"{caller}.tsv"
+            write_quality_tsv(caller_records, path)
+            fragments.append((caller, path))
+        cell = read_cell(fragments, run_id=run_id)
+        rows += coverage_benchmarks.cell_quality_rows(
+            cell, run_id_value=run_id, sample_id=sample_id, coverage=coverage
+        ).qual_threshold_sweeps
+    return rows
 
 
 def _fixture_allele(index: int) -> tuple[str, int, str, str]:
@@ -873,7 +982,7 @@ def test_genotype_quality_histogram_fixture_is_not_degenerate(
     """
     monkeypatch.chdir(tmp_path)
     records = write_genotype_quality_fixture()
-    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records, plan=FIXTURE_PLAN)
+    genotypes, _inputs = classify_streamed_genotypes(records)
     rows = coverage_benchmarks.genotype_quality_histogram_rows(genotypes)
 
     gq_by_caller = {
@@ -937,7 +1046,7 @@ def test_genotype_quality_histogram_bins_every_integer(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     records = write_genotype_quality_fixture()
-    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records, plan=FIXTURE_PLAN)
+    genotypes, _inputs = classify_streamed_genotypes(records)
     rows = coverage_benchmarks.genotype_quality_histogram_rows(genotypes)
 
     for row in rows:
@@ -964,7 +1073,7 @@ def test_genotype_quality_histogram_counts_each_genotype_once(
     """Per-bin counts, not cumulative ones, and no overlapping rollup rows."""
     monkeypatch.chdir(tmp_path)
     records = write_genotype_quality_fixture()
-    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records, plan=FIXTURE_PLAN)
+    genotypes, _inputs = classify_streamed_genotypes(records)
     rows = coverage_benchmarks.genotype_quality_histogram_rows(genotypes)
 
     expected_gq = sum(1 for genotype in genotypes if genotype.gq is not None)
@@ -1012,7 +1121,7 @@ def test_genotype_quality_histogram_keeps_gq_and_dp_apart(
             alt="C",
         )
     ]
-    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records, plan=FIXTURE_PLAN)
+    genotypes, _inputs = classify_streamed_genotypes(records)
     rows = coverage_benchmarks.genotype_quality_histogram_rows(genotypes)
 
     assert _histogram_counts(rows, metric="GQ") == {7: 1}
@@ -1069,7 +1178,7 @@ def test_genotype_quality_histogram_overflows_above_the_cap(
             alt="C",
         )
     ]
-    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records, plan=FIXTURE_PLAN)
+    genotypes, _inputs = classify_streamed_genotypes(records)
     rows = coverage_benchmarks.genotype_quality_histogram_rows(genotypes)
 
     by_metric = {row["metric"]: row for row in rows}
@@ -1099,7 +1208,7 @@ def test_genotype_quality_histogram_reproduces_the_coarse_marginals(
     """
     monkeypatch.chdir(tmp_path)
     records = write_genotype_quality_fixture()
-    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records, plan=FIXTURE_PLAN)
+    genotypes, _inputs = classify_streamed_genotypes(records)
     histogram_rows = coverage_benchmarks.genotype_quality_histogram_rows(genotypes)
     summary_rows = coverage_benchmarks.genotype_quality_summary_rows(genotypes)
 
@@ -1155,7 +1264,7 @@ def test_genotype_quality_histogram_labels_each_row_with_its_own_sample(
     """
     monkeypatch.chdir(tmp_path)
     records = write_genotype_quality_fixture()
-    genotypes, _inputs = coverage_benchmarks.classify_genotypes(records, plan=FIXTURE_PLAN)
+    genotypes, _inputs = classify_streamed_genotypes(records)
     rows = coverage_benchmarks.genotype_quality_histogram_rows(genotypes)
 
     published = {genotype.sample_id for genotype in genotypes}
@@ -1168,7 +1277,7 @@ def test_genotype_quality_histogram_labels_each_row_with_its_own_sample(
         assert row["sample_id"] == sample_by_run_id[str(row["run_id"])]
 
 
-def test_published_qual_sweep_table_stays_per_run_and_bounded_by_one() -> None:
+def test_published_qual_sweep_table_stays_per_run_and_bounded_by_one(tmp_path: Path) -> None:
     """The table builder groups by run, so the sweep it publishes is per-run.
 
     The dashboard's live panel used to call ``quality_sweep`` on every seed of
@@ -1198,7 +1307,7 @@ def test_published_qual_sweep_table_stays_per_run_and_bounded_by_one() -> None:
         for index in range(truth_total)
     ]
 
-    rows = coverage_benchmarks.build_qual_sweep_rows(records)
+    rows = streamed_qual_sweep_rows(records, tmp_path)
 
     assert {str(row["run_id"]) for row in rows} == set(runs)
     for row in rows:
@@ -1478,7 +1587,7 @@ def test_the_quality_table_records_the_layout_too(tmp_path: Path, monkeypatch) -
     monkeypatch.chdir(tmp_path)
     plan = fixture_plan(SHARED_LAYOUT)
     output = tmp_path / "tables" / "quality.tsv"
-    coverage_benchmarks.write_quality_tsv([], output)
+    write_quality_tsv([], output)
     coverage_benchmarks.write_dependency_manifest(
         manifest_path=coverage_benchmarks.dependency_manifest_path(output),
         artifact_type="quality_table",
@@ -1605,7 +1714,7 @@ def test_hap_py_and_the_quality_tables_evaluate_in_the_confident_bed_not_the_cal
         return Path("truth.analysis.bcf")
 
     monkeypatch.setattr(coverage_benchmarks, "load_or_build_analysis_bcf", analysis_bcf)
-    monkeypatch.setattr(coverage_benchmarks, "load_normalized_bcf", lambda *_a, **_k: [])
+    monkeypatch.setattr(coverage_benchmarks, "iter_normalized_bcf", lambda *_a, **_k: iter(()))
     with pytest.raises(Stop):
         coverage_benchmarks.build_quality_table(
             plan=plan,
@@ -1758,13 +1867,13 @@ def test_quality_caches_are_reused_whatever_the_spelling_of_their_paths(
         tmp_path / FIXTURE_PLAN.query_vcf(sample_id, caller, coverage, seed),
         "##fileformat=VCFv4.2\n"
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG002\n"
-        "chr1\t10\t.\tA\tC\t30\tPASS\t.\tGT:GQ:DP\t0/1:61:22\n",
+        "ctg1\t10\t.\tA\tC\t30\tPASS\t.\tGT:GQ:DP\t0/1:61:22\n",
     )
     write_text_file(
         tmp_path / FIXTURE_PLAN.truth_vcf(sample_id),
         "##fileformat=VCFv4.2\n"
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG002\n"
-        "chr1\t10\t.\tA\tC\t50\tPASS\t.\tGT:GQ:DP\t0/1:99:30\n",
+        "ctg1\t10\t.\tA\tC\t50\tPASS\t.\tGT:GQ:DP\t0/1:99:30\n",
     )
     for path in (FIXTURE_PLAN.reference_fasta, FIXTURE_PLAN.confident_bed(sample_id)):
         write_text_file(tmp_path / path)
@@ -1772,11 +1881,11 @@ def test_quality_caches_are_reused_whatever_the_spelling_of_their_paths(
     monkeypatch.setattr(
         coverage_benchmarks, "write_normalized_bcf", fake_write_normalized_bcf_factory(builds)
     )
-    monkeypatch.setattr(
-        coverage_benchmarks,
-        "load_normalized_bcf",
-        lambda path, *, bcftools="bcftools": [NormalizedVariant("chr1", 10, "A", "C", 30.0)],
-    )
+    def fake_iter_normalized_bcf(path, *, bcftools="bcftools", region=None):
+        return iter([NormalizedVariant("ctg1", 10, "A", "C", 30.0)])
+
+    for module in (coverage_benchmarks, quality_stream):
+        monkeypatch.setattr(module, "iter_normalized_bcf", fake_iter_normalized_bcf)
 
     def build(plan: CoverageBenchmarkPlan) -> None:
         coverage_benchmarks.build_quality_table(
@@ -2222,13 +2331,13 @@ def test_a_directory_named_run_s_quality_and_genotypes_use_its_own_caches(
         query_vcf,
         "##fileformat=VCFv4.2\n"
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG002\n"
-        "chr1\t10\t.\tA\tC\t30\tPASS\t.\tGT:GQ:DP\t0/1:61:22\n",
+        "ctg1\t10\t.\tA\tC\t30\tPASS\t.\tGT:GQ:DP\t0/1:61:22\n",
     )
     write_text_file(
         plan.truth_vcf(sample_id),
         "##fileformat=VCFv4.2\n"
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG002\n"
-        "chr1\t10\t.\tA\tC\t50\tPASS\t.\tGT:GQ:DP\t0/1:99:30\n",
+        "ctg1\t10\t.\tA\tC\t50\tPASS\t.\tGT:GQ:DP\t0/1:99:30\n",
     )
     for path in (plan.reference_fasta, plan.confident_bed(sample_id)):
         write_text_file(path)
@@ -2236,11 +2345,11 @@ def test_a_directory_named_run_s_quality_and_genotypes_use_its_own_caches(
     monkeypatch.setattr(
         coverage_benchmarks, "write_normalized_bcf", fake_write_normalized_bcf_factory(builds)
     )
-    monkeypatch.setattr(
-        coverage_benchmarks,
-        "load_normalized_bcf",
-        lambda path, *, bcftools="bcftools": [NormalizedVariant("chr1", 10, "A", "C", 30.0)],
-    )
+    def fake_iter_normalized_bcf(path, *, bcftools="bcftools", region=None):
+        return iter([NormalizedVariant("ctg1", 10, "A", "C", 30.0)])
+
+    for module in (coverage_benchmarks, quality_stream):
+        monkeypatch.setattr(module, "iter_normalized_bcf", fake_iter_normalized_bcf)
     output_path = tmp_path / "tables" / "quality.tsv"
 
     coverage_benchmarks.build_quality_table(
@@ -2268,7 +2377,7 @@ def test_a_directory_named_run_s_quality_and_genotypes_use_its_own_caches(
 
 # -- the regions hap.py evaluates inside are the ones the study pinned ---------------
 
-_PINNED_BED = "chr1\t0\t100\nchr2\t10\t20\n"
+_PINNED_BED = "ctg1\t0\t100\nchr2\t10\t20\n"
 
 
 def _machine_pinning(machine, tmp_path: Path, *, sha256: str):
