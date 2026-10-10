@@ -118,8 +118,8 @@ the coverage benchmark runner is what uses them
 
 2. **The set**, a file the study tracks, made from the toolkit's
    [`config/stratification_set.example.yaml`](../config/stratification_set.example.yaml)
-   (`stratification-set-v1`): its `name` (a directory name), the `source` it
-   selects from, `common` selectors for every sample, under `samples` each
+   (`stratification-set-v1`, or `-v2` below): its `name` (a directory name),
+   the `source` it selects from, `common` selectors for every sample, under `samples` each
    sample's own selectors keyed by sample id, and the `pins` file beside it.
    A selector is a `directory` of the index's paths (every stratum under it,
    by whole path components), an exact `id`, an `id_glob` (`fnmatch`,
@@ -128,12 +128,42 @@ the coverage benchmark runner is what uses them
    never applied to it. Every sample a run uses the set for must be listed
    (an empty list for one with only the common strata).
 
+   A `stratification-set-v2` set is a v1 set that may add `sampling`: the
+   strata [region sampling](#sampling-detail-regions) partitions its frame
+   by, keyed by stratum id, each with a `priority` (an integer from 1, unique;
+   1 takes its bases first), required:
+
+   ```yaml
+   schema_version: stratification-set-v2
+   # name, source, common, samples and pins as in v1
+   sampling:
+     <stratum id>: {priority: 1}
+     <stratum id>: {priority: 2}
+   ```
+
+   How many cells a stratum's booster draws is not the set's: it belongs to a
+   draw design, given to the sampler (`--cells-per-draw`) and recorded in its
+   draw set, so two designs can share one set. A sampling stratum must be one
+   every sample of the set gets -- in practice a common one -- because one
+   frame and one draw serve every sample. A stratum the set selects but
+   `sampling` leaves out is reported by hap.py only. `sampling` changes no
+   file and no selection, so it is not pinned: a v1 set rewritten as v2 keeps
+   its pins, and the draws made with it record the set file's sha256 instead.
+   Without `sampling` (or with it `null` or `{}`) a v2 set is a v1 set.
+
    Refused when the set file is read: no such file
    (`STRATIFICATION_SET_MISSING`); a file that is not a mapping, a missing or
    unknown key, another `schema_version`, a `name` that is not a directory
    name, a sample id with whitespace or a comma, and a `pins` that is
    absolute or the set file itself (`STRATIFICATION_SET_INVALID`); and a
-   selector of another shape (`STRATIFICATION_SELECTOR_INVALID`). Refused when
+   selector of another shape (`STRATIFICATION_SELECTOR_INVALID`); `sampling`
+   in a v1 set (`STRATIFICATION_SET_INVALID`); a `sampling` that is not a
+   mapping, a key that is not a stratum id (blank or whitespace), an entry
+   without exactly `priority` (a `cells_per_draw` is refused, pointing to
+   `--cells-per-draw`), a priority that is not an integer from 1, or an entry
+   named `rest`, the partition's remainder
+   (`STRATIFICATION_SAMPLING_INVALID`); and two sampling strata of one priority
+   (`STRATIFICATION_SAMPLING_PRIORITY_DUPLICATE`). Refused when
    it is resolved against the index: a source the machine does not declare
    (`MACHINE_CONFIG_STRATIFICATION_SOURCE_UNKNOWN`), a selector that selects
    nothing (`STRATIFICATION_SELECTOR_MATCHES_NOTHING`, naming it), a stratum
@@ -141,7 +171,9 @@ the coverage benchmark runner is what uses them
    selected id hap.py uses itself (`*`, `CONF`, `TS_contained`,
    `TS_boundary`; `STRATIFICATION_ID_RESERVED`), and a selected id with
    whitespace or any of `, : ; = |`, which hap.py cannot carry intact
-   (`STRATIFICATION_ID_INVALID`).
+   (`STRATIFICATION_ID_INVALID`); and a sampling stratum no selector selects
+   (`STRATIFICATION_SAMPLING_STRATUM_UNSELECTED`) or that some sample of the
+   set does not get (`STRATIFICATION_SAMPLING_STRATUM_NOT_COMMON`).
 
 3. **The pins**, written from the study root, then committed:
 
@@ -152,7 +184,8 @@ the coverage benchmark runner is what uses them
    The pins file (`stratification-pins-v1`) records the set's name, its
    source, the index's sha256 and, for every stratum any sample gets, its
    path, size, sha256 and the samples it applies to; the command prints how
-   many strata the common selectors and each sample get. Run again unchanged,
+   many strata the common selectors and each sample get, and the sampling
+   strata by priority. Run again unchanged,
    it rewrites nothing; a pins file that differs from what the strata give now
    is replaced only with `--force` (`STRATIFICATION_PINS_EXIST`), and one that
    cannot be written is `STRATIFICATION_PINS_UNWRITABLE`. `verify` instead of
@@ -173,6 +206,399 @@ or whose size or sha256 is not the pinned one (`STRATIFICATION_PIN_MISMATCH`);
 and a file that cannot be read (`STRATIFICATION_FILE_UNREADABLE`). A stratum
 whose content changed is a different experiment: restore the file, or re-pin
 deliberately and commit the new pins.
+
+## Sampling detail regions
+
+Per-variant tables cannot cover a whole genome for every run, so they cover a
+sample of it: a *detail region set*, drawn so that what is measured inside it
+generalizes to the whole. `build_region_sample.py` draws such sets
+reproducibly, from seeds and pinned inputs, and writes what a study pins (the
+module is `snp_pipeline.benchmark.region_sampling`).
+
+### Concepts
+
+- **Tiles.** Each selected contig of the reference's `.fai` is cut into tiles
+  of `--window-bp` bases on a grid anchored at 0; the last tile of a contig
+  ends at the contig's end.
+- **Frame.** The bases a sample may come from: the intersection of one or
+  more frame BEDs, minus any exclude BEDs, on the selected contigs. A tile is
+  *eligible* when at least `--min-frame-bp` of its bases (default 1: any
+  overlap) are frame. A tile lying in a gap of the frame is never drawn.
+- **Draws.** For each `--seed`, one
+  `numpy.random.Generator(PCG64(seed)).permutation` of the eligible tiles,
+  listed in `.fai` contig order and then by start. A draw keeps the first
+  `--count` tiles of it, or the first tiles whose frame bases reach
+  `--target-bp`. Its tile BED lists them sorted by `.fai` order, then start.
+- **Nesting.** For one seed, a smaller draw is the start of a larger one: the
+  first N tiles are among the first M. Adding tiles to a study never replaces
+  the ones it has.
+- **Independent draws.** Draws of different seeds are independent samples of
+  one frame, so they may overlap: with n of N tiles each, two draws share
+  about n²/N tiles. The spread between independent draws estimates a single
+  draw's sampling variance without bias; consecutive blocks of one
+  permutation would be negatively correlated. Adding a seed changes no
+  existing draw.
+- **Partition and cells.** The frame is split into disjoint *parts*. With
+  `--strata`, a stratification set whose `sampling` block names strata (see
+  [stratification sets](#stratification-sets)), the stratum of priority 1
+  takes its bases of the frame, each next one what is left of its own, and
+  the frame no sampling stratum claims is `rest`; without `--strata` the
+  whole frame is `rest`. A *cell* is one tile's bases in one part, so a cell
+  lies in the frame, and a tile overlapping several parts is split into
+  several cells. The cells of part h are those of eligible tiles with at
+  least one base in it: N_h of them.
+- **Boosters.** Per draw, each sampling stratum given `--cells-per-draw
+  <id>=<n_h>` with n_h > 0 draws n_h of its cells with a permutation of its
+  own, seeded with `SeedSequence([seed, crc32(stratum id), 1])`: independent
+  of the tile draw, of the other strata and of the other seeds. The last word
+  tags the stream as a booster's: numpy pads entropy with zeros, so without it
+  a stratum id whose crc32 is 0 would replay the tile stream; with it, and
+  seeds below 2^32, no seed and no id can. Adding a booster changes no tile
+  draw. Booster sizes are the draw design's, not the stratification set's.
+- **Inclusion probabilities.** A cell is in a draw when its tile is (with
+  probability f0 = n/N) or its booster picks it (f_h = n_h/N_h), so every
+  cell of part h has π_h = 1 − (1 − f0)(1 − f_h), and every `rest` cell
+  π = f0. Both fractions are the realized ones. With `--target-bp`, n itself
+  is random, so n/N approximates π (its error is O(1/N)). Pooled over
+  independent draws d, a cell of part h has π = 1 − Π_d (1 − π_{h,d}).
+- **Estimation domain.** What a draw estimates over is its sampled cells ∩
+  frame, which its `inclusion.tsv` lists with each cell's part and π. The
+  tile BED holds whole tiles, for browsing and for SSR loci; a tile's bases
+  outside the frame have no π and belong to no estimate. A weighted estimate
+  (overall, or a domain that spans parts) weights each inclusion row's counts
+  by 1/π; one within a part is a plain ratio of its rows' counts; a plain
+  ratio over the tile draw alone reads the rows drawn through their tile
+  (`in_tiles`), whose π is f0. A cell drawn through its tile and its booster
+  is one row, counted once. Each sample's runs read a draw ∩ its confident
+  BED. A tier-1 census a draw is compared against (CI coverage) must be over
+  the same frame: hap.py's whole-genome numbers stratified by the frame BED
+  (and by the sampling strata), not over the whole confident BED.
+- **Variance (planned, for the estimators that read the draws).** The cells
+  of one drawn tile are included together: two cells of one tile in parts h
+  and k have the joint probability π_hk = f0 + (1 − f0) f_h f_k. A bootstrap
+  must therefore resample the tile draw's cells by tile (`tile_start`) and
+  each booster's cells within its stratum. A cell is in through the tile
+  draw or the booster, so the finite-population correction of part h is
+  √(1 − π_h), not √(1 − f_h).
+- **Draw set.** `--draw-set <name>.yaml`, written with the draws, records the
+  design and every file (below). A draw's label, the `region_draw` value its
+  tables carry, is `<draw set name>/d<seed>`, so two draw sets -- a
+  genome-wide one and a denser one of one contig, say -- never share a label.
+- **Allocation.** `count` gives each part's N_h before sizes are chosen;
+  `allocate` turns tier-1 per-stratum rates into the `--cells-per-draw` a
+  target half-width needs.
+- **Legacy interval draws.** `interval` samples whole lines of a BED with
+  Python's `random.Random(seed).sample`, as region sets were drawn before
+  grids, so their provenance is a command that reproduces them.
+
+BEDs may be plain or gzip (or bgzip) everywhere: a file whose first two bytes
+are gzip's magic is read decompressed, whatever its name, and any other as
+plain text, whatever its name. A region file's pin is the sha256 of the file
+as stored.
+
+### Grid draws
+
+```bash
+uv run python ../snp_caller_benchmark/scripts/build_region_sample.py grid \
+  --reference <reference name> \
+  --contig-regex '<regex>' \
+  --window-bp <bases> \
+  --frame-interval <frame interval name> \
+  --seed <seed> --seed <seed> --seed <seed> \
+  --count <tiles> \
+  --name '<prefix>.seed{seed}.n{n}' \
+  --output-dir data/intervals/<draws> \
+  --draw-set config/region_draws/<draw set>.yaml
+```
+
+The reference is `--reference <name>`, a `references` entry of the machine
+configuration whose `.fai` is beside its fasta, or `--fai <path>`. Contigs
+are selected as for [a calling BED](#a-calling-bed-of-whole-contigs), with
+exactly one of `--contigs <name> [<name> ...]` or `--contig-regex`; there is
+no default selection, window, seed, size or name. The frame is one or more
+`--frame-interval <name>` (an interval of the machine configuration) or
+`--frame-bed <path>`, intersected; `--exclude-interval` and `--exclude-bed`
+take bases out. Frame BEDs must be sorted (each contig's intervals together,
+by start; contigs in any order) and must not overlap themselves; exclude
+BEDs may. A frame BED given by path is recorded with the interval name the
+machine configuration gives the same file, when one does. `--machine-config`
+names the machine configuration (default: `SNP_PIPELINE_CONFIG`, then
+`config/machine.local.yaml`); it is read only when a name needs it.
+
+`--seed` is repeated, once per draw, each an integer from 0 to 2^32 − 1;
+`--primary-seed` names the primary draw (default: the first). `--target-bp
+<bases>` instead of `--count` sizes each draw by frame bases. `--name` is
+each draw's tile BED name without `.bed`, a template of `{seed}` (required)
+and `{n}` (the draw's tiles). `--draw-set` is the draw set file; its name
+without `.yaml` is the draw set's name.
+
+### Strata boosters
+
+```bash
+uv run python ../snp_caller_benchmark/scripts/build_region_sample.py count \
+  --reference <reference name> --contigs <contig> <contig> --window-bp <bases> \
+  --frame-interval <frame interval name> \
+  --strata config/stratifications/<set>.yaml
+
+uv run python ../snp_caller_benchmark/scripts/build_region_sample.py grid \
+  --reference <reference name> --contigs <contig> <contig> --window-bp <bases> \
+  --frame-interval <frame interval name> \
+  --seed <seed> --count <tiles> --name '<prefix>.seed{seed}.n{n}' \
+  --strata config/stratifications/<set>.yaml \
+  --cells-per-draw <stratum id>=<cells> --cells-per-draw <stratum id>=<cells> \
+  --cells-name '<prefix>_cells.seed{seed}.{stratum}.n{n}' \
+  --output-dir data/intervals/<draws> \
+  --draw-set config/region_draws/<draw set>.yaml
+```
+
+`count` takes the reference, contig, window, frame and `--strata` options of
+`grid`, writes nothing, and prints a TSV with one row per part (by priority,
+then `rest`): `stratum_id`, `priority` (`NA` for `rest`), `population_cells`
+(N_h), `population_bases`, and the frame's `eligible_tiles` and
+`eligible_frame_bases`.
+
+In `grid`, the set is verified against its pins first, as a runner verifies
+it. When the reference is given by name and the set's stratification source
+declares the `reference` its strata are coordinates of, the two must be the
+same. `--cells-per-draw <id>=<n>`, repeated, sizes a sampling stratum's
+booster; a sampling stratum without one gets none (it still takes its part
+of the frame), and n_h equal to its N_h takes the stratum whole (π_h = 1).
+`--cells-name` names each booster's BED, a template of `{seed}` and
+`{stratum}` (both required; `{stratum}` is the full stratum id) and `{n}`
+(its cells); it is required only when a booster is drawn.
+
+### The inclusion table
+
+Every draw writes `<draw set>.d<seed>.inclusion.tsv` beside its BEDs, with or
+without strata: one row per interval of every sampled cell -- of the drawn
+tiles, in every part including `rest`, and of the boosters -- sorted by
+`.fai` order then start, with the columns `contig`, `start`, `end`,
+`tile_start`, `sampling_stratum`, `in_tiles` and `in_booster` (`true` or
+`false`; at least one is `true`) and `inclusion_probability` (π, as Python
+writes a float). The rows never overlap and never are empty, so a variant's
+position finds its cell, its part and its weight. It is named after the draw
+set, so two designs over one tile draw (with and without boosters, say) keep
+their own tables and share the tile BED.
+
+### Allocating booster cells
+
+```bash
+uv run python ../snp_caller_benchmark/scripts/build_region_sample.py allocate \
+  --accuracy-by-stratum <tables>/accuracy_by_stratum.tsv \
+  --draw-metadata data/intervals/<draws>/<draw set>.d<seed>.inclusion.metadata.json \
+  --metric fnr --variant-type INDEL --filter-mode PASS \
+  --half-width <fraction> --rho <rho> --rho <stratum id>=<rho> \
+  --mw <stratum id>=<mw> \
+  --coverage <coverage>
+```
+
+It reads a tier-1 per-stratum accuracy table (`accuracy-by-stratum-v1`) and
+the inclusion metadata of a draw made with `--strata` (booster sizes at 0 are
+enough), and prints a TSV with one row per sampling stratum. Per stratum,
+over the table's rows that pass the filters (`--variant-type`,
+`--filter-mode`, and optionally `--caller`, `--sample`, `--coverage`,
+`--region-stratum`), pooled -- so without filters, over every caller, sample,
+coverage and run of the table:
+
+- the rate p: `fnr` is fn / (truth_tp + fn), `fdr` is fp / (query_tp + fp).
+  With fewer than `--min-errors` errors (default 5) the observed rate is not
+  used but the upper end of its Wilson interval at `--confidence` -- about
+  3.84/total with no error, near the rule of three -- and `--rate
+  <id>=<p>` gives a prior that always takes precedence; `rate_source` says
+  which (`observed`, `upper_bound`, `prior`). A stratum with no error is never
+  sized as if its rate were exactly 0;
+- the yield per cell y: the stratum's variants of that count per confident
+  base (`stratum_confident_bases`), times its cells' mean frame bases;
+- m_w = Σx²/Σx over the stratum's cells, x a cell's count of the metric's
+  denominator variants: `--mw <id>=<m_w>` (measured), computed from
+  `--cell-counts <tsv>` (columns `stratum_id` and `count`, one row per cell),
+  or by default 1 + y, cells' counts taken as Poisson (`mw_source`);
+- the design effect deff = 1 + (m_w − 1)·ρ, ρ the intra-cell correlation of
+  errors, `--rho <ρ>` for every stratum and `--rho <id>=<ρ>` for one (every
+  sampling stratum needs one);
+- the variants needed V = deff·p(1 − p)·(z/h)², z for `--confidence`
+  (default 0.95) and h the target `--half-width` (a fraction: 0.005 is
+  ±0.5 points), and the cells needed m = ⌈V/y⌉;
+- `cells_per_draw`: 0 when the tiles already give f0·N_h ≥ m cells;
+  otherwise ⌈N_h·(1 − (1 − m/N_h)/(1 − f0))⌉, so that the draw's cells of the
+  stratum, N_h·π_h, reach m; and N_h, a census marked `census true`, when m
+  exceeds `--census-fraction` (default 0.5) of N_h.
+
+`half_width` is what the allocation achieves (0 for a census, which has no
+sampling variance). No finite-population correction is applied, so the other
+half-widths are conservative. The rates are hap.py's for each whole stratum,
+while a sampling stratum's cells exclude higher-priority strata; the two
+differ where strata overlap. One call sizes one metric of one variant type:
+over several metrics, types or coverages, a design needs the largest size,
+which the caller takes. Truth compared with itself has no error, so it gives
+densities, not rates: allocate needs prior rates (`--rate`) until callers'
+tier-1 rates exist. Pass the sizes chosen to `grid` as `--cells-per-draw`.
+
+### Legacy interval draws
+
+```bash
+uv run python ../snp_caller_benchmark/scripts/build_region_sample.py interval \
+  --bed data/intervals/<regions>.bed \
+  --seed <seed> --count <lines> \
+  --name '<regions>.random_{n}.seed{seed}' \
+  --output-dir data/intervals
+```
+
+Per seed, `random.Random(seed).sample(lines, count)` over the BED's interval
+lines (all but blank, `#`, `track` and `browser` lines), written as they are,
+sorted by the input's contig order (first appearance), start, end and line.
+
+### Outputs and metadata
+
+Every BED -- a draw's tiles, a booster's cells, a legacy draw -- has three
+columns (a legacy draw keeps its lines' columns) and a `<name>.metadata.json`
+beside it, of schema `region-sample-v1`; so does each inclusion table
+(`<draw set>.d<seed>.inclusion.metadata.json`). Each records only what its
+file depends on:
+
+- a **tile BED's**: the file's role (`tiles`), sha256 and extent; the `.fai`
+  (its reference name when given by name, path and sha256); the window, the
+  contig selection rule and the count and sha256 of the selected contig list
+  (each name and a newline); every frame and exclude BED (interval name, path,
+  sha256), `--min-frame-bp`, the frame's bases and eligible tiles; the
+  generator and numpy's version; `--count` or `--target-bp`; and the draw:
+  its seed, tiles, tile bases, frame bases, the rank of its last tile in the
+  permutation (n − 1), and f0. No strata and no draw set: adding boosters
+  later rewrites nothing of the tiles;
+- a **cell BED's**: the same design, the stratification set (path, sha256,
+  name, source, its source's reference, pins sha256, sampling priorities),
+  and its stratum: id, priority, BED and sha256, N_h and their bases, and the
+  booster's seed entropy, cells and fraction;
+- an **inclusion table's**: the whole design of the draw -- the draw set's
+  name, the draw's label, its tile BED by name and sha256, f0 -- and, per
+  part in priority order, its stratum's BED, `priority`, `cells_per_draw`,
+  N_h, their bases and Σ bases², the cells its tiles gave, the booster's seed
+  entropy, cells, fraction and BED, and π_h.
+
+A legacy draw's metadata records the input BED and its sha256, the
+generator, Python's version, the seed and the count. Paths in metadata are
+absolute.
+
+The **draw set** (`region-draw-set-v1`), which a study keeps in git, records
+its `name`; the `directory` of its files; the reference (name, `.fai` path,
+sha256); the grid (window, contig selection, contigs' count and sha256,
+tiles); the frame (each BED's interval name, path and sha256, the excludes,
+`min_frame_bp`, the frame's bases and eligible tiles N); the generators and
+numpy's version; the selection; the name templates; the stratification set
+(path, sha256, name, source, reference, pins sha256, sampling priorities);
+per part its priority, `cells_per_draw`, N_h and bases; and per draw
+`d<seed>` its seed, label, tile BED (name, sha256, n), the rank of its last
+tile, f0, inclusion table (name, sha256, rows), cell BEDs (name, sha256,
+cells) and each part's π; and the `primary` draw. Its paths are relative to
+the draw set file.
+
+On stdout, `grid` and `interval` print the `config/intervals.manifest.yaml`
+entry of every BED they wrote, indented to sit under `intervals:`; a summary
+goes to stderr.
+
+Outputs are written as one set: each file goes to a temporary file beside
+its target first, and only when all are written is each renamed into place.
+If a rename fails, the files already replaced are put back and the new ones
+removed. What cannot be undone is a crash of the process or the machine
+between two renames; the next run, which compares every output, says which
+files differ. An output that exists with the same bytes is left alone. A
+BED, an inclusion table, or a metadata file or draw set whose content
+differs is refused, before anything is written, unless `--force` replaces
+it. A metadata file or draw set that differs only in provenance -- input
+paths, the interval names given to inputs, numpy's or Python's version -- is
+rewritten, and the summary says so.
+
+### Verifying a draw set
+
+```bash
+uv run python ../snp_caller_benchmark/scripts/build_region_sample.py verify \
+  --draw-set config/region_draws/<draw set>.yaml
+```
+
+`verify` reads the draw set, checks that every file it pins -- each draw's
+tile BED, cell BEDs and inclusion table, the `.fai`, the frame and exclude
+BEDs and the stratification set -- exists and has its sha256, then draws it
+again from those inputs, in memory, and compares every file and the record.
+In code, `load_draw_set` reads and checks a draw set and `verify_draw_set`
+checks its files; a stage that reads a draw set calls them.
+
+numpy does not promise one permutation across versions. A draw is therefore
+made in the study's environment, its numpy version is recorded, and the
+toolkit's tests hold the streams' first values literally, so a numpy that
+draws differently fails them before it redraws anything. `verify` says which
+numpy drew a set and which redrew it; a redraw that differs is a different
+experiment, pinned deliberately or not at all.
+
+### Refusals
+
+Before anything is written:
+
+- the reference (`CONTIG_BED_FAI_INVALID` for a `.fai` that cannot be read
+  or is malformed, `MACHINE_CONFIG_REFERENCE_UNKNOWN`) and the contig
+  selection (`CONTIG_BED_SELECTION_MISSING`, `CONTIG_BED_CONTIG_UNKNOWN`,
+  `CONTIG_BED_SELECTION_EMPTY`, `CONTIG_BED_REGEX_INVALID`), as for a
+  calling BED;
+- a malformed or unreadable BED (the `STRATIFICATION_BED_*` codes of
+  `load_bed`, a damaged gzip included); a frame BED that is not sorted
+  (`REGION_SAMPLE_BED_UNSORTED`) or whose intervals overlap
+  (`REGION_SAMPLE_BED_OVERLAPPING`); a frame, exclude or stratum BED with a
+  contig the `.fai` lacks (`REGION_SAMPLE_CONTIG_UNKNOWN`) or an interval
+  past a contig's end (`REGION_SAMPLE_INTERVAL_BEYOND_CONTIG`); an interval
+  name the machine does not declare (`MACHINE_CONFIG_INTERVAL_UNKNOWN`);
+- a frame with no eligible tile (`REGION_SAMPLE_FRAME_EMPTY`), more tiles
+  than it has (`REGION_SAMPLE_COUNT_EXCEEDS_FRAME`; for `interval`, more lines
+  than the BED has) or more bases (`REGION_SAMPLE_TARGET_EXCEEDS_FRAME`);
+- a window that is not positive (`REGION_SAMPLE_WINDOW_INVALID`), a count or
+  target below 1 (`REGION_SAMPLE_COUNT_INVALID`), no seed, a seed outside
+  0 to 2^32 − 1, a repeated one, one that is not an integer, or a primary
+  seed that is not one of them (`REGION_SAMPLE_SEEDS_INVALID`);
+- conflicting or missing options (`REGION_SAMPLE_OPTIONS_CONFLICT`): both or
+  neither of `--fai` and `--reference`, of `--count` and `--target-bp`; a name
+  of the machine configuration without one; no frame; `--min-frame-bp`
+  outside 1 to the window; `--cells-per-draw` or `--cells-name` without
+  `--strata`; a booster without `--cells-name`;
+- a booster size that is not `<id>=<integer >= 0>`
+  (`REGION_SAMPLE_CELLS_INVALID`), for a stratum the set does not sample
+  (`REGION_SAMPLE_CELLS_STRATUM_UNKNOWN`), or above its N_h
+  (`REGION_SAMPLE_CELLS_EXCEED_STRATUM`);
+- a name template with another field, without a required one, or that
+  renders something other than a file name, and a draw set file that is not
+  `<name>.yaml` (`REGION_SAMPLE_NAME_INVALID`); two outputs of one name
+  (`REGION_SAMPLE_NAME_COLLISION`);
+- a set without sampling strata (`REGION_SAMPLE_STRATA_WITHOUT_SAMPLING`), a
+  set that does not verify against its pins (the `STRATIFICATION_*` codes),
+  and a stratification source of another reference than the one named
+  (`REGION_SAMPLE_REFERENCE_MISMATCH`);
+- an output whose content differs without `--force`
+  (`REGION_SAMPLE_OUTPUT_EXISTS`), or one that cannot be written
+  (`REGION_SAMPLE_OUTPUT_UNWRITABLE`).
+
+`verify` refuses a draw set that cannot be found (`REGION_DRAW_SET_MISSING`)
+or is of another schema or shape (`REGION_DRAW_SET_INVALID`), files it pins
+that are missing (`REGION_DRAW_SET_FILE_MISSING`) or changed
+(`REGION_DRAW_SET_CHECKSUM_MISMATCH`), each listed, and a redraw that differs
+(`REGION_DRAW_SET_REDRAW_DIFFERS`).
+
+`allocate` refuses options out of range or not finite, a value for a stratum
+the draw does not sample, a stratum without ρ, m_w given twice
+(`REGION_ALLOCATION_OPTIONS_INVALID`); a cell count table it cannot use
+(`REGION_ALLOCATION_CELL_COUNTS_INVALID`); filters that leave no row
+(`REGION_ALLOCATION_NO_ROWS`), a sampling stratum with no row
+(`REGION_ALLOCATION_STRATUM_MISSING`), metadata without sampling strata
+(`REGION_ALLOCATION_NO_STRATA`), metadata of another schema, of another file
+than an inclusion table, or with a malformed partition
+(`REGION_ALLOCATION_METADATA_INVALID`), and a table it cannot read
+(`REGION_ALLOCATION_TABLE_INVALID`, or the accuracy table's own refusal).
+
+### Pinning a draw in a study
+
+A study keeps the commands that drew its regions and the draw set they
+wrote, in git, and pins the BEDs like any other region file: paste each
+printed manifest entry under `intervals:` in `config/intervals.manifest.yaml`
+and declare each file under `intervals.<name>` in the machine configuration.
+The inclusion tables are pinned by the draw set. A draw whose checksum
+changes -- another frame, `.fai`, window, seed, size, set, booster size or
+numpy permutation -- is a different experiment.
 
 ## GIAB regions
 

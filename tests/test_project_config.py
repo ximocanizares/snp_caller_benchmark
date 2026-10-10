@@ -1232,3 +1232,27 @@ def test_check_refuses_a_stratification_source_of_an_undeclared_reference(
     error = capsys.readouterr().err
     assert "ERROR [MACHINE_CONFIG_REFERENCE_UNKNOWN]" in error
     assert "stratification_sources.release_one.reference" in error
+
+
+@pytest.mark.parametrize("name", ["regions.bed.gz", "regions.bed", "regions.bgz"])
+def test_a_gzip_region_file_has_the_extent_of_its_text(tmp_path: Path, name: str) -> None:
+    """A release may ship .bed.gz: its extent is that of the text inside, found by
+    the gzip magic, not the name; its pin is the sha256 of the file as stored."""
+    import gzip
+    import hashlib
+
+    from snp_pipeline.project_config import region_extent, region_pin
+
+    text = "# header\nctgA\t0\t100\nctgA\t200\t250\n\nctgB\t5\t10\n"
+    plain = tmp_path / "plain.bed"
+    plain.write_text(text, encoding="utf-8")
+    packed = tmp_path / name
+    packed.write_bytes(gzip.compress(text.encode("utf-8"), mtime=0))
+
+    assert region_extent(packed) == region_extent(plain) == {
+        "intervals": 3,
+        "contigs": 2,
+        "bases": 155,
+    }
+    assert region_pin(packed)["sha256"] == hashlib.sha256(packed.read_bytes()).hexdigest()
+    assert region_pin(packed)["sha256"] != region_pin(plain)["sha256"]

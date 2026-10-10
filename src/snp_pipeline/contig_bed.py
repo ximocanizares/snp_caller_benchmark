@@ -77,6 +77,20 @@ def parse_fai(text: str, *, source: str) -> list[Contig]:
     return contigs
 
 
+def read_fai(fai: Path) -> list[Contig]:
+    """The contigs of a .fai file, in its order (`parse_fai`); a file that
+    cannot be read is refused with the code of a malformed one."""
+    try:
+        text = Path(fai).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise InputValidationError(
+            f"Unable to read the .fai {fai}: {exc}",
+            code="CONTIG_BED_FAI_INVALID",
+            context={"fai": str(fai)},
+        ) from exc
+    return parse_fai(text, source=str(fai))
+
+
 def select_contigs(
     contigs: Sequence[Contig],
     *,
@@ -163,17 +177,7 @@ def build_contig_bed(
             code="CONTIG_BED_OUTPUT_EXISTS",
             context={"output": str(output)},
         )
-    try:
-        text = fai.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise InputValidationError(
-            f"Unable to read the .fai {fai}: {exc}",
-            code="CONTIG_BED_FAI_INVALID",
-            context={"fai": str(fai)},
-        ) from exc
-    contigs = select_contigs(
-        parse_fai(text, source=str(fai)), source=str(fai), names=names, pattern=pattern
-    )
+    contigs = select_contigs(read_fai(fai), source=str(fai), names=names, pattern=pattern)
     try:
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(contig_bed_text(contigs), encoding="utf-8")

@@ -55,3 +55,16 @@ samples:
 
 # Written by the pin command, beside this file (not this file itself).
 pins: stratification_set.example.pins.tsv
+
+# A stratification-set-v2 set (schema_version: stratification-set-v2) may add
+# the strata region sampling partitions its frame by: each a stratum every
+# sample gets (a common one), with a unique priority (1 takes its bases
+# first). Booster sizes are not here: they are a draw design's, given to
+# build_region_sample.py grid (--cells-per-draw) and recorded in its draw
+# set. Not pinned: it changes no file. See docs/input_preparation.md,
+# "Sampling detail regions".
+#
+# sampling:
+#   homopolymer_ge7: {priority: 1}
+#   tandem_repeats: {priority: 2}
+#   low_mappability: {priority: 3}

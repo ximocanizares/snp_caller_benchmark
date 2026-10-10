@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import gzip
 import json
 from collections import defaultdict
 from dataclasses import dataclass
@@ -11,6 +10,7 @@ from typing import Iterable, Sequence
 import yaml
 
 from snp_pipeline.errors import InputValidationError, StratificationError
+from snp_pipeline.region_io import REGION_READ_ERRORS, is_interval_line, open_region_text
 
 
 @dataclass(frozen=True, order=True)
@@ -22,23 +22,19 @@ class BedInterval:
 
 # How many intervals a refusal that lists uncovered regions names.
 INTERVALS_SHOWN = 3
-
-
-def _open_bed(path: Path):
-    """A BED as text, gzip- or bgzip-compressed when its name ends in .gz."""
-    if path.name.endswith(".gz"):
-        return gzip.open(path, "rt", encoding="utf-8")
-    return path.open(encoding="utf-8")
+# The id `partition_by_priority` gives the frame's bases no stratum claims.
+REST_STRATUM = "rest"
 
 
 def load_bed(path: Path) -> list[BedInterval]:
-    """Every interval of a BED, plain or gzip-compressed (``.gz``)."""
+    """Every interval of a BED, plain or gzip-compressed: its first bytes say
+    which, whatever its name (`region_io.open_region_text`)."""
     path = Path(path)
     intervals: list[BedInterval] = []
     try:
-        with _open_bed(path) as handle:
+        with open_region_text(path) as handle:
             for line_number, line in enumerate(handle, start=1):
-                if not line.strip() or line.startswith(("#", "track", "browser")):
+                if not is_interval_line(line):
                     continue
                 fields = line.rstrip("\r\n").split("\t")
                 if len(fields) < 3:
@@ -67,7 +63,7 @@ def load_bed(path: Path) -> list[BedInterval]:
                         },
                     )
                 intervals.append(BedInterval(fields[0], start, end))
-    except (OSError, EOFError, UnicodeDecodeError) as exc:
+    except REGION_READ_ERRORS as exc:
         raise InputValidationError(
             f"Unable to read BED file {path}: {exc}",
             code="STRATIFICATION_BED_UNREADABLE",
@@ -182,6 +178,45 @@ def uncovered(inner: Iterable[BedInterval], outer: Iterable[BedInterval]) -> lis
 def total_bases(intervals: Iterable[BedInterval]) -> int:
     """How many bases the intervals hold, counted as written (merge first if they overlap)."""
     return sum(interval.end - interval.start for interval in intervals)
+
+
+def partition_by_priority(
+    frame: Iterable[BedInterval],
+    strata: Sequence[tuple[str, Iterable[BedInterval]]],
+    *,
+    rest: str = REST_STRATUM,
+) -> list[tuple[str, list[BedInterval]]]:
+    """The frame split into disjoint parts, one per stratum, then the rest.
+
+    ``strata`` are (id, intervals) pairs in priority order, the first claiming
+    its bases first; they may overlap each other and need not be sorted. A
+    stratum's part is the frame inside it minus every stratum before it; the
+    last part, ``rest``, is the frame no stratum claims. Every base of the
+    frame is in exactly one part, and each part is sorted and merged (by
+    contig name, then start), possibly empty.
+
+    Each step is one intersect and one subtract sweep over what is left of the
+    frame, so the cost is linear in the intervals after the sorts the merges
+    do.
+    """
+    ids = [stratum_id for stratum_id, _ in strata]
+    repeated = sorted({i for i in ids if ids.count(i) > 1})
+    if repeated or rest in ids:
+        raise StratificationError(
+            "A partition needs distinct stratum ids, none of them the remainder's "
+            f"{rest!r}; got {', '.join(ids)}.",
+            code="STRATIFICATION_PARTITION_INVALID",
+            context={"strata": ids, "rest": rest},
+        )
+    remaining = merge_intervals(frame)
+    parts: list[tuple[str, list[BedInterval]]] = []
+    for stratum_id, intervals in strata:
+        part = intersect_intervals(remaining, intervals)
+        if part:
+            remaining = subtract_intervals(remaining, part)
+        parts.append((stratum_id, part))
+    parts.append((rest, remaining))
+    return parts
 
 
 def describe_intervals(intervals: Sequence[BedInterval]) -> str:

@@ -28,6 +28,7 @@ from pathlib import Path, PurePosixPath
 import yaml
 
 from snp_pipeline.errors import InputValidationError, PipelineError
+from snp_pipeline.region_io import open_region_text, region_extent_of_lines
 from snp_pipeline.resources import budget_from_totals, is_memory_gb, is_thread_count
 
 CONFIG_ENV_VAR = "SNP_PIPELINE_CONFIG"
@@ -805,17 +806,12 @@ EXTENT_FIELDS = ("intervals", "contigs", "bases")
 
 def region_extent(path: Path) -> dict[str, int]:
     """How many intervals, contigs and bases a BED covers, as the manifest counts
-    them: every line but blank, ``#``, ``track`` and ``browser`` lines."""
-    intervals = bases = 0
-    contigs: set[str] = set()
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip() or line.startswith(("#", "track", "browser")):
-            continue
-        fields = line.split("\t")
-        intervals += 1
-        contigs.add(fields[0])
-        bases += int(fields[2]) - int(fields[1])
-    return {"intervals": intervals, "contigs": len(contigs), "bases": bases}
+    them: every line but blank, ``#``, ``track`` and ``browser`` lines. A gzip
+    BED, which its first bytes say whatever its name, is counted by its text
+    (`region_io.open_region_text`); its pin stays the sha256 of the file as
+    stored (`region_sha256`)."""
+    with open_region_text(path) as handle:
+        return region_extent_of_lines(handle)
 
 
 def region_sha256(path: Path) -> str:

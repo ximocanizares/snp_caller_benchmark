@@ -1032,3 +1032,183 @@ def test_the_verify_command_reports_the_counts(tmp_path: Path, machine, capsys) 
     assert "common: 3 strata" in out
     assert "sampleA: 5 strata (2 of its own)" in out
     assert "OK: every stratum matches its pin" in out
+
+
+# -- sampling strata (stratification-set-v2) ---------------------------------------------
+
+SAMPLING = {
+    "rep_tandem": {"priority": 2},
+    "rep_homopolymer": {"priority": 1},
+    "map_low": {"priority": 3},
+}
+
+
+def write_v2_set(tmp_path: Path, sampling=None, **overrides) -> Path:
+    mapping = {"schema_version": "stratification-set-v2", **overrides}
+    if sampling is not None:
+        mapping["sampling"] = sampling
+    return write_set(tmp_path, **mapping)
+
+
+def test_a_v1_set_has_no_sampling_strata(tmp_path: Path) -> None:
+    definition = strata.load_stratification_set(write_set(tmp_path))
+
+    assert definition.schema_version == "stratification-set-v1"
+    assert definition.sampling == ()
+
+
+def test_a_v2_set_lists_its_sampling_strata_by_priority(tmp_path: Path) -> None:
+    definition = strata.load_stratification_set(write_v2_set(tmp_path, SAMPLING))
+
+    assert definition.schema_version == "stratification-set-v2"
+    assert definition.sampling == (
+        strata.SamplingStratum("rep_homopolymer", priority=1),
+        strata.SamplingStratum("rep_tandem", priority=2),
+        strata.SamplingStratum("map_low", priority=3),
+    )
+
+
+@pytest.mark.parametrize("sampling", [None, {}])
+def test_a_v2_set_without_sampling_strata_is_a_v1_set(tmp_path: Path, machine, sampling) -> None:
+    set_path = write_v2_set(tmp_path, sampling)
+    if sampling is None:
+        assert "sampling" not in set_path.read_text(encoding="utf-8")
+
+    definition = strata.load_stratification_set(set_path)
+
+    assert definition.sampling == ()
+    strata.pin_stratification_set(set_path, machine)
+
+
+def test_sampling_strata_are_a_key_of_v2_only(tmp_path: Path) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        strata.load_stratification_set(write_set(tmp_path, sampling=SAMPLING))
+
+    assert code_of(raised) == "STRATIFICATION_SET_INVALID"
+    assert "stratification-set-v2" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "sampling",
+    [
+        ["rep_tandem"],
+        "rep_tandem",
+        {"rep_tandem": None},
+        {"rep_tandem": 3},
+        {"rep_tandem": {}},
+        {"rep_tandem": {"weight": 2}},
+        {"rep_tandem": {"priority": 1, "weight": 2}},
+        {"rep_tandem": {"priority": True}},
+        {"rep_tandem": {"priority": 0}},
+        {"rep_tandem": {"priority": "1"}},
+        {"rep_tandem": {"priority": 1.5}},
+        {"rest": {"priority": 1}},
+        {3: {"priority": 1}},
+        {"": {"priority": 1}},
+        {"   ": {"priority": 1}},
+    ],
+)
+def test_a_malformed_sampling_block_is_refused(tmp_path: Path, sampling) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        strata.load_stratification_set(write_v2_set(tmp_path, sampling))
+
+    assert code_of(raised) == "STRATIFICATION_SAMPLING_INVALID"
+    assert "sampling" in str(raised.value)
+
+
+def test_two_sampling_strata_of_one_priority_are_refused(tmp_path: Path) -> None:
+    sampling = {"rep_tandem": {"priority": 2}, "rep_homopolymer": {"priority": 2}}
+
+    with pytest.raises(InputValidationError) as raised:
+        strata.load_stratification_set(write_v2_set(tmp_path, sampling))
+
+    assert code_of(raised) == "STRATIFICATION_SAMPLING_PRIORITY_DUPLICATE"
+    assert "rep_tandem" in str(raised.value) and "rep_homopolymer" in str(raised.value)
+
+
+def test_a_sampling_stratum_the_set_does_not_select_is_refused(tmp_path: Path, machine) -> None:
+    # map_high is in the index, but no selector of the set picks it.
+    set_path = write_v2_set(tmp_path, {"map_high": {"priority": 1}})
+
+    with pytest.raises(InputValidationError) as raised:
+        strata.pin_stratification_set(set_path, machine)
+
+    assert code_of(raised) == "STRATIFICATION_SAMPLING_STRATUM_UNSELECTED"
+    assert "map_high" in str(raised.value)
+
+
+def test_a_sampling_stratum_only_some_samples_get_is_refused(tmp_path: Path, machine) -> None:
+    """One frame and one draw serve every sample, so a sampling stratum must
+    be one every sample gets."""
+    set_path = write_v2_set(tmp_path, {"sampleA_cnv": {"priority": 1}})
+
+    with pytest.raises(InputValidationError) as raised:
+        strata.pin_stratification_set(set_path, machine)
+
+    assert code_of(raised) == "STRATIFICATION_SAMPLING_STRATUM_NOT_COMMON"
+    assert "sampleA_cnv" in str(raised.value) and "sampleB" in str(raised.value)
+
+
+def test_sampling_strata_change_no_pin(tmp_path: Path, machine) -> None:
+    """The sampling block changes no file and no selection: a v1 set's pins
+    stay valid when it becomes v2, and re-pinning writes the same file."""
+    set_path = write_set(tmp_path)
+    strata.pin_stratification_set(set_path, machine)
+    pins_path = set_path.parent / "fixture_set.pins.tsv"
+    before = pins_path.read_text(encoding="utf-8")
+
+    write_v2_set(tmp_path, SAMPLING)
+    verified = strata.load_verified_stratification_set(set_path, machine, samples=None)
+    strata.pin_stratification_set(set_path, machine)
+
+    assert pins_path.read_text(encoding="utf-8") == before
+    assert [s.stratum_id for s in verified.sampling] == ["rep_homopolymer", "rep_tandem", "map_low"]
+    assert verified.stratum_file("rep_tandem") == (
+        tmp_path / "src" / "release" / "Repeats" / "rep_tandem.bed.gz"
+    )
+
+
+def test_a_v2_set_is_verified_against_its_pins_like_a_v1_set(tmp_path: Path, machine) -> None:
+    set_path = write_v2_set(tmp_path, SAMPLING)
+    strata.pin_stratification_set(set_path, machine)
+    bed = tmp_path / "src" / "release" / "Repeats" / "rep_tandem.bed.gz"
+    bed.write_text("ctgA\t0\t1\n", encoding="utf-8")
+
+    with pytest.raises(InputValidationError) as raised:
+        strata.load_verified_stratification_set(set_path, machine, samples=None)
+
+    assert code_of(raised) == "STRATIFICATION_PIN_MISMATCH"
+
+
+def test_the_verify_command_reports_the_sampling_strata(
+    tmp_path: Path, machine, capsys
+) -> None:
+    set_path = write_v2_set(tmp_path, SAMPLING)
+    strata.pin_stratification_set(set_path, machine)
+
+    assert strata.main(["verify", str(set_path), "--machine-config", str(machine.path)]) == 0
+
+    out = capsys.readouterr().out
+    assert "sampling: 3 strata by priority: rep_homopolymer, rep_tandem, map_low" in out
+
+
+def test_booster_sizes_are_not_kept_in_the_set(tmp_path: Path) -> None:
+    """A booster's size is a draw design's, given to the sampler: a set that
+    still carries cells_per_draw is refused, and says where it went."""
+    sampling = {"rep_tandem": {"priority": 1, "cells_per_draw": 40}}
+
+    with pytest.raises(InputValidationError) as raised:
+        strata.load_stratification_set(write_v2_set(tmp_path, sampling))
+
+    assert code_of(raised) == "STRATIFICATION_SAMPLING_INVALID"
+    assert "--cells-per-draw" in str(raised.value)
+
+
+def test_the_pin_command_reports_the_sampling_strata(tmp_path: Path, machine, capsys) -> None:
+    set_path = write_v2_set(tmp_path, SAMPLING)
+
+    assert strata.main(["pin", str(set_path), "--machine-config", str(machine.path)]) == 0
+
+    out = capsys.readouterr().out
+    assert "sampling: 3 strata by priority: rep_homopolymer, rep_tandem, map_low" in out
+    assert "pinned: " in out

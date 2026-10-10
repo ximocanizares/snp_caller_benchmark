@@ -12,7 +12,7 @@ study and is documented there.
 | The development container | [container.md](container.md) |
 | The caller interface: manifests and wrappers | [callers.md](callers.md) |
 | Downloading reference data and the 1000 Genomes CRAMs | [downloads.md](downloads.md) |
-| Preparing inputs: regions, stratification sets, coverage subsamples, regional CRAMs and VCFs | [input_preparation.md](input_preparation.md) |
+| Preparing inputs: regions, stratification sets, sampled detail regions, coverage subsamples, regional CRAMs and VCFs | [input_preparation.md](input_preparation.md) |
 | GIAB coverage benchmark: calling the coverage matrix, hap.py, accuracy tables, per-stratum accuracy, the quality table as Parquet and its TSV export | [giab_coverage_benchmark.md](giab_coverage_benchmark.md) |
 | Running a study's sweep of caller runs: host or container, resume, live runs | [caller_sweeps.md](caller_sweeps.md) |
 | Mendelian consistency of a trio | [mendelian.md](mendelian.md) |
