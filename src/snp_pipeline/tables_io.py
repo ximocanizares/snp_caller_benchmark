@@ -650,18 +650,32 @@ class DatasetFile:
     column again, typed by guessing from the directory names -- a dictionary
     against the files' text, an integer for a sample named ``007`` -- and
     refuse the dataset, or read it changed.
+
+    ``directories``, when given, names each partition level's directory in
+    place of its value (a value whose prefix every file of the dataset
+    shares, say, named by the rest); each is spelt as a value is, and the
+    value stays the column and the record's text.
     """
 
     partition: tuple[tuple[str, str], ...]
     name: str
     source: Path
     fields: tuple[tuple[str, object], ...] = ()
+    directories: tuple[str, ...] | None = None
 
     @property
     def relative_path(self) -> PurePosixPath:
-        return PurePosixPath(
-            *(dataset_path_component(value) for _column, value in self.partition), self.name
+        names = (
+            [value for _column, value in self.partition]
+            if self.directories is None
+            else list(self.directories)
         )
+        if len(names) != len(self.partition):
+            raise ValueError(
+                f"{self.source} names {len(names)} directories for its "
+                f"{len(self.partition)} partition levels"
+            )
+        return PurePosixPath(*(dataset_path_component(name) for name in names), self.name)
 
 
 @dataclass

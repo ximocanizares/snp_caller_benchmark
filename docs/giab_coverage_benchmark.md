@@ -28,15 +28,16 @@ From the machine configuration (`config/machine.local.yaml`):
 | `datasets.<dataset>.reference` | the reference name below |
 | `references.<name>.fasta` (and `fai`) | every caller and hap.py |
 | `references.<name>.vcfeval_sdf` | hap.py's vcfeval engine; built on the first hap.py run if missing |
-| `datasets.<dataset>.samples.<sample>.confident_bed` | the regions hap.py evaluates in, and the regions called unless the run config names `calling_regions` |
+| `datasets.<dataset>.samples.<sample>.confident_bed`, or the field the run config's `regions.confident_field` names (v2) | the sample's **confident BED**: the regions hap.py evaluates in (`-f`), and the regions called unless the run config names calling regions (`regions.calling` in v2, `calling_regions` in v1) |
 | `datasets.<dataset>.samples.<sample>.truth_vcf` | the truth hap.py compares with, and the quality builder reads genotypes from one contig at a time (bgzipped and tabix-indexed: the builder refuses a multi-contig truth without its `.tbi` or `.csi`) |
 | `datasets.<dataset>.templates.coverage_alignment` | the downsampled alignment of `{sample}`, `{label}` (e.g. `30x`) and `{seed}` |
-| `intervals.<name>` | a pinned BED; `run_coverage_benchmarks.py` checks a sample's `confident_bed` that an interval names against `config/intervals.manifest.yaml` before any hap.py work, and `run_coverage_robustness_callers.py` checks the interval the run config's `calling_regions` names before anything is written (the full-coverage caller runs do not) |
-| `stratification_sources.<name>.index` (and optional `.reference`) | a release of stratification BEDs, by its hap.py-format index, that the run config's `stratification_set` selects strata from ([input_preparation.md](input_preparation.md#stratification-sets)) |
+| `intervals.<name>` | a pinned BED; `run_coverage_benchmarks.py` checks a sample's confident BED that an interval names against `config/intervals.manifest.yaml` before any hap.py work, and `run_coverage_robustness_callers.py` checks the interval the run config's calling regions name before anything is written (the full-coverage caller runs do not) |
+| `stratification_sources.<name>.index` (and optional `.reference`) | a release of stratification BEDs, by its hap.py-format index, that the run config's stratification set (`regions.stratification` in v2, `stratification_set` in v1) selects strata from ([input_preparation.md](input_preparation.md#stratification-sets)) |
 
 From the study's run config, made from the toolkit's
 [`config/coverage_benchmark.example.yaml`](../config/coverage_benchmark.example.yaml)
-(`coverage-benchmark-config-v1`): the dataset, samples, callers, the
+(`coverage-benchmark-config-v2`; `coverage-benchmark-config-v1` is still read,
+[below](#run-config-schemas-v1-and-v2)): the dataset, samples, callers, the
 `region_stratum` label, the downsampled coverages and seeds, the
 full-coverage arm's layout (`full_coverage`: its nominal coverage and seed,
 `run_directory`, `query_cache_directory`, and `run_id`), and the outputs
@@ -62,11 +63,12 @@ order, and any other after them by name. Five keys are optional:
   `memory_gb_per_output`, `output_bytes_per_base_per_x`, all four) says how
   `run_coverage_robustness_callers.py` draws missing alignments (below); its
   flags override it, and without either it draws none.
-- `calling_regions` names an interval of the machine configuration's
+- the calling regions (`regions.calling` in v2, `calling_regions` in v1)
+  name an interval of the machine configuration's
   `intervals` -- whole autosomes, say, written with `build_contig_bed.py`
   ([input_preparation.md](input_preparation.md#a-calling-bed-of-whole-contigs))
   -- that every sample is called over by `run_coverage_robustness_callers.py`
-  (below). Left out, each sample is called over its own `confident_bed`. It
+  (below). Left out, each sample is called over its own confident BED. It
   applies only to the downsampled cells that runner writes: the study calls
   its full-coverage arm itself, and must call it over the same interval for
   the two arms to be comparable. Both runners refuse, when resolving the run
@@ -76,13 +78,68 @@ order, and any other after them by name. Five keys are optional:
   of the machine's inputs, `MACHINE_CONFIG_INPUT_MISSING`, usually says so
   first), and one that leaves any sample's confident base outside it, naming
   the uncovered bases (`COVERAGE_BENCHMARK_CALLING_REGIONS_UNCOVERED`): hap.py
-  would count those bases as false negatives. hap.py and the tables do not
-  otherwise read it: `run_coverage_benchmarks.py` always evaluates each sample
-  inside its `confident_bed`.
-- `stratification_set` names a stratification set file, relative to the run
-  config: every hap.py run then gets its sample's strata, and the runner
-  writes `accuracy_by_stratum.tsv` ([below](#per-stratum-accuracy)). Left out
-  (or `null`), hap.py runs without strata and nothing else changes.
+  would count those bases as false negatives. hap.py and the tier-1 tables do
+  not otherwise read it: `run_coverage_benchmarks.py` always evaluates each
+  sample inside its confident BED. Tier 2 reads the detail draws inside it
+  ([below](#detail-draws-tier-2)).
+- the stratification set (`regions.stratification` in v2, `stratification_set` in v1) names a
+  stratification set file, relative to the run config: every hap.py run then
+  gets its sample's strata, and the runner writes `accuracy_by_stratum.tsv`
+  ([below](#per-stratum-accuracy)). Left out (or `null`), hap.py runs without
+  strata and nothing else changes.
+
+### Run config schemas: v1 and v2
+
+`coverage-benchmark-config-v2` gathers the regions of the two tiers in one
+block, and has no top-level `stratification_set` or `calling_regions`
+(refused, so each is named in one place only):
+
+```yaml
+regions:
+  confident_field: confident_bed      # required: the machine dataset's per-sample field
+  calling: <interval>                 # optional: an interval of the machine
+  detail: region_draws/<set>.yaml     # optional: a draw set, relative to the run config
+  detail_stratum: <label>             # with detail, and only with it
+  stratification: stratifications/<set>.yaml   # optional
+```
+
+One rule names the keys: a key ending in `_field` names a per-sample field of
+the machine's dataset (each sample has its own file); any other names one
+thing for every sample -- an interval of the machine (`calling`), a file
+relative to the run config (`detail`, `stratification`) -- or a label
+(`detail_stratum`).
+
+- `confident_field` names the per-sample field of the machine's dataset that
+  hap.py evaluates inside (`-f`): tier 1. A sample without it is refused
+  (`MACHINE_CONFIG_SAMPLE_FIELD_MISSING`, naming the field).
+- `calling` is v1's `calling_regions` ([above](#inputs)), its refusals naming
+  `regions.calling`.
+- `detail` names a draw set of detail regions
+  ([input_preparation.md](input_preparation.md#sampling-detail-regions)), a
+  `.yaml` file relative to the run config: tier 2
+  ([below](#detail-draws-tier-2)). `detail_stratum` is the `region_stratum`
+  its tables carry; it is required with `detail`, refused without it, and
+  refused when it is the tier-1 `region_stratum`.
+- `stratification` is v1's `stratification_set`.
+- `outputs.quality_storage` defaults to `parquet` in v2 (`tsv` in v1): a run
+  config that must reproduce TSV bytes says `tsv`.
+
+A v1 run config is read as before and means the v2 one with
+`confident_field: confident_bed`, no `detail`, its `calling_regions` as
+`calling`, its `stratification_set` as `stratification` and
+`quality_storage: tsv` unless it says otherwise: its plan, commands, tables
+and sidecars do not change.
+
+**Moving a run config from v1 to v2.** Set `schema_version:
+coverage-benchmark-config-v2`; move `calling_regions` to `regions.calling`
+and `stratification_set` to `regions.stratification`; add
+`regions.confident_field: confident_bed`; and **write
+`outputs.quality_storage`**: `tsv` to keep a tables directory a v1 run config
+wrote (v1's default), or `parquet` to switch it deliberately. A v2 run config
+that leaves the key out means `parquet`, and one aimed at a tables directory
+that holds `quality.tsv` is refused before any work by any sitting that builds
+the quality table (`QUALITY_STORAGE_IMPLICIT_SWITCH_REFUSED`): the switch
+would delete that table and every TSV fragment and rebuild them all.
 
 ## Calling the downsampled matrix
 
@@ -108,9 +165,10 @@ uv run python ../snp_caller_benchmark/scripts/run_coverage_robustness_callers.py
   machine configuration (default `config/machine.local.yaml`); a machine
   configuration given as `--config` is refused, naming the right flag.
 - Each manifest's `inputs.intervals_bed`, the regions called, is the
-  interval the run config's `calling_regions` names, or, without it, the
-  sample's `confident_bed`; `inputs.confident_bed` is always the sample's.
-  With `calling_regions`, before an alignment is built or a manifest written:
+  interval the run config's calling regions name, or, without them, the
+  sample's confident BED; `inputs.confident_bed` is always the sample's
+  confident BED (the `regions.confident_field` of a v2 run config). With
+  calling regions, before an alignment is built or a manifest written:
   - the run needs the study's `config/intervals.manifest.yaml` in its working
     directory (`INTERVAL_MANIFEST_MISSING` without it); when it pins the
     interval, a file whose checksum or extent changed is refused
@@ -164,13 +222,13 @@ uv run python ../snp_caller_benchmark/scripts/run_coverage_robustness_callers.py
   missing), or every one with `--force-alignments` -- are grouped by sample
   and seed, and each **single-pass group** is drawn in one read of the
   sample's `source_alignment`: only the reads over the regions called, at a
-  coverage measured over them (the sample's `confident_bed`, or the
-  `calling_regions` interval -- whole contigs, N gaps included, so the target
+  coverage measured over them (the sample's confident BED, or the
+  calling regions' interval -- whole contigs, N gaps included, so the target
   coverage is averaged over all of it), into exactly the files the
   `coverage_alignment` template names. For one seed a lower coverage keeps a
   subset of the reads of a higher one: the 5x of a seed is nested in its 10x,
   and so on. A complete alignment, or one drawn before the single pass
-  (foreign), is reused as always (with `calling_regions`, only if drawn over
+  (foreign), is reused as always (with calling regions, only if drawn over
   them, above).
 - Before any group draws, every refusal comes first, each with its code:
   a cell whose v2 record says it was drawn otherwise
@@ -260,7 +318,7 @@ uv run python ../snp_caller_benchmark/scripts/run_coverage_benchmarks.py \
 ```
 
 For every sample, caller and cell it runs hap.py against the sample's truth
-inside its `confident_bed` (outputs under the cell's `benchmark/` directory),
+inside its confident BED (outputs under the cell's `benchmark/` directory),
 then rebuilds every table from all of them:
 
 | Table (in `outputs.tables_directory`) | Content |
@@ -271,7 +329,8 @@ then rebuilds every table from all of them:
 | `genotype_quality_summary.tsv`, `genotype_quality_histograms.tsv` | GQ and DP summaries |
 | `caller_overlap.tsv` | calls shared between callers |
 | `coverage_benchmark_run_history.tsv`, `coverage_benchmark_run_summary.json` | what each invocation did |
-| `accuracy_by_stratum.tsv` | only with a `stratification_set`: hap.py's `ALL` and `PASS` rows per stratum, from its `extended.csv` ([below](#per-stratum-accuracy)) |
+| `accuracy_by_stratum.tsv` | only with a stratification set (`regions.stratification`, or v1's `stratification_set`): hap.py's `ALL` and `PASS` rows per stratum, from its `extended.csv` ([below](#per-stratum-accuracy)) |
+| `detail/<draw set>/accuracy_detail.tsv`, `detail/<draw set>/accuracy_cells/`, `detail/<draw set>/quality/`, `detail/<draw set>/regions/` | only with a v2 `regions.detail`: hap.py's counts, per cell and summed, the quality rows and the regions of each detail draw ([below](#detail-draws-tier-2)) |
 
 Each table but the run history and run summary has a `.metadata.json`
 sidecar. The benchmark matrix
@@ -286,9 +345,12 @@ Options worth knowing:
   with a full `--skip-happy` run, which reuses every hap.py output and
   rebuilds the tables over the whole run config.
 - `--skip-happy` reuses every hap.py summary and cache and only rebuilds the
-  tables; `--force` reruns hap.py; `--skip-accuracy`, `--skip-quality`,
-  `--force-accuracy`, `--force-quality` and `--force-analysis-cache` do the
-  same per table family.
+  tables; `--force` reruns hap.py (with a detail set, only narrowed by a
+  selection or with `--skip-happy`: `HAPPY_FORCE_WITH_DETAIL_REFUSED`,
+  [below](#detail-draws-tier-2));
+  `--skip-accuracy`, `--skip-quality`, `--force-accuracy`, `--force-quality`
+  and `--force-analysis-cache` do the same per table family, tier 2 included;
+  `--skip-detail` leaves the tier-2 tables as they are.
 - `--sdf-dir` names the vcfeval SDF, overriding the machine configuration's
   `references.<name>.vcfeval_sdf`; `--skip-sdf` and `--force-sdf` control
   building it.
@@ -620,7 +682,7 @@ it too.
 
 ### Per-stratum accuracy
 
-When the run config names a `stratification_set`, every hap.py run is given
+When the run config names a stratification set (`regions.stratification`, or v1's `stratification_set`), every hap.py run is given
 `--stratification` with its sample's strata, and the runner writes
 `accuracy_by_stratum.tsv`. The source, the set, its pins, the `pin` and
 `verify` commands and what each refuses are the toolkit's generic mechanism,
@@ -673,7 +735,7 @@ row per run, stratum, variant type (SNP, INDEL) and filter (`ALL`, `PASS`):
 the columns of `accuracy.tsv`, with `region_stratum` still the run config's
 label for the regions hap.py evaluated in, plus `stratum_id`,
 `stratum_bases` (hap.py's `Subset.Size`) and `stratum_confident_bases`
-(`Subset.IS_CONF.Size`, the stratum's bases inside the `confident_bed`). The
+(`Subset.IS_CONF.Size`, the stratum's bases inside the confident BED). The
 rows are hap.py's `extended.csv` rows whose `Subset` is one of the sample's
 strata, with `Subtype`, `Genotype` and `QQ` `*`, counted by the rules of
 `accuracy.tsv` (`query_tp` is `QUERY.TOTAL - QUERY.FP - QUERY.UNK`). hap.py
@@ -684,7 +746,7 @@ holds no variant. So a stratum is required for each type and filter the `*`
 rows have, and one missing there is refused
 (`HAPPY_EXTENDED_STRATUM_MISSING`); an `extended.csv` without any `*` row is
 refused too (`HAPPY_EXTENDED_WHOLE_MISSING`). Query calls outside the
-`confident_bed` are `UNK`, in the whole and in every stratum that holds them;
+confident BED are `UNK`, in the whole and in every stratum that holds them;
 so where strata partition the confident regions, their `truth_tp`,
 `query_tp`, `fp` and `fn` add up to the run's `accuracy.tsv` row, and their
 `QUERY.TOTAL` need not. Each job's rows are cached as a fragment, under
@@ -711,6 +773,246 @@ v3.3 strata, about 1 GB of gzipped BEDs per sample, which every job reads) at
 the planned `--jobs`; the size of each
 `extended.csv`; and the size of hap.py's annotated output VCF, whose `Regions`
 INFO lists every stratum a record lies in.
+
+### Detail draws (tier 2)
+
+A v2 run config whose `regions.detail` names a draw set
+(`region-draw-set-v1`, written by `build_region_sample.py grid --draw-set`)
+gets a second tier of tables. Tier 1 -- hap.py with `-f` the confident BED
+(and `--stratification` with a set), the analysis BCFs over the confident
+BED, the quality fragments, `accuracy.tsv`, the quality table and the five
+dashboard tables -- is exactly what it is without one: byte for byte the
+tables of the same run config without `detail`. Tier 2 runs neither hap.py
+nor a caller: it restricts what tier 1 stored to each draw.
+
+**The draw axis.** Each draw is labelled `<draw set>/d<seed>`
+(`toy_draws/d42`), as the draw set records it: the `region_draw` column of
+every tier-2 table, as text, unique across draw sets. Run ids do not change:
+a tier-2 row's key is `(run_id, region_draw)`. Each draw set's tables are
+under `detail/<draw set>/` in the tables directory.
+
+**What a draw is for a sample.** `detail/<draw set>/regions/d<seed>/<sample>.tsv`
+lists the draw's segments for the sample, written each sitting where they
+differ (`contig`, `start`, `end`, `tile_start`, `sampling_stratum`,
+`in_tiles`, `in_booster`, `inclusion_probability`, `in_frame`):
+
+- the **domain**: the draw's `inclusion.tsv` rows -- its sampled cells, a
+  cell being a drawn tile's (or a booster's) bases in one sampling stratum,
+  inside the frame -- each with its stratum, how it was drawn and its
+  inclusion probability π. With calling regions (`regions.calling`), the
+  rows are clipped to them (a chromosome's pilot reads the genome-wide draws
+  there), each piece keeping its cell's π, stratum and tile;
+- the **browse** segments: the drawn tiles' bases outside the domain and
+  inside the sample's confident BED (and the calling regions, when given),
+  one segment per tile (`in_frame` false, no stratum, no π). Their calls are
+  listed; they belong to no estimate.
+
+A record belongs to the segment holding its position, the VCF's `POS` (base
+`POS - 1`). What a draw estimates is therefore over **the records whose `POS`
+base lies in the domain** -- for an indel, its anchor base, the base before
+the event: a deletion that starts in one cell and runs into the next counts
+in the first only, so the counts of cells add up; one whose anchor base is
+in a browse segment, or outside every segment, counts nowhere, even where
+it runs into the domain. hap.py writes a truth record and the query record
+it matched on one line when they share a position and on two otherwise
+(alleles normalized differently, an MNP against its SNPs), and the two lines
+may fall in adjacent cells: each side counts in its own cell, so a sum over
+cells is exact, while a single cell's TP may have its truth and its call on
+either side of a boundary.
+
+**When the draw set is checked.** Once per invocation that builds tier 2
+(one that builds the accuracy or the quality tables without `--skip-detail`),
+before any work, hap.py included:
+
+- every file the draw set pins -- each draw's tile BED, booster cell BEDs and
+  inclusion table, the `.fai`, the frame and exclude BEDs and the
+  stratification set file -- present and unchanged
+  (`REGION_DRAW_SET_FILE_MISSING`, `REGION_DRAW_SET_CHECKSUM_MISMATCH`);
+- the `.fai` it was drawn on is the dataset reference's
+  (`DETAIL_REFERENCE_MISMATCH`);
+- its grid and frame, rebuilt from the pinned inputs, are as it records them
+  (`DETAIL_DRAW_SET_INCONSISTENT`: the contig list, the tiles, the frame
+  bases and the eligible tiles), and each draw's tile BED holds as many tiles
+  as recorded, each a whole tile of the grid with at least `min_frame_bp` of
+  frame (`DETAIL_TILE_NOT_ELIGIBLE`). The permutation is not drawn again
+  here; `build_region_sample.py verify` does that;
+- each inclusion table (`DETAIL_INCLUSION_INVALID`) has its columns and
+  values of their types (flags `true` or `false`), as many rows as recorded,
+  sorted and disjoint; each row lies inside the frame and inside its tile,
+  names one of the draw set's sampling strata (`rest` included), has
+  `0 < π <= 1`, and was drawn through its tile, a booster or both, its
+  `in_tiles` saying whether its tile is a drawn one; every drawn tile's
+  frame bases are covered whole by its `in_tiles` rows; and every cell drawn
+  by a booster alone lies in an eligible tile;
+- the frame (inside the calling regions, with them) lies inside every
+  sample's confident BED (`DETAIL_FRAME_OUTSIDE_CONFIDENT`, naming each
+  sample's uncovered bases and first intervals): hap.py counts only there, so
+  a cell outside it would be estimated from counts hap.py never made. Draw a
+  draw set of its own over a frame inside every sample's confident BED:
+  `build_region_sample.py grid` intersects every `--frame-bed` (and
+  `--frame-interval`) it is given, so give it each sample's confident BED
+  beside the frame ([input_preparation.md](input_preparation.md#sampling-detail-regions)).
+  No command writes the intersected frame as a BED of its own.
+
+**hap.py's outputs, as tier 2 needs them.** Tier 2 reads every run's hap.py
+output VCF, `<prefix>.vcf.gz`, with its `.tbi`: **keep both** beside each
+run's `summary.csv` for as long as tier 2 may be rebuilt, and budget their
+size: the VCF holds a line per truth and query record of the run, with
+hap.py's annotations (`BS`, `Regions`, and per side `GT`, `BD`, `BK`, `QQ`,
+`BI`, `BVT`, `BLT`). No whole-genome one has been measured yet: the synthetic
+5M-record VCF measured below, with fewer fields, is 24 MB and its index
+1.6 MB, a lower bound; measure one real run before sizing the disk. Every
+hap.py run also records the `-f` BED it was
+given, `<prefix>.regions.json` (`happy-regions-record-v1`: its path and
+sha256, and the sha256 of the `--stratification` TSV, or null): new metadata
+beside the outputs, which tier 1 does not read. When the accuracy tables are
+built, before any tier-2 work -- before a regions file is written -- every
+selected run is refused, all of them named, that has no VCF or no `.tbi`
+(`HAPPY_VCF_MISSING`), no readable record of its `-f` BED
+(`HAPPY_REGIONS_UNRECORDED`: outputs made before the record existed), or a
+record of another BED than the sample's confident BED now
+(`HAPPY_REGIONS_MISMATCH`): a cell's counts are hap.py's only if hap.py
+evaluated inside the BED the frame was checked against. The remedy is the
+same for all three: run hap.py again for them, with `--force` narrowed by
+`--sample`, `--caller`, `--coverage` and `--seed`.
+
+`--force` over the whole matrix is refused with a draw set
+(`HAPPY_FORCE_WITH_DETAIL_REFUSED`). Its cost is the reason: it would run
+hap.py again over every run -- days on a whole-genome study -- for nothing
+tier 2 needs, since a run whose hap.py outputs change has its tier-2 caches
+rebuilt from them anyway. Narrowed with `--sample`, `--caller`, `--coverage`
+or `--seed`, or with `--skip-happy` (which runs no hap.py), it is allowed.
+
+**`accuracy_detail.tsv`** (`accuracy-detail-v1`). hap.py's output VCF is read
+through each draw's domain with `bcftools query -R`, and each record counted
+by the rules that reproduce `summary.csv` (`benchmark.happy_records`): a side
+counts when its `BVT` is `SNP` or `INDEL`; truth `BD=TP` is `TRUTH.TP` and
+`FN` `TRUTH.FN`; query `TP`, `FP` and `UNK` count in `QUERY.TOTAL`, `FP` in
+`QUERY.FP`, `FP` with `BK=am` in `FP.gt`, `UNK` in `QUERY.UNK`; `PASS`
+counts a query side only on a line whose FILTER is `PASS` or `.`, and a truth
+`TP` on any other line as `TRUTH.FN` (vcfeval carries a matched call's filter
+onto the truth's line); a side decided `N` (a hom-ref truth record, say)
+counts nowhere. Over a whole VCF these counts are its `summary.csv`, every
+column, both types and both filters -- checked on two real hap.py v0.3.12
+runs, one with `--stratification`, that `tests/fixtures/happy_records/make_fixture.sh`
+regenerates. The table has the columns of `accuracy.tsv` plus
+`region_draw`, `scope`, `sampling_stratum`, `domain_cells` and
+`domain_bases`, with `region_stratum` the run config's `detail_stratum`. Per
+run and draw, it has the rows of two **scopes**, each variant type and
+filter, zero counts included:
+
+- `scope` `tile_draw` (`sampling_stratum` `*`): the cells drawn through their
+  tile, every stratum's (`in_tiles`). They share the tile draw's π, f0, so
+  their plain sums are self-weighting estimates of the frame;
+- `scope` `stratum`: each part of the draw set's partition, `rest` included,
+  all its cells however drawn. A stratum's cells share its π, so its sums
+  are self-weighting estimates of the stratum.
+
+`sampling_stratum` is a part of the draw set's **priority partition** of the
+frame (`stratifications.partition_by_priority`), the unit boosters sample;
+it is not one of hap.py's strata, and no tier-1 table is its census. No row
+adds cells of different π: an estimate over several strata weights each cell
+by 1/π, from the cell counts below (plan item 4.1, delivery 2).
+`domain_cells` and `domain_bases` are the scope's cells and bases in the
+sample's domain.
+
+**The cell counts** (`accuracy-detail-cells-v1`). Per run and draw, hap.py's
+counts per cell -- one row per cell, type and filter with a count: the cell's
+`contig`, `tile_start` and `sampling_stratum`, `in_tiles`, `in_booster`,
+`inclusion_probability`, its bases in the sample's domain (`cell_bases`),
+`variant_type`, `filter_mode` and the six counts -- are cached, and published
+as the Parquet dataset `detail/<draw set>/accuracy_cells/` in the tables
+directory: `d<seed>/<caller>/<sample>/<run id>.parquet`, hard links of the
+caches, with its sidecar `accuracy_cells.metadata.json` listing each file
+with its `region_draw` (the full label), `caller`, `sample_id`, `run_id`,
+`coverage` and `seed`; `accuracy_detail.open_accuracy_cells_dataset` opens
+the files asked for, each checked against the sidecar. A cell of the domain
+without a row counts zero: every cell, with its bases, is in the draw's
+regions file for the sample (its `in_frame` segments, summed per `(contig,
+tile_start, sampling_stratum)`). `accuracy_detail.tsv` is the sums of these
+files. Delivery 2 reads only these tables-directory artifacts: the cell
+dataset, the regions files and `accuracy_detail.tsv`.
+
+**The per-draw quality rows** (`quality-detail-parquet-v1`). For each run
+and draw, the rows of the run's tier-1 quality fragment whose position lies
+in the draw's segments for the sample, read through the fragment's per-contig
+access (its Parquet row groups, or the TSV), not classified again, with the
+segment's annotation added: `region_draw`, `sampling_stratum`, `in_tiles`,
+`in_booster`, `inclusion_probability`, `tile_start` and `in_frame`.
+`truth_total` stays the fragment's tier-1 total; a draw's truth counts are
+in `accuracy_detail.tsv`. Each run's rows of each draw are cached as one
+Parquet file, in the fragment's order with its row groups, and the table is
+the dataset `detail/<draw set>/quality/d<seed>/<caller>/<sample>/<run id>.parquet`
+of those files, hard-linked, in plain directories with the partition values
+-- `region_draw` the full label -- as text columns, never hive keys. Its
+sidecar, `detail/<draw set>/quality.metadata.json`, lists the files, draw by
+draw, in job order within a draw; `quality_detail.open_quality_detail_dataset`
+opens the draws, callers and samples asked for, each file checked against
+it (`QUALITY_DETAIL_DATASET_MISSING`, `QUALITY_DETAIL_DATASET_INVALID`). The
+per-draw table is Parquet whatever `outputs.quality_storage` says: TSV
+fragments give the same files byte for byte (17 s a run against 3 s, on the
+synthetic run measured below).
+
+**Caches.** A run's tier-2 caches are under its **fragment cache root** --
+the directory its tier-1 accuracy and quality fragments are under:
+`<results>/coverage_<label>.seed<seed>/` for a downsampled run and for a
+coverage-labelled full-coverage arm, and the run's own directory for a
+directory-named one (`full_coverage.run_id: directory`) -- at
+`<fragment cache root>/detail/<draw set>/d<seed>/<accuracy|quality>/<sample>/<caller>.<regions sha256, first 12>.parquet`.
+The regions' digest in the name keeps apart two run configs that share a
+downsampled cell and read one draw through other confident or calling
+regions. A cache is rebuilt when its source (the fragment, or hap.py's VCF
+and index, by size and mtime), the sha256 of its regions file, its labels,
+its schema or the toolkit's cache version change, or with `--force-quality`
+(`--force-accuracy`); one task per run reads its fragment or VCF once for
+every stale draw, up to `--quality-jobs` at once. A table is not rewritten
+when its caches are the ones it was built from and its sidecar records this
+run config and results layout; its parameters hold every run's labels --
+`run_id`, `caller`, `sample_id`, `coverage`, `seed`, `family_role`,
+`replicate` -- so swapping trio roles relabels its rows without rebuilding
+a cache. A sitting over an unchanged study builds nothing of tier 2.
+
+**What a run config no longer names.** A sitting that builds tier 2 removes
+the tables of every other draw set from `detail/`, and the selected runs'
+caches of other draw sets or of draws its draw set no longer has (with
+their manifests and any scratch beside them); a sitting of a run config that
+names no draw set removes `detail/` and the selected runs' tier-2 caches.
+Nothing else is removed: a sitting with `--skip-detail` (or neither table
+built) leaves tier 2 as it is, and a cache of a draw that is still named,
+read through other regions, stays (it may be another run config's; one no
+run config reads is left to remove by hand). Run configs that share a
+downsampled cell share its caches, tier 1's and tier 2's alike: two of them
+naming different draw sets remove each other's tier-2 caches, which are then
+built again.
+
+**Sidecars and the run summary.** The sidecars of `accuracy_detail.tsv` and
+both datasets record, beside the layout and the run config, `regions` -- the
+confident BED of each sample and the calling regions by sha256; the draw set
+(name, path, sha256), its reference, grid, frame and stratification records;
+and per draw its tile BED, inclusion table and cell BEDs by sha256, its π,
+and each sample's regions file by sha256 -- and `sources`: for every run and
+draw, the sha256 of the fragment or hap.py VCF and of the regions it was
+built from. The run summary records what each sitting did of tier 2:
+`detail: {status: built, draw_set: {name, path, sha256}}`, or
+`status: skipped` (`--skip-detail`, or neither table built) with the draw
+set's name and path; a run config without a draw set records none.
+
+**Measured** (synthetic, 22 contigs of a human-sized genome, 290k frame
+intervals, 5,000 tiles of 10 kb per draw, three draws with two boosted
+strata, about 83k inclusion rows and 93k segments a draw): checking the draw
+set and writing six regions files, 8.3 s and 350 MB; per run, the quality
+rows of the three draws from a 4.5M-row Parquet fragment 3.4 s and 240 MB
+(75k rows and 430 KB a draw), and the counts per cell from a 5M-record hap.py
+VCF 7.4 s and 220 MB, with bcftools' 130 MB (34k cell rows and 200 KB a
+draw); four runs at once take the time of one. 228 runs would take about
+40 min of one process and about 600 MB of caches, as many again hard-linked
+in the tables directory.
+
+**Not yet.** Weighted estimates over strata, bootstrap CIs, the census
+pseudo-draw and `detail_draw_spread.tsv` are the second delivery of plan
+item 4.1: they read the cell dataset, the regions files and the inclusion
+tables, and no tier-2 table above changes for them. The dashboards do not
+read the tier-2 tables yet.
 
 ### A run that is not a coverage sweep
 

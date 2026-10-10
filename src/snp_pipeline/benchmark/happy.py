@@ -19,7 +19,7 @@ from snp_pipeline.errors import ComparisonError
 COUNT_COLUMNS = ("TRUTH.TP", "TRUTH.FN", "QUERY.TOTAL", "QUERY.FP", "QUERY.UNK", "FP.gt")
 
 
-def _accuracy_record(
+def accuracy_record_from_counts(
     counts: dict[str, int],
     *,
     variant_type: str,
@@ -36,7 +36,9 @@ def _accuracy_record(
 
     QUERY.TP is taken as QUERY.TOTAL - QUERY.FP - QUERY.UNK, and genotype
     concordance as QUERY.TP / (QUERY.TP + FP.gt): the rules of every
-    accuracy table, whichever hap.py file the counts come from.
+    accuracy table, whichever hap.py output the counts come from:
+    ``summary.csv``, ``extended.csv``, or its output VCF counted record by
+    record (`happy_records`).
     """
     query_tp = counts["QUERY.TOTAL"] - counts["QUERY.FP"] - counts["QUERY.UNK"]
     genotype_evaluable = query_tp + counts["FP.gt"]
@@ -78,7 +80,7 @@ def load_happy_summary(
             if filter_mode not in selected_filters:
                 continue
             records.append(
-                _accuracy_record(
+                accuracy_record_from_counts(
                     {column: int(row[column]) for column in COUNT_COLUMNS},
                     variant_type=row["Type"],
                     filter_mode=filter_mode,
@@ -213,7 +215,7 @@ def load_happy_extended(
                 return _whole_number(row[column], column=column, path=extended_path, line=line)
 
             found[key] = AccuracyByStratumRecord(
-                accuracy=_accuracy_record(
+                accuracy=accuracy_record_from_counts(
                     {column: number(column) for column in COUNT_COLUMNS},
                     variant_type=row["Type"],
                     filter_mode=row["Filter"],
@@ -394,6 +396,55 @@ def happy_stratification_matches(
         return False
     expected = happy_stratification_identity(stratification, sample_id)
     return _identity_of(recorded) == _identity_of(expected)
+
+
+# -- the regions a hap.py run evaluated inside ------------------------------------------
+
+HAPPY_REGIONS_RECORD_SCHEMA_VERSION = "happy-regions-record-v1"
+
+
+def happy_regions_record_path(prefix: Path) -> Path:
+    """Beside a hap.py output prefix: the record of the BED it was given as
+    ``-f`` (and the stratification TSV, if any)."""
+    return Path(f"{prefix}.regions.json")
+
+
+def happy_regions_record(
+    regions_bed: Path, *, regions_sha256: str, stratification_sha256: str | None = None
+) -> dict[str, object]:
+    """What a hap.py run records of the regions it evaluated inside: its
+    ``-f`` BED by path and sha256, and the sha256 of its ``--stratification``
+    TSV (None without one). New metadata: nothing of tier 1 reads it; a
+    reader of hap.py's records by region (tier 2) checks its ``-f`` against
+    its own regions."""
+    return {
+        "schema_version": HAPPY_REGIONS_RECORD_SCHEMA_VERSION,
+        "regions_bed": {"path": Path(regions_bed).as_posix(), "sha256": regions_sha256},
+        "stratification_tsv": None
+        if stratification_sha256 is None
+        else {"sha256": stratification_sha256},
+    }
+
+
+def write_happy_regions_record(record_path: Path, record: dict[str, object]) -> None:
+    record_path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def recorded_happy_regions_sha256(record_path: Path) -> str | None:
+    """The sha256 of the ``-f`` BED a hap.py run's record names, or None
+    when the record is missing, unreadable or of another schema."""
+    try:
+        record = json.loads(Path(record_path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if (
+        not isinstance(record, dict)
+        or record.get("schema_version") != HAPPY_REGIONS_RECORD_SCHEMA_VERSION
+        or not isinstance(record.get("regions_bed"), dict)
+    ):
+        return None
+    sha256 = record["regions_bed"].get("sha256")
+    return sha256 if isinstance(sha256, str) else None
 
 
 def parse_summary_argument(value: str) -> tuple[str, Path]:

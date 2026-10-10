@@ -638,6 +638,25 @@ def test_calling_regions_is_every_manifest_s_intervals_bed(tmp_path: Path, machi
         }
 
 
+def test_a_v2_confident_field_is_every_manifest_s_confident_bed(tmp_path: Path, machine) -> None:
+    """The BED hap.py evaluates inside is the run config's, in the manifests too:
+    with no calling_regions it is also the one called over."""
+    config = run_config(tmp_path, samples=["HG003"], callers=["gatk"])
+    mapping = yaml.safe_load(config.read_text(encoding="utf-8"))
+    mapping["schema_version"] = "coverage-benchmark-config-v2"
+    mapping["regions"] = {"confident_field": "noinconsistent_bed"}
+    mapping["outputs"]["quality_storage"] = "tsv"
+    config.write_text(yaml.safe_dump(mapping, sort_keys=False), encoding="utf-8")
+
+    assert run_main(config, machine) == 0
+
+    manifests = written_manifests(machine)
+    assert manifests
+    for manifest in manifests.values():
+        assert manifest["inputs"]["confident_bed"] == f"{machine.source_root}/HG003.noinc.bed"
+        assert manifest["inputs"]["intervals_bed"] == f"{machine.source_root}/HG003.noinc.bed"
+
+
 def test_build_manifest_calls_over_the_calling_bed_it_is_given(machine) -> None:
     manifest = RUNNER.build_manifest(
         machine=machine,

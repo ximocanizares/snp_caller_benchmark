@@ -43,7 +43,8 @@ checked. Among the runners, the coverage benchmark
 (`run_coverage_benchmarks.py`) checks the BEDs it reads the same way, before
 any hap.py work, and prints a `NOTE` for a BED no interval names; the coverage
 robustness callers (`run_coverage_robustness_callers.py`) check the interval a
-run config's `calling_regions` names, before anything is written. The
+run config's calling regions name (`regions.calling`, or v1's `calling_regions`),
+before anything is written. The
 repeatability runner and the HipSTR loci build do not (the loci build records
 each BED's sha256), so run `--check` before them. A region file whose checksum
 changes is a different experiment: bump its entry in the same commit as
@@ -78,7 +79,7 @@ without `--force` (`CONTIG_BED_OUTPUT_EXISTS`) are refused before anything is
 written; an output that cannot be written, such as a directory, is refused
 too (`CONTIG_BED_OUTPUT_UNWRITABLE`). The
 same module runs as `python -m snp_pipeline.contig_bed`. A coverage benchmark
-run config calls over it with `calling_regions: <name>`
+run config calls over it with `regions.calling: <name>` (v1: `calling_regions: <name>`)
 ([giab_coverage_benchmark.md](giab_coverage_benchmark.md#inputs)).
 
 ## Stratification sets
@@ -520,7 +521,12 @@ tile BED, cell BEDs and inclusion table, the `.fai`, the frame and exclude
 BEDs and the stratification set -- exists and has its sha256, then draws it
 again from those inputs, in memory, and compares every file and the record.
 In code, `load_draw_set` reads and checks a draw set and `verify_draw_set`
-checks its files; a stage that reads a draw set calls them.
+checks its files; a stage that reads a draw set calls them. The coverage
+runner, given one as a v2 run config's `regions.detail`, also checks it
+against the run's dataset -- its reference, its tiles against the grid, its
+inclusion rows against the frame, and the frame against every sample's
+confident BED -- without redrawing it
+([giab_coverage_benchmark.md](giab_coverage_benchmark.md#detail-draws-tier-2)).
 
 numpy does not promise one permutation across versions. A draw is therefore
 made in the study's environment, its numpy version is recorded, and the

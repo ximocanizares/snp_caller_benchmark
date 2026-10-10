@@ -179,8 +179,11 @@ def build_manifest(
     settings: Mapping[str, Any],
     calling_bed: Path,
     execution_lock: bool = True,
+    confident_bed: Path | None = None,
 ) -> dict[str, object]:
-    """One cell's manifest, calling over ``calling_bed`` (the plan's)."""
+    """One cell's manifest, calling over ``calling_bed`` (the plan's), with
+    ``confident_bed`` the plan's too (the run config's confident field; the
+    sample's ``confident_bed`` when not given)."""
     label = coverage_label(coverage)
     reads_alignment = alignment_path(machine, dataset, sample_id, coverage, seed)
     machine_dataset = machine.dataset(dataset)
@@ -213,7 +216,9 @@ def build_manifest(
             "intervals_bed": str(calling_bed),
             "truth_vcf": str(sample["truth_vcf"]),
             "truth_vcf_tbi": f'{sample["truth_vcf"]}.tbi',
-            "confident_bed": str(sample["confident_bed"]),
+            "confident_bed": str(
+                sample["confident_bed"] if confident_bed is None else confident_bed
+            ),
         },
         "resources": {
             "threads": threads,
@@ -248,6 +253,7 @@ def write_jobs(
     caller_settings: Mapping[str, Mapping[str, Any]],
     calling_beds: Mapping[str, Path],
     execution_lock: bool = True,
+    confident_beds: Mapping[str, Path] | None = None,
 ) -> list[CallerJob]:
     jobs: list[CallerJob] = []
     for coverage in coverages:
@@ -271,6 +277,7 @@ def write_jobs(
                         settings=caller_settings[caller],
                         execution_lock=execution_lock,
                         calling_bed=calling_beds[sample_id],
+                        confident_bed=None if confident_beds is None else confident_beds[sample_id],
                     )
                     manifest_path.parent.mkdir(parents=True, exist_ok=True)
                     manifest_path.write_text(
@@ -367,6 +374,9 @@ class Selection:
     calling_beds: Mapping[str, Path]
     # The run config's calling_regions, or None when it names none.
     calling_regions: str | None = None
+    # Per sample, the BED hap.py evaluates inside (the plan's confident_bed:
+    # the run config's regions.confident_field in v2).
+    confident_beds: Mapping[str, Path] | None = None
 
 
 def resolve_selection(
@@ -408,6 +418,7 @@ def resolve_selection(
         caller_settings=resolve_caller_settings(config, selected_callers),
         calling_beds={sample_id: plan.calling_bed(sample_id) for sample_id in selected_samples},
         calling_regions=config.calling_regions,
+        confident_beds={sample_id: plan.confident_bed(sample_id) for sample_id in selected_samples},
     )
 
 
@@ -780,6 +791,7 @@ def main(argv: list[str] | None = None) -> int:
         threads=args.threads,
         caller_settings=selection.caller_settings,
         calling_beds=selection.calling_beds,
+        confident_beds=selection.confident_beds,
     )
     print(f"Prepared {len(jobs)} caller jobs.", flush=True)
     if args.manifests_only:

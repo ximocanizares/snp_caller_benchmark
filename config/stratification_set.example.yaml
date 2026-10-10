@@ -2,8 +2,9 @@
 # for each sample of a study's coverage benchmark.
 #
 # Example only. A study writes its own, tracks it in its config/, and names it
-# from its coverage benchmark run config (stratification_set:). No path to data
-# appears here: the release is the machine configuration's, declared under
+# from its coverage benchmark run config (regions.stratification:, or a v1
+# run config's stratification_set:). No path to data appears here: the
+# release is the machine configuration's, declared under
 # stratification_sources by the name `source` gives below, as a hap.py-format
 # index -- one line per stratum, <id><TAB><path relative to the index>.
 #

@@ -70,6 +70,8 @@ RESULTS_LAYOUT_SCHEMA_VERSION = "results-layout-v2"
 RESULTS_LAYOUT_SCHEMA_VERSION_V1 = "results-layout-v1"
 # The sidecar key a published table records its layout under.
 RESULTS_LAYOUT_KEY = "results_layout"
+# How many hex digits of its regions' sha256 a tier-2 cache's name carries.
+DETAIL_CACHE_SHA_DIGITS = 12
 # The command a reader names when a table records no layout.
 RECORD_LAYOUT_COMMAND = (
     "run_coverage_benchmarks.py --config <the study's coverage benchmark run config> "
@@ -619,6 +621,10 @@ class RunPaths:
     def happy_extended_csv(self, caller: str) -> Path:
         return Path(f"{self.happy_prefix(caller)}.extended.csv")
 
+    def happy_vcf(self, caller: str) -> Path:
+        """hap.py's annotated output VCF (bgzipped, with its .tbi)."""
+        return Path(f"{self.happy_prefix(caller)}.vcf.gz")
+
     # -- caches ---------------------------------------------------------
 
     def fragment_cache_root(self, caller: str) -> Path:
@@ -651,6 +657,40 @@ class RunPaths:
         config that keeps its quality table as Parquet."""
         return (
             self.fragment_cache_root(caller) / "quality" / self.sample_id / f"{caller}{suffix}"
+        )
+
+    def detail_cache_root(self, caller: str) -> Path:
+        """Where the run's tier-2 caches go: ``detail/`` under its fragment
+        cache root (`fragment_cache_root`)."""
+        return self.fragment_cache_root(caller) / "detail"
+
+    def detail_fragment(
+        self, caller: str, region_draw: str, kind: str, regions_sha256: str
+    ) -> Path:
+        """The run's tier-2 cache of one detail draw: ``kind`` is ``quality``
+        (its calls inside the draw) or ``accuracy`` (hap.py's counts per
+        sampled cell). Under ``detail/<draw set>/d<seed>/`` -- the draw's
+        label (`region_sampling.region_draw_label`) -- beside the run's tier-1
+        fragments, so two draw sets never share a file; named
+        ``<caller>.<first 12 hex digits of the regions' sha256>.parquet``, so
+        two run configs reading one draw through other regions (other
+        confident or calling regions) never share one either."""
+        parts = region_draw.split("/")
+        if len(parts) != 2 or any(part in {"", ".", ".."} for part in parts):
+            raise InputValidationError(
+                f"{region_draw!r} is not a region draw label (<draw set>/d<seed>).",
+                code="REGION_DRAW_LABEL_INVALID",
+                context={"region_draw": region_draw},
+            )
+        digits = regions_sha256[:DETAIL_CACHE_SHA_DIGITS]
+        if len(digits) != DETAIL_CACHE_SHA_DIGITS or digits.strip("0123456789abcdef"):
+            raise ValueError(f"{regions_sha256!r} is not a sha256")
+        return (
+            self.detail_cache_root(caller)
+            / Path(*parts)
+            / kind
+            / self.sample_id
+            / f"{caller}.{digits}.parquet"
         )
 
     def query_analysis_bcf(self, caller: str) -> Path:

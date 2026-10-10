@@ -23,6 +23,21 @@ A run config that names a ``stratification_set`` has every hap.py run given
 hap.py's extended.csv written to a table of their own,
 ``accuracy_by_stratum.tsv``. Without one, nothing of that exists: the commands
 and every other table are what they are without the key.
+
+A ``coverage-benchmark-config-v2`` run config may name a draw set of detail
+regions (``regions.detail``): tier 2. Every table above is tier 1, made as it
+is without one. Tier 2 runs neither hap.py nor a caller: for each draw it
+restricts what tier 1 stored -- hap.py's output VCF, counted per sampled cell
+into the dataset ``detail/<draw set>/accuracy_cells/`` and summed into
+``detail/<draw set>/accuracy_detail.tsv``, and each run's quality fragment,
+whose rows inside the draw become the Parquet dataset
+``detail/<draw set>/quality/`` -- with a cache per run and draw, so a sitting
+redoes only what changed (`benchmark.detail_regions`,
+`benchmark.detail_builds`, `benchmark.accuracy_detail`,
+`benchmark.quality_detail`). Every hap.py run records the ``-f`` BED it was
+given (``<prefix>.regions.json``), which tier 2 checks. ``--force`` over the
+whole matrix is refused with a draw set; narrowed to some runs, or with
+``--skip-happy``, it is not.
 """
 from __future__ import annotations
 
@@ -60,14 +75,47 @@ from snp_pipeline.benchmark.accuracy import (
     load_accuracy_tsv,
     write_accuracy_tsv,
 )
+from snp_pipeline.benchmark.accuracy_detail import (
+    ACCURACY_CELLS_DATASET,
+    ACCURACY_CELLS_SCHEMA_VERSION,
+    ACCURACY_DETAIL_SCHEMA_VERSION,
+    ACCURACY_DETAIL_TABLE_NAME,
+    accuracy_detail_records,
+    read_accuracy_cells,
+    write_accuracy_cells,
+    write_accuracy_detail_tsv,
+)
+from snp_pipeline.benchmark.dependency_manifest import (
+    RUN_CONFIG_KEY,
+    cache_key,
+    dependency_manifest_is_fresh,
+    dependency_manifest_path,
+    write_dependency_manifest,
+)
 from snp_pipeline.benchmark.coverage_benchmark_config import (
+    CONFIG_V2_SCHEMA_VERSION,
     QUALITY_STORAGE_PARQUET,
     QUALITY_STORAGE_TSV,
     QUALITY_STORAGES,
     CoverageBenchmarkPlan,
+    attach_detail,
     attach_stratification,
     load_coverage_benchmark_config,
     resolve_coverage_benchmark_plan,
+)
+from snp_pipeline.benchmark.detail_builds import (
+    DetailRun,
+    detail_tables_directory,
+    detail_units,
+    plan_builds,
+    publish_draw_dataset,
+    records_owner,
+    remove_detail_tables,
+    remove_stale_detail_caches,
+    run_detail_builds,
+    table_extra,
+    table_parameters,
+    write_detail_regions,
 )
 # The genotype tables' pieces, imported by the names the runner's readers and
 # tests have always found them under here.
@@ -88,15 +136,20 @@ from snp_pipeline.benchmark.happy import (
     HappyStratificationFile,
     happy_stratification_file,
     happy_stratification_matches,
+    happy_regions_record,
+    happy_regions_record_path,
     happy_stratification_record,
     happy_stratification_record_path,
+    recorded_happy_regions_sha256,
     happy_stratification_strata_sha256,
     load_happy_extended,
     load_happy_summary,
     write_happy_stratification_file,
+    write_happy_regions_record,
     write_happy_stratification_record,
 )
 from snp_pipeline.benchmark.quality import (
+    QUALITY_SCHEMA_VERSION,
     DP_HISTOGRAM_CAP as DP_HISTOGRAM_CAP,
     GQ_HISTOGRAM_CAP as GQ_HISTOGRAM_CAP,
     iter_normalized_bcf,
@@ -117,6 +170,13 @@ from snp_pipeline.benchmark.quality_parquet import (
     read_quality_export,
     stale_quality_export,
 )
+from snp_pipeline.benchmark.quality_detail import (
+    QUALITY_DETAIL_DATASET,
+    QUALITY_DETAIL_SCHEMA_VERSION,
+    write_quality_detail,
+)
+from snp_pipeline.benchmark.region_sampling import draw_set_name_of
+from snp_pipeline.benchmark.stratification_set import file_sha256
 from snp_pipeline.benchmark.quality_stream import (
     classify_quality_stream,
     count_variant_types,
@@ -171,7 +231,6 @@ from snp_pipeline.reporting.genotype_quality_tables import (
     GENOTYPE_QUALITY_HISTOGRAM_SCHEMA_VERSION as GENOTYPE_QUALITY_HISTOGRAM_SCHEMA_VERSION,
 )
 from snp_pipeline.tables_io import (
-    DATASET_KEY,
     RowSpool,
     dataset_targets,
     limit_arrow_threads,
@@ -193,7 +252,6 @@ RTG_BIN = "/opt/hap.py/libexec/rtg-tools-install/rtg"
 DEFAULT_HAPPY_IMAGE = "docker.io/jmcdani20/hap.py:v0.3.12"
 # Where hap.py's container sees the working directory.
 WORKSPACE_MOUNT = "/workspace"
-DEPENDENCY_MANIFEST_SCHEMA_VERSION = "giab-dependency-manifest-v1"
 RUN_SUMMARY_SCHEMA_VERSION = "giab-coverage-benchmark-run-summary-v1"
 ACCURACY_BY_STRATUM_TABLE_NAME = "accuracy_by_stratum.tsv"
 # How many refused jobs a refusal names.
@@ -258,96 +316,6 @@ class ResourceBudget:
 # writer laid it down.
 
 
-def dependency_manifest_path(output_path: Path) -> Path:
-    return Path(f"{output_path}.metadata.json")
-
-
-def cache_key(path: Path) -> str:
-    """How a dependency manifest names a path: one spelling per file.
-
-    Relative to the workspace (the working directory) when the path is inside
-    it, absolute otherwise -- normalized lexically, so `results/x`,
-    `<workspace>/results/x` and `results/../results/x` are one key, and a
-    machine configuration that switches relative roots for absolute ones
-    reuses every cache. Symbolic links are not followed: a study that reaches
-    its data through a link keeps its keys when the link is repointed, and a
-    study whose paths were always relative keeps the keys it has.
-    """
-    workspace = os.path.abspath(Path.cwd())
-    absolute = os.path.abspath(path)
-    relative = Path(os.path.relpath(absolute, workspace))
-    if relative.parts and relative.parts[0] == os.pardir:
-        return Path(absolute).as_posix()
-    return relative.as_posix()
-
-
-def file_fingerprint(path: Path) -> dict[str, object]:
-    stat = path.stat()
-    return {
-        "path": cache_key(path),
-        "size_bytes": stat.st_size,
-        "mtime_ns": stat.st_mtime_ns,
-    }
-
-
-def _fingerprints_by_path(paths: Iterable[Path]) -> dict[str, dict[str, object]]:
-    return {cache_key(path): file_fingerprint(path) for path in paths}
-
-
-def _manifest_entries_match(
-    current: dict[str, dict[str, object]],
-    recorded: dict[str, object] | None,
-) -> bool:
-    if not isinstance(recorded, dict) or set(current) != set(recorded):
-        return False
-    return all(recorded[path] == fingerprint for path, fingerprint in current.items())
-
-
-def write_dependency_manifest(
-    *,
-    manifest_path: Path,
-    artifact_type: str,
-    inputs: Iterable[Path],
-    outputs: Iterable[Path],
-    parameters: dict[str, object],
-    command: list[str],
-    tool_versions: dict[str, str | None] | None = None,
-    results_layout: ResultsLayout | None = None,
-    run_config: Path | None = None,
-    dataset: dict[str, object] | None = None,
-) -> None:
-    """Record what an artifact was built from.
-
-    ``results_layout`` is recorded on the tables whose rows name runs, so that
-    a reader can locate those runs without the run config (see
-    `run_paths.recorded_results_layout`). ``run_config`` is recorded on the
-    same tables, so that the directory they are in says which run config owns
-    it even without its run summary (`refuse_tables_of_another_run_config`).
-    ``dataset`` is the record of a dataset's files
-    (`quality_parquet.quality_dataset_record`), on the sidecar of one.
-    """
-    manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    manifest = {
-        "schema_version": DEPENDENCY_MANIFEST_SCHEMA_VERSION,
-        "artifact_type": artifact_type,
-        "inputs": _fingerprints_by_path(inputs),
-        "outputs": _fingerprints_by_path(outputs),
-        "parameters": parameters,
-        "command": command,
-        "tool_versions": tool_versions or {},
-    }
-    if results_layout is not None:
-        manifest[RESULTS_LAYOUT_KEY] = results_layout.as_record()
-    if run_config is not None:
-        manifest[RUN_CONFIG_KEY] = {"path": cache_key(run_config)}
-    if dataset is not None:
-        manifest[DATASET_KEY] = dataset
-    manifest_path.write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-
-
 def write_dict_tsv(
     rows: Iterable[dict[str, object]],
     output_path: Path,
@@ -403,7 +371,13 @@ def write_run_summary(
     run_config: Path | None = None,
     results_layout: ResultsLayout | None = None,
     quality_jobs: int | None = None,
+    detail: Mapping[str, object] | None = None,
 ) -> None:
+    """Append the sitting to the run history, and write it as the run
+    summary: with ``detail``, what it did of tier 2 -- ``status`` ``built``
+    or ``skipped`` (``--skip-detail``, or neither table built) and the draw
+    set -- in the summary only; a run config without a draw set records
+    none."""
     history_path = tables_dir / "coverage_benchmark_run_history.tsv"
     previous_duration = latest_success_duration(history_path)
     row = {
@@ -453,6 +427,9 @@ def write_run_summary(
         }
     if results_layout is not None:
         summary[RESULTS_LAYOUT_KEY] = results_layout.as_record()
+    if detail is not None:
+        # In the summary only, like the quality builder below.
+        summary["detail"] = dict(detail)
     if quality_jobs is not None:
         # In the summary only: the history's columns are fixed by its header.
         summary["quality_builder"] = {
@@ -469,8 +446,6 @@ def write_run_summary(
 
 
 RUN_SUMMARY_NAME = "coverage_benchmark_run_summary.json"
-# The key the run summary and the table sidecars record their run config under.
-RUN_CONFIG_KEY = "run_config"
 # What records the owner of a tables directory: its run summary, and the
 # sidecars of the tables whose rows name runs.
 OWNER_RECORDS = (
@@ -556,41 +531,6 @@ def claim_query_cache_directory(plan: CoverageBenchmarkPlan) -> None:
             json.dumps({RUN_CONFIG_KEY: {"path": mine}}, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
-
-
-def dependency_manifest_is_fresh(
-    *,
-    manifest_path: Path,
-    artifact_type: str,
-    inputs: Iterable[Path],
-    outputs: Iterable[Path],
-    parameters: dict[str, object],
-    command: list[str],
-    tool_versions: dict[str, str | None] | None = None,
-) -> bool:
-    if not manifest_path.exists():
-        return False
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return False
-    if manifest.get("schema_version") != DEPENDENCY_MANIFEST_SCHEMA_VERSION:
-        return False
-    if manifest.get("artifact_type") != artifact_type:
-        return False
-    if manifest.get("parameters") != parameters or manifest.get("command") != command:
-        return False
-    if tool_versions is not None and manifest.get("tool_versions") != tool_versions:
-        return False
-    try:
-        current_inputs = _fingerprints_by_path(inputs)
-        current_outputs = _fingerprints_by_path(outputs)
-    except OSError:
-        return False
-    return _manifest_entries_match(
-        current_inputs,
-        manifest.get("inputs"),
-    ) and _manifest_entries_match(current_outputs, manifest.get("outputs"))
 
 
 @cache
@@ -1098,9 +1038,11 @@ def run_one_happy_job(
     extended_path = plan.run_paths(job.sample_id, job.coverage, job.seed).happy_extended_csv(
         job.caller
     )
-    # Whatever the old record said, the outputs it described are about to go:
-    # with a set or without, a run never leaves a record of another run.
+    regions_record_path = happy_regions_record_path(prefix)
+    # Whatever the old records said, the outputs they described are about to
+    # go: with a set or without, a run never leaves a record of another run.
     record_path.unlink(missing_ok=True)
+    regions_record_path.unlink(missing_ok=True)
     if happy_file is not None:
         # With a set, the outputs about to be made go too, so a hap.py that
         # fails, or exits 0 without rewriting one of them, cannot leave old
@@ -1127,6 +1069,15 @@ def run_one_happy_job(
         ) from exc
     if not summary_path.exists():
         raise RuntimeError(f"hap.py did not create expected summary: {summary_path}")
+    regions_bed = plan.confident_bed(job.sample_id)
+    write_happy_regions_record(
+        regions_record_path,
+        happy_regions_record(
+            regions_bed,
+            regions_sha256=file_sha256(regions_bed),
+            stratification_sha256=None if happy_file is None else happy_file.sha256,
+        ),
+    )
     if happy_file is not None:
         assert plan.stratification is not None
         if not extended_path.exists():
@@ -2533,8 +2484,9 @@ def build_quality_table(
             plan.quality_cache_path(job.sample_id, job.caller, job.coverage, job.seed)
             for job in jobs
         ]
-        # The plan a worker is handed: its strata are hap.py's business.
-        worker_plan = dataclasses.replace(plan, stratification=None)
+        # The plan a worker is handed: its strata are hap.py's business, and
+        # its detail draws tier 2's, whose regions it would carry to every task.
+        worker_plan = dataclasses.replace(plan, stratification=None, detail=None)
         builds = stale_fragment_builds(
             plan=plan,
             worker_plan=worker_plan,
@@ -2671,6 +2623,355 @@ def stale_fragment_builds(
         )
 
 
+# -- tier 2: the detail draws -------------------------------------------------------------
+
+
+def detail_tables_dir(plan: CoverageBenchmarkPlan, tables_dir: Path) -> Path:
+    """``<tables>/detail/<draw set>/``: the plan's draw set's tier-2 tables."""
+    assert plan.detail is not None
+    return detail_tables_directory(tables_dir, plan.detail.name)
+
+
+def detail_run(plan: CoverageBenchmarkPlan, job: BenchmarkJob) -> DetailRun:
+    """A job as tier 2 sees it (`detail_builds.DetailRun`)."""
+    paths = plan.run_paths(job.sample_id, job.coverage, job.seed)
+    return DetailRun(
+        label=job.label,
+        run_id=plan.run_id(job.sample_id, job.caller, job.coverage, job.seed),
+        caller=job.caller,
+        sample_id=job.sample_id,
+        coverage=job.coverage,
+        seed=job.seed,
+        family_role=plan.config.trio.role(job.sample_id),
+        replicate=plan.replicate(job.coverage, job.seed),
+        cache_root=paths.detail_cache_root(job.caller),
+        cache_path=partial(paths.detail_fragment, job.caller),
+    )
+
+
+def _named_jobs(jobs: Sequence[BenchmarkJob]) -> str:
+    shown = ", ".join(job.label for job in jobs[:JOBS_SHOWN])
+    more = f", and {len(jobs) - JOBS_SHOWN} more" if len(jobs) > JOBS_SHOWN else ""
+    return f"{shown}{more}"
+
+
+def refuse_unusable_happy_outputs(
+    plan: CoverageBenchmarkPlan, jobs: Sequence[BenchmarkJob]
+) -> None:
+    """Every run's hap.py outputs as tier 2 counts them, checked before any
+    tier-2 work, each refusal naming every run it applies to:
+
+    - its output VCF and the VCF's ``.tbi`` (``HAPPY_VCF_MISSING``): the
+      draws count its records, and hap.py is not run for them;
+    - the record of the ``-f`` BED it was run with
+      (`happy.happy_regions_record_path`), missing or unreadable
+      (``HAPPY_REGIONS_UNRECORDED``: outputs made before the record existed,
+      or by another tool), or naming a BED of another sha256 than the
+      sample's confident BED now (``HAPPY_REGIONS_MISMATCH``): a cell's
+      counts are hap.py's only if hap.py evaluated inside the BED the draw
+      set's frame was checked against."""
+    assert plan.detail is not None
+    missing = []
+    unrecorded = []
+    mismatched = []
+    for job in jobs:
+        vcf = plan.happy_vcf(job.sample_id, job.caller, job.coverage, job.seed)
+        if not (vcf.is_file() and Path(f"{vcf}.tbi").is_file()):
+            missing.append(job)
+            continue
+        prefix = plan.happy_prefix(job.sample_id, job.caller, job.coverage, job.seed)
+        recorded = recorded_happy_regions_sha256(happy_regions_record_path(prefix))
+        if recorded is None:
+            unrecorded.append(job)
+        elif recorded != plan.detail.confident_sha256[job.sample_id]:
+            mismatched.append(job)
+    remedy = (
+        "Run hap.py again for them: run_coverage_benchmarks.py --force, narrowed with "
+        "--sample, --caller, --coverage and --seed (or delete their <prefix>.summary.csv "
+        "and run without --skip-happy)."
+    )
+    if missing:
+        raise InputValidationError(
+            f"{len(missing)} run(s) have no hap.py output VCF with its .tbi beside their "
+            f"summary, which the detail draws are counted from: {_named_jobs(missing)}. "
+            + remedy,
+            code="HAPPY_VCF_MISSING",
+            context={"jobs": [job.label for job in missing]},
+        )
+    if unrecorded:
+        raise InputValidationError(
+            f"{len(unrecorded)} hap.py run(s) record no -f BED (<prefix>.regions.json is "
+            "missing or unreadable), so their records cannot be known to be counted inside "
+            f"the confident BED the draw set was checked against: {_named_jobs(unrecorded)}. "
+            + remedy,
+            code="HAPPY_REGIONS_UNRECORDED",
+            context={"jobs": [job.label for job in unrecorded]},
+        )
+    if mismatched:
+        raise InputValidationError(
+            f"{len(mismatched)} hap.py run(s) were run with a -f BED other than their "
+            "sample's confident BED now (its sha256 differs from the one their "
+            "<prefix>.regions.json records), so their records are not the counts the draws "
+            f"are estimated from: {_named_jobs(mismatched)}. " + remedy,
+            code="HAPPY_REGIONS_MISMATCH",
+            context={"jobs": [job.label for job in mismatched]},
+        )
+
+
+def build_accuracy_detail_table(
+    *,
+    plan: CoverageBenchmarkPlan,
+    jobs: Sequence[BenchmarkJob],
+    tables_dir: Path,
+    regions: Mapping[tuple[str, str], Path],
+    bcftools: str,
+    force_accuracy: bool,
+    processes: int = 1,
+) -> Path:
+    """``detail/<draw set>/accuracy_detail.tsv`` and the dataset
+    ``accuracy_cells/`` it sums: every run's hap.py counts per sampled cell
+    of each draw, and its rows per scope.
+
+    Each run's counts per cell of each draw are cached
+    (`accuracy_detail.write_accuracy_cells`), built again only when hap.py's
+    VCF, the draw's regions or the run's labels changed, or with
+    ``force_accuracy``, one task per run reading its VCF once for every stale
+    draw; the caches are published, hard-linked, as the dataset; the table is
+    their sums, and is not rewritten when it already is."""
+    detail = plan.detail
+    assert detail is not None
+    detail_dir = detail_tables_dir(plan, tables_dir)
+    output = detail_dir / ACCURACY_DETAIL_TABLE_NAME
+    pairs = []
+    for job in jobs:
+        run = detail_run(plan, job)
+        happy_vcf = plan.happy_vcf(job.sample_id, job.caller, job.coverage, job.seed)
+        units = detail_units(
+            detail,
+            run,
+            regions,
+            kind="accuracy",
+            schema_version=ACCURACY_CELLS_SCHEMA_VERSION,
+            inputs=(happy_vcf, Path(f"{happy_vcf}.tbi")),
+            command=["count_happy_records", cache_key(happy_vcf)],
+        )
+        pairs.append((run, units, happy_vcf))
+    builds = plan_builds(
+        pairs,
+        what="ACCURACY",
+        force=force_accuracy,
+        write=write_accuracy_cells,
+        source_key="happy_vcf",
+        bcftools=bcftools,
+    )
+    run_detail_builds(builds, processes=processes)
+    runs = [run for run, _units, _source in pairs]
+    all_units = [unit for _run, units, _source in pairs for unit in units]
+    samples = list(dict.fromkeys(job.sample_id for job in jobs))
+    extra = table_extra(detail, samples, all_units)
+    parameters = table_parameters(
+        detail, runs, detail_stratum=plan.config.detail_stratum
+    )
+    publish_draw_dataset(
+        ACCURACY_CELLS_DATASET,
+        detail_dir=detail_dir,
+        detail=detail,
+        pairs=[(run, units) for run, units, _source in pairs],
+        parameters=parameters,
+        extra=extra,
+        results_layout=plan.layout,
+        run_config=plan.config.path,
+        force=force_accuracy,
+    )
+    manifest = {
+        "manifest_path": dependency_manifest_path(output),
+        "artifact_type": "accuracy_detail_table",
+        "inputs": [unit.target.output for unit in all_units],
+        "outputs": (output,),
+        "parameters": {**parameters, "schema_version": ACCURACY_DETAIL_SCHEMA_VERSION},
+        "command": ["aggregate_accuracy_detail_cells", cache_key(output)],
+    }
+    if (
+        not force_accuracy
+        and dependency_manifest_is_fresh(**manifest)
+        and records_owner(
+            dependency_manifest_path(output),
+            results_layout=plan.layout,
+            run_config=plan.config.path,
+        )
+    ):
+        print(f"REUSE accuracy detail table {output}", flush=True)
+        return output
+    print(f"BUILD accuracy detail table {output}", flush=True)
+    draws = {draw.key: draw for draw in detail.draws}
+    records = []
+    for run, units, _source in pairs:
+        for unit in units:
+            draw = draws[unit.draw_key]
+            records += accuracy_detail_records(
+                read_accuracy_cells(unit.target.output),
+                region_draw=draw.label,
+                strata=detail.strata,
+                domain_sizes=detail.draw_regions(draw, run.sample_id).domain_sizes(),
+                caller=run.caller,
+                run_id=run.run_id,
+                sample_id=run.sample_id,
+                family_role=run.family_role,
+                region_stratum=plan.config.detail_stratum,
+                coverage=run.coverage,
+                replicate=run.replicate,
+            )
+    write_accuracy_detail_tsv(records, output)
+    write_dependency_manifest(
+        **manifest,
+        results_layout=plan.layout,
+        run_config=plan.config.path,
+        extra=extra,
+    )
+    return output
+
+
+def build_quality_detail_dataset(
+    *,
+    plan: CoverageBenchmarkPlan,
+    jobs: Sequence[BenchmarkJob],
+    tables_dir: Path,
+    regions: Mapping[tuple[str, str], Path],
+    force_quality: bool,
+    processes: int = 1,
+) -> Path:
+    """``detail/<draw set>/quality/``: every run's quality rows inside each
+    draw, as a Parquet dataset; return its sidecar.
+
+    Each run's rows of each draw are cached
+    (`quality_detail.write_quality_detail`), built again only when the run's
+    tier-1 fragment, the draw's regions or the run's labels changed, or with
+    ``force_quality``, one task per run reading its fragment once for every
+    stale draw. The dataset is those files, hard-linked
+    (`detail_builds.publish_draw_dataset`), and its sidecar is written last;
+    a dataset already published from them is left as it is."""
+    detail = plan.detail
+    assert detail is not None
+    pairs = []
+    for job in jobs:
+        run = detail_run(plan, job)
+        fragment = plan.quality_cache_path(job.sample_id, job.caller, job.coverage, job.seed)
+        units = detail_units(
+            detail,
+            run,
+            regions,
+            kind="quality",
+            schema_version=QUALITY_DETAIL_SCHEMA_VERSION,
+            inputs=(fragment,),
+            command=["restrict_quality_fragment", cache_key(fragment)],
+        )
+        pairs.append((run, units, fragment))
+    builds = plan_builds(
+        pairs,
+        what="QUALITY",
+        force=force_quality,
+        write=write_quality_detail,
+        source_key="fragment",
+    )
+    run_detail_builds(builds, processes=processes)
+    runs = [run for run, _units, _source in pairs]
+    samples = list(dict.fromkeys(job.sample_id for job in jobs))
+    return publish_draw_dataset(
+        QUALITY_DETAIL_DATASET,
+        detail_dir=detail_tables_dir(plan, tables_dir),
+        detail=detail,
+        pairs=[(run, units) for run, units, _source in pairs],
+        parameters=table_parameters(detail, runs),
+        extra=table_extra(
+            detail, samples, [unit for _run, units, _source in pairs for unit in units]
+        ),
+        results_layout=plan.layout,
+        run_config=plan.config.path,
+        force=force_quality,
+        table_schema_version=QUALITY_SCHEMA_VERSION,
+    )
+
+
+def build_detail_tables(
+    *,
+    plan: CoverageBenchmarkPlan,
+    samples: tuple[str, ...],
+    callers: tuple[str, ...],
+    coverages: tuple[float, ...],
+    seeds: tuple[int, ...],
+    tables_dir: Path,
+    bcftools: str,
+    build_accuracy: bool,
+    build_quality: bool,
+    force_accuracy: bool,
+    force_quality: bool,
+    processes: int = 1,
+) -> None:
+    """Tier 2 of a sitting, under the quality builder's lock on the tables
+    directory: hap.py's outputs checked, when the accuracy tables are built
+    (`refuse_unusable_happy_outputs`); the selected runs' caches of draws
+    the draw set no longer has removed; each draw's regions for each sample;
+    then ``accuracy_detail.tsv`` with its cell dataset, and the per-draw
+    quality dataset."""
+    detail = plan.detail
+    assert detail is not None
+    jobs = list(
+        selected_jobs(plan=plan, samples=samples, callers=callers, coverages=coverages, seeds=seeds)
+    )
+    if build_accuracy:
+        refuse_unusable_happy_outputs(plan, jobs)
+    detail_dir = detail_tables_dir(plan, tables_dir)
+    with quality_build_lock(tables_dir):
+        remove_stale_detail_caches(
+            [detail_run(plan, job) for job in jobs],
+            keep_set=detail.name,
+            keep_draws=[draw.key for draw in detail.draws],
+        )
+        regions = write_detail_regions(detail, samples, detail_dir)
+        if build_accuracy:
+            build_accuracy_detail_table(
+                plan=plan,
+                jobs=jobs,
+                tables_dir=tables_dir,
+                regions=regions,
+                bcftools=bcftools,
+                force_accuracy=force_accuracy,
+                processes=processes,
+            )
+        if build_quality:
+            build_quality_detail_dataset(
+                plan=plan,
+                jobs=jobs,
+                tables_dir=tables_dir,
+                regions=regions,
+                force_quality=force_quality,
+                processes=processes,
+            )
+
+
+def remove_dropped_detail(
+    plan: CoverageBenchmarkPlan,
+    *,
+    samples: tuple[str, ...],
+    callers: tuple[str, ...],
+    coverages: tuple[float, ...],
+    seeds: tuple[int, ...],
+    tables_dir: Path,
+) -> None:
+    """A run config that names no draw set keeps no tier-2 tables, and the
+    selected runs keep no tier-2 caches."""
+    remove_detail_tables(tables_dir, keep=None)
+    remove_stale_detail_caches(
+        [
+            detail_run(plan, job)
+            for job in selected_jobs(
+                plan=plan, samples=samples, callers=callers, coverages=coverages, seeds=seeds
+            )
+        ],
+        keep_set=None,
+    )
+
+
 def resolve_selection(
     *,
     plan: CoverageBenchmarkPlan,
@@ -2733,6 +3034,73 @@ def check_pinned_regions(
             )
 
 
+def builds_detail(config, args: argparse.Namespace) -> bool:
+    """Whether a sitting builds tier 2: the run config names a draw set, and
+    the sitting builds the accuracy or the quality tables without
+    ``--skip-detail``."""
+    return (
+        config.detail_draw_set is not None
+        and not args.skip_detail
+        and not (args.skip_accuracy and args.skip_quality)
+    )
+
+
+def is_restricted(args: argparse.Namespace) -> bool:
+    """Whether a sitting names part of the matrix: ``--sample``,
+    ``--caller``, ``--coverage`` or ``--seed``."""
+    return any((args.sample, args.caller, args.coverage, args.seed))
+
+
+def refuse_forced_happy_with_detail(
+    config, *, force: bool, skip_happy: bool, restricted: bool
+) -> None:
+    """``--force`` over the whole matrix is refused with a draw set: it would
+    run hap.py again over every run -- days of hap.py on a whole-genome
+    study, for nothing tier 2 needs: a run whose hap.py outputs change has
+    its tier-2 caches rebuilt from them anyway. ``--force`` narrowed with
+    ``--sample``, ``--caller``, ``--coverage`` or ``--seed``, or with
+    ``--skip-happy`` (which runs no hap.py), is allowed."""
+    if force and not skip_happy and not restricted and config.detail_draw_set is not None:
+        raise InputValidationError(
+            f"The run config {config.path} names a draw set of detail regions "
+            f"({config.detail_draw_set}), and --force without a selection would run hap.py "
+            "again over every run of the matrix. Narrow it to the runs to make again with "
+            "--sample, --caller, --coverage and --seed (their tier-2 caches are then rebuilt "
+            "from the new outputs), or pass --skip-happy to rebuild the tables alone.",
+            code="HAPPY_FORCE_WITH_DETAIL_REFUSED",
+            context={"run_config": str(config.path), "detail": str(config.detail_draw_set)},
+        )
+
+
+def refuse_implicit_storage_switch(config, tables_dir: Path) -> None:
+    """A v2 run config that leaves ``outputs.quality_storage`` out keeps its
+    quality table as Parquet. Aimed at a tables directory that holds the
+    quality table as ``quality.tsv`` -- written by the same run config as v1,
+    say -- it would delete that table and every TSV fragment and rebuild
+    them all: refused (``QUALITY_STORAGE_IMPLICIT_SWITCH_REFUSED``) until
+    the run config says which storage it means."""
+    if config.quality_storage_explicit or config.schema_version != CONFIG_V2_SCHEMA_VERSION:
+        return
+    table = Path(tables_dir) / QUALITY_TABLE_NAME
+    other = (
+        (table.is_file() and not is_quality_export(table))
+        or dependency_manifest_path(table).is_file()
+        if config.quality_storage == QUALITY_STORAGE_PARQUET
+        else quality_dataset_sidecar(tables_dir).is_file()
+    )
+    if other:
+        raise InputValidationError(
+            f"{tables_dir} holds the quality table in the other storage than the "
+            f"{config.quality_storage} the run config {config.path} gets by leaving "
+            "outputs.quality_storage out, and building it would delete that table and every "
+            "run's fragments of that storage and rebuild them all. Write "
+            "outputs.quality_storage in the run config: the storage the directory holds, to "
+            "keep it, or the other one, to switch deliberately.",
+            code="QUALITY_STORAGE_IMPLICIT_SWITCH_REFUSED",
+            context={"tables_dir": str(tables_dir), "run_config": str(config.path)},
+        )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -2773,7 +3141,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-total-threads", type=int)
     parser.add_argument("--memory-per-job-gb", type=float)
     parser.add_argument("--max-memory-gb", type=float)
-    parser.add_argument("--force", action="store_true")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "Run hap.py again for every selected run. With a draw set of detail regions "
+            "(regions.detail) it must be narrowed with --sample, --caller, --coverage or "
+            "--seed, or come with --skip-happy: a whole-matrix hap.py rerun is refused."
+        ),
+    )
     parser.add_argument("--skip-happy", action="store_true")
     parser.add_argument("--skip-sdf", action="store_true")
     parser.add_argument("--force-sdf", action="store_true")
@@ -2782,6 +3158,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip-quality", action="store_true")
     parser.add_argument("--force-quality", action="store_true")
     parser.add_argument("--force-analysis-cache", action="store_true")
+    parser.add_argument(
+        "--skip-detail",
+        action="store_true",
+        help=(
+            "Leave the tier-2 tables of the run config's draw set (regions.detail) as they "
+            "are. Without it, a sitting that builds the accuracy or quality tables builds "
+            "their detail tables too, and --force-accuracy and --force-quality rebuild them."
+        ),
+    )
     parser.add_argument("--bcftools", default="bcftools")
     parser.add_argument(
         "--tabix",
@@ -2845,10 +3230,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         machine = load_machine_config(args.machine_config)
         machine.require_existing()
         plan = resolve_coverage_benchmark_plan(config, machine)
+        refuse_forced_happy_with_detail(
+            config, force=args.force, skip_happy=args.skip_happy, restricted=is_restricted(args)
+        )
         # The strata are verified -- every file hashed -- only when this
         # invocation uses them: hap.py runs, or the per-stratum table is built.
         if not (args.skip_happy and args.skip_accuracy):
             plan = attach_stratification(plan, machine)
+        # And the draw set, once, only when this invocation builds tier 2.
+        if builds_detail(config, args):
+            plan = attach_detail(plan, machine)
     except PipelineError as error:
         print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)
         return error.exit_code
@@ -2870,6 +3261,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     try:
         refuse_tables_of_another_run_config(tables_dir, config.path)
+        if not args.skip_quality:
+            refuse_implicit_storage_switch(config, tables_dir)
         claim_query_cache_directory(plan)
     except PipelineError as error:
         print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)
@@ -2987,6 +3380,55 @@ def main(argv: Sequence[str] | None = None) -> int:
         except PipelineError as error:
             print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)
             return error.exit_code
+    detail_status = None
+    if config.detail_draw_set is None:
+        # A run config without a draw set keeps no tier-2 tables, and its
+        # selected runs no tier-2 caches.
+        remove_dropped_detail(
+            plan,
+            samples=samples,
+            callers=callers,
+            coverages=coverages,
+            seeds=seeds,
+            tables_dir=tables_dir,
+        )
+    elif not builds_detail(config, args):
+        detail_status = {
+            "status": "skipped",
+            "draw_set": {
+                "name": draw_set_name_of(config.detail_draw_set),
+                "path": cache_key(config.detail_draw_set),
+            },
+        }
+    else:
+        assert plan.detail is not None
+        remove_detail_tables(tables_dir, keep=plan.detail.name)
+        detail_status = {
+            "status": "built",
+            "draw_set": {
+                "name": plan.detail.name,
+                "path": cache_key(config.detail_draw_set),
+                "sha256": plan.detail.sha256,
+            },
+        }
+        try:
+            build_detail_tables(
+                plan=plan,
+                samples=samples,
+                callers=callers,
+                coverages=coverages,
+                seeds=seeds,
+                tables_dir=tables_dir,
+                bcftools=args.bcftools,
+                build_accuracy=not args.skip_accuracy,
+                build_quality=not args.skip_quality,
+                force_accuracy=args.force_accuracy,
+                force_quality=args.force_quality,
+                processes=quality_jobs,
+            )
+        except PipelineError as error:
+            print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)
+            return error.exit_code
     finished_at = datetime.now(timezone.utc)
     write_run_summary(
         tables_dir=tables_dir,
@@ -3002,6 +3444,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_config=config.path,
         results_layout=plan.layout,
         quality_jobs=None if args.skip_quality else quality_jobs,
+        detail=detail_status,
     )
     return 0
 

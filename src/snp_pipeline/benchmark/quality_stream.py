@@ -42,11 +42,11 @@ import tempfile
 from functools import cache
 from array import array
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from operator import itemgetter
 from pathlib import Path
-from typing import NamedTuple, Protocol
+from typing import Any, NamedTuple, Protocol
 
 import numpy as np
 
@@ -64,6 +64,7 @@ from snp_pipeline.errors import ComparisonError, PipelineError
 from snp_pipeline.tables_io import RowSpool as RowSpool
 from snp_pipeline.tables_io import (
     PARQUET_MERGE_BATCH_ROWS,
+    PARQUET_READ_BUFFER_BYTES,
     RowGroupIndex,
     atomic_output,
     parquet_column_batches,
@@ -283,14 +284,19 @@ def truth_contig_keys(
 
 
 Allele = tuple[int, str, str]
+# Rows a reader of a fragment's Arrow batches decodes at once.
+QUALITY_ARROW_BATCH_ROWS = 65_536
 
 
 class QualityFragment(Protocol):
-    """What the cell pass and the genotype walk read of a run's fragment.
+    """What the cell pass, the genotype walk and the detail draws read of a
+    run's fragment.
 
     ``rows`` is every row, sorted as `write_quality_tsv` sorts them;
     ``contig_statuses`` is the status of each ``(pos, ref, alt)`` the run
-    called on one contig, read without the rest when the form allows it.
+    called on one contig, read without the rest when the form allows it;
+    ``arrow_batches`` is the rows of some contigs as typed Arrow record
+    batches (`quality_parquet_schema`), in the fragment's order.
     """
 
     path: Path
@@ -298,6 +304,10 @@ class QualityFragment(Protocol):
     def rows(self) -> Iterator[FragmentRow]: ...
 
     def contig_statuses(self, contig: str) -> dict[Allele, str]: ...
+
+    def arrow_batches(
+        self, contigs: Collection[str] | None = None, *, batch_rows: int = ...
+    ) -> Iterator[Any]: ...
 
 
 class TsvQualityFragment:
@@ -338,6 +348,43 @@ class TsvQualityFragment:
                 if row.fields[_CHROM] == contig
             }
         return fragment_statuses(self.path, self._sections.get(contig, ()))
+
+    def arrow_batches(
+        self, contigs: Collection[str] | None = None, *, batch_rows: int = QUALITY_ARROW_BATCH_ROWS
+    ) -> Iterator[Any]:
+        """The rows of ``contigs`` (every row unless given), typed as a
+        Parquet fragment holds them, ``batch_rows`` at a time. A TSV is read
+        whole to find them; only their fields are converted."""
+        import pyarrow as pa  # noqa: PLC0415
+
+        schema = quality_parquet_schema()
+        wanted = None if contigs is None else set(contigs)
+        held: list[list[str]] = []
+        for row in read_quality_fragment(self.path):
+            if wanted is not None and row.fields[_CHROM] not in wanted:
+                continue
+            held.append(row.fields)
+            if len(held) >= batch_rows:
+                yield _typed_batch(held, schema, pa)
+                held = []
+        if held:
+            yield _typed_batch(held, schema, pa)
+
+
+def _typed_batch(rows: list[list[str]], schema, pa):
+    """TSV fields as an Arrow batch of the Parquet fragment's types: a QUAL
+    and a coverage as the doubles their text reads as, positions and totals
+    as integers."""
+    columns = list(zip(*rows))
+    arrays = []
+    for position, (values, column) in enumerate(zip(columns, schema, strict=True)):
+        kind = _PARQUET_TYPES.get(column.name)
+        if kind == "float64":
+            values = [float(value) for value in values]
+        elif kind == "int64":
+            values = [int(value) for value in values]
+        arrays.append(pa.array(values, type=column.type))
+    return pa.RecordBatch.from_arrays(arrays, schema=schema)
 
 
 def fragment_statuses(
@@ -571,6 +618,34 @@ class ParquetQualityFragment:
             for fields in map(list, zip(*texts)):
                 yield FragmentRow(index, _tsv_line(fields) if lines else b"", fields)
                 index += 1
+
+    def _groups_of(self, contigs: Collection[str] | None) -> list[int]:
+        """The row groups that hold a row of ``contigs``: those its index
+        names, or every one without an index or a selection."""
+        self._open()
+        if contigs is None or self._contig_groups is None:
+            return list(range(self._row_groups))
+        return sorted({group for contig in contigs for group in self._contig_groups.get(contig, [])})
+
+    def arrow_batches(
+        self, contigs: Collection[str] | None = None, *, batch_rows: int = QUALITY_ARROW_BATCH_ROWS
+    ) -> Iterator[Any]:
+        """The rows of the row groups holding ``contigs`` (every row unless
+        given), as record batches of the file's schema, ``batch_rows`` at a
+        time: a row group may also hold another contig's rows, which the
+        reader checks."""
+        import pyarrow.parquet as pq  # noqa: PLC0415
+
+        groups = self._groups_of(contigs)
+        if not groups:
+            return
+        handle = pq.ParquetFile(self.path, buffer_size=PARQUET_READ_BUFFER_BYTES, pre_buffer=False)
+        try:
+            yield from handle.iter_batches(
+                batch_size=batch_rows, row_groups=groups, use_threads=False
+            )
+        finally:
+            handle.close()
 
     def contig_statuses(self, contig: str) -> dict[Allele, str]:
         self._open()

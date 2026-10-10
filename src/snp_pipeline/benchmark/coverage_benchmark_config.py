@@ -26,6 +26,33 @@ A ``stratification_set`` (`benchmark.stratification_set`) is resolved and
 checked against its pins by `attach_stratification`, which the hap.py runner
 calls once per invocation that uses strata; resolving a plan does not, so the
 readers that only need its paths do not hash a release of strata.
+
+Two schemas are read. ``coverage-benchmark-config-v1`` is the one above.
+``coverage-benchmark-config-v2`` gathers the regions of the two tiers in one
+block, ``regions: {confident_field, calling, detail, detail_stratum,
+stratification}``. A key ending in ``_field`` names a per-sample field of
+the machine's dataset; any other names one interval, file or label for
+every sample:
+
+- ``confident_field`` names the machine dataset's per-sample field hap.py
+  evaluates inside (``-f``): tier 1, whose tables are v1's;
+- ``calling`` is v1's ``calling_regions``: an interval of the machine;
+- ``detail`` is a draw set of detail regions (`benchmark.region_sampling`),
+  relative to the run config, and ``detail_stratum`` the ``region_stratum``
+  its tier-2 tables carry; absent or null, there is no tier 2;
+- ``stratification`` is v1's ``stratification_set``.
+
+v2 accepts neither ``calling_regions`` nor ``stratification_set`` at the top
+level: each is named in one place only. A v1 run config means what a v2 one
+with ``confident_field: confident_bed``, no detail set, and its
+``calling_regions`` and ``stratification_set`` in the block means. The two
+differ in one default: ``outputs.quality_storage`` is ``tsv`` in v1 and
+``parquet`` in v2 (`CoverageBenchmarkConfig.quality_storage_explicit` says
+whether the run config wrote it, which the runner needs to refuse a switch
+of storage nobody asked for). The draw set is checked -- its files against
+their pins, its frame against every sample's confident BED -- by
+`attach_detail`, which the runner calls once per invocation that builds
+tier 2 (`benchmark.detail_regions`).
 """
 
 from __future__ import annotations
@@ -33,8 +60,9 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
@@ -57,13 +85,20 @@ from snp_pipeline.benchmark.stratifications import (
     uncovered,
 )
 from snp_pipeline.benchmark.trio import DEFAULT_TRIO, Trio, trio_from_mapping
+
+if TYPE_CHECKING:
+    from snp_pipeline.benchmark.detail_regions import VerifiedDetail
 from snp_pipeline.coverage import SAMTOOLS_MAX_SEED
 from snp_pipeline.coverage_alignments import AlignmentPreparation, parse_alignment_preparation
 from snp_pipeline.resources import is_memory_gb, is_thread_count
 from snp_pipeline.errors import InputValidationError, PipelineError
 from snp_pipeline.project_config import MachineConfig
 
+# The v1 schema, which every run config written before the regions block
+# has; and v2, which has that block.
 CONFIG_SCHEMA_VERSION = "coverage-benchmark-config-v1"
+CONFIG_V2_SCHEMA_VERSION = "coverage-benchmark-config-v2"
+READABLE_CONFIG_SCHEMA_VERSIONS = (CONFIG_SCHEMA_VERSION, CONFIG_V2_SCHEMA_VERSION)
 EXAMPLE_CONFIG_NAME = "coverage_benchmark.example.yaml"
 TOP_LEVEL_KEYS = (
     "schema_version",
@@ -80,6 +115,17 @@ TOP_LEVEL_KEYS = (
     "stratification_set",
     "outputs",
 )
+# v2: the regions block in place of v1's top-level stratification_set and
+# calling_regions. A key of it ending in _field names a per-sample field of
+# the machine's dataset; any other names one thing for every sample -- an
+# interval of the machine (calling) or a file relative to the run config
+# (detail, stratification) -- or a label (detail_stratum).
+V1_REGION_KEYS = {"stratification_set": "regions.stratification", "calling_regions": "regions.calling"}
+V2_TOP_LEVEL_KEYS = (
+    *(key for key in TOP_LEVEL_KEYS if key not in V1_REGION_KEYS),
+    "regions",
+)
+REGIONS_KEYS = ("confident_field", "calling", "detail", "detail_stratum", "stratification")
 DOWNSAMPLED_KEYS = ("coverages", "seeds")
 CALLER_SETTING_KEYS = ("params", "caller_args", "resources")
 # A caller's optional resources: what each of its manifests declares, and so
@@ -95,6 +141,8 @@ QUALITY_STORAGE_TSV = "tsv"
 QUALITY_STORAGE_PARQUET = "parquet"
 QUALITY_STORAGES = (QUALITY_STORAGE_TSV, QUALITY_STORAGE_PARQUET)
 DEFAULT_QUALITY_STORAGE = QUALITY_STORAGE_TSV
+# A v2 run config's: the per-call tables of whole-genome runs are Parquet.
+V2_DEFAULT_QUALITY_STORAGE = QUALITY_STORAGE_PARQUET
 # The per-sample fields of the machine's dataset this benchmark reads: the
 # regions hap.py evaluates inside (and the calls are made over, unless the run
 # config names calling_regions), and the truth.
@@ -141,8 +189,31 @@ class CoverageBenchmarkConfig:
     # hap.py runs without --stratification.
     stratification_set: Path | None = None
     # outputs.quality_storage: how the per-call quality table and its runs'
-    # fragments are kept, "tsv" (left out, or null) or "parquet".
+    # fragments are kept, "tsv" or "parquet"; left out, or null, "tsv" in v1
+    # and "parquet" in v2.
     quality_storage: str = DEFAULT_QUALITY_STORAGE
+    # The schema the run config was written in.
+    schema_version: str = CONFIG_SCHEMA_VERSION
+    # The machine dataset's per-sample field of the BED hap.py evaluates
+    # inside (tier 1): v2's regions.confident_field, always confident_bed in v1.
+    confident_field: str = CONFIDENT_BED_FIELD
+    # v2's regions.detail: the draw set of detail regions (tier 2), resolved
+    # against this file's directory; None without one, and in v1.
+    detail_draw_set: Path | None = None
+    # v2's regions.detail_stratum: the region_stratum the tier-2 tables carry;
+    # None without a detail set.
+    detail_stratum: str | None = None
+    # Whether the run config says outputs.quality_storage (not null): a v2
+    # run config that does not is refused before it converts a tables
+    # directory of the other storage. Not part of what the config means.
+    quality_storage_explicit: bool = dataclass_field(default=False, compare=False)
+
+    @property
+    def calling_key(self) -> str:
+        """Where the run config names its calling regions."""
+        if self.schema_version == CONFIG_V2_SCHEMA_VERSION:
+            return "regions.calling"
+        return "calling_regions"
 
     @property
     def coverages(self) -> tuple[float, ...]:
@@ -266,39 +337,125 @@ def _downsampled_arm(raw: Mapping, *, path: Path) -> tuple[list, list]:
     return coverages, seeds
 
 
-def _calling_regions(raw: Mapping, *, path: Path) -> str | None:
-    """The interval name every sample is called over, or None when not given.
+def _calling_regions(
+    raw: Mapping, *, path: Path, key: str = "calling_regions", field: str | None = None
+) -> str | None:
+    """The interval name every sample is called over, or None when not given:
+    v1's ``calling_regions``, v2's ``regions.calling``.
 
     Given, it must be a name; one left empty is refused rather than read as
     the confident BEDs, which is what leaving the key out says.
     """
-    if "calling_regions" not in raw:
+    if key not in raw:
         return None
-    value = raw["calling_regions"]
+    value = raw[key]
     if not _is_name(value):
         raise _invalid(
             path,
-            "calling_regions",
+            field or key,
             f"must name an interval of the machine configuration's intervals, not {value!r}; "
             "leave it out to call each sample over its confident_bed.",
         )
     return value
 
 
-def _stratification_set(raw: Mapping, *, path: Path) -> Path | None:
+def _stratification_set(
+    raw: Mapping, *, path: Path, key: str = "stratification_set", field: str | None = None
+) -> Path | None:
     """The stratification set's file, relative to the run config; None when the
-    key is absent or null."""
-    value = raw.get("stratification_set")
+    key is absent or null. v1 names it ``stratification_set``, v2
+    ``regions.stratification``."""
+    value = raw.get(key)
     if value is None:
         return None
     if not isinstance(value, str) or not value.strip() or Path(value).is_absolute():
         raise _invalid(
             path,
-            "stratification_set",
+            field or key,
             f"is {value!r}; it must be the stratification set's file name, relative to "
             "this run config's directory, or left out for hap.py without strata.",
         )
     return path.parent / value
+
+
+@dataclass(frozen=True)
+class _Regions:
+    confident_field: str
+    calling_regions: str | None
+    detail_draw_set: Path | None
+    detail_stratum: str | None
+    stratification_set: Path | None
+
+
+def _v2_regions(raw: Mapping, *, path: Path, region_stratum: str) -> _Regions:
+    """v2's regions block: the confident field, required; the draw set and its
+    label, both or neither; the stratification set, optional."""
+    block = _required(raw, "regions", path=path)
+    if not isinstance(block, dict):
+        raise _invalid(
+            path,
+            "regions",
+            "must be a mapping of confident_field and, optionally, calling, detail, "
+            "detail_stratum and stratification.",
+        )
+    _refuse_unknown(block, REGIONS_KEYS, path=path, prefix="regions")
+    confident_field = _required(block, "confident_field", path=path, prefix="regions")
+    if not _is_name(confident_field):
+        raise _invalid(
+            path,
+            "regions.confident_field",
+            f"is {confident_field!r}; it must name the machine dataset's per-sample field "
+            "of the BED hap.py evaluates inside (confident_bed, say).",
+        )
+    detail = block.get("detail")
+    label = block.get("detail_stratum")
+    if detail is None:
+        if label is not None:
+            raise _invalid(
+                path,
+                "regions.detail_stratum",
+                f"is {label!r} and regions.detail names no draw set: the label is the "
+                "detail draws'. Give both, or leave both out.",
+            )
+        draw_set = None
+    else:
+        if (
+            not isinstance(detail, str)
+            or not detail.strip()
+            or Path(detail).is_absolute()
+            or not detail.endswith(".yaml")
+        ):
+            raise _invalid(
+                path,
+                "regions.detail",
+                f"is {detail!r}; it must be a draw set's .yaml file "
+                "(build_region_sample.py grid --draw-set), relative to this run config's "
+                "directory, or null for no detail regions.",
+            )
+        draw_set = path.parent / detail
+        if not _is_name(label):
+            raise _invalid(
+                path,
+                "regions.detail_stratum",
+                f"is {label!r}; a detail set needs the region_stratum label its tier-2 "
+                "tables carry, a non-empty string.",
+            )
+        if label == region_stratum:
+            raise _invalid(
+                path,
+                "regions.detail_stratum",
+                f"is {label!r}, the region_stratum of the tier-1 tables: tier-2 rows must "
+                "not be taken for tier-1 ones. Give the detail draws a label of their own.",
+            )
+    return _Regions(
+        confident_field=confident_field,
+        calling_regions=_calling_regions(block, path=path, key="calling", field="regions.calling"),
+        detail_draw_set=draw_set,
+        detail_stratum=None if draw_set is None else label,
+        stratification_set=_stratification_set(
+            block, path=path, key="stratification", field="regions.stratification"
+        ),
+    )
 
 
 def _trio(raw: Mapping, *, path: Path) -> Trio:
@@ -420,12 +577,35 @@ def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig
             code="COVERAGE_BENCHMARK_CONFIG_IS_MACHINE_CONFIG",
             context={"path": str(path)},
         )
-    _refuse_unknown(raw, TOP_LEVEL_KEYS, path=path, prefix="")
     version = _required(raw, "schema_version", path=path)
-    if version != CONFIG_SCHEMA_VERSION:
+    if version not in READABLE_CONFIG_SCHEMA_VERSIONS:
         raise _invalid(
-            path, "schema_version", f"is {version!r}; this toolkit reads {CONFIG_SCHEMA_VERSION}."
+            path,
+            "schema_version",
+            f"is {version!r}; this toolkit reads {CONFIG_V2_SCHEMA_VERSION} and "
+            f"{CONFIG_SCHEMA_VERSION}.",
         )
+    for key, moved in V1_REGION_KEYS.items():
+        if version == CONFIG_V2_SCHEMA_VERSION and key in raw:
+            raise _invalid(
+                path,
+                key,
+                f"is a {CONFIG_SCHEMA_VERSION} key; {CONFIG_V2_SCHEMA_VERSION} names it "
+                f"{moved}, in one place only.",
+            )
+    if version == CONFIG_SCHEMA_VERSION and "regions" in raw:
+        raise _invalid(
+            path,
+            "regions",
+            f"is a {CONFIG_V2_SCHEMA_VERSION} block; a {CONFIG_SCHEMA_VERSION} run config "
+            f"has none. Write the run config as {CONFIG_V2_SCHEMA_VERSION} to use it.",
+        )
+    _refuse_unknown(
+        raw,
+        V2_TOP_LEVEL_KEYS if version == CONFIG_V2_SCHEMA_VERSION else TOP_LEVEL_KEYS,
+        path=path,
+        prefix="",
+    )
     dataset = _text(raw, "dataset", path=path)
     samples = _distinct(
         _required(raw, "samples", path=path),
@@ -443,7 +623,6 @@ def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig
     )
     trio = _trio(raw, path=path)
     caller_settings = _caller_settings(raw, callers, path=path)
-    calling_regions = _calling_regions(raw, path=path)
     alignment_preparation = (
         parse_alignment_preparation(
             raw["alignment_preparation"],
@@ -453,7 +632,16 @@ def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig
         else None
     )
     region_stratum = _text(raw, "region_stratum", path=path)
-    stratification_set = _stratification_set(raw, path=path)
+    if version == CONFIG_V2_SCHEMA_VERSION:
+        regions = _v2_regions(raw, path=path, region_stratum=region_stratum)
+    else:
+        regions = _Regions(
+            confident_field=CONFIDENT_BED_FIELD,
+            calling_regions=_calling_regions(raw, path=path),
+            detail_draw_set=None,
+            detail_stratum=None,
+            stratification_set=_stratification_set(raw, path=path),
+        )
     coverages, seeds = _downsampled_arm(raw, path=path)
     layout = ResultsLayout.from_mapping(
         _required(raw, "full_coverage", path=path), where=str(path)
@@ -484,8 +672,13 @@ def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig
             f"is {matrix!r}; it must be a file name relative to this run config's directory.",
         )
     quality_storage = outputs.get("quality_storage")
+    quality_storage_explicit = quality_storage is not None
     if quality_storage is None:
-        quality_storage = DEFAULT_QUALITY_STORAGE
+        quality_storage = (
+            V2_DEFAULT_QUALITY_STORAGE
+            if version == CONFIG_V2_SCHEMA_VERSION
+            else DEFAULT_QUALITY_STORAGE
+        )
     elif not isinstance(quality_storage, str) or quality_storage not in QUALITY_STORAGES:
         # "", false and 0 are not a way of leaving it out: only null is.
         raise _invalid(
@@ -513,10 +706,15 @@ def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig
         matrix_output=path.parent / matrix,
         trio=trio,
         caller_settings=caller_settings,
-        calling_regions=calling_regions,
+        calling_regions=regions.calling_regions,
         alignment_preparation=alignment_preparation,
-        stratification_set=stratification_set,
+        stratification_set=regions.stratification_set,
         quality_storage=quality_storage,
+        schema_version=version,
+        confident_field=regions.confident_field,
+        detail_draw_set=regions.detail_draw_set,
+        detail_stratum=regions.detail_stratum,
+        quality_storage_explicit=quality_storage_explicit,
     )
 
 
@@ -542,6 +740,9 @@ class CoverageBenchmarkPlan:
     # machine (`attach_stratification`); None without one, or before it is
     # attached.
     stratification: VerifiedStratificationSet | None = None
+    # The run config's draw set of detail regions, verified on this machine
+    # (`attach_detail`); None without one, or before it is attached.
+    detail: VerifiedDetail | None = None
 
     @property
     def layout(self) -> ResultsLayout:
@@ -613,6 +814,10 @@ class CoverageBenchmarkPlan:
     def happy_summary(self, sample_id: str, caller: str, coverage: float, seed: int) -> Path:
         return self.run_paths(sample_id, coverage, seed).happy_summary(caller)
 
+    def happy_vcf(self, sample_id: str, caller: str, coverage: float, seed: int) -> Path:
+        """hap.py's annotated output VCF: every record with its decision."""
+        return self.run_paths(sample_id, coverage, seed).happy_vcf(caller)
+
     def accuracy_fragment_path(
         self, sample_id: str, caller: str, coverage: float, seed: int
     ) -> Path:
@@ -637,6 +842,27 @@ class CoverageBenchmarkPlan:
         storage = self.config.quality_storage if storage is None else storage
         return self.run_paths(sample_id, coverage, seed).quality_cache(
             caller, suffix=f".{storage}"
+        )
+
+    def detail_cache_root(self, sample_id: str, caller: str, coverage: float, seed: int) -> Path:
+        """Where the run's tier-2 caches go (`RunPaths.detail_cache_root`)."""
+        return self.run_paths(sample_id, coverage, seed).detail_cache_root(caller)
+
+    def detail_fragment_path(
+        self,
+        sample_id: str,
+        caller: str,
+        coverage: float,
+        seed: int,
+        region_draw: str,
+        kind: str,
+        regions_sha256: str,
+    ) -> Path:
+        """The run's tier-2 cache of one detail draw read through regions of
+        that sha256: ``kind`` ``quality`` (its calls inside the draw) or
+        ``accuracy`` (hap.py's counts per sampled cell)."""
+        return self.run_paths(sample_id, coverage, seed).detail_fragment(
+            caller, region_draw, kind, regions_sha256
         )
 
     def analysis_bcf_path(self, sample_id: str, caller: str, coverage: float, seed: int) -> Path:
@@ -667,7 +893,7 @@ def resolve_coverage_benchmark_plan(
     truth_vcfs: dict[str, Path] = {}
     for sample_id in config.samples:
         fields = dataset.sample(sample_id)
-        for field, found in ((CONFIDENT_BED_FIELD, confident_beds), (TRUTH_FIELD, truth_vcfs)):
+        for field, found in ((config.confident_field, confident_beds), (TRUTH_FIELD, truth_vcfs)):
             if field not in fields:
                 raise InputValidationError(
                     f"Sample {sample_id} of dataset {config.dataset} in {machine.path} "
@@ -723,6 +949,37 @@ def attach_stratification(
     return replace(plan, stratification=verified)
 
 
+def attach_detail(
+    plan: CoverageBenchmarkPlan, machine: MachineConfig
+) -> CoverageBenchmarkPlan:
+    """The plan with its run config's draw set of detail regions, verified;
+    as it is without one.
+
+    Checked here, once, before any tier-2 table (`detail_regions.verify_detail`):
+    every file the draw set pins, present and unchanged; its reference, the
+    dataset's; each tile a whole, eligible tile of its grid; each inclusion
+    row inside the frame and its tile; and the frame -- restricted to the
+    calling regions, when the run config names some -- inside every sample's
+    confident BED (``DETAIL_FRAME_OUTSIDE_CONFIDENT``).
+    """
+    if plan.config.detail_draw_set is None:
+        return plan
+    from snp_pipeline.benchmark.detail_regions import verify_detail  # noqa: PLC0415
+
+    verified = verify_detail(
+        plan.config.detail_draw_set,
+        machine,
+        reference_fai=machine.reference(plan.reference_name).fai,
+        confident_beds=plan.confident_beds,
+        calling_bed=(
+            None
+            if plan.config.calling_regions is None
+            else plan.calling_bed(plan.config.samples[0])
+        ),
+    )
+    return replace(plan, detail=verified)
+
+
 def _calling_interval(config: CoverageBenchmarkConfig, machine: MachineConfig) -> Path | None:
     """The file the run config's calling_regions names on this machine, if any."""
     if config.calling_regions is None:
@@ -731,7 +988,7 @@ def _calling_interval(config: CoverageBenchmarkConfig, machine: MachineConfig) -
         interval = machine.interval(config.calling_regions)
     except InputValidationError as error:
         raise InputValidationError(
-            f"The run config {config.path} has calling_regions: {config.calling_regions}, "
+            f"The run config {config.path} has {config.calling_key}: {config.calling_regions}, "
             f"but the machine configuration {machine.path} declares no such interval (it has: "
             f"{', '.join(sorted(machine.intervals)) or '(none)'}). Declare the region file "
             f"under intervals.{config.calling_regions} in {machine.path}, or name one it has.",
@@ -744,7 +1001,7 @@ def _calling_interval(config: CoverageBenchmarkConfig, machine: MachineConfig) -
         ) from error
     if not interval.is_file():
         raise InputValidationError(
-            f"The run config {config.path} has calling_regions: {config.calling_regions}, "
+            f"The run config {config.path} has {config.calling_key}: {config.calling_regions}, "
             f"which the machine configuration {machine.path} names {interval}, and there is "
             "no such file. Build or restore it (and check its pin with "
             "`python -m snp_pipeline.project_config --check`).",
@@ -784,10 +1041,10 @@ def _refuse_uncovered_confident_beds(
         for sample_id, intervals in outside_by_sample.items()
     )
     raise InputValidationError(
-        f"The run config {config.path} calls over calling_regions: {config.calling_regions} "
+        f"The run config {config.path} calls over {config.calling_key}: {config.calling_regions} "
         f"({calling_interval}), which does not cover every confident base hap.py evaluates:\n"
         f"{listing}\nhap.py would count those bases as false negatives. Name a calling "
-        "interval that contains each sample's confident BED, or leave calling_regions out "
+        f"interval that contains each sample's confident BED, or leave {config.calling_key} out "
         "to call over the confident BEDs.",
         code="COVERAGE_BENCHMARK_CALLING_REGIONS_UNCOVERED",
         context={

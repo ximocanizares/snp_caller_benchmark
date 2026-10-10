@@ -861,3 +861,44 @@ def test_a_variant_spelling_belongs_to_its_own_caller_only() -> None:
         )
 
     assert raised.value.code == "RUN_ID_NOT_OF_LAYOUT"
+
+
+SHA = "0123456789abcdef" * 4
+
+
+def test_a_run_s_tier_2_cache_is_named_by_its_draw_and_regions() -> None:
+    paths = RunPaths(sample_id="sampleA", coverage=10.0, seed=7, layout=PER_SAMPLE)
+
+    cache = paths.detail_fragment("toy_caller", "toy_draws/d42", "quality", SHA)
+
+    assert cache == (
+        paths.detail_cache_root("toy_caller")
+        / "toy_draws"
+        / "d42"
+        / "quality"
+        / "sampleA"
+        / "toy_caller.0123456789ab.parquet"
+    )
+    assert paths.detail_cache_root("toy_caller") == paths.fragment_cache_root("toy_caller") / "detail"
+
+
+@pytest.mark.parametrize(
+    "label",
+    ["toy_draws", "toy_draws/d42/x", "/d42", "toy_draws/..", "../d42", "./d42", ""],
+)
+def test_a_region_draw_that_is_not_a_label_is_refused(label: str) -> None:
+    paths = RunPaths(sample_id="sampleA", coverage=10.0, seed=7, layout=PER_SAMPLE)
+
+    with pytest.raises(InputValidationError) as raised:
+        paths.detail_fragment("toy_caller", label, "accuracy", SHA)
+
+    assert raised.value.code == "REGION_DRAW_LABEL_INVALID"
+    assert repr(label) in str(raised.value)
+
+
+@pytest.mark.parametrize("digest", ["", "0123", "0123456789AB" + "0" * 52, "not a sha256 at all"])
+def test_a_tier_2_cache_needs_its_regions_sha256(digest: str) -> None:
+    paths = RunPaths(sample_id="sampleA", coverage=10.0, seed=7, layout=PER_SAMPLE)
+
+    with pytest.raises(ValueError):
+        paths.detail_fragment("toy_caller", "toy_draws/d42", "accuracy", digest)

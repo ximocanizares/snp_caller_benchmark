@@ -737,3 +737,28 @@ def test_columns_named_plain_have_no_dictionary(tmp_path: Path) -> None:
     assert list(parquet_rows(path)) == rows
     with pytest.raises(ValueError, match="Columns not in the schema"):
         write_parquet_rows(rows, tmp_path / "x.parquet", SCHEMA, plain_columns=("nothing",))
+
+
+def test_a_dataset_file_may_name_its_directories_apart_from_its_values(tmp_path: Path) -> None:
+    """A partition value whose prefix every file shares is kept whole as the
+    column and the record's text, under a directory of its own name."""
+    source = _source(
+        tmp_path / "sources", "one.parquet", [("set/d1", "s1", 0, "x")], DATASET_SCHEMA
+    )
+    item = DatasetFile(
+        partition=(("group", "set/d1"), ("sample", "s1")),
+        name=dataset_file_name("run"),
+        source=source,
+        directories=("d1", "s1"),
+    )
+    directory = tmp_path / "table"
+
+    _publish(directory, [item])
+    record = dataset_record(directory, [item], schema_version="v", partitioning=("group", "sample"))
+
+    assert item.relative_path.as_posix() == "d1/s1/run.parquet"
+    assert (directory / "d1" / "s1" / "run.parquet").is_file()
+    assert record["files"][0]["path"] == "d1/s1/run.parquet"
+    assert record["files"][0]["group"] == "set/d1"
+    with pytest.raises(ValueError):
+        DatasetFile(item.partition, item.name, source, directories=("d1",)).relative_path

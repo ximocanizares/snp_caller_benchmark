@@ -2825,6 +2825,62 @@ def test_a_stratified_hap_py_run_records_its_set_beside_its_outputs(
     }
 
 
+def test_every_hap_py_run_records_the_regions_it_evaluated_inside(
+    tmp_path: Path, machine, monkeypatch
+) -> None:
+    """``<prefix>.regions.json``: the -f BED by sha256, and the stratification
+    TSV's sha256 with a set (none without), what tier 2 checks a run by."""
+    monkeypatch.chdir(tmp_path)
+    machine, config, _set_path = _stratified_study(tmp_path, machine)
+    calls: list[list[str]] = []
+    _fake_happy(monkeypatch, calls)
+
+    assert _happy_main(config, machine, "--sample", "HG002", "--caller", "gatk") == 0
+
+    plan = _stratified_plan(config, machine)
+    happy_file = coverage_benchmarks.plan_stratification_file(plan, "HG002", workspace=tmp_path)
+    bed = plan.confident_bed("HG002")
+    for coverage, seed in ((5.0, 42), (10.0, 43), (300.0, 42)):
+        prefix = plan.happy_prefix("HG002", "gatk", coverage, seed)
+        record = json.loads(
+            coverage_benchmarks.happy_regions_record_path(prefix).read_text(encoding="utf-8")
+        )
+        assert record == {
+            "schema_version": "happy-regions-record-v1",
+            "regions_bed": {
+                "path": bed.as_posix(),
+                "sha256": hashlib.sha256(bed.read_bytes()).hexdigest(),
+            },
+            "stratification_tsv": {"sha256": happy_file.sha256},
+        }
+        assert coverage_benchmarks.recorded_happy_regions_sha256(
+            coverage_benchmarks.happy_regions_record_path(prefix)
+        ) == hashlib.sha256(bed.read_bytes()).hexdigest()
+
+
+def test_without_a_set_the_regions_record_names_no_strata(
+    tmp_path: Path, machine, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    config = _write_run_config(tmp_path)
+    _write_query_vcfs(config, machine)
+    calls: list[list[str]] = []
+    _fake_happy(monkeypatch, calls)
+
+    assert _happy_main(config, machine, "--sample", "HG002", "--caller", "gatk") == 0
+
+    plan = coverage_benchmarks.resolve_coverage_benchmark_plan(
+        coverage_benchmarks.load_coverage_benchmark_config(config), machine
+    )
+    record_path = coverage_benchmarks.happy_regions_record_path(
+        plan.happy_prefix("HG002", "gatk", 5.0, 42)
+    )
+    assert json.loads(record_path.read_text(encoding="utf-8"))["stratification_tsv"] is None
+    record_path.write_text("{not json", encoding="utf-8")
+    assert coverage_benchmarks.recorded_happy_regions_sha256(record_path) is None
+    assert coverage_benchmarks.recorded_happy_regions_sha256(tmp_path / "absent.json") is None
+
+
 def test_an_output_of_another_or_no_set_is_refused_until_forced(
     tmp_path: Path, machine, monkeypatch, capsys
 ) -> None:

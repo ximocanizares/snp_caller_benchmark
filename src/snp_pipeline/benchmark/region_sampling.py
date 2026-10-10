@@ -100,7 +100,7 @@ from snp_pipeline.benchmark.stratifications import (
 )
 from snp_pipeline.contig_bed import Contig, format_manifest_entry, read_fai, select_contigs
 from snp_pipeline.errors import InputValidationError, PipelineError
-from snp_pipeline.project_config import region_sha256, same_file
+from snp_pipeline.project_config import MachineConfig, region_sha256, same_file
 from snp_pipeline.region_io import (
     REGION_READ_ERRORS,
     is_interval_line,
@@ -1785,15 +1785,28 @@ class DrawSet:
             )
         return found
 
-    def inputs(self, machine=None) -> list[tuple[str, Path, str]]:
+    def reference_fai(self, machine: MachineConfig | None = None) -> Path:
+        """The .fai the draw set was drawn on: the machine's reference of the
+        name it records, when it records one and a machine is given, else the
+        path it records (relative to the draw set's file)."""
+        reference = self.record["reference"]
+        if reference["name"] is not None and machine is not None:
+            return Path(machine.reference(reference["name"]).fai)
+        return self.resolve(reference["path"])
+
+    def frame_beds(self) -> tuple[list[InputBed], list[InputBed]]:
+        """The frame and exclude BEDs the draw set records, resolved."""
+        frame = self.record["frame"]
+        return (
+            [InputBed(self.resolve(bed["path"]), bed["interval"]) for bed in frame["beds"]],
+            [InputBed(self.resolve(bed["path"]), bed["interval"]) for bed in frame["exclude"]],
+        )
+
+    def inputs(self, machine: MachineConfig | None = None) -> list[tuple[str, Path, str]]:
         """(what, path, sha256) of every input the draw set records."""
         record = self.record
         reference = record["reference"]
-        if reference["name"] is not None and machine is not None:
-            fai = Path(machine.reference(reference["name"]).fai)
-        else:
-            fai = self.resolve(reference["path"])
-        found = [("the reference .fai", fai, reference["sha256"])]
+        found = [("the reference .fai", self.reference_fai(machine), reference["sha256"])]
         for role in ("beds", "exclude"):
             for bed in record["frame"][role]:
                 what = "frame BED" if role == "beds" else "exclude BED"
@@ -2023,7 +2036,9 @@ def draw_set_name_of(path: Path) -> str:
     return Path(path).name.removesuffix(".yaml")
 
 
-def verify_draw_set(draw_set: DrawSet | Path, *, machine=None) -> DrawSet:
+def verify_draw_set(
+    draw_set: DrawSet | Path, *, machine: MachineConfig | None = None
+) -> DrawSet:
     """Check that every file a draw set pins exists and matches its sha256:
     each draw's tile BED, cell BEDs and inclusion table, and every input it
     records (the .fai, frame and exclude BEDs, the stratification set). A
@@ -2062,16 +2077,66 @@ def verify_draw_set(draw_set: DrawSet | Path, *, machine=None) -> DrawSet:
     return draw_set
 
 
-def redraw(draw_set: DrawSet, *, machine=None) -> GridResult:
+def _machine_for(draw_set: DrawSet, machine: MachineConfig | None) -> MachineConfig | None:
+    """The machine a draw set's reference is found through: the one given,
+    or, for a reference recorded by name, the configured one."""
+    if draw_set.record["reference"]["name"] is not None and machine is None:
+        from snp_pipeline.project_config import load_machine_config
+
+        return load_machine_config(None)
+    return machine
+
+
+@dataclass(frozen=True)
+class RebuiltFrame:
+    """A draw set's reference, contigs and frame, built again from the inputs
+    it records (`rebuild_frame`)."""
+
+    reference: ReferenceIndex
+    contigs: tuple[Contig, ...]
+    frame: Frame
+
+
+def rebuild_frame(draw_set: DrawSet, machine: MachineConfig | None = None) -> RebuiltFrame:
+    """The grid and frame a draw set was drawn over, built again from the
+    .fai, contig selection and frame and exclude BEDs it records -- what
+    `redraw` draws on, without drawing. Linear in the frame's intervals."""
+    machine = _machine_for(draw_set, machine)
+    record = draw_set.record
+    fai = draw_set.reference_fai(machine)
+    reference = ReferenceIndex(
+        fai=fai,
+        name=record["reference"]["name"],
+        sha256=_sha256(fai, "CONTIG_BED_FAI_INVALID"),
+        contigs=tuple(read_fai(fai)),
+    )
+    selection = record["grid"]["contig_selection"]
+    contigs = select_contigs(
+        list(reference.contigs),
+        source=str(fai),
+        names=selection.get("names"),
+        pattern=selection.get("regex"),
+    )
+    frame_beds, exclude_beds = draw_set.frame_beds()
+    frame = build_frame(
+        reference=reference,
+        contigs=contigs,
+        window_bp=record["grid"]["window_bp"],
+        frame_beds=frame_beds,
+        exclude_beds=exclude_beds,
+        min_frame_bp=record["frame"]["min_frame_bp"],
+    )
+    return RebuiltFrame(reference=reference, contigs=tuple(contigs), frame=frame)
+
+
+def redraw(draw_set: DrawSet, *, machine: MachineConfig | None = None) -> GridResult:
     """Draw a draw set again from the inputs it records, in memory."""
     record = draw_set.record
     reference = record["reference"]
     by_name = reference["name"] is not None
-    if by_name and machine is None:
-        from snp_pipeline.project_config import load_machine_config
-
-        machine = load_machine_config(None)
+    machine = _machine_for(draw_set, machine)
     frame = record["frame"]
+    frame_beds, exclude_beds = draw_set.frame_beds()
     stratification = record["stratification"]
     selection = record["grid"]["contig_selection"]
     return sample_grid(
@@ -2080,11 +2145,9 @@ def redraw(draw_set: DrawSet, *, machine=None) -> GridResult:
         tiles_template=record["names"]["tiles"],
         output_dir=draw_set.directory,
         draw_set=draw_set.path,
-        frame_beds=[InputBed(draw_set.resolve(b["path"]), b["interval"]) for b in frame["beds"]],
-        exclude_beds=[
-            InputBed(draw_set.resolve(b["path"]), b["interval"]) for b in frame["exclude"]
-        ],
-        fai=None if by_name else draw_set.resolve(reference["path"]),
+        frame_beds=frame_beds,
+        exclude_beds=exclude_beds,
+        fai=None if by_name else draw_set.reference_fai(machine),
         reference=reference["name"],
         contigs=selection.get("names"),
         contig_regex=selection.get("regex"),
@@ -2105,7 +2168,7 @@ def redraw(draw_set: DrawSet, *, machine=None) -> GridResult:
     )
 
 
-def check_redraw(draw_set: DrawSet, *, machine=None) -> GridResult:
+def check_redraw(draw_set: DrawSet, *, machine: MachineConfig | None = None) -> GridResult:
     """Redraw a draw set and refuse it when the redraw's files or record differ
     (``REGION_DRAW_SET_REDRAW_DIFFERS``), naming numpy's recorded and current
     versions: a permutation numpy no longer gives is a reason to redraw

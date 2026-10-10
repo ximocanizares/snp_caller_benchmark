@@ -3,12 +3,23 @@
 #
 # Example only. A study copies this into its own config/ and pins the values
 # that define its experiment. No path to data appears here: each sample's
-# confident_bed (the regions hap.py evaluates inside) and truth_vcf, and the
-# dataset's reference with its vcfeval_sdf, come from the machine configuration
+# confident BED (the regions hap.py evaluates inside: the field
+# regions.confident_field names) and truth_vcf, and the dataset's reference
+# with its vcfeval_sdf, come from the machine configuration
 # (config/machine.local.yaml). Nothing has a default but full_coverage.run_id,
-# trio, caller_settings, calling_regions, alignment_preparation and
-# stratification_set, and only the downsampled arm may be left out -- any other
-# missing value is an error.
+# trio, caller_settings, alignment_preparation, regions.calling,
+# regions.detail, regions.stratification and outputs.quality_storage, and only
+# the downsampled arm may be left out -- any other missing value is an error.
+#
+# This is schema v2. A coverage-benchmark-config-v1 file is still read: it has
+# no regions block, names its calling regions and stratification set as the
+# top-level calling_regions and stratification_set, always evaluates in
+# confident_bed, has no detail draws, and keeps quality.tsv unless
+# outputs.quality_storage says parquet. To move one to v2: set the
+# schema_version, move those two keys into regions (as calling and
+# stratification), add regions.confident_field: confident_bed, and write
+# outputs.quality_storage -- tsv to keep the tables directory it wrote
+# (docs/giab_coverage_benchmark.md#run-config-schemas-v1-and-v2).
 #
 #   python <toolkit>/scripts/run_coverage_benchmarks.py --config <this file>
 #
@@ -18,7 +29,7 @@
 #
 #   python <toolkit>/scripts/run_coverage_robustness_callers.py --config <this file>
 #
-# Before any work, each sample's confident_bed is checked against the study's
+# Before any work, each sample's confident BED is checked against the study's
 # config/intervals.manifest.yaml when an interval of the machine configuration
 # names that same file: a pinned BED whose checksum or extent changed is
 # refused. A BED no interval names is read as it is, and the run says so.
@@ -29,7 +40,7 @@
 # read it from there; the HipSTR and SSR run configs name this file
 # (results_layout:) to share it.
 
-schema_version: coverage-benchmark-config-v1
+schema_version: coverage-benchmark-config-v2
 
 # The machine-configuration dataset whose samples are benchmarked.
 dataset: giab_trio
@@ -51,38 +62,67 @@ trio:
 # The region_stratum label every accuracy row carries: name the regions, so a
 # table over other regions cannot be mistaken for this one.
 region_stratum: GIAB_CONFIDENT
-# Optional. The regions every sample is called over: the name of an interval
-# the machine configuration declares under intervals -- whole autosomes, say,
-# written with scripts/build_contig_bed.py. Left out, each sample is called over
-# its own confident_bed. Either way hap.py evaluates each sample inside its
-# confident_bed, which every manifest still names as confident_bed.
-#
-# It applies only to the downsampled cells run_coverage_robustness_callers.py
-# writes: each manifest's intervals_bed is the interval, and a missing
-# alignment is drawn to its coverage measured over it -- whole contigs, N gaps
-# included, so a "30x" is 30x averaged over the whole interval. The study calls
-# its full-coverage arm itself, and must call it over the same interval for
-# the two arms to be comparable.
-#
-# Refused before anything is written: an interval the machine does not
-# declare, or whose file is absent; one that leaves a confident base of any
-# sample outside it (hap.py would count it a false negative); a run with no
-# config/intervals.manifest.yaml in its working directory, or whose manifest
-# pins the interval with another checksum or extent; and an existing
-# alignment whose coverage record does not say it was drawn over the interval
-# (a regional CRAM drawn over the confident BED, say) -- point
-# coverage_alignment elsewhere or pass --force-alignments. With
-# --skip-existing-success, a cell that succeeded over another intervals_bed is
-# called again.
-# calling_regions: grch38_autosomes
-# Optional. The stratification set every hap.py run gets: a file the study
-# tracks, named relative to this file's directory, made from the toolkit's
-# config/stratification_set.example.yaml and pinned. Each run then gets
-# --stratification with its sample's strata, and the runner writes
-# accuracy_by_stratum.tsv beside accuracy.tsv
-# (docs/giab_coverage_benchmark.md#per-stratum-accuracy). Left out, or null,
-# hap.py runs without strata and nothing else changes.
-# stratification_set: stratifications/<set>.yaml
+# The regions each tier reads (docs/giab_coverage_benchmark.md). A key ending
+# in _field names a per-sample field of the machine's dataset; any other names
+# one interval, file or label for every sample.
+regions:
+  # Tier 1: the machine dataset's per-sample field of the BED hap.py
+  # evaluates inside (-f). The analysis BCFs and the quality tables are over
+  # it too.
+  confident_field: confident_bed
+  # Optional. The regions every sample is called over: the name of an
+  # interval the machine configuration declares under intervals -- whole
+  # autosomes, say, written with scripts/build_contig_bed.py. Left out, each
+  # sample is called over its own confident BED. Either way hap.py evaluates
+  # each sample inside its confident BED, which every manifest names as
+  # confident_bed; tier 2 reads the detail draws inside these regions.
+  #
+  # It applies only to the downsampled cells
+  # run_coverage_robustness_callers.py writes: each manifest's intervals_bed
+  # is the interval, and a missing alignment is drawn to its coverage
+  # measured over it -- whole contigs, N gaps included, so a "30x" is 30x
+  # averaged over the whole interval. The study calls its full-coverage arm
+  # itself, and must call it over the same interval for the two arms to be
+  # comparable.
+  #
+  # Refused before anything is written: an interval the machine does not
+  # declare, or whose file is absent; one that leaves a confident base of any
+  # sample outside it (hap.py would count it a false negative); a run with no
+  # config/intervals.manifest.yaml in its working directory, or whose
+  # manifest pins the interval with another checksum or extent; and an
+  # existing alignment whose coverage record does not say it was drawn over
+  # the interval (a regional CRAM drawn over the confident BED, say) -- point
+  # coverage_alignment elsewhere or pass --force-alignments. With
+  # --skip-existing-success, a cell that succeeded over another intervals_bed
+  # is called again. (v1: the top-level calling_regions.)
+  # calling: grch38_autosomes
+  # Optional. Tier 2: a draw set of detail regions, written by
+  # build_region_sample.py grid --draw-set and tracked by the study, named
+  # relative to this file's directory, and the region_stratum label of its
+  # tables (required with it, refused without it, and not region_stratum
+  # above). The runner then restricts hap.py's output VCF and each run's
+  # quality fragment to every draw -- accuracy_detail.tsv, the cell counts
+  # accuracy_cells/ and the quality rows quality/ under detail/<draw set>/
+  # in the tables directory -- without running hap.py or a caller again.
+  # Every run's hap.py <prefix>.vcf.gz and .tbi must be kept for it, and its
+  # record of the -f BED (<prefix>.regions.json, which hap.py runs write)
+  # must name the sample's confident BED. --force over the whole matrix is
+  # refused with it (narrow it with --sample, --caller, --coverage, --seed,
+  # or pass --skip-happy). The draw set's frame must lie inside every
+  # sample's confident BED (inside the calling regions, with them). Left
+  # out, or null, there is no tier 2
+  # (docs/giab_coverage_benchmark.md#detail-draws-tier-2).
+  # detail: region_draws/<draw set>.yaml
+  # detail_stratum: <label of the detail draws>
+  # Optional. The stratification set every hap.py run gets: a file the study
+  # tracks, named relative to this file's directory, made from the toolkit's
+  # config/stratification_set.example.yaml and pinned. Each run then gets
+  # --stratification with its sample's strata, and the runner writes
+  # accuracy_by_stratum.tsv beside accuracy.tsv
+  # (docs/giab_coverage_benchmark.md#per-stratum-accuracy). Left out, or null,
+  # hap.py runs without strata and nothing else changes. (v1: the top-level
+  # stratification_set.)
+  # stratification: stratifications/<set>.yaml
 
 downsampled:
   # Run under results/coverage_<label>.seed<seed>/ for every seed. A run
@@ -196,8 +236,12 @@ outputs:
   tables_directory: coverage_benchmark/tables
   # The benchmark matrix it writes, relative to this file's directory.
   matrix: coverage_benchmark.matrix.local.yaml
-  # Optional. How the table of every classified call is kept: tsv (the
-  # default, also when left out or null; "", false and 0 are refused) writes
+  # How the table of every classified call is kept: parquet or tsv; "",
+  # false and 0 are refused. Left out or null, parquet (tsv in v1) -- but a
+  # sitting that would turn a tables directory holding quality.tsv into
+  # Parquet that way is refused (QUALITY_STORAGE_IMPLICIT_SWITCH_REFUSED):
+  # write the key, as here, and a study's storage never changes by default.
+  # tsv writes
   # each run's quality fragment as a TSV and merges them into quality.tsv,
   # which is about as large as all the fragments together (~110 bytes a call
   # each); parquet writes each fragment as Parquet and publishes them,
@@ -211,4 +255,5 @@ outputs:
   # a parquet tables directory and name the export,
   # python -m snp_pipeline.benchmark.quality_parquet
   # (docs/giab_coverage_benchmark.md#keeping-the-quality-table-as-parquet).
-  # quality_storage: parquet
+  # The per-draw quality table of tier 2 is Parquet either way.
+  quality_storage: parquet
