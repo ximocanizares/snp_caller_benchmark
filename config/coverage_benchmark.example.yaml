@@ -196,3 +196,19 @@ outputs:
   tables_directory: coverage_benchmark/tables
   # The benchmark matrix it writes, relative to this file's directory.
   matrix: coverage_benchmark.matrix.local.yaml
+  # Optional. How the table of every classified call is kept: tsv (the
+  # default, also when left out or null; "", false and 0 are refused) writes
+  # each run's quality fragment as a TSV and merges them into quality.tsv,
+  # which is about as large as all the fragments together (~110 bytes a call
+  # each); parquet writes each fragment as Parquet and publishes them,
+  # hard-linked, as the dataset quality/<caller>/<sample>/<run>.parquet in the
+  # tables directory, with no quality.tsv: ~6 bytes a call in all against ~220
+  # for TSV fragments and table, on a synthetic whole-genome sample. Keep the
+  # results root and the tables directory on one filesystem, or the dataset
+  # is a copy. The dashboard tables are the same bytes either way. Switching
+  # deletes the other storage's table and fragments (an exported quality.tsv
+  # is kept) and rebuilds every fragment. Readers that need quality.tsv refuse
+  # a parquet tables directory and name the export,
+  # python -m snp_pipeline.benchmark.quality_parquet
+  # (docs/giab_coverage_benchmark.md#keeping-the-quality-table-as-parquet).
+  # quality_storage: parquet

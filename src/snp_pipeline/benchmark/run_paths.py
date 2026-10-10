@@ -646,8 +646,12 @@ class RunPaths:
             / f"{caller}.tsv"
         )
 
-    def quality_cache(self, caller: str) -> Path:
-        return self.fragment_cache_root(caller) / "quality" / self.sample_id / f"{caller}.tsv"
+    def quality_cache(self, caller: str, *, suffix: str = ".tsv") -> Path:
+        """The run's quality fragment: ``.tsv``, or ``.parquet`` for a run
+        config that keeps its quality table as Parquet."""
+        return (
+            self.fragment_cache_root(caller) / "quality" / self.sample_id / f"{caller}{suffix}"
+        )
 
     def query_analysis_bcf(self, caller: str) -> Path:
         if self.is_full_coverage:

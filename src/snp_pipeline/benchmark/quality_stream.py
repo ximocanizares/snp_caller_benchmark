@@ -23,9 +23,13 @@ What any of them holds is bounded by a run, a cell or a contig, never by the
 number of runs. Every file is written beside its target and moved over it
 when complete (`tables_io.atomic_output`), so a failure keeps the previous one.
 
-A fragment is read through `QualityFragment`, whose TSV form is the one
-written here; another form (compressed, columnar) is another class with the
-same two methods, and nothing that reads fragments changes.
+A fragment is read through `QualityFragment`. It has two forms, chosen by
+the run config's ``outputs.quality_storage``: the TSV written by
+`write_quality_fragment` (`TsvQualityFragment`), and a Parquet file of the
+same rows in the same order, typed and zstd-compressed, written by
+`write_quality_parquet_fragment` (`ParquetQualityFragment`), which gives back
+each row's fields and line exactly as the TSV holds them. Nothing that reads
+fragments tells the two apart (`open_quality_fragment`).
 """
 
 from __future__ import annotations
@@ -35,6 +39,7 @@ import heapq
 import io
 import itertools
 import tempfile
+from functools import cache
 from array import array
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -47,6 +52,7 @@ import numpy as np
 
 from snp_pipeline.benchmark.quality import (
     DEFAULT_QUAL_SWEEP_POINTS,
+    QUALITY_SCHEMA_VERSION,
     NormalizedVariant,
     QualityRecord,
     iter_normalized_bcf,
@@ -56,7 +62,16 @@ from snp_pipeline.benchmark.quality import classify_quality_stream as classify_q
 from snp_pipeline.benchmark.vcf_regions import htslib_region
 from snp_pipeline.errors import ComparisonError, PipelineError
 from snp_pipeline.tables_io import RowSpool as RowSpool
-from snp_pipeline.tables_io import atomic_output, scratch_prefix
+from snp_pipeline.tables_io import (
+    PARQUET_MERGE_BATCH_ROWS,
+    RowGroupIndex,
+    atomic_output,
+    parquet_column_batches,
+    parquet_row_count,
+    parquet_rows,
+    scratch_prefix,
+    write_parquet_rows,
+)
 
 
 # How many calls a fragment sorts in memory before spilling a sorted chunk:
@@ -66,6 +81,7 @@ FRAGMENT_SORT_CHUNK_RECORDS = 250_000
 _FIELD = {name: index for index, name in enumerate(QualityRecord.FIELDNAMES)}
 _RUN_ID = _FIELD["run_id"]
 _CALLER = _FIELD["caller"]
+_COVERAGE = _FIELD["coverage"]
 _VARIANT_TYPE = _FIELD["variant_type"]
 _STATUS = _FIELD["status"]
 _QUAL = _FIELD["qual"]
@@ -211,7 +227,8 @@ def _in_order(
         current = key(row)
         if previous is not None and current < previous:
             raise ComparisonError(
-                f"Quality fragment {path} is not sorted at {row.line!r}; rebuild it "
+                f"Quality fragment {path} is not sorted at "
+                f"{row.line or '\t'.join(row.fields).encode('utf-8')!r}; rebuild it "
                 "(--force-quality).",
                 code="QUALITY_FRAGMENT_UNSORTED",
                 context={"fragment": str(path)},
@@ -227,11 +244,12 @@ def merge_quality_fragments(paths: Sequence[Path], output_path: Path) -> None:
     table's order. ``heapq.merge`` is stable across its inputs -- equal keys
     come from the earlier input first -- which is the job order the one
     stable sort of every run's calls gave ties. The rows are copied as they
-    were written, so their text cannot drift from the fragments'. The table
-    is written beside ``output_path`` and replaces it only once complete: a
-    refusal halfway, or a full disk, keeps the previous table.
+    were written -- a Parquet fragment's as the TSV one holds them -- so their
+    text cannot drift from the fragments'. The table is written beside
+    ``output_path`` and replaces it only once complete: a refusal halfway, or
+    a full disk, keeps the previous table.
     """
-    streams = [_in_order(read_quality_fragment(path), table_order, path) for path in paths]
+    streams = [_in_order(fragment_rows(path), table_order, path) for path in paths]
     with atomic_output(output_path, "wb") as handle:
         handle.write(QUALITY_HEADER)
         for _key, row in heapq.merge(*streams, key=itemgetter(0)):
@@ -337,6 +355,265 @@ def fragment_statuses(
     return statuses
 
 
+# -- the Parquet form ---------------------------------------------------------------------
+
+# What a Parquet fragment records it is, beside the quality table's own
+# schema_version column: bumped when the file's columns, types or layout change.
+QUALITY_PARQUET_SCHEMA_VERSION = "quality-parquet-v1"
+QUALITY_PARQUET_SUFFIX = ".parquet"
+# A Parquet fragment's row groups end where the variant type or the contig
+# changes (`tables_io.ParquetRowWriter`), so a contig's statuses are read from
+# its own row groups.
+QUALITY_PARQUET_INDEX = ("variant_type", "chrom")
+# The columns' types: a QUAL and a coverage as doubles, which hold every
+# float Python reads and give back its shortest text, the TSV's; positions
+# and totals as 64-bit integers; the rest as text, which Parquet stores as
+# dictionaries where they repeat.
+_PARQUET_TYPES = {
+    "coverage": "float64",
+    "qual": "float64",
+    "truth_total": "int64",
+    "pos": "int64",
+}
+# How the columns are stored: dictionaries but for the position and the QUAL,
+# which are mostly distinct -- a dictionary of them costs a reader a page of
+# a megabyte per column and file, which a merge of hundreds of fragments
+# holds at once -- and positions, sorted within a contig, as deltas. Measured
+# on three whole-genome runs: 32% smaller files, half the reader's memory.
+QUALITY_PARQUET_ENCODING = {
+    "plain_columns": ("pos", "qual"),
+    "column_encoding": {"pos": "DELTA_BINARY_PACKED"},
+}
+# The columns `contig_statuses` reads.
+_STATUS_COLUMNS = ("chrom", "pos", "ref", "alt", "status")
+
+
+@cache
+def quality_parquet_schema():
+    """The Arrow schema of a Parquet quality fragment: the TSV's columns in
+    its order, typed."""
+    import pyarrow as pa  # noqa: PLC0415
+
+    return pa.schema(
+        [
+            (name, getattr(pa, _PARQUET_TYPES.get(name, "string"))())
+            for name in QualityRecord.FIELDNAMES
+        ],
+        metadata={
+            "schema_version": QUALITY_PARQUET_SCHEMA_VERSION,
+            "table_schema_version": QUALITY_SCHEMA_VERSION,
+        },
+    )
+
+
+def _parquet_row(record: QualityRecord) -> tuple[object, ...]:
+    row = _record_row(record)
+    # The TSV writes a value as Python spells it, so a QUAL or a coverage
+    # given as an integer is "5" there and would be "5.0" read back from a
+    # double: refused rather than written into another table.
+    if type(row[_QUAL]) is not float or type(row[_COVERAGE]) is not float:
+        raise ComparisonError(
+            f"A quality record's QUAL and coverage must be floats to be stored as "
+            f"Parquet, not {row[_QUAL]!r} and {row[_COVERAGE]!r}.",
+            code="QUALITY_RECORD_NOT_FLOAT",
+        )
+    return row
+
+
+def write_quality_parquet_fragment(
+    records: Iterable[QualityRecord],
+    output_path: Path,
+    *,
+    chunk_records: int | None = None,
+    row_group_rows: int | None = None,
+    align_rows: int | None = None,
+) -> int:
+    """A run's fragment as Parquet: `write_quality_fragment`'s rows, in its
+    order, as typed columns; return the rows written.
+
+    The sort is the TSV fragment's: at most ``chunk_records`` held at once,
+    each full chunk sorted and spilled beside ``output_path`` (as Parquet,
+    typed), and the chunks merged in the order they were filled, so ties keep
+    the order the records came in. Row groups end where the variant type or
+    contig changes (`QUALITY_PARQUET_INDEX`; ``row_group_rows`` and
+    ``align_rows`` as `tables_io.ParquetRowWriter` takes them). The fragment
+    replaces the previous one only once complete.
+    """
+    if chunk_records is None:
+        chunk_records = FRAGMENT_SORT_CHUNK_RECORDS
+    if chunk_records < 1:
+        raise ValueError("chunk_records must be at least one")
+    schema = quality_parquet_schema()
+    options = {
+        "index_columns": QUALITY_PARQUET_INDEX,
+        "row_group_rows": row_group_rows,
+        "align_rows": align_rows,
+        **QUALITY_PARQUET_ENCODING,
+    }
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    rows = map(_parquet_row, records)
+    first = list(itertools.islice(rows, chunk_records))
+    if len(first) < chunk_records:
+        first.sort(key=_TABLE_ORDER)
+        return write_parquet_rows(first, output_path, schema, **options)
+    with tempfile.TemporaryDirectory(
+        prefix=scratch_prefix(output_path), dir=output_path.parent
+    ) as scratch:
+        chunks: list[Path] = []
+        chunk = first
+        while chunk:
+            chunk.sort(key=_TABLE_ORDER)
+            chunk_path = Path(scratch) / f"chunk{len(chunks):05d}.parquet"
+            write_parquet_rows(chunk, chunk_path, schema, **QUALITY_PARQUET_ENCODING)
+            chunks.append(chunk_path)
+            chunk = list(itertools.islice(rows, chunk_records))
+        del chunk
+        streams = [parquet_rows(path, batch_rows=PARQUET_MERGE_BATCH_ROWS) for path in chunks]
+        return write_parquet_rows(
+            heapq.merge(*streams, key=_TABLE_ORDER), output_path, schema, **options
+        )
+
+
+def _tsv_line(fields: list[str]) -> bytes:
+    """A row's line as `write_quality_tsv` writes it: csv's, which quotes only
+    a field holding a tab, a quote or a line break, so a row without one is
+    its fields joined."""
+    line = "\t".join(fields)
+    if line.count("\t") != len(fields) - 1 or '"' in line or "\r" in line or "\n" in line:
+        return _csv_line(fields)
+    return (line + "\r\n").encode("utf-8")
+
+
+# Rows a cell pass decodes of each of its fragments at once: a cell merges a
+# few, so larger batches than an export's merge of every run
+# (`tables_io.PARQUET_MERGE_BATCH_ROWS`) -- about 6 MB of Python objects each.
+QUALITY_CELL_BATCH_ROWS = 8192
+_TEXT_COLUMNS = frozenset(
+    position for name, position in _FIELD.items() if name not in _PARQUET_TYPES
+)
+
+
+def _text_values(position: int, values: list) -> list:
+    """A column's values as csv writes them: text as it is, a number by
+    ``str`` (a double's shortest text, as the TSV holds it), a null as
+    nothing."""
+    if None in values:
+        return ["" if value is None else str(value) for value in values]
+    if position in _TEXT_COLUMNS:
+        return values
+    return list(map(str, values))
+
+
+class ParquetQualityFragment:
+    """A fragment as `write_quality_parquet_fragment` writes it.
+
+    Its rows come back as the TSV fragment of the same records holds them:
+    each value as csv writes it -- a float by its shortest text, a null as
+    nothing -- and, for a reader that copies them, the line as csv writes the
+    row, so a merge of Parquet fragments writes the bytes a merge of TSV ones
+    does. ``offset`` is the row's number. A contig's statuses are read from
+    the row groups that hold it, four columns of them, whether or not the
+    rows were read before. The file is checked to be a fragment of this
+    schema -- its columns and its ``schema_version`` -- and its row-group
+    index read, once.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self._opened = False
+        self._contig_groups: dict[object, list[int]] | None = None
+        self._row_groups = 0
+
+    def _open(self) -> None:
+        if self._opened:
+            return
+        import pyarrow as pa  # noqa: PLC0415
+        import pyarrow.parquet as pq  # noqa: PLC0415
+
+        try:
+            with pq.ParquetFile(self.path) as handle:
+                schema = handle.schema_arrow
+                index = RowGroupIndex.of(handle.metadata)
+        except (OSError, pa.ArrowException) as error:
+            raise ComparisonError(
+                f"Quality fragment {self.path} is not a readable Parquet file ({error}); "
+                "rebuild it (--force-quality).",
+                code="QUALITY_FRAGMENT_UNREADABLE",
+                context={"fragment": str(self.path)},
+            ) from error
+        version = (schema.metadata or {}).get(b"schema_version", b"").decode("utf-8", "replace")
+        if (
+            tuple(schema.names) != QualityRecord.FIELDNAMES
+            or version != QUALITY_PARQUET_SCHEMA_VERSION
+        ):
+            raise ComparisonError(
+                f"Invalid quality table columns in {self.path}: it is not a quality fragment "
+                f"of schema {QUALITY_PARQUET_SCHEMA_VERSION} (its schema_version is "
+                f"{version or 'missing'}); rebuild it (--force-quality).",
+                code="QUALITY_FRAGMENT_SCHEMA_INVALID",
+                context={"fragment": str(self.path)},
+            )
+        self._contig_groups = index.groups_by("chrom")
+        self._row_groups = index.row_groups
+        self._opened = True
+
+    def rows(
+        self, *, batch_rows: int = PARQUET_MERGE_BATCH_ROWS, lines: bool = True
+    ) -> Iterator[FragmentRow]:
+        """The rows, ``batch_rows`` decoded at a time -- small for a merge of
+        many fragments, `QUALITY_CELL_BATCH_ROWS` for a cell's few -- each
+        with its line, or with ``b""`` for it when ``lines`` is false, for a
+        reader that reads only the fields."""
+        self._open()
+        index = 0
+        for columns in parquet_column_batches(self.path, batch_rows=batch_rows):
+            texts = [_text_values(position, values) for position, values in enumerate(columns)]
+            for fields in map(list, zip(*texts)):
+                yield FragmentRow(index, _tsv_line(fields) if lines else b"", fields)
+                index += 1
+
+    def contig_statuses(self, contig: str) -> dict[Allele, str]:
+        self._open()
+        if self._contig_groups is None:
+            groups = list(range(self._row_groups))
+        else:
+            groups = self._contig_groups.get(contig, [])
+        if not groups:
+            return {}
+        return {
+            (pos, ref, alt): status
+            for chrom, pos, ref, alt, status in parquet_rows(
+                self.path, columns=_STATUS_COLUMNS, row_groups=groups
+            )
+            if chrom == contig
+        }
+
+
+def is_parquet_fragment(path: Path) -> bool:
+    return Path(path).suffix == QUALITY_PARQUET_SUFFIX
+
+
+def open_quality_fragment(path: Path) -> QualityFragment:
+    """A fragment on disk, read as the form its name says it is."""
+    if is_parquet_fragment(path):
+        return ParquetQualityFragment(path)
+    return TsvQualityFragment(path)
+
+
+def fragment_rows(path: Path) -> Iterator[FragmentRow]:
+    """A fragment's rows, as the TSV fragment holds them, whatever its form."""
+    if is_parquet_fragment(path):
+        return ParquetQualityFragment(path).rows()
+    return read_quality_fragment(path)
+
+
+def fragment_has_rows(path: Path) -> bool:
+    """Whether a fragment holds a call, from its size or its footer alone."""
+    if is_parquet_fragment(path):
+        return parquet_row_count(path) > 0
+    return Path(path).stat().st_size > len(QUALITY_HEADER)
+
+
 # -- one cell's QUALs and alleles ---------------------------------------------------------
 
 
@@ -428,7 +705,7 @@ def read_cell(
     annotate: Annotate = by_variant_type,
 ) -> CellCalls:
     """One pass over a cell's fragments, ``(caller, fragment)`` each -- a path
-    is read as a `TsvQualityFragment`.
+    is read as the form its name says (`open_quality_fragment`).
 
     The fragments are merged on the allele -- each is sorted by variant type,
     contig, position and alleles, its caller being one -- so every allele of
@@ -441,9 +718,17 @@ def read_cell(
     cell = CellCalls()
     streams = []
     for caller, source in fragments:
-        fragment = TsvQualityFragment(source) if isinstance(source, Path) else source
+        fragment = open_quality_fragment(source) if isinstance(source, Path) else source
         cell.fragments[caller] = fragment
-        rows = _checked(fragment.rows(), caller=caller, run_id=run_id, path=fragment.path)
+        # The pass reads fields, never lines: a Parquet fragment's are not made.
+        rows = _checked(
+            fragment.rows(batch_rows=QUALITY_CELL_BATCH_ROWS, lines=False)
+            if isinstance(fragment, ParquetQualityFragment)
+            else fragment.rows(),
+            caller=caller,
+            run_id=run_id,
+            path=fragment.path,
+        )
         streams.append(_in_order(rows, _allele_order, fragment.path))
     merged = heapq.merge(*streams, key=itemgetter(0))
     for _allele, allele_rows in itertools.groupby(merged, key=itemgetter(0)):

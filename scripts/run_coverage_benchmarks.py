@@ -12,6 +12,12 @@ and each sample's ``confident_bed`` and ``truth_vcf``. Nothing names a study.
 The layout is recorded in the sidecar of the accuracy and quality tables, which
 is where every reader of those tables takes it from.
 
+A run config whose ``outputs.quality_storage`` is ``parquet`` has every run's
+quality fragment written as Parquet, and the per-call quality table published
+as the dataset ``quality/`` of those files, hard-linked, in place
+of ``quality.tsv`` (`benchmark.quality_parquet`); the dashboard tables are
+the same bytes either way.
+
 A run config that names a ``stratification_set`` has every hap.py run given
 ``--stratification`` with each sample's strata, and the per-stratum rows of
 hap.py's extended.csv written to a table of their own,
@@ -23,7 +29,6 @@ from __future__ import annotations
 import argparse
 import csv
 import dataclasses
-import fcntl
 import hashlib
 import json
 import os
@@ -35,7 +40,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import cache, partial
@@ -56,6 +61,9 @@ from snp_pipeline.benchmark.accuracy import (
     write_accuracy_tsv,
 )
 from snp_pipeline.benchmark.coverage_benchmark_config import (
+    QUALITY_STORAGE_PARQUET,
+    QUALITY_STORAGE_TSV,
+    QUALITY_STORAGES,
     CoverageBenchmarkPlan,
     attach_stratification,
     load_coverage_benchmark_config,
@@ -95,13 +103,28 @@ from snp_pipeline.benchmark.quality import (
     normalized_bcf_index_path,
     write_normalized_bcf,
 )
+from snp_pipeline.benchmark.quality_parquet import (
+    QUALITY_DATASET_ARTIFACT_TYPE,
+    QUALITY_TABLE_ARTIFACT_TYPE,
+    QUALITY_TABLE_NAME,
+    QualityRun,
+    export_command,
+    is_quality_export,
+    quality_dataset_directory,
+    quality_dataset_record,
+    quality_dataset_sidecar,
+    quality_tables_lock,
+    read_quality_export,
+    stale_quality_export,
+)
 from snp_pipeline.benchmark.quality_stream import (
-    QUALITY_HEADER,
     classify_quality_stream,
     count_variant_types,
+    fragment_has_rows,
     merge_quality_fragments,
     truth_contig_keys,
     write_quality_fragment,
+    write_quality_parquet_fragment,
 )
 from snp_pipeline.benchmark.quality_tables import (
     CALLER_OVERLAP_BASE_FIELDNAMES as CALLER_OVERLAP_BASE_FIELDNAMES,
@@ -148,7 +171,11 @@ from snp_pipeline.reporting.genotype_quality_tables import (
     GENOTYPE_QUALITY_HISTOGRAM_SCHEMA_VERSION as GENOTYPE_QUALITY_HISTOGRAM_SCHEMA_VERSION,
 )
 from snp_pipeline.tables_io import (
+    DATASET_KEY,
     RowSpool,
+    dataset_targets,
+    limit_arrow_threads,
+    publish_dataset,
     require_free_space,
     scratch_prefix,
     sweep_stale_scratch,
@@ -287,6 +314,7 @@ def write_dependency_manifest(
     tool_versions: dict[str, str | None] | None = None,
     results_layout: ResultsLayout | None = None,
     run_config: Path | None = None,
+    dataset: dict[str, object] | None = None,
 ) -> None:
     """Record what an artifact was built from.
 
@@ -295,6 +323,8 @@ def write_dependency_manifest(
     `run_paths.recorded_results_layout`). ``run_config`` is recorded on the
     same tables, so that the directory they are in says which run config owns
     it even without its run summary (`refuse_tables_of_another_run_config`).
+    ``dataset`` is the record of a dataset's files
+    (`quality_parquet.quality_dataset_record`), on the sidecar of one.
     """
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     manifest = {
@@ -310,6 +340,8 @@ def write_dependency_manifest(
         manifest[RESULTS_LAYOUT_KEY] = results_layout.as_record()
     if run_config is not None:
         manifest[RUN_CONFIG_KEY] = {"path": cache_key(run_config)}
+    if dataset is not None:
+        manifest[DATASET_KEY] = dataset
     manifest_path.write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -445,6 +477,7 @@ OWNER_RECORDS = (
     RUN_SUMMARY_NAME,
     "accuracy.tsv.metadata.json",
     "quality.tsv.metadata.json",
+    "quality.metadata.json",
     f"{ACCURACY_BY_STRATUM_TABLE_NAME}.metadata.json",
 )
 # Beside the full-coverage query caches, which run config fills them.
@@ -1694,13 +1727,18 @@ def load_or_build_analysis_bcf(
 def quality_cache_parameters(
     plan: CoverageBenchmarkPlan, job: BenchmarkJob
 ) -> dict[str, object]:
-    return {
+    parameters: dict[str, object] = {
         "caller": job.caller,
         "coverage": job.coverage,
         "run_id": plan.run_id(job.sample_id, job.caller, job.coverage, job.seed),
         "sample_id": job.sample_id,
         "seed": job.seed,
     }
+    # Only a Parquet fragment names its storage, so a TSV fragment's manifest
+    # is the one it always was and every existing cache stays fresh.
+    if plan.config.quality_storage != QUALITY_STORAGE_TSV:
+        parameters["storage"] = plan.config.quality_storage
+    return parameters
 
 
 def quality_cache_command(
@@ -1773,7 +1811,7 @@ CELL_CACHE_VERSION = 1
 TRUTH_CHECK_VERSION = 1
 # The tables the quality builder writes in the tables directory.
 QUALITY_TABLE_NAMES = (
-    "quality.tsv",
+    QUALITY_TABLE_NAME,
     "qual_histograms.tsv",
     "qual_threshold_sweeps.tsv",
     "caller_overlap.tsv",
@@ -1781,16 +1819,28 @@ QUALITY_TABLE_NAMES = (
 )
 # The spool directories an earlier builder wrote beside the tables.
 LEGACY_TABLE_SCRATCH_PREFIX = ".quality-tables-"
-QUALITY_LOCK_NAME = ".quality.lock"
 # Each process of the quality builder runs Python and one bcftools or tabix
 # reading for it, and holds one run's sort chunk, one cell's QUALs or one
 # contig of a truth: measured at most about 500 MB over a whole-genome cell
-# of four runs, so 1 GB leaves room for a larger contig or callset.
+# of four runs, so 1 GB leaves room for a larger contig or callset. With
+# outputs.quality_storage: parquet a worker also holds Arrow's buffers --
+# a batch per fragment it reads, a row group per fragment it writes -- and
+# Arrow's allocator keeps memory it freed for reuse rather than returning it,
+# so a worker's resident size stays near its largest row group's, not its
+# live bytes; its Arrow pools are one thread each (`limit_arrow_threads`).
 QUALITY_WORKER_THREADS = 2
 QUALITY_WORKER_MEMORY_GB = 1.0
 # Free space wanted for quality.tsv over the sum of its fragments' sizes: the
 # merge copies their rows, and only the header differs.
 QUALITY_TABLE_SPACE_MARGIN = 1.05
+
+
+def quality_worker_setup(plan: CoverageBenchmarkPlan) -> Callable[[], None] | None:
+    """What each quality worker runs first: Arrow's pools cut to one thread
+    each where the fragments are Parquet; nothing, and no Arrow, for TSV."""
+    if plan.config.quality_storage == QUALITY_STORAGE_PARQUET:
+        return limit_arrow_threads
+    return None
 
 
 def dashboard_manifest_recorder(quality_table_path: Path) -> Callable[[str, DashboardTable], None]:
@@ -1829,10 +1879,6 @@ class PlannedCell:
     @property
     def record(self) -> Path:
         return self.spec.directory / CELL_RECORD_NAME
-
-
-def _has_rows(fragment: Path) -> bool:
-    return fragment.stat().st_size > len(QUALITY_HEADER)
 
 
 def plan_cell(
@@ -1971,6 +2017,7 @@ def check_truths(
     checks = ordered_results(
         check_truth_task, [(truth, sample_id) for truth, sample_id, _r, _m in due],
         processes=processes,
+        worker_setup=quality_worker_setup(plan),
     )
     for (truth, _sample_id, record, manifest), check in zip(due, checks):
         record.parent.mkdir(parents=True, exist_ok=True)
@@ -2036,7 +2083,7 @@ def write_streamed_dashboard_tables(
                 cell.spec.sample_id
                 for cell in stale
                 for run in cell.spec.runs
-                if run.query_vcf is not None and _has_rows(run.fragment)
+                if run.query_vcf is not None and fragment_has_rows(run.fragment)
             }
         ),
         cache_dir=cache_dir,
@@ -2048,7 +2095,10 @@ def write_streamed_dashboard_tables(
             built = Path(tempfile.mkdtemp(prefix=CELL_SCRATCH_PREFIX, dir=cells_dir))
             yield dataclasses.replace(cell.spec, directory=built)
 
-    for cell, built in zip(stale, ordered_results(build_cell_blocks, specs(), processes=processes)):
+    built_cells = ordered_results(
+        build_cell_blocks, specs(), processes=processes, worker_setup=quality_worker_setup(plan)
+    )
+    for cell, built in zip(stale, built_cells):
         commit_cell(built, cell)
 
     spools = {name: RowSpool(None, names) for name, names in fieldnames.items()}
@@ -2135,7 +2185,12 @@ def load_or_build_quality_cache(
         bcftools=bcftools,
         force_cache=force_analysis_cache,
     )
-    write_quality_fragment(
+    write_fragment = (
+        write_quality_parquet_fragment
+        if plan.config.quality_storage == QUALITY_STORAGE_PARQUET
+        else write_quality_fragment
+    )
+    write_fragment(
         classify_quality_stream(
             iter_normalized_bcf(query_bcf, bcftools=bcftools),
             truth_keys=lambda contig: truth_contig_keys(truth_bcf, contig, bcftools=bcftools),
@@ -2164,35 +2219,21 @@ def load_or_build_quality_cache(
     return cache_path
 
 
-@contextmanager
-def quality_build_lock(tables_dir: Path) -> Iterator[None]:
+def quality_build_lock(tables_dir: Path) -> AbstractContextManager[None]:
     """One quality build at a time per tables directory: a second sitting
-    would sweep the first one's scratch, and both would write the tables."""
-    tables_dir.mkdir(parents=True, exist_ok=True)
-    lock = tables_dir / QUALITY_LOCK_NAME
-    with lock.open("a") as handle:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ComparisonError(
-                f"Another sitting is building the quality tables in {tables_dir} "
-                f"(it holds {lock}).",
-                code="QUALITY_TABLES_BUSY",
-                context={"tables_dir": str(tables_dir), "lock": str(lock)},
-            ) from None
-        try:
-            yield
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+    would sweep the first one's scratch, and both would write the tables;
+    an export does not read them meanwhile (`quality_parquet.quality_tables_lock`)."""
+    return quality_tables_lock(tables_dir)
 
 
 def sweep_quality_scratch(
     plan: CoverageBenchmarkPlan, jobs: Iterable[BenchmarkJob], tables_dir: Path
 ) -> None:
     """Remove what a killed quality build left: the partial tables beside
-    the tables, and beside each fragment and analysis BCF of this sitting
-    its partial file and sort spills. Only names those writers give their
-    scratch are matched (`tables_io.scratch_prefix`)."""
+    the tables, and beside each fragment (in either storage) and analysis BCF
+    of this sitting its partial file and sort spills. Only names those
+    writers give their scratch are matched (`tables_io.scratch_prefix`); a
+    partial file in the Parquet dataset is removed when it is published."""
     removed = sweep_stale_scratch(
         tables_dir,
         (
@@ -2205,7 +2246,12 @@ def sweep_quality_scratch(
     for job in jobs:
         samples.add(job.sample_id)
         for target in (
-            plan.quality_cache_path(job.sample_id, job.caller, job.coverage, job.seed),
+            *(
+                plan.quality_cache_path(
+                    job.sample_id, job.caller, job.coverage, job.seed, storage=storage
+                )
+                for storage in QUALITY_STORAGES
+            ),
             plan.analysis_bcf_path(job.sample_id, job.caller, job.coverage, job.seed),
         ):
             by_directory[target.parent].add(scratch_prefix(target))
@@ -2249,13 +2295,19 @@ def is_fresh_quality_table(
     manifest_path = dependency_manifest_path(output_path)
     if not dependency_manifest_is_fresh(
         manifest_path=manifest_path,
-        artifact_type="quality_table",
+        artifact_type=QUALITY_TABLE_ARTIFACT_TYPE,
         inputs=fragments,
         outputs=(output_path,),
         parameters=parameters,
         command=["aggregate_quality_fragments", cache_key(output_path)],
     ):
         return False
+    return _records_this_plan(manifest_path, plan)
+
+
+def _records_this_plan(manifest_path: Path, plan: CoverageBenchmarkPlan) -> bool:
+    """Whether a table's sidecar records this plan's results layout and run
+    config, which with its selection fix the job order of its rows."""
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -2263,6 +2315,167 @@ def is_fresh_quality_table(
     return manifest.get(RESULTS_LAYOUT_KEY) == plan.layout.as_record() and manifest.get(
         RUN_CONFIG_KEY
     ) == {"path": cache_key(plan.config.path)}
+
+
+def quality_dataset_runs(
+    plan: CoverageBenchmarkPlan, jobs: Sequence[BenchmarkJob]
+) -> list[QualityRun]:
+    return [
+        QualityRun(
+            run_id=plan.run_id(job.sample_id, job.caller, job.coverage, job.seed),
+            caller=job.caller,
+            sample_id=job.sample_id,
+            coverage=job.coverage,
+            seed=job.seed,
+            fragment=plan.quality_cache_path(job.sample_id, job.caller, job.coverage, job.seed),
+        )
+        for job in jobs
+    ]
+
+
+def publish_quality_dataset(
+    *,
+    plan: CoverageBenchmarkPlan,
+    jobs: Sequence[BenchmarkJob],
+    tables_dir: Path,
+    parameters: dict[str, object],
+    force_quality: bool,
+) -> Path:
+    """The Parquet quality table: the dataset ``quality/`` of the runs'
+    Parquet fragments, one directory per caller and sample; return its
+    sidecar.
+
+    Each fragment is hard-linked into place, so the table costs no disk of
+    its own; where the filesystem refuses the link -- the fragment caches on
+    another filesystem than the tables directory -- it is copied, each copy
+    checked for free space first (``QUALITY_DISK_SPACE_INSUFFICIENT``).
+    Files of runs no longer selected are removed. The sidecar
+    (``quality.metadata.json``) is the dependency manifest of the dataset's
+    files on the fragments, with the dataset's record -- schema version,
+    partitioning, and each file in job order with its run and rows -- and it
+    is skipped, like ``quality.tsv``'s merge, when it already matches every
+    fragment, the selection, the layout and the run config. Otherwise the
+    sidecar is removed before the directory changes and written last, so a
+    reader never takes a dataset being published for the table
+    (``QUALITY_DATASET_INCOMPLETE``), and a sitting killed in between
+    publishes it again.
+    """
+    directory = quality_dataset_directory(tables_dir)
+    sidecar = quality_dataset_sidecar(tables_dir)
+    runs = quality_dataset_runs(plan, jobs)
+    files = [run.dataset_file() for run in runs]
+    manifest = {
+        "manifest_path": sidecar,
+        "artifact_type": QUALITY_DATASET_ARTIFACT_TYPE,
+        "inputs": [run.fragment for run in runs],
+        "outputs": [directory / item.relative_path for item in files],
+        "parameters": parameters,
+        "command": ["publish_quality_fragments", cache_key(directory)],
+    }
+    if (
+        not force_quality
+        and dependency_manifest_is_fresh(**manifest)
+        and _records_this_plan(sidecar, plan)
+    ):
+        print(f"REUSE quality dataset {directory}", flush=True)
+        return sidecar
+    try:
+        dataset_targets(directory, files)
+    except ValueError as error:
+        raise ComparisonError(str(error), code="QUALITY_DATASET_FILE_CLASH") from error
+    print(f"BUILD quality dataset {directory}", flush=True)
+    sidecar.unlink(missing_ok=True)
+    published = publish_dataset(
+        directory,
+        files,
+        space_error=ComparisonError,
+        space_code="QUALITY_DISK_SPACE_INSUFFICIENT",
+    )
+    for path in published.removed:
+        print(f"REMOVE stale quality dataset file {path}", flush=True)
+    print(
+        f"QUALITY DATASET {len(published.linked)} linked, {len(published.copied)} copied, "
+        f"{len(published.kept)} kept",
+        flush=True,
+    )
+    write_dependency_manifest(
+        **manifest,
+        results_layout=plan.layout,
+        run_config=plan.config.path,
+        dataset=quality_dataset_record(runs, directory),
+    )
+    return sidecar
+
+
+def report_stale_quality_export(tables_dir: Path) -> None:
+    """Say so when ``quality.tsv`` in the tables directory is an export the
+    dataset no longer matches: it is the user's file, and is left alone, but
+    every reader refuses it (``QUALITY_EXPORT_STALE``) until it is exported
+    again."""
+    table = tables_dir / QUALITY_TABLE_NAME
+    try:
+        export = read_quality_export(table) if table.is_file() else None
+    except InputValidationError:
+        export = None
+    if export is not None and stale_quality_export(export):
+        print(
+            f"STALE quality.tsv export {table}: the quality dataset was published again "
+            "since it was exported, and readers refuse it; export it again with "
+            f"{export_command(export.source.parent, table, export.selection)}",
+            flush=True,
+        )
+
+
+def _remove_paths(paths: Iterable[Path]) -> list[Path]:
+    removed = []
+    for path in paths:
+        if path.is_dir():
+            shutil.rmtree(path)
+            removed.append(path)
+        elif path.is_file():
+            path.unlink()
+            removed.append(path)
+    return removed
+
+
+def remove_other_quality_table(plan: CoverageBenchmarkPlan, tables_dir: Path) -> None:
+    """Once the quality table is published in the run config's storage, the
+    other storage's table goes at once, before anything else is built from
+    it: ``quality.tsv`` and its sidecar -- unless the export wrote it
+    (`quality_parquet.export_quality_tsv`), which is the user's and is left
+    alone -- or the dataset and its sidecar. A reader then never finds a
+    table the runner no longer keeps up to date beside the current one, even
+    if this sitting fails later."""
+    if plan.config.quality_storage == QUALITY_STORAGE_PARQUET:
+        table = tables_dir / QUALITY_TABLE_NAME
+        other = (
+            []
+            if is_quality_export(table)
+            else [table, dependency_manifest_path(table)]
+        )
+    else:
+        other = [quality_dataset_sidecar(tables_dir), quality_dataset_directory(tables_dir)]
+    for path in _remove_paths(other):
+        print(f"REMOVE quality table of the other storage {path}", flush=True)
+
+
+def remove_other_quality_fragments(
+    plan: CoverageBenchmarkPlan, jobs: Sequence[BenchmarkJob]
+) -> None:
+    """The selected runs' fragments of the other storage, with their
+    manifests, once this sitting's tables are built: a switch of storage
+    frees the disk the other one held."""
+    paths = []
+    for job in jobs:
+        for other in QUALITY_STORAGES:
+            if other == plan.config.quality_storage:
+                continue
+            fragment = plan.quality_cache_path(
+                job.sample_id, job.caller, job.coverage, job.seed, storage=other
+            )
+            paths += [fragment, dependency_manifest_path(fragment)]
+    for path in _remove_paths(paths):
+        print(f"REMOVE quality fragment of the other storage {path}", flush=True)
 
 
 def build_quality_table(
@@ -2285,9 +2498,16 @@ def build_quality_table(
     once; ``quality.tsv`` is their stable merge in job order
     (`quality_stream.merge_quality_fragments`), skipped when it already is
     the merge of these fragments, and refused before it starts when the
-    space for it is not free; the dashboard tables are counted from the
-    fragments cell by cell, only the cells that changed
-    (`write_streamed_dashboard_tables`). Nothing holds more than one run,
+    space for it is not free -- or, with ``outputs.quality_storage:
+    parquet``, the fragments are Parquet and published as the dataset
+    ``quality/`` instead (`publish_quality_dataset`); the dashboard tables
+    are counted from the fragments cell by cell, only the cells that changed
+    (`write_streamed_dashboard_tables`), and are the same bytes in either
+    storage. The other storage's table, if any, is removed as soon as this
+    one is published (`remove_other_quality_table`), and its fragments once
+    the dashboard tables are built (`remove_other_quality_fragments`); an
+    exported ``quality.tsv`` the dataset no longer matches is reported
+    (`report_stale_quality_export`). Nothing holds more than one run,
     one cell or one contig of a truth per process, and every table is the
     bytes the in-memory builder wrote, whatever ``processes`` is.
 
@@ -2328,15 +2548,25 @@ def build_quality_table(
             builds,
             processes=processes,
             import_paths=(str(Path(__file__).resolve().parent),),
+            worker_setup=quality_worker_setup(plan),
         ):
             pass
         parameters = quality_table_parameters(
             samples=samples, callers=callers, coverages=coverages, seeds=seeds
         )
-        if not force_quality and is_fresh_quality_table(
+        if plan.config.quality_storage == QUALITY_STORAGE_PARQUET:
+            source_table = publish_quality_dataset(
+                plan=plan,
+                jobs=jobs,
+                tables_dir=tables_dir,
+                parameters=parameters,
+                force_quality=force_quality,
+            )
+        elif not force_quality and is_fresh_quality_table(
             output_path, quality_fragment_paths, plan=plan, parameters=parameters
         ):
             print(f"REUSE quality table {output_path}", flush=True)
+            source_table = output_path
         else:
             require_free_space(
                 tables_dir,
@@ -2353,7 +2583,7 @@ def build_quality_table(
             merge_quality_fragments(quality_fragment_paths, output_path)
             write_dependency_manifest(
                 manifest_path=dependency_manifest_path(output_path),
-                artifact_type="quality_table",
+                artifact_type=QUALITY_TABLE_ARTIFACT_TYPE,
                 inputs=quality_fragment_paths,
                 outputs=(output_path,),
                 parameters=parameters,
@@ -2361,14 +2591,18 @@ def build_quality_table(
                 results_layout=plan.layout,
                 run_config=plan.config.path,
             )
+            source_table = output_path
+        remove_other_quality_table(plan, tables_dir)
+        report_stale_quality_export(tables_dir)
         write_streamed_dashboard_tables(
             plan=plan,
             jobs=jobs,
-            quality_table_path=output_path,
+            quality_table_path=source_table,
             tables_dir=tables_dir,
             processes=processes,
             tabix=tabix,
         )
+        remove_other_quality_fragments(plan, jobs)
 
 
 def stale_fragment_builds(
@@ -2743,7 +2977,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 callers=callers,
                 coverages=coverages,
                 seeds=seeds,
-                output_path=tables_dir / "quality.tsv",
+                output_path=tables_dir / QUALITY_TABLE_NAME,
                 bcftools=args.bcftools,
                 force_quality=args.force_quality,
                 force_analysis_cache=args.force_analysis_cache,

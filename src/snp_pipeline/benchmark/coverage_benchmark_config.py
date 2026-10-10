@@ -87,7 +87,14 @@ CALLER_SETTING_KEYS = ("params", "caller_args", "resources")
 CALLER_RESOURCE_KEYS = ("threads", "memory_gb")
 # Keys that mark a machine configuration, which a run config never has.
 MACHINE_CONFIG_KEYS = frozenset({"machine", "roots", "references", "datasets"})
-OUTPUT_KEYS = ("tables_directory", "matrix")
+OUTPUT_KEYS = ("tables_directory", "matrix", "quality_storage")
+# How the per-call quality table is kept (`benchmark.quality_parquet`): as
+# quality.tsv, merged from TSV fragments -- the default -- or as a Parquet
+# dataset whose files are the runs' Parquet fragments.
+QUALITY_STORAGE_TSV = "tsv"
+QUALITY_STORAGE_PARQUET = "parquet"
+QUALITY_STORAGES = (QUALITY_STORAGE_TSV, QUALITY_STORAGE_PARQUET)
+DEFAULT_QUALITY_STORAGE = QUALITY_STORAGE_TSV
 # The per-sample fields of the machine's dataset this benchmark reads: the
 # regions hap.py evaluates inside (and the calls are made over, unless the run
 # config names calling_regions), and the truth.
@@ -133,6 +140,9 @@ class CoverageBenchmarkConfig:
     # file's directory; None when the run config names none (or null), and
     # hap.py runs without --stratification.
     stratification_set: Path | None = None
+    # outputs.quality_storage: how the per-call quality table and its runs'
+    # fragments are kept, "tsv" (left out, or null) or "parquet".
+    quality_storage: str = DEFAULT_QUALITY_STORAGE
 
     @property
     def coverages(self) -> tuple[float, ...]:
@@ -473,6 +483,16 @@ def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig
             "outputs.matrix",
             f"is {matrix!r}; it must be a file name relative to this run config's directory.",
         )
+    quality_storage = outputs.get("quality_storage")
+    if quality_storage is None:
+        quality_storage = DEFAULT_QUALITY_STORAGE
+    elif not isinstance(quality_storage, str) or quality_storage not in QUALITY_STORAGES:
+        # "", false and 0 are not a way of leaving it out: only null is.
+        raise _invalid(
+            path,
+            "outputs.quality_storage",
+            f"is {quality_storage!r}; it must be one of {', '.join(QUALITY_STORAGES)}.",
+        )
     if any(layout.is_full_coverage(value) for value in coverages):
         raise _invalid(
             path,
@@ -496,6 +516,7 @@ def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig
         calling_regions=calling_regions,
         alignment_preparation=alignment_preparation,
         stratification_set=stratification_set,
+        quality_storage=quality_storage,
     )
 
 
@@ -602,8 +623,21 @@ class CoverageBenchmarkPlan:
     ) -> Path:
         return self.run_paths(sample_id, coverage, seed).accuracy_by_stratum_fragment(caller)
 
-    def quality_cache_path(self, sample_id: str, caller: str, coverage: float, seed: int) -> Path:
-        return self.run_paths(sample_id, coverage, seed).quality_cache(caller)
+    def quality_cache_path(
+        self,
+        sample_id: str,
+        caller: str,
+        coverage: float,
+        seed: int,
+        *,
+        storage: str | None = None,
+    ) -> Path:
+        """The run's quality fragment in the run config's storage, or in
+        ``storage`` when given: ``<caller>.tsv`` or ``<caller>.parquet``."""
+        storage = self.config.quality_storage if storage is None else storage
+        return self.run_paths(sample_id, coverage, seed).quality_cache(
+            caller, suffix=f".{storage}"
+        )
 
     def analysis_bcf_path(self, sample_id: str, caller: str, coverage: float, seed: int) -> Path:
         return self.run_paths(sample_id, coverage, seed).query_analysis_bcf(caller)
@@ -813,8 +847,28 @@ def check_full_coverage_cell(
         )
 
 
-# The coverage tables whose sidecars record the layout they were built with.
-LAYOUT_RECORDING_TABLES = ("accuracy.tsv", "quality.tsv")
+# The coverage tables whose sidecars record the layout they were built with:
+# quality is quality.tsv or, kept as Parquet, the dataset directory quality/,
+# whose sidecar is quality.metadata.json.
+LAYOUT_RECORDING_TABLES = ("accuracy.tsv", "quality.tsv", "quality")
+
+
+def _export_beside_its_dataset(table: Path) -> bool:
+    """A quality.tsv exported from the dataset beside it, which records the
+    layout the dataset had when it was exported: the dataset's sidecar is the
+    record to check, and an export left behind by a rebuild is the readers'
+    to refuse as stale, not a disagreement of layouts."""
+    from snp_pipeline.benchmark.quality_parquet import (  # noqa: PLC0415
+        QUALITY_TABLE_NAME,
+        is_quality_export,
+        quality_dataset_sidecar,
+    )
+
+    return (
+        table.name == QUALITY_TABLE_NAME
+        and is_quality_export(table)
+        and quality_dataset_sidecar(table.parent).is_file()
+    )
 
 
 def check_tables_layout(config: CoverageBenchmarkConfig, results_root: Path) -> None:
@@ -829,7 +883,7 @@ def check_tables_layout(config: CoverageBenchmarkConfig, results_root: Path) -> 
     tables = Path(results_root) / config.tables_directory
     for name in LAYOUT_RECORDING_TABLES:
         table = tables / name
-        if not table.is_file():
+        if not table.exists() or _export_beside_its_dataset(table):
             continue
         try:
             recorded = recorded_results_layout(table)

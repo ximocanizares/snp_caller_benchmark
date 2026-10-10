@@ -20,6 +20,26 @@ Pareto's accuracy table, which is another run's:
 | `genotype_quality_summary.tsv` | [giab_coverage_benchmark.md](giab_coverage_benchmark.md) | `--genotype-quality-summary` |
 | the hap.py accuracy of the run the Mendelian rows come from | its own coverage benchmark run config | `--pareto-accuracy` |
 
+A tables directory whose run config keeps the quality table as Parquet
+(`outputs.quality_storage: parquet`) has no `quality.tsv`, and the build
+refuses it (`QUALITY_TABLE_IN_PARQUET`) rather than summarize no rows or load
+every run. Export the runs to summarize and name the export with `--quality`:
+
+```bash
+uv run python -m snp_pipeline.benchmark.quality_parquet export \
+  --tables-dir <tables> --output <export>.tsv            # every run
+uv run python ../snp_caller_benchmark/scripts/build_trio_summary_tables.py \
+  --quality <export>.tsv
+```
+
+An export of some runs only (`--caller`, `--sample`, `--run-id`) is refused
+(`QUALITY_EXPORT_PARTIAL`) unless `--allow-partial-quality` says the summary
+is of those runs; the summary's sidecars record the export's selection. An
+export the dataset was published again since is refused
+(`QUALITY_EXPORT_STALE`), with or without the flag, naming the command that
+exports it again
+([giab_coverage_benchmark.md](giab_coverage_benchmark.md#keeping-the-quality-table-as-parquet)).
+
 The Pareto's GIAB-error axis must be measured over the regions the Mendelian
 rows were: the accuracy of the same run, over the same BED. By default it is
 `<tables-dir>/../../<run_id>/tables/accuracy.tsv` for the one run id of

@@ -14,6 +14,7 @@ def _():
     from snp_pipeline.benchmark.accuracy import CALLER_ORDER, load_accuracy_tsv
     from snp_pipeline.benchmark.false_negatives import load_false_negative_snps_tsv
     from snp_pipeline.benchmark.quality import load_quality_tsv
+    from snp_pipeline.benchmark.quality_parquet import export_command, require_quality_tsv
     from snp_pipeline.benchmark.run_paths import RunPaths, recorded_results_layout
     from snp_pipeline.errors import ComparisonError, InputValidationError
     from snp_pipeline.reporting.accuracy import (
@@ -129,7 +130,9 @@ def _():
         quality_panel_points,
         quality_sweep_by_run,
         recorded_results_layout,
+        export_command,
         report_callers,
+        require_quality_tsv,
         rows_to_tsv_bytes,
         select_histogram_rows,
         summarize_accuracy,
@@ -159,6 +162,7 @@ def _(CALLER_LABELS, mo, os):
 def _(
     ComparisonError,
     InputValidationError,
+    export_command,
     genotype_quality_histogram_path,
     load_accuracy_tsv,
     load_false_negative_snps_tsv,
@@ -168,6 +172,7 @@ def _(
     os,
     recorded_results_layout,
     report_callers,
+    require_quality_tsv,
 ):
     # Every table is read from one directory: GIAB_TRIO_BENCHMARK_ROOT's
     # tables/ when it is set, else <roots.results>/trio_benchmark/tables.
@@ -190,6 +195,33 @@ def _(
         except InputValidationError as _layout_error:
             results_layout_problem = str(_layout_error)
     quality_path = tables_root / "quality.tsv"
+    # A tables directory that keeps the quality table as a Parquet dataset has
+    # no quality.tsv; the page does not load the dataset whole, and says so
+    # (with the export that writes the TSV) rather than showing no rows. It
+    # does not read a stale export either; an export of some runs it reads,
+    # and names them.
+    quality_problem = None
+    quality_note = None
+    try:
+        _quality_export = require_quality_tsv(
+            quality_path,
+            reader="The trio page",
+            hint=(
+                f"Export a few runs to {quality_path} for the page: "
+                f"{export_command(tables_root, quality_path)} --sample <sample> "
+                "[--caller <caller>]. The page loads the file whole, about 110 bytes "
+                "a call, and a whole-genome run is millions of calls."
+            ),
+            allow_partial=True,
+        )
+    except InputValidationError as _quality_error:
+        quality_problem = f"[{_quality_error.code}] {_quality_error}"
+    else:
+        if _quality_export is not None and not _quality_export.complete:
+            quality_note = (
+                f"exported for {_quality_export.describe()} only: the panels drawn "
+                "from it show those runs, not every run of the study."
+            )
     # The genotype panels read this one. It replaces the VCF walk they used to
     # do in a cell; there is no fallback to that walk, because reopening the
     # VCFs is the behaviour being removed.
@@ -213,7 +245,7 @@ def _(
             if record.caller in report_callers
             and (fixed_sample_id is None or record.sample_id == fixed_sample_id)
         ]
-        if quality_path.exists()
+        if quality_path.exists() and quality_problem is None
         else []
     )
     false_negative_snp_records = (
@@ -247,8 +279,17 @@ def _(
                 kind="success" if accuracy_records else "warn",
             ),
             mo.callout(
-                mo.md(f"`quality.tsv`: **{len(quality_records)} alleles**"),
-                kind="success" if quality_records else "warn",
+                mo.md(
+                    f"`quality.tsv`: **{len(quality_records)} alleles**"
+                    + (f", {quality_note}" if quality_note else "")
+                )
+                if quality_problem is None
+                else mo.md(f"`quality.tsv`: not read. {quality_problem}"),
+                kind=(
+                    "danger"
+                    if quality_problem is not None
+                    else "warn" if quality_note or not quality_records else "success"
+                ),
             ),
             mo.callout(
                 mo.md(

@@ -73,6 +73,11 @@ from pathlib import Path
 from snp_pipeline.benchmark.accuracy import AccuracyRecord, load_accuracy_tsv
 from snp_pipeline.benchmark.mendelian import MendelianRecord, load_mendelian_tsv
 from snp_pipeline.benchmark.quality import QualityRecord, load_quality_tsv
+from snp_pipeline.benchmark.quality_parquet import (
+    QUALITY_TABLE_NAME,
+    export_command,
+    require_quality_tsv,
+)
 from snp_pipeline.benchmark.run_paths import recorded_results_layout
 from snp_pipeline.errors import InputValidationError, PipelineError, ReportingError
 from snp_pipeline.reporting.accuracy import caller_label
@@ -115,7 +120,7 @@ TRIO_SUMMARY_TABLES_COMMAND = (
 
 ACCURACY_TABLE = "accuracy.tsv"
 ACCURACY_WITH_BASELINE_TABLE = "accuracy_with_baseline.tsv"
-QUALITY_TABLE = "quality.tsv"
+QUALITY_TABLE = QUALITY_TABLE_NAME
 MENDELIAN_TABLE = "mendelian.tsv"
 GENOTYPE_QUALITY_SUMMARY_TABLE = "genotype_quality_summary.tsv"
 
@@ -556,17 +561,42 @@ def _read_genotype_quality_summary(path: Path) -> list[dict[str, str]]:
         return list(reader)
 
 
+# What the summary says of a quality table it cannot read as the whole table.
+ALLOW_PARTIAL_QUALITY_FLAG = "--allow-partial-quality"
+
+
 def load_trio_summary_inputs(
-    inputs: TrioSummaryInputs, *, callers: Sequence[str] = TRIO_SUMMARY_CALLERS
+    inputs: TrioSummaryInputs,
+    *,
+    callers: Sequence[str] = TRIO_SUMMARY_CALLERS,
+    allow_partial_quality: bool = False,
 ) -> LoadedInputs:
     """Read every input that exists, keep the reported callers, fingerprint each.
 
     An absent input reads as no rows and is fingerprinted as absent. A present
     one that is not the table it should be fails here, with the loaders' own
     errors: summarizing a malformed table is how a figure goes quietly wrong.
+    So does a quality table that is not the whole table
+    (`quality_parquet.require_quality_tsv`): one kept as a Parquet dataset,
+    with no quality.tsv -- not an absent input to summarize as no rows -- a
+    stale export of it, or an export of some runs, unless
+    ``allow_partial_quality``; an export's selection is fingerprinted with it.
     """
     reported = set(callers)
     paths = inputs.by_role()
+    tables_dir = Path(paths["quality"]).parent
+    export = require_quality_tsv(
+        paths["quality"],
+        reader="The trio summary tables",
+        hint=(
+            "Export the runs to summarize to a TSV and name it: "
+            f"{export_command(tables_dir, '<export>.tsv')} [--caller C] [--sample S] "
+            "[--run-id R], then --quality <export>.tsv (with "
+            f"{ALLOW_PARTIAL_QUALITY_FLAG} for an export of some runs)."
+        ),
+        allow_partial=allow_partial_quality,
+        partial_hint=f"pass {ALLOW_PARTIAL_QUALITY_FLAG} to summarize only those runs",
+    )
     try:
         fingerprints = {role: file_fingerprint(path) for role, path in paths.items()}
     except OSError as error:
@@ -583,6 +613,13 @@ def load_trio_summary_inputs(
             "--genotype-quality-summary.",
             code="TRIO_SUMMARY_NO_INPUTS",
         )
+    if export is not None:
+        fingerprints["quality"]["export"] = {
+            "source": str(export.source),
+            "source_sha256": export.source_sha256,
+            "selection": export.selection,
+            "complete": export.complete,
+        }
 
     def present(role: str) -> bool:
         return bool(fingerprints[role]["present"])
@@ -1007,13 +1044,18 @@ def build_trio_summary_tables(
     *,
     command: Sequence[str],
     callers: Sequence[str] = TRIO_SUMMARY_CALLERS,
+    allow_partial_quality: bool = False,
 ) -> dict[str, Path]:
     """Read the inputs, build every table, and write each with its sidecar.
 
     Returns the path of each table by key. The TSVs depend only on the
     inputs and parameters; the sidecars also carry the build time.
+    ``allow_partial_quality`` takes a quality table exported for some runs
+    (`load_trio_summary_inputs`).
     """
-    loaded = load_trio_summary_inputs(inputs, callers=callers)
+    loaded = load_trio_summary_inputs(
+        inputs, callers=callers, allow_partial_quality=allow_partial_quality
+    )
     rows = build_trio_summary_rows(loaded, callers=callers)
     parameters = build_parameters(callers)
     builder = builder_fingerprint()
@@ -1519,7 +1561,24 @@ def main(argv: list[str] | None = None) -> int:
             "Mendelian table; required when it holds rows of several runs)."
         ),
     )
-    parser.add_argument("--quality", type=Path, help=f"Default: {QUALITY_TABLE} in --tables-dir.")
+    parser.add_argument(
+        "--quality",
+        type=Path,
+        help=(
+            f"Default: {QUALITY_TABLE} in --tables-dir. A tables directory that keeps the "
+            "quality table as Parquet has none: name a TSV exported from it "
+            "(python -m snp_pipeline.benchmark.quality_parquet export)."
+        ),
+    )
+    parser.add_argument(
+        ALLOW_PARTIAL_QUALITY_FLAG,
+        action="store_true",
+        help=(
+            "Summarize a quality table exported for some runs only (--caller, --sample, "
+            "--run-id); without it such an export is refused, since the summary would "
+            "present it as every run."
+        ),
+    )
     parser.add_argument(
         "--mendelian", type=Path, help=f"Default: {MENDELIAN_TABLE} in --tables-dir."
     )
@@ -1569,7 +1628,12 @@ def main(argv: list[str] | None = None) -> int:
             )
     print(f"Pareto accuracy: {pareto_accuracy}", file=sys.stderr)
     try:
-        written = build_trio_summary_tables(inputs, output_dir, command=command)
+        written = build_trio_summary_tables(
+            inputs,
+            output_dir,
+            command=command,
+            allow_partial_quality=args.allow_partial_quality,
+        )
     except PipelineError as error:
         print(f"ERROR [{error.code}]: {error}", file=sys.stderr)
         return error.exit_code

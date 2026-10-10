@@ -46,6 +46,17 @@ SNP_PIPELINE_WORKSPACE_ROOT="$PWD" ../snp_caller_benchmark/scripts/run_trio_dash
 | `run_ssr_dashboard.sh` | `ssr_dashboard.py` | `giab-marimo-ssr` | 2724 (`SNP_PIPELINE_SSR_DASHBOARD_PORT`) | `<SSR root>/tables/` ([ssr_hipstr.md](ssr_hipstr.md)) |
 | `run_contig_dashboard.sh` | `contig_compatibility_dashboard.py` | `giab-marimo-contig` | 2725 (`SNP_PIPELINE_CONTIG_DASHBOARD_PORT`) | the study's `config/manifests/*.yaml` and the headers and indexes they name ([below](#contig-compatibility)) |
 
+- **The trio page reads `quality.tsv` whole.** A tables directory that keeps
+  the quality table as Parquet (`outputs.quality_storage: parquet`) has none;
+  the page says so on its `quality.tsv` note (`QUALITY_TABLE_IN_PARQUET`) and
+  draws its other panels. To see the QUAL panels, export a few runs to
+  `<tables>/quality.tsv` --
+  `uv run python -m snp_pipeline.benchmark.quality_parquet export --tables-dir <tables> --sample <sample> [--caller <caller>] --output <tables>/quality.tsv`
+  -- keeping in mind it is about 110 bytes a call, and a whole-genome run is
+  millions of calls. The page names the runs an export of some runs holds,
+  and does not read an export the dataset was published again since
+  (`QUALITY_EXPORT_STALE`)
+  ([giab_coverage_benchmark.md](giab_coverage_benchmark.md#keeping-the-quality-table-as-parquet)).
 - **Without `SNP_PIPELINE_WORKSPACE_ROOT` a launcher mounts the toolkit**,
   which holds no results.
 - `SNP_PIPELINE_IMAGE` selects the image, `GIAB_DASHBOARD_HOST` the host the

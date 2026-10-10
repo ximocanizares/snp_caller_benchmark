@@ -266,7 +266,7 @@ then rebuilds every table from all of them:
 | Table (in `outputs.tables_directory`) | Content |
 | --- | --- |
 | `accuracy.tsv` | hap.py's `ALL` and `PASS` rows, per caller, sample, cell and variant type; genotype concordance as `QUERY.TP / (QUERY.TP + FP.gt)` |
-| `quality.tsv` | each PASS (or unfiltered) call inside the confident BED, with its exact normalized-allele TP/FP status and its QUAL |
+| `quality.tsv` | each PASS (or unfiltered) call inside the confident BED, with its exact normalized-allele TP/FP status and its QUAL; with `outputs.quality_storage: parquet`, the Parquet dataset `quality/` (one directory per caller and sample) instead ([below](#keeping-the-quality-table-as-parquet)) |
 | `qual_histograms.tsv`, `qual_threshold_sweeps.tsv` | QUAL distributions and threshold sweeps |
 | `genotype_quality_summary.tsv`, `genotype_quality_histograms.tsv` | GQ and DP summaries |
 | `caller_overlap.tsv` | calls shared between callers |
@@ -327,7 +327,9 @@ call -- terabytes over a matrix of a few hundred whole-genome runs.
    analysis BCF, are classified TP or FP against the sample's truth analysis
    BCF one contig at a time (the truth's keys on that contig are read through
    its index, `bcftools view -r`), and written to the run's quality fragment
-   (`<cell>/quality/<sample>/<caller>.tsv`) sorted as `quality.tsv` is. The
+   (`<cell>/quality/<sample>/<caller>.tsv`, or `.parquet`
+   [as Parquet](#keeping-the-quality-table-as-parquet)) sorted as
+   `quality.tsv` is. The
    sort holds at most 250,000 calls and spills sorted chunks beside the
    fragment, merged back in the order they were filled. A fragment is
    reused while its dependency manifest matches its inputs (the run's VCF and
@@ -341,7 +343,8 @@ call -- terabytes over a matrix of a few hundred whole-genome runs.
    is refused (`QUALITY_FRAGMENT_UNSORTED`). The merge is skipped when the
    table's dependency manifest already matches every fragment, the selection,
    the results layout and the run config -- which fix the job order -- so a
-   sitting with no new fragment does not rewrite it.
+   sitting with no new fragment does not rewrite it. Kept as Parquet, there is
+   no merge: the fragments are published as the dataset `quality/` instead.
 3. **The truth, checked whole once.** Before any cell reads genotypes, each
    sample's truth VCF is read once, whole, in a streaming pass holding one
    contig's alleles: a malformed record, or an allele repeated on a contig
@@ -378,7 +381,9 @@ back in order, at most twice as many in flight as there are workers.
 
 **Disk.** The fragments and `quality.tsv` are both kept, at about 110 bytes a
 call each: `quality.tsv` is the fragments' rows merged, so it is about as large
-as all of them together. Before the merge the builder checks that the
+as all of them together -- about 200 GB over 228 whole-genome runs, which is
+what [the Parquet storage](#keeping-the-quality-table-as-parquet) is for.
+Before the merge the builder checks that the
 fragments' size, plus 5%, is free in the tables directory, and refuses with
 `QUALITY_DISK_SPACE_INSUFFICIENT` (naming what is needed and what is free)
 otherwise; the old table is still there until the new one replaces it, and
@@ -387,7 +392,7 @@ written beside its target and moved over it when complete, so a failure --
 a refusal halfway, a full disk, a kill -- leaves the previous one as it was.
 Scratch goes beside what it is for, on the same filesystem, never to the
 system's temporary directory: a fragment's sort spills and partial file
-(`.<fragment>.tsv.*`), an analysis BCF's filtered and normalized
+(`.<fragment>.tsv.*`, `.<fragment>.parquet.*`), an analysis BCF's filtered and normalized
 intermediates (`.<name>.analysis_norm.bcf.*`, most of a gigabyte each for a
 whole-genome callset), a table's partial file (`.<table>.tsv.*`) and a cell's
 blocks being written (`quality_cache/cells/.cell-*`). A sitting takes a lock
@@ -413,11 +418,198 @@ and compares every table with files that builder wrote, and the fragments
 with their digests, with the bcftools, bgzip and tabix versions recorded
 beside them.
 
+### Keeping the quality table as Parquet
+
+`quality.tsv` and the fragments it is merged from are each about 110 bytes a
+call, and a whole-genome run is millions of calls. A run config can keep the
+table as Parquet instead, under its `outputs`:
+
+```yaml
+outputs:
+  tables_directory: coverage_benchmark/tables
+  matrix: coverage_benchmark.matrix.local.yaml
+  quality_storage: parquet   # tsv, the default, when left out or null
+```
+
+`""`, `false` and `0` are refused (`COVERAGE_BENCHMARK_CONFIG_INVALID`): only
+`null`, or no key, means the default.
+
+- **`tsv`** (the default): everything above, byte for byte, and every
+  existing fragment stays fresh.
+- **`parquet`**: each run's fragment is `<cell>/quality/<sample>/<caller>.parquet`:
+  the TSV fragment's rows in its order -- ties included -- as typed columns
+  (QUAL and coverage as doubles, which give back the text Python wrote,
+  positions and totals as 64-bit integers, the rest as text;
+  dictionary-encoded but for the mostly distinct positions, stored as deltas,
+  and QUALs), zstd-compressed, in row groups of at most a million rows that
+  end where the variant type or contig changes, a short contig sharing one
+  with its neighbours. The file records which contigs each row group holds,
+  and the genotype walk reads a contig's statuses from its own row groups;
+  each fragment's schema (`quality-parquet-v1`) is checked when it is read
+  (`QUALITY_FRAGMENT_SCHEMA_INVALID`, `QUALITY_FRAGMENT_UNREADABLE`). A QUAL
+  or coverage that is not a float -- an integer, a boolean -- is refused
+  (`QUALITY_RECORD_NOT_FLOAT`): the TSV would spell it otherwise. The
+  fragment's dependency manifest names the storage, so switching it rebuilds
+  every fragment. `quality.tsv` is not written: the table is the dataset
+  `quality/` in the tables directory, one plain directory per caller and
+  sample, `quality/<caller>/<sample>/<run id>.parquet` (each name
+  percent-encoded, none starting with `.` or `_`), and its files are the
+  fragments themselves, hard-linked: the table takes no disk of its own.
+  Files of runs no longer selected -- after a restricted sitting, say -- are
+  removed from the dataset, as the TSV merge leaves them out of `quality.tsv`.
+
+**Hard links.** A dataset file and its fragment are one file with two names.
+Deleting `quality/` frees nothing while the fragments are there, `du` over
+both counts the bytes twice (`du` over their common parent counts them once),
+and neither may be rewritten in place: every writer here writes a new file
+and moves it over the old one, which leaves the other name on the old bytes
+until the next sitting links it again. A sitting links a file where it is not
+already the fragment's own (`os.path.samefile`) and, where the filesystem
+refuses the link (another filesystem, too many links, links not allowed),
+copies it instead, checking the free space for each copy first
+(`QUALITY_DISK_SPACE_INSUFFICIENT`); a copy of the fragment as it is is kept.
+Keep the fragment caches (the results root) and the tables directory on one
+writable filesystem: then the dataset costs no extra disk, and nothing is
+copied.
+
+**The sidecar.** `quality.metadata.json`, beside `quality/`, is the
+dependency manifest the runner writes for every table (the fragments and the
+dataset's files fingerprinted, the selection, the results layout and the run
+config), with the dataset's record under `dataset`
+(`tables_io.dataset_record`): its schema version (`quality-parquet-v1`, and
+the rows' own `giab-allele-quality-v2`), its layout (`directories`) and
+partitioning (`caller`, `sample_id`), its rows, and each file in job order
+with its path, caller, sample, run id, coverage, seed, rows and size. A
+sitting whose sidecar already matches publishes nothing; `--force-quality`,
+or a sidecar of another results layout or run config, publishes again. A
+sitting that publishes removes the sidecar before it changes `quality/` and
+writes it last, so a dataset without its sidecar is one being published, or
+whose publishing was interrupted, and every reader here refuses it
+(`QUALITY_DATASET_INCOMPLETE`); the next sitting completes it. Do not read
+the dataset while a sitting runs, and read it through its sidecar's list of
+files, which the helper below checks against what is on disk. The QUAL
+histograms, sweeps, caller overlap and genotype tables stay TSV and are the
+same bytes in either storage; only their sidecars name the dataset's sidecar
+as their source instead of `quality.tsv`.
+
+**Reading it.** The directories are plain, not hive's `caller=<caller>`:
+`caller` and `sample_id` are text columns of every file, and a hive layout
+would make readers add them again with a type guessed from the directory
+names, which `pyarrow.parquet.read_table` refuses against the files' own and
+which reads a sample named `007` as the number 7. Any Parquet reader reads
+the files as they are. The helper reads the runs asked for from the sidecar's
+list, after checking each file's rows and size against it
+(`QUALITY_DATASET_STALE`), and returns a `pyarrow.dataset` with the
+fragments' schema:
+
+```python
+from snp_pipeline.benchmark.quality_parquet import open_quality_dataset
+quality = open_quality_dataset("<tables>", callers=["<caller>"], samples=["<sample>"])
+for batch in quality.to_batches(columns=["chrom", "pos", "status", "qual"]):
+    ...
+```
+
+A whole-genome dataset does not fit in memory: filter it, or scan it a batch
+at a time. `tables_io.open_dataset` does the same for any dataset of this
+layout.
+
+**The export.** A reader that needs the TSV gets it from the export, which
+merges the runs asked for -- every run by default -- in the recorded job
+order, by the merge the TSV storage uses, so the file is byte for byte the
+`quality.tsv` that storage writes for those runs:
+
+```bash
+uv run python -m snp_pipeline.benchmark.quality_parquet export \
+  --tables-dir <tables> --caller <caller> --sample <sample> --run-id <run id> \
+  --output <file>.tsv
+```
+
+Each filter may be repeated. It holds the tables directory's quality lock,
+shared with other exports: it does not read while a sitting builds the
+tables, and a sitting does not start while it reads (`QUALITY_TABLES_BUSY`).
+It refuses a value the dataset does not hold
+(`QUALITY_EXPORT_SELECTION_UNKNOWN`), a dataset without its sidecar
+(`QUALITY_DATASET_MISSING`, or `QUALITY_DATASET_INCOMPLETE` while it is being
+published), a sidecar this toolkit does not read -- unreadable, of another
+schema version or partitioning, a file entry of another shape
+(`QUALITY_DATASET_INVALID`) -- a file that is missing, unreadable or not of
+the rows and size recorded (`QUALITY_DATASET_STALE`), and a write that the
+free space of the output's directory cannot hold: the larger of 25 times the
+selected files' bytes and 128 bytes a row (`QUALITY_DISK_SPACE_INSUFFICIENT`).
+The output is written beside itself and replaces the previous file only when
+complete. Its sidecar, written last, records the dataset's sidecar and its
+sha256, the selection, whether it holds every run, and the dataset's results
+layout and run config.
+
+**An export is a snapshot.** Every reader of a `quality.tsv` -- the trio
+summary tables, the trio page -- refuses an export once the dataset is
+published again (its sidecar's sha256 differs: `QUALITY_EXPORT_STALE`, naming
+the command that exports the same runs again), and an export of some runs
+where it would present them as the whole table (`QUALITY_EXPORT_PARTIAL`):
+the trio summary takes one only with `--allow-partial-quality`, and the trio
+page reads one and names the runs it holds. A sitting leaves an export alone
+-- it is the user's file -- and prints `STALE quality.tsv export ...` when
+the one in the tables directory no longer matches the dataset. The ownership
+check reads the export's run config as it does `quality.tsv`'s; the layout
+checks of the HipSTR and SSR stages read the dataset's sidecar, not an
+export's, while the dataset is there.
+
+**Switching storage.** A sitting removes the other storage's table as soon
+as its own is published -- `quality.tsv` and its sidecar (not an export), or
+the dataset and its sidecar -- and the other storage's fragments of the runs
+it selected, with their manifests, once the dashboard tables are built: every
+switch rebuilds every fragment, and frees the disk the other storage held. A
+`quality.tsv` the TSV storage wrote beside the dataset -- a switching sitting
+interrupted between the two -- is refused by every reader
+(`QUALITY_TABLE_AMBIGUOUS`) until the next sitting.
+
+The readers of `quality.tsv` that would load it whole -- the trio summary
+tables (`build_trio_summary_tables.py`) and the trio page
+(`marimo/trio_dashboard.py`) -- refuse a tables directory that keeps the
+dataset and no `quality.tsv`, with `QUALITY_TABLE_IN_PARQUET` and what to do
+instead: the summary, an export named with `--quality` ([trio_summary.md](trio_summary.md));
+the page, an export of a few runs to `<tables>/quality.tsv`
+([dashboards.md](dashboards.md)). The run manifest lists the dataset from its
+sidecar as `quality`, and an exported `quality.tsv` as `quality_export`.
+
+**Workers.** A builder worker of a Parquet sitting runs Arrow with one
+computation thread and one I/O thread, so `--quality-jobs` workers use that
+many threads. Arrow's allocator keeps memory it freed for reuse, so a
+worker's resident size stays near the largest it needed -- a row group of the
+fragment it writes, a batch of each fragment it reads -- rather than its live
+bytes.
+
+**Disk and time.** Measured on a synthetic whole-genome sample -- a truth of
+4.2M variants and three callers' 4.2-4.4M calls each on the real GRCh38 chr1-22
+bases, with the QUAL text of GATK (two decimals), FreeBayes (six significant
+digits) and DeepVariant (one decimal) -- run as one cell with
+`--quality-jobs 3`:
+
+| | TSV | Parquet |
+| --- | --- | --- |
+| fragments | 1,436 MB (113 bytes a call) | 80 MB (6.3 bytes a call: 4.9 to 7.9 by caller) |
+| per-call table | `quality.tsv`, 1,436 MB | the fragments, hard-linked: 0 bytes more |
+| sitting from scratch | 357 s, largest process 442 MB | 333 s, largest process 491 MB |
+| the next, unchanged sitting | | 0.6 s |
+| export of the whole table (12.7M rows) | | 52 s, 116 MB, identical to `quality.tsv` |
+
+These are synthetic measurements, and what follows is projected from them,
+not measured on a study. The dashboard tables were identical. Over the 898M
+calls of 228 whole-genome runs that is ~200 GB as TSV and ~6 GB as Parquet. A
+cell pass reads a Parquet fragment's fields without making its lines, in
+batches of 8,192 rows: over three synthetic runs of a million calls each it
+took 13.9 s against 11.7 s for TSV (18.8 s before it skipped the lines), so
+the three whole-genome runs measured above, 75 s against 46 s then, should
+take about 55 s; the sitting makes it up by not merging. A merge holds about
+2.4 MB per fragment it reads, so the export of 228 runs holds about 0.55 GB;
+it writes about 4 µs a row, an hour for the whole table.
+
 ### The results layout
 
 The run config's `full_coverage` block is the study's results layout, and its
 one declaration. The runner records it in the sidecars of `accuracy.tsv` and
-`quality.tsv`, and the table readers take it from there: the dashboards, the
+`quality.tsv` (or of the Parquet dataset, `quality.metadata.json`), and the
+table readers take it from there: the dashboards, the
 caller-version comparison, the false-negative builder and the INDEL error
 trace. The HipSTR and SSR run configs take it from the coverage run config
 they name (`results_layout:`) instead. Tables written before the layout was recorded carry none,

@@ -27,11 +27,17 @@ Item = TypeVar("Item")
 Result = TypeVar("Result")
 
 
-def _prepare_worker(import_paths: Sequence[str], working_directory: str) -> None:
+def _prepare_worker(
+    import_paths: Sequence[str],
+    working_directory: str,
+    setup: Callable[[], None] | None = None,
+) -> None:
     for path in reversed(import_paths):
         if path not in sys.path:
             sys.path.insert(0, path)
     os.chdir(working_directory)
+    if setup is not None:
+        setup()
 
 
 def ordered_results(
@@ -41,6 +47,7 @@ def ordered_results(
     processes: int,
     in_flight: int | None = None,
     import_paths: Sequence[str] = (),
+    worker_setup: Callable[[], None] | None = None,
 ) -> Iterator[Result]:
     """``function(item)`` for each item, in item order.
 
@@ -49,7 +56,9 @@ def ordered_results(
     the workers at a time; a result is yielded when it and every one before
     it are done, so the caller holds at most ``in_flight`` of them, not one
     per item. The first failure is raised, in item order, and cancels what
-    has not started; so does a caller that stops reading.
+    has not started; so does a caller that stops reading. ``worker_setup``,
+    an importable function, runs once in each worker before its first item
+    (never in this process).
     """
     if processes <= 1:
         for item in items:
@@ -62,7 +71,7 @@ def ordered_results(
         max_workers=processes,
         mp_context=multiprocessing.get_context("spawn"),
         initializer=_prepare_worker,
-        initargs=(tuple(import_paths), os.getcwd()),
+        initargs=(tuple(import_paths), os.getcwd(), worker_setup),
     ) as pool:
         try:
             for item in remaining:

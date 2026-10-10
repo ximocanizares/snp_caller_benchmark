@@ -17,7 +17,7 @@ from snp_pipeline.benchmark.trio import (
     add_trio_arguments,
     trio_from_arguments,
 )
-from snp_pipeline.errors import ComparisonError, PipelineError
+from snp_pipeline.errors import ComparisonError, InputValidationError, PipelineError
 
 
 RUN_MANIFEST_SCHEMA_VERSION = "giab-run-manifest-v1"
@@ -304,11 +304,58 @@ def collect_canonical_tables(project_root: Path) -> dict[str, dict[str, Any]]:
     if not tables_dir.exists():
         return {}
 
+    from snp_pipeline.benchmark.quality_parquet import (  # noqa: PLC0415
+        QUALITY_TABLE_NAME,
+        is_quality_export,
+        quality_dataset_sidecar,
+    )
+
     tables: dict[str, dict[str, Any]] = {}
     for path in sorted(tables_dir.glob("*.tsv")):
         key = path.name.removesuffix(".tsv")
+        # A quality.tsv the export wrote is a copy of some runs of the
+        # dataset, not the table: listed apart from it.
+        if path.name == QUALITY_TABLE_NAME and is_quality_export(path):
+            key = "quality_export"
         tables[key] = _artifact_for_path(project_root, path)
+    if "quality" not in tables and quality_dataset_sidecar(tables_dir).is_file():
+        tables["quality"] = _quality_dataset_artifact(project_root, tables_dir)
     return tables
+
+
+def _quality_dataset_artifact(project_root: Path, tables_dir: Path) -> dict[str, Any]:
+    """The quality table kept as a Parquet dataset, as its sidecar records it:
+    its files, rows and bytes, read from the sidecar alone -- or, for a
+    sidecar this toolkit does not read, the code it is refused with."""
+    from snp_pipeline.benchmark.coverage_benchmark_config import (  # noqa: PLC0415
+        QUALITY_STORAGE_PARQUET,
+    )
+    from snp_pipeline.benchmark.quality_parquet import (  # noqa: PLC0415
+        quality_dataset_directory,
+        quality_dataset_sidecar,
+        read_quality_dataset_sidecar,
+    )
+    from snp_pipeline.tables_io import DATASET_KEY  # noqa: PLC0415
+
+    artifact: dict[str, Any] = {
+        "path": _relative_path(project_root, quality_dataset_directory(tables_dir)),
+        "storage": QUALITY_STORAGE_PARQUET,
+        "sidecar": _relative_path(project_root, quality_dataset_sidecar(tables_dir)),
+    }
+    try:
+        record = read_quality_dataset_sidecar(tables_dir)[DATASET_KEY]
+    except InputValidationError as error:
+        artifact["error"] = error.code
+        return artifact
+    artifact.update(
+        {
+            "schema_version": record["schema_version"],
+            "files": len(record["files"]),
+            "rows": record["rows"],
+            "size_bytes": sum(entry["size_bytes"] for entry in record["files"]),
+        }
+    )
+    return artifact
 
 
 def write_run_manifest(manifest: dict[str, Any], output_path: Path) -> None:

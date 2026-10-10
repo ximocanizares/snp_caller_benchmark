@@ -632,6 +632,50 @@ def test_a_tables_directory_outside_the_results_root_is_refused(
     assert "outputs.tables_directory" in str(raised.value)
 
 
+@pytest.mark.parametrize(
+    ("given", "storage", "suffix"),
+    [("absent", "tsv", ".tsv"), (None, "tsv", ".tsv"), ("tsv", "tsv", ".tsv"),
+     ("parquet", "parquet", ".parquet")],
+)
+def test_the_quality_storage_is_tsv_unless_the_run_config_says_parquet(
+    tmp_path: Path, machine, given, storage: str, suffix: str
+) -> None:
+    """A run config without ``outputs.quality_storage`` keeps quality.tsv and
+    its TSV fragments, as every run config before the key did."""
+    outputs = {"tables_directory": "sweep/tables", "matrix": "sweep.matrix.local.yaml"}
+    if given != "absent":
+        outputs["quality_storage"] = given
+
+    config = load_coverage_benchmark_config(write(tmp_path, _with_outputs(**outputs)))
+
+    assert config.quality_storage == storage
+    plan = resolve_coverage_benchmark_plan(config, machine)
+    fragment = plan.quality_cache_path("HG002", "gatk", 5.0, 42)
+    assert fragment.name == f"gatk{suffix}"
+    other = "parquet" if storage == "tsv" else "tsv"
+    assert plan.quality_cache_path("HG002", "gatk", 5.0, 42, storage=other) == (
+        fragment.with_suffix(f".{other}")
+    )
+
+
+@pytest.mark.parametrize("value", ["csv", "Parquet", 1, ["tsv"], "", False, 0, True])
+def test_an_unknown_quality_storage_is_refused(tmp_path: Path, value) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        load_coverage_benchmark_config(
+            write(
+                tmp_path,
+                _with_outputs(
+                    tables_directory="sweep/tables",
+                    matrix="m.local.yaml",
+                    quality_storage=value,
+                ),
+            )
+        )
+
+    assert raised.value.code == "COVERAGE_BENCHMARK_CONFIG_INVALID"
+    assert "outputs.quality_storage" in str(raised.value)
+
+
 # -- the layout the coverage tables were built with ---------------------------------
 
 
@@ -676,6 +720,31 @@ def test_the_config_s_layout_must_be_the_one_its_tables_were_built_with(
     assert raised.value.code == "RESULTS_LAYOUT_MISMATCH"
     assert "accuracy.tsv" in str(raised.value)
     assert str(config.path) in str(raised.value)
+
+
+def test_a_quality_dataset_s_layout_is_checked_as_quality_tsv_s(
+    tmp_path: Path, machine
+) -> None:
+    """Kept as Parquet, the quality table is the directory quality/, whose
+    sidecar quality.metadata.json records the layout."""
+    import json
+
+    from snp_pipeline.benchmark.coverage_benchmark_config import check_tables_layout
+
+    config = load_coverage_benchmark_config(write(tmp_path, config_mapping()))
+    tables = machine.results_root / config.tables_directory
+    (tables / "quality").mkdir(parents=True)
+    sidecar = tables / "quality.metadata.json"
+    sidecar.write_text(json.dumps({"results_layout": config.layout.as_record()}))
+    check_tables_layout(config, machine.results_root)
+    other = dataclasses.replace(config.layout, run_directory="deep_arm")
+    sidecar.write_text(json.dumps({"results_layout": other.as_record()}))
+
+    with pytest.raises(InputValidationError) as raised:
+        check_tables_layout(config, machine.results_root)
+
+    assert raised.value.code == "RESULTS_LAYOUT_MISMATCH"
+    assert "quality" in str(raised.value)
 
 
 # -- a run config with only its full-coverage arm ----------------------------------
