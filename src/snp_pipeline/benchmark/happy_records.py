@@ -229,22 +229,31 @@ def _record(line: str, path: Path) -> HappyRecord:
 
 
 def iter_happy_records(
-    path: Path, *, regions_bed: Path | None = None, bcftools: str = "bcftools"
+    path: Path,
+    *,
+    regions_bed: Path | None = None,
+    targets_bed: Path | None = None,
+    bcftools: str = "bcftools",
 ) -> Iterator[HappyRecord]:
     """hap.py's records, in file order: every one, or with ``regions_bed``
     those ``bcftools query -R`` gives -- each record overlapping a region,
-    once. Whose region a record is in is the caller's to decide (by its
-    ``pos``): a deletion read through a region it overlaps may start before
-    it.
+    once -- or with ``targets_bed`` (a ``.bed``) those ``bcftools query -T``
+    streams -- each record whose ``POS`` lies in a target. Whose region a
+    record is in is the caller's to decide (by its ``pos``): a deletion read
+    through a region it overlaps may start before it.
 
     bcftools' messages go to a temporary file, not a pipe, so however much
     it writes there it never waits on a reader; a bcftools that fails, even
     after printing records, is refused with them (``HAPPY_VCF_INVALID``)."""
     path = Path(path)
     check_happy_vcf(path, bcftools=bcftools)
+    if regions_bed is not None and targets_bed is not None:
+        raise ValueError("read hap.py's VCF through regions or targets, not both")
     command = [bcftools, "query"]
     if regions_bed is not None:
         command += ["-R", str(regions_bed)]
+    if targets_bed is not None:
+        command += ["-T", str(targets_bed)]
     command += ["-f", QUERY_FORMAT, str(path)]
     with tempfile.TemporaryFile() as messages:
         process = subprocess.Popen(

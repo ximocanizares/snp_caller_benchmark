@@ -688,6 +688,8 @@ def test_more_cells_than_a_stratum_holds_are_refused(fai, frame, tmp_path) -> No
         ({"other": 1}, "REGION_SAMPLE_CELLS_STRATUM_UNKNOWN"),
         ({"hp": -1}, "REGION_SAMPLE_CELLS_INVALID"),
         ({"hp": 1.5}, "REGION_SAMPLE_CELLS_INVALID"),
+        # A booster of one cell of several: its variance is not estimable.
+        ({"hp": 1}, "REGION_SAMPLE_CELLS_INVALID"),
     ],
 )
 def test_booster_sizes_of_another_shape_are_refused(fai, frame, tmp_path, sizes, code) -> None:
@@ -1515,7 +1517,8 @@ def test_the_tiles_suffice_up_to_exactly_the_cells_needed() -> None:
 
     # f0·N = 0.25 × 4m = m: the tiles give exactly what is needed.
     assert at(4 * m, 0.25).cells_per_draw == 0
-    assert at(4 * m - 1, 0.25).cells_per_draw > 0
+    # A third of a cell short: a booster, never of one cell.
+    assert at(4 * m - 1, 0.25).cells_per_draw == 2
     # census_fraction·N = m is not more than m: no census; one cell fewer is.
     assert not at(2 * m, 0.01).census
     assert at(2 * m - 1, 0.01).census and at(2 * m - 1, 0.01).cells_per_draw == 2 * m - 1

@@ -100,6 +100,8 @@ regions:
   calling: <interval>                 # optional: an interval of the machine
   detail: region_draws/<set>.yaml     # optional: a draw set, relative to the run config
   detail_stratum: <label>             # with detail, and only with it
+  detail_census: false                # optional, with detail only: count the census too
+  detail_bootstrap: {replicates: 1000, confidence_level: 0.95, seed: 0}  # optional, with detail
   stratification: stratifications/<set>.yaml   # optional
 ```
 
@@ -120,6 +122,12 @@ relative to the run config (`detail`, `stratification`) -- or a label
   ([below](#detail-draws-tier-2)). `detail_stratum` is the `region_stratum`
   its tables carry; it is required with `detail`, refused without it, and
   refused when it is the tier-1 `region_stratum`.
+- `detail_census` (`true` or `false`, the default) adds the draw set's
+  census pseudo-draw to tier 2, and `detail_bootstrap` sets the bootstrap of
+  the tier-2 estimates: `replicates` (at least 100; default 1,000),
+  `confidence_level` (in (0, 1); 0.95) and `seed` (0 to 2^32 − 1; 0), each
+  optional ([below](#weighted-estimates-and-their-intervals)). Both are
+  refused without `detail`.
 - `stratification` is v1's `stratification_set`.
 - `outputs.quality_storage` defaults to `parquet` in v2 (`tsv` in v1): a run
   config that must reproduce TSV bytes says `tsv`.
@@ -331,6 +339,8 @@ then rebuilds every table from all of them:
 | `coverage_benchmark_run_history.tsv`, `coverage_benchmark_run_summary.json` | what each invocation did |
 | `accuracy_by_stratum.tsv` | only with a stratification set (`regions.stratification`, or v1's `stratification_set`): hap.py's `ALL` and `PASS` rows per stratum, from its `extended.csv` ([below](#per-stratum-accuracy)) |
 | `detail/<draw set>/accuracy_detail.tsv`, `detail/<draw set>/accuracy_cells/`, `detail/<draw set>/quality/`, `detail/<draw set>/regions/` | only with a v2 `regions.detail`: hap.py's counts, per cell and summed, the quality rows and the regions of each detail draw ([below](#detail-draws-tier-2)) |
+| `detail/<draw set>/accuracy_detail_estimates.tsv`, `detail/<draw set>/detail_draw_spread.tsv` | with `regions.detail`: each draw's weighted estimates with bootstrap intervals, and their spread across the draws ([below](#weighted-estimates-and-their-intervals)) |
+| `detail/<draw set>/accuracy_detail_census.tsv`, `detail/<draw set>/census_cells/`, `detail/<draw set>/census_regions.parquet` | with `regions.detail_census: true`: the census pseudo-draw, every cell of the frame, summed, per cell, and its cells ([below](#the-census-pseudo-draw)) |
 
 Each table but the run history and run summary has a `.metadata.json`
 sidecar. The benchmark matrix
@@ -363,7 +373,9 @@ Options worth knowing:
   counted as 2 threads (Python and the bcftools or tabix it reads) and 1 GB
   (about twice the 0.5 GB measured over a whole-genome cell of four runs)
   against `--max-total-threads` and `--max-memory-gb`, apart from hap.py's
-  jobs, which run before it; a request beyond the budget is refused. The run
+  jobs, which run before it; a request beyond the budget is refused. With
+  `regions.detail_census: true` the same workers count the census, each
+  counted as 1.5 GB ([below](#the-census-pseudo-draw)). The run
   summary records it under `quality_builder`. Neither hap.py nor the builder
   reserves caller slots: a caller campaign running beside a sitting must
   leave room for both.
@@ -785,6 +797,28 @@ dashboard tables -- is exactly what it is without one: byte for byte the
 tables of the same run config without `detail`. Tier 2 runs neither hap.py
 nor a caller: it restricts what tier 1 stored to each draw.
 
+#### Which number to quote
+
+- **Headline accuracy is tier 1**: `accuracy.tsv` and, per hap.py stratum,
+  `accuracy_by_stratum.tsv`. They are exact counts over the confident BED,
+  with no sampling error and so no interval.
+- **Tier 2's estimates** (`accuracy_detail_estimates.tsv`) are, for now, for
+  the parts of the draw set's priority partition and for calibrating the
+  sampling itself. Their interval is for the census of the **frame** -- the
+  draw set's frame, or one of its parts -- not for `accuracy.tsv`'s number
+  over the confident BED, which is another domain.
+- A `sampling_stratum` is a **part** of the partition: a stratum less every
+  higher-priority one, inside the frame. It is not the hap.py stratum of the
+  same id in `accuracy_by_stratum.tsv`.
+- Quote the **primary draw** (`is_primary` true) with its interval, or the
+  **mean of the draws** with its standard error (`draws_mean`,
+  `draws_mean_se` and its interval, in `detail_draw_spread.tsv`); say which.
+- Leave out, or flag, estimates with `few_events` true (fewer than 20 events
+  in their denominator), and read `nonzero_units` before trusting a small
+  interval.
+
+#### Draws, regions and counts
+
 **The draw axis.** Each draw is labelled `<draw set>/d<seed>`
 (`toy_draws/d42`), as the draw set records it: the `region_draw` column of
 every tier-2 table, as text, unique across draw sets. Run ids do not change:
@@ -912,7 +946,8 @@ filter, zero counts included:
 frame (`stratifications.partition_by_priority`), the unit boosters sample;
 it is not one of hap.py's strata, and no tier-1 table is its census. No row
 adds cells of different π: an estimate over several strata weights each cell
-by 1/π, from the cell counts below (plan item 4.1, delivery 2).
+by 1/π, from the cell counts below
+([weighted estimates](#weighted-estimates-and-their-intervals)).
 `domain_cells` and `domain_bases` are the scope's cells and bases in the
 sample's domain.
 
@@ -930,8 +965,8 @@ the files asked for, each checked against the sidecar. A cell of the domain
 without a row counts zero: every cell, with its bases, is in the draw's
 regions file for the sample (its `in_frame` segments, summed per `(contig,
 tile_start, sampling_stratum)`). `accuracy_detail.tsv` is the sums of these
-files. Delivery 2 reads only these tables-directory artifacts: the cell
-dataset, the regions files and `accuracy_detail.tsv`.
+files. The estimates below read only these tables-directory artifacts: the
+cell files and the regions files, with the draw set's design.
 
 **The per-draw quality rows** (`quality-detail-parquet-v1`). For each run
 and draw, the rows of the run's tier-1 quality fragment whose position lies
@@ -958,7 +993,8 @@ the directory its tier-1 accuracy and quality fragments are under:
 `<results>/coverage_<label>.seed<seed>/` for a downsampled run and for a
 coverage-labelled full-coverage arm, and the run's own directory for a
 directory-named one (`full_coverage.run_id: directory`) -- at
-`<fragment cache root>/detail/<draw set>/d<seed>/<accuracy|quality>/<sample>/<caller>.<regions sha256, first 12>.parquet`.
+`<fragment cache root>/detail/<draw set>/d<seed>/<accuracy|quality|estimates>/<sample>/<caller>.<regions sha256, first 12>.parquet`
+(the census's under `census/` in place of `d<seed>/`).
 The regions' digest in the name keeps apart two run configs that share a
 downsampled cell and read one draw through other confident or calling
 regions. A cache is rebuilt when its source (the fragment, or hap.py's VCF
@@ -1008,11 +1044,299 @@ draw); four runs at once take the time of one. 228 runs would take about
 40 min of one process and about 600 MB of caches, as many again hard-linked
 in the tables directory.
 
-**Not yet.** Weighted estimates over strata, bootstrap CIs, the census
-pseudo-draw and `detail_draw_spread.tsv` are the second delivery of plan
-item 4.1: they read the cell dataset, the regions files and the inclusion
-tables, and no tier-2 table above changes for them. The dashboards do not
-read the tier-2 tables yet.
+#### Weighted estimates and their intervals
+
+A draw is two independent samples of the frame's cells (a cell: a tile's
+bases in one part of the partition): the **tile draw**, n of the N eligible
+tiles (f0 = n/N), every cell of a drawn tile included; and per boosted
+stratum h a **booster**, n_h of its N_h cells (f_h = n_h/N_h). A cell of h is
+in the draw with π_h = 1 − (1 − f0)(1 − f_h). A draw set whose recorded π is
+not that of its recorded n, N, n_h and N_h is refused before any estimate
+(`ACCURACY_ESTIMATES_DESIGN_MISMATCH`): the weights and the bootstrap's
+fractions could not then agree. Per run and draw, the runner writes
+`detail/<draw set>/accuracy_detail_estimates.tsv`
+(`accuracy-detail-estimates-v1`, `benchmark.detail_estimates`):
+
+- **The estimator.** Each count's total over a domain is Horvitz-Thompson's,
+  the sum over the domain's sampled cells of the cell's count divided by its
+  π. A cell drawn through its tile and its booster is one cell file row,
+  counted once with its union π; a cell of the domain without a row counts
+  zero. Rates are ratios of these totals: recall = TP/(TP + FN),
+  precision = QUERY.TP/(QUERY.TP + FP) with QUERY.TP = QUERY.TOTAL − FP −
+  UNK per cell, F1 their harmonic mean, and genotype concordance
+  QUERY.TP/(QUERY.TP + FP.gt). **A rate whose sampled denominator is empty
+  is undefined** -- no estimate, no standard error, no interval -- and so is
+  an F1 without both rates (both rates 0 give an F1 of 0). The unweighted
+  `accuracy_detail.tsv` and `accuracy_detail_census.tsv` keep hap.py's
+  convention of 0 for those.
+- **The domains.** `sampling_stratum` `*` is the whole frame: every part,
+  each weighted by its own 1/π, so a part counts as its population does,
+  not as heavily as it was sampled. Each part (`rest` included) has its own
+  rows: within a part π is constant, so its rates are exactly the plain
+  ratios of `accuracy_detail.tsv`'s `stratum` rows (where those are
+  defined), and its totals are those sums divided by π_h; the estimates add
+  the intervals. Without boosters, the frame's rates are exactly the
+  `tile_draw` row's. With boosters the `tile_draw` row is still unbiased (it
+  reads only the tile draw), and pooling every sampled cell without weights
+  is not: a synthetic census whose boosted strata miss more is
+  underestimated by about 20 standard errors that way
+  (`tests/test_detail_estimates.py`).
+- **The bootstrap.** Conditioning on the tile draw splits the variance of a
+  total exactly into independent parts: the tile draw's, over the drawn
+  tiles, each tile's value being Σ_h (1 − f_h) y_th/π_h over its cells; and
+  one per booster, over its n_h cells, a cell's value being y/π_h when its
+  tile was not drawn and 0 when it was. Each part is a sample without
+  replacement, resampled by the rescaled bootstrap of Rao and Wu: per
+  replicate, n − 1 of its n units are drawn with replacement, r times each,
+  and each unit's value is scaled by 1 + λ(n/(n − 1)·r − 1), with
+  λ = √(1 − f) the finite-population correction (√(1 − f0) for the tiles,
+  √(1 − f_h) for a booster). So the tiles are resampled as clusters, every
+  stratum of a tile together, and each booster's cells within its stratum.
+  For a total the replicates' variance is the unbiased variance estimator
+  of the design (checked exactly over every design of a small frame); a
+  rate's replicate is the ratio of the replicate's totals (a replicate
+  whose denominator is empty is left out), and its interval the
+  replicates' percentile interval. Replicate weights are never negative, so
+  a rate's interval lies in [0, 1]. In `rest` the correction is √(1 − π).
+  A single correction √(1 − π_h) per part, as for a one-phase design of
+  inclusion π_h, is right in `rest` only; in a boosted stratum it would
+  overstate the tile part's variance by up to 1/(1 − f_h).
+- **Degenerate parts.** A census part (n_h = N_h, or every tile drawn) has
+  no sampling variance: its standard error is exactly 0 and its interval
+  the estimate itself. A part of a **single unit** with f < 1 -- one drawn
+  tile, or a booster of one cell -- has a variance that cannot be estimated:
+  every estimate that part has a value of gets no standard error and no
+  interval. The sampler refuses a booster of one cell of several
+  (`REGION_SAMPLE_CELLS_INVALID`), and its allocation never proposes one. A
+  rate whose events all lie in one unit has replicates that do not vary,
+  so a standard error of 0: `nonzero_units` 1 says so.
+- **Events and units.** Each row carries `sample_events`, the unweighted
+  sampled count of the metric's denominator -- TP + FN for recall,
+  QUERY.TP + FP for precision, QUERY.TP + FP.gt for genotype concordance,
+  the smaller of recall's and precision's for F1 (both must have events),
+  and for a total the sampled count itself -- and `nonzero_units`, the
+  resampling units (drawn tiles, and cells drawn by a booster alone) with a
+  value the metric reads. `few_events` is true below 20 events
+  (`detail_estimates.FEW_EVENTS`, the plan's calibration threshold): a
+  percentile interval over a handful of events can undercover.
+- **Settings.** `regions.detail_bootstrap`: `replicates` (at least 100;
+  default 1,000), `confidence_level` (0.95) and `seed` (0). Each run's
+  replicate stream of a draw is seeded with `SeedSequence([seed,
+  crc32(region_draw), crc32(run_id), crc32(caller)])`: the same seed and
+  numpy give the same table byte for byte, and runs and draws get
+  independent streams. Replicates are drawn in chunks, and only the units
+  with a count are drawn (the resample counts of k of n units are
+  multinomial over k + 1 outcomes), so one draw of one run is held at a
+  time, whatever the replicate count.
+- **Columns:** `schema_version`, `run_id`, `caller`, `sample_id`,
+  `family_role`, `region_stratum` (the `detail_stratum`), `region_draw`,
+  `is_primary` (`true` for the draw set's `primary` draw), `coverage`,
+  `replicate`, `variant_type`, `filter_mode`, `sampling_stratum` (`*` or a
+  part), `metric` (`truth_tp_total`, `query_tp_total`, `fp_total`,
+  `fn_total`, `recall`, `precision`, `f1`, `genotype_concordance`),
+  `estimate`, `standard_error` (the replicates' SD), `ci_low`, `ci_high`,
+  `confidence_level`, `bootstrap_replicates`, `sample_events`,
+  `nonzero_units`, `few_events`, `domain_cells` and `domain_bases` (the
+  domain's sampled cells and bases in the sample's regions) and
+  `population_cells` (the cells of the domain in the frame, N_h or their
+  sum). An undefined estimate leaves its value and interval empty.
+
+**Same name, different meaning.** `truth_tp_total`, `query_tp_total`,
+`fp_total` and `fn_total` here are estimated *population* totals over the
+frame or a part, about 1/π times the sampled counts that `accuracy_detail.tsv`
+calls `truth_tp`, `query_tp`, `fp` and `fn`; the census's `truth_tp` … are the
+population's exact counts. `sampling_stratum` is a part of the draw set's
+priority partition, not the hap.py stratum of the same id in
+`accuracy_by_stratum.tsv` (a part is its stratum less every higher-priority
+one, inside the frame). The census table's `frame` scope is every cell of
+the frame; a draw's `tile_draw` scope is only the cells drawn through their
+tile.
+
+Each run's estimates of each draw are cached beside its cell counts, at
+`<fragment cache root>/detail/<draw set>/d<seed>/estimates/<sample>/<caller>.<regions sha256, first 12>.parquet`,
+and made again only when the run's cell counts or the draw's regions change
+(by size and mtime), or the run's labels, the bootstrap settings, numpy's
+version (its streams) or the draw's design (n, N, and each part's π, n_h and
+N_h, as the draw set records them), or with `--force-accuracy`; one task per
+run and draw, up to `--quality-jobs` at once, each worker spawned with one
+thread for BLAS and OpenMP (`OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, … set
+to 1: a multi-threaded BLAS took eleven cores a worker for no gain). A cell
+file whose π is not its stratum's in the draw set, or that holds more tiles
+or booster cells than the design draws, is refused
+(`ACCURACY_ESTIMATES_DESIGN_MISMATCH`). The table's sidecar records, beside
+`regions`, the bootstrap settings and method, numpy's version and the
+few-events threshold (`estimation`), and every cache's sources: the sha256
+of its cell file and regions.
+
+#### The spread between draws
+
+`detail/<draw set>/detail_draw_spread.tsv` (`detail-draw-spread-v1`) sets each
+draw's estimate beside the spread of the draw set's: one row per run,
+domain, type, filter, metric and draw **with a defined estimate**, in the
+draw set's order. Its columns are the estimate's labels and `region_draw`,
+`is_primary`, `estimate`, `standard_error`, `ci_low`, `ci_high`,
+`ci_half_width` (half the interval's length; percentile intervals need not
+be symmetric), `confidence_level`, `sample_events`, `nonzero_units`,
+`few_events`, `domain_cells` and `domain_bases` (so it filters without a
+join), and, the same on every draw's row, `draws` (how many have a defined
+estimate), `draws_mean`, `draws_mean_se` (√(Σ SE_d²)/k: the draws are
+independent designs, so their estimates are independent given the
+population; empty when a draw has no standard error), `draws_mean_ci_low`
+and `draws_mean_ci_high` (its normal interval at the same level),
+`draws_sd` (from two draws), `draws_min`, `draws_max`,
+`mean_standard_error` (the draws' mean bootstrap standard error) and
+`sd_to_mean_se` (their ratio); with a census, `census` (its value of the
+metric, undefined where its denominator is empty) and `census_covered`
+(`true` when the draw's interval holds it, to the last bits of rounding).
+Without a census both are empty.
+
+How to read it: three draws give two degrees of freedom per run and metric,
+so one row's `draws_sd` and `sd_to_mean_se` are noisy (an SD from three
+draws ranges from 0.3× to 1.5× the true one); judge the intervals pooled
+over runs and metrics -- the share of `census_covered` true, or the mean of
+`sd_to_mean_se` -- not cell by cell. Runs share cells (one draw serves every
+caller and coverage), so pooled checks are not independent. The mean of
+the draws is unbiased for a total, and for a rate up to the ratio's O(1/n)
+bias; it is slightly less precise than one estimator over the union of the
+draws, which this table does not make. **Two callers' estimates are not
+independent**: their runs read the same cells, so their estimates are
+positively correlated, and √(SE₁² + SE₂²) overstates the error of their
+difference; compare callers within one draw, or by the spread of the
+difference across draws.
+
+#### The census pseudo-draw
+
+With `regions.detail_census: true`, tier 2 also counts every cell of every
+eligible tile of the draw set: what every draw estimates, exactly. Its cells
+are rebuilt from the inputs the draw set pins -- the grid and frame
+(`region_sampling.rebuild_frame`) and the priority partition, each part's
+population checked against the draw set's record
+(`DETAIL_DRAW_SET_INCONSISTENT`) -- so **the machine must declare
+`stratification_sources.<name>.index`** for the source the draw set's
+stratification set names: the same declaration `regions.stratification`
+needs when the draw set's strata come from it. They are written once per
+draw set and calling regions as `detail/<draw set>/census_regions.parquet`
+(`census-regions-v1`: `contig`, `start`, `end`, `tile_start`,
+`sampling_stratum`, one segment per part per tile, clipped to
+`regions.calling` when given; its metadata records whether it is clipped,
+and the calling regions' sha256), and rebuilt only when the draw set or the
+calling regions change. Each run's hap.py VCF is streamed through them
+(`bcftools query -T`) and counted by the rule of the draws -- each record in
+the cell holding its `POS` base, by `happy_records`' rules. bcftools only
+prefilters, with `-T` here and `-R` for a draw: in both the record's `POS`
+is looked up in the segments, which decides its cell, and a record whose
+`POS` is outside every segment -- a deletion starting just before the
+frame, say -- counts nowhere, so a draw's cell counts are the census's
+counts of the same cells (tested). `-T` streams the file where `-R` jumps
+through its index per interval: 1.5 s against 9.9 s over 290k intervals of
+a synthetic 5M-record VCF. hap.py is not run again. The counts per cell are
+cached per run under the draw key `census`
+(`<fragment cache root>/detail/<draw set>/census/accuracy/...`), published as
+the dataset `detail/<draw set>/census_cells/census/<caller>/<sample>/<run id>.parquet`
+(`accuracy-detail-cells-v1`, every row with `in_tiles` true and π = 1; sidecar
+`census_cells.metadata.json`, with the census regions' sha256 and whether
+they are clipped; `detail_census.open_census_cells_dataset` and
+`census_cells_file` read it back, each file checked:
+`CENSUS_CELLS_DATASET_MISSING`, `CENSUS_CELLS_DATASET_INVALID`), and summed
+into `detail/<draw set>/accuracy_detail_census.tsv`: the columns of
+`accuracy_detail.tsv`, `region_draw` `<draw set>/census`, its `frame` rows
+the whole frame and its `stratum` rows each part. It is a table of its own,
+and its dataset another, so that no reader of the draws takes it for one.
+The spread table then has each metric's census value and whether each
+draw's interval covers it; the census table is one of its inputs. The
+estimates are built before the census, so a census that fails leaves them
+written. A run config that stops asking for it loses its regions, dataset,
+table and caches at the next tier-2 sitting.
+
+**Cost** (synthetic genome of the measurements below, regenerated for these
+corrections: 4.09M census segments, 1.23M cells): the census regions 26 s
+and 1.13 GB once per draw set (21 MB); per run 23 s and 0.86 GB, bcftools
+27 MB, and 10 MB of cells (2.4M rows). Each census worker is counted as
+1.5 GB against `--max-memory-gb` (`detail_census.CENSUS_WORKER_MEMORY_GB`;
+a request beyond the budget is refused). 228 runs: about 90 min of one
+process, about 6 min over 16 workers (24 GB), and 2.3 GB of caches,
+hard-linked into the tables directory. The real strata (their segment and
+cell counts) must be measured again before sizing a whole-genome sitting.
+
+#### Checking interval coverage offline
+
+`python -m snp_pipeline.benchmark.detail_interval_check` redraws a draw
+set's design many times from one run's census -- the first n tiles of each
+design seed's tile permutation and the first n_h cells of each booster's, by
+the sampler's own streams, so a draw set's own seed gives that draw's cells
+and π exactly -- estimates each design as the runner estimates a draw, and
+reports per domain, type, filter and metric how often the interval covers
+the census value (`ci_coverage`), with its binomial standard error
+(`ci_coverage_se`):
+
+```bash
+OPENBLAS_NUM_THREADS=1 uv run python -m snp_pipeline.benchmark.detail_interval_check \
+  --draw-set config/region_draws/<draw set>.yaml \
+  --detail-dir <tables>/detail/<draw set> \
+  --caller <caller> --run-id <run id> \
+  --draws 400 --first-seed 100000 \
+  --metric recall --metric precision --output <check>.tsv
+```
+
+Its rows (`detail-interval-check-v1`) carry the run's labels (`run_id`,
+`caller`, `sample_id`, `coverage`, `seed`), the `draw_set`, the `design`
+(`tiles=<n>;<stratum>=<n_h>;…`), `confidence_level` and
+`bootstrap_replicates`, then `sampling_stratum`, `variant_type`,
+`filter_mode`, `metric`, `census`, `draws`, `covered`, `ci_coverage`,
+`ci_coverage_se`, `mean_estimate` and `mean_ci_half_width`; an undefined
+estimate or census value is not counted. The file is written whole or not
+at all, with a sidecar (`<check>.tsv.metadata.json`) recording its inputs by
+sha256, the design seeds, the bootstrap settings, numpy's version and where
+the settings came from. The bootstrap settings are the estimates table's
+(its sidecar's `estimation`), or with `--run-config` the run config's
+`regions.detail_bootstrap`: never defaults of the check's own (without
+either, `DETAIL_INTERVAL_CHECK_INVALID`); `--replicates`,
+`--confidence-level` and `--bootstrap-seed` override them, recorded as
+overrides. Each design's replicates are seeded with
+`SeedSequence([bootstrap seed, design seed])`, not the runner's stream: a
+draw set's own seed reproduces its draw's cells and π, not the interval
+the runner wrote for it. Seeds far from the draw set's keep the designs
+independent of its draws.
+
+The census must be the population the draw set's designs are drawn from
+(`DETAIL_INTERVAL_CHECK_INVALID`): one clipped to calling regions is
+refused, as its regions' metadata records, and so is one whose parts'
+cells and bases, or eligible tiles, are not the draw set's record. A
+chromosome's pilot that clips the genome-wide draw set to its calling
+regions checks its intervals against a pilot draw set drawn over that
+chromosome itself, whose census is unclipped. A draw set sized by
+`--target-bp` (a random n) and a booster larger than its stratum are refused
+too (`DETAIL_INTERVAL_CHECK_DESIGN_INVALID`). About 3 s a design at 1,000
+replicates and 1.7 GB on the synthetic genome below (one thread), so 400
+designs of one run take about 20 minutes. On a synthetic census
+(`tests/test_detail_estimates.py`), the 95 % intervals of 200 designs at 200
+replicates covered it in 93.5 % of the checks of recall, precision and the
+FN total on average (frame and three parts; 91-95.5 % each), and 80 %
+intervals of 150 designs in 79.2 % (75-84 %).
+
+#### Caveats and measurements
+
+**Caveats.** The intervals are for sampling error over the frame, not for
+the caller's run-to-run variation (coverage seeds) or for generalizing
+beyond the samples. They rest on the design the draw set records; a draw
+set sized by `--target-bp` has a random n, and its π is approximate
+(O(1/N)). Percentile intervals need many units: over the toolkit's toy
+study, whose draws hold 6 tiles and 3 booster cells, they cover the census
+in only 58-80 % of comparisons; a rate near 0 or 1 with few events in a
+domain can undercover too. Filter on `few_events`, and check them against a
+census.
+
+**Measured** (synthetic, regenerated for these corrections: 22 contigs of
+human size, 290k frame intervals, three draws of 5,000 × 10 kb tiles of
+278k eligible, four boosted strata of 7,500, 45,000, 10,000 and 10,000
+cells over 2.28M strata intervals, about 143k counted cell rows a draw; a
+5M-record hap.py VCF): per run and draw, the estimates at 1,000 replicates
+take 3.0 s and 300 MB (1.05 s at 200), 192 rows and 12 KB, at one thread (a
+multi-threaded BLAS gave the same wall time on eleven to sixteen cores); four
+estimates on two workers ran at 0.99 CPUs a worker. 228 runs × 3 draws:
+about 35 min of one process, about 2 min over 16 workers.
+
+The dashboards do not read the tier-2 tables yet.
 
 ### A run that is not a coverage sweep
 

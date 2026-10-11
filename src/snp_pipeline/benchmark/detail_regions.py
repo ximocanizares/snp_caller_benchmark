@@ -128,6 +128,10 @@ SCOPE_TILE_DRAW = "tile_draw"
 SCOPE_STRATUM = "stratum"
 ALL_STRATA = "*"
 TILE_DRAW_KEY = (SCOPE_TILE_DRAW, ALL_STRATA)
+# The census pseudo-draw's whole frame (`detail_census`): every cell of every
+# eligible tile, every stratum's, π = 1 -- never a draw's tile draw.
+SCOPE_FRAME = "frame"
+FRAME_KEY = (SCOPE_FRAME, ALL_STRATA)
 # How many offending tiles or rows a refusal names.
 SHOWN = 5
 

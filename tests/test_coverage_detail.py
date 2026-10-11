@@ -60,6 +60,7 @@ from snp_pipeline.benchmark.coverage_benchmark_config import (
     load_coverage_benchmark_config,
     resolve_coverage_benchmark_plan,
 )
+from snp_pipeline.benchmark.detail_estimates import load_estimates_tsv, load_spread_rows
 from snp_pipeline.benchmark.detail_regions import read_inclusion
 from snp_pipeline.benchmark.happy import (
     COUNT_COLUMNS,
@@ -92,6 +93,17 @@ SAMPLING = {"hp": {"priority": 1}, "tr": {"priority": 2}}
 TABLES = Path("out/study/tables")
 DETAIL_TABLES = TABLES / "detail/toy_draws"
 RUNS = 45
+BOOTSTRAP_REPLICATES = 200
+METRICS = (
+    "truth_tp_total",
+    "query_tp_total",
+    "fp_total",
+    "fn_total",
+    "recall",
+    "precision",
+    "f1",
+    "genotype_concordance",
+)
 
 
 def _runner():
@@ -182,6 +194,7 @@ def _write_v2_config(root: Path, **outputs) -> None:
             "confident_field": "confident_bed",
             "detail": "config/region_draws/toy_draws.yaml",
             "detail_stratum": "TOY_DRAWS",
+            "detail_bootstrap": {"replicates": BOOTSTRAP_REPLICATES},
             "stratification": None,
         }
         mapping["outputs"].update(outputs)
@@ -576,7 +589,497 @@ def test_the_published_cell_counts_are_the_table_s_cells(detail_study) -> None:
         assert (row.accuracy.truth_tp, row.accuracy.fp) == (counted["truth_tp"], counted["fp"])
 
 
-# -- the per-draw quality rows ----------------------------------------------------------
+# -- the weighted estimates and the spread ---------------------------------------------
+
+
+def _cells_of(root: Path, entry: dict) -> list[dict]:
+    return _parquet_rows(root / DETAIL_TABLES / "accuracy_cells" / entry["path"])
+
+
+def test_the_estimates_are_horvitz_thompson_sums_of_each_draw_s_cells(detail_study) -> None:
+    root, _plan_ = detail_study
+    detail = root / DETAIL_TABLES
+    estimates = load_estimates_tsv(detail / "accuracy_detail_estimates.tsv")
+    # Every run, draw, domain (the frame, then each stratum), type, filter
+    # and metric.
+    assert len(estimates) == RUNS * len(SEEDS) * 4 * 2 * 2 * len(METRICS)
+    assert {r.region_stratum for r in estimates} == {"TOY_DRAWS"}
+    assert {(r.bootstrap_replicates, r.confidence_level) for r in estimates} == {
+        (BOOTSTRAP_REPLICATES, 0.95)
+    }
+    record = yaml.safe_load((root / DRAW_SET).read_text())
+    primary = f"toy_draws/{record['primary']}"
+    assert {r.region_draw for r in estimates if r.is_primary} == {primary}
+    by_key = {
+        (r.run_id, r.caller, r.region_draw, r.sampling_stratum, r.variant_type, r.filter_mode,
+         r.metric): r
+        for r in estimates
+    }
+    unweighted = {
+        (r.accuracy.run_id, r.accuracy.caller, r.region_draw, r.sampling_stratum,
+         r.accuracy.variant_type, r.accuracy.filter_mode): r
+        for r in load_accuracy_detail_tsv(detail / "accuracy_detail.tsv")
+        if r.scope == "stratum"
+    }
+    files = json.loads((detail / "accuracy_cells.metadata.json").read_text())["dataset"]["files"]
+    for entry in files:
+        sums: dict[tuple, Counter] = defaultdict(Counter)
+        events: dict[tuple, Counter] = defaultdict(Counter)
+        for row in _cells_of(root, entry):
+            weight = 1.0 / row["inclusion_probability"]
+            for stratum in ("*", row["sampling_stratum"]):
+                key = (stratum, row["variant_type"], row["filter_mode"])
+                sums[key]["fn_total"] += row["truth_fn"] * weight
+                sums[key]["truth_tp_total"] += row["truth_tp"] * weight
+                sums[key]["fp_total"] += row["query_fp"] * weight
+                events[key]["recall"] += row["truth_tp"] + row["truth_fn"]
+        for (stratum, variant_type, mode), totals in sums.items():
+            for metric in ("fn_total", "truth_tp_total", "fp_total"):
+                found = by_key[(entry["run_id"], entry["caller"], entry["region_draw"], stratum,
+                                variant_type, mode, metric)]
+                assert found.estimate == pytest.approx(totals[metric], rel=1e-12)
+            found = by_key[(entry["run_id"], entry["caller"], entry["region_draw"], stratum,
+                            variant_type, mode, "recall")]
+            assert found.sample_events == events[(stratum, variant_type, mode)]["recall"]
+            assert found.few_events == (found.sample_events < 20)
+    # A stratum's rates are its plain ratios: one π within a stratum; an
+    # empty denominator is undefined here, 0 in the unweighted table.
+    for key, row in unweighted.items():
+        for metric in ("recall", "precision", "f1"):
+            found = by_key[(*key, metric)]
+            if found.estimate is None:
+                assert getattr(row.accuracy, metric) == 0.0
+                assert found.sample_events == 0 or metric == "f1"
+            else:
+                assert found.estimate == pytest.approx(getattr(row.accuracy, metric), abs=1e-12)
+        found = by_key[(*key, "fn_total")]
+        assert (found.domain_cells, found.domain_bases) == (row.domain_cells, row.domain_bases)
+    assert any(r.estimate is None for r in estimates if r.metric == "precision")
+    # Intervals hold their rates, and are wider than nothing somewhere.
+    rates = [r for r in estimates if r.metric in ("recall", "precision") and r.ci_low is not None]
+    assert all(r.ci_low - 1e-12 <= r.estimate <= r.ci_high + 1e-12 for r in rates)
+    assert any(r.ci_high > r.ci_low for r in rates)
+    populations = {
+        r.sampling_stratum: r.population_cells for r in estimates if r.region_draw.endswith("d42")
+    }
+    assert populations == {
+        "*": sum(body["population_cells"] for body in record["strata"].values()),
+        **{name: body["population_cells"] for name, body in record["strata"].items()},
+    }
+
+
+def test_the_runner_s_intervals_are_the_draw_s_own_stream(detail_study) -> None:
+    """One run's draw, estimated again from its published cells with the
+    design its draw set records and the run's own replicate stream: the
+    table's estimates, standard errors and intervals exactly."""
+    import numpy as np
+
+    from snp_pipeline.benchmark.detail_estimates import (
+        BootstrapSettings,
+        DrawDesign,
+        estimate_draw,
+        read_cell_arrays,
+        replicate_seed,
+    )
+    from snp_pipeline.benchmark.region_sampling import load_draw_set
+
+    root, plan = detail_study
+    detail = root / DETAIL_TABLES
+    entry = json.loads((detail / "accuracy_cells.metadata.json").read_text())["dataset"]["files"][4]
+    draw_set = load_draw_set(root / DRAW_SET)
+    key = entry["region_draw"].rsplit("/", 1)[1]
+    strata = ("hp", "tr", "rest")
+    design = DrawDesign.of_draw(draw_set.record, key, strata)
+    draw = draw_set.record["draws"][key]
+    assert design.tiles == draw["tiles"]["tiles"] == 6
+    assert {s.stratum_id: s.booster_cells for s in design.strata} == {
+        "hp": draw["cells"]["hp"]["cells"], "tr": draw["cells"]["tr"]["cells"], "rest": 0
+    }
+    cells = read_cell_arrays(detail / "accuracy_cells" / entry["path"], strata)
+    settings = BootstrapSettings(replicates=BOOTSTRAP_REPLICATES)
+    rng = np.random.Generator(
+        np.random.PCG64(replicate_seed(0, entry["region_draw"], entry["run_id"], entry["caller"]))
+    )
+    expected = estimate_draw(cells, design, settings, rng=rng)
+    table = [
+        r
+        for r in load_estimates_tsv(detail / "accuracy_detail_estimates.tsv")
+        if (r.run_id, r.caller, r.region_draw)
+        == (entry["run_id"], entry["caller"], entry["region_draw"])
+    ]
+    assert [
+        (r.sampling_stratum, r.variant_type, r.filter_mode, r.metric, r.estimate,
+         r.standard_error, r.ci_low, r.ci_high, r.sample_events, r.nonzero_units)
+        for r in table
+    ] == [
+        (e.sampling_stratum, e.variant_type, e.filter_mode, e.metric, e.estimate,
+         e.standard_error, e.ci_low, e.ci_high, e.sample_events, e.nonzero_units)
+        for e in expected
+    ]
+
+
+def test_the_spread_table_sets_each_draw_beside_every_draw(detail_study) -> None:
+    root, _plan_ = detail_study
+    detail = root / DETAIL_TABLES
+    estimates = load_estimates_tsv(detail / "accuracy_detail_estimates.tsv")
+    rows = load_spread_rows(detail / "detail_draw_spread.tsv")
+    # One row per defined estimate.
+    assert len(rows) == sum(1 for r in estimates if r.estimate is not None) < len(estimates)
+    by_estimate = {
+        (r.run_id, r.caller, r.region_draw, r.sampling_stratum, r.variant_type, r.filter_mode,
+         r.metric): r
+        for r in estimates
+    }
+    groups: dict[tuple, list[dict]] = defaultdict(list)
+    for row in rows:
+        groups[(row["run_id"], row["caller"], row["variant_type"], row["filter_mode"],
+                row["sampling_stratum"], row["metric"])].append(row)
+        estimate = by_estimate[(row["run_id"], row["caller"], row["region_draw"],
+                                row["sampling_stratum"], row["variant_type"], row["filter_mode"],
+                                row["metric"])]
+        assert (row["sample_events"], row["nonzero_units"], row["domain_cells"]) == (
+            str(estimate.sample_events), str(estimate.nonzero_units), str(estimate.domain_cells)
+        )
+        assert row["few_events"] == str(estimate.few_events).lower()
+        assert row["is_primary"] == str(estimate.is_primary).lower()
+    order = [f"toy_draws/d{s}" for s in SEEDS]
+    for members in groups.values():
+        draws = [m["region_draw"] for m in members]
+        assert draws == [label for label in order if label in draws]
+        values = [float(m["estimate"]) for m in members]
+        assert {m["draws"] for m in members} == {str(len(values))}
+        assert float(members[0]["draws_mean"]) == pytest.approx(
+            sum(values) / len(values), rel=1e-12
+        )
+        assert float(members[0]["draws_min"]) == min(values)
+        errors = [m["standard_error"] for m in members]
+        if all(errors):
+            expected = (sum(float(e) ** 2 for e in errors)) ** 0.5 / len(errors)
+            assert float(members[0]["draws_mean_se"]) == pytest.approx(expected, rel=1e-12)
+        else:
+            assert members[0]["draws_mean_se"] == ""
+        assert {(m["census"], m["census_covered"]) for m in members} == {("", "")}
+    sidecar = json.loads((detail / "detail_draw_spread.tsv.metadata.json").read_text())
+    assert sidecar["parameters"]["census"] is False
+    estimates_sidecar = json.loads(
+        (detail / "accuracy_detail_estimates.tsv.metadata.json").read_text()
+    )
+    assert estimates_sidecar["parameters"]["bootstrap"]["replicates"] == BOOTSTRAP_REPLICATES
+    assert estimates_sidecar["estimation"]["seed"] == 0
+    assert estimates_sidecar["estimation"]["few_events_below"] == 20
+    assert estimates_sidecar["estimation"]["numpy"]
+    sources = estimates_sidecar["sources"]
+    assert len(sources) == RUNS * len(SEEDS)
+    for source in sources.values():
+        cells = root / source["cells"]["path"]
+        assert source["cells"]["sha256"] == hashlib.sha256(cells.read_bytes()).hexdigest()
+        assert len(source["regions"]["sha256"]) == 64
+    cache = next(root.rglob("estimates/*/*.parquet.metadata.json"))
+    parameters = json.loads(cache.read_text())["parameters"]
+    assert {"numpy", "design", "bootstrap", "run_id", "caller", "sample_id", "coverage",
+            "seed"} <= set(parameters)
+
+
+def _with_census(copy: Path) -> None:
+    """The run config asks for the census, and the study's machine declares
+    the strata release its partition is rebuilt from."""
+    machine = copy / "machine.yaml"
+    machine.write_text(
+        machine.read_text(encoding="utf-8")
+        + "stratification_sources:\n  synthetic_release:\n"
+        + f"    index: {copy / 'sampler' / 'strata_release' / 'index.tsv'}\n",
+        encoding="utf-8",
+    )
+    _edit_config(copy, lambda mapping: mapping["regions"].update(detail_census=True))
+
+
+def test_the_census_counts_every_cell_of_the_frame_and_calibrates_the_draws(
+    study_copy, capsys
+) -> None:
+    copy, plan = study_copy
+    _with_census(copy)
+    capsys.readouterr()
+
+    assert run_study(copy) == 0
+
+    output = capsys.readouterr().out
+    assert "BUILD census regions" in output
+    assert f"DETAIL CENSUS 0 run draws reused, {RUNS} to build" in output
+    assert "DETAIL ACCURACY 135 run draws reused, 0 to build" in output
+    # The estimates first, then the census, then the spread.
+    assert output.index("accuracy detail estimates") < output.index("BUILD census regions")
+    assert output.index("BUILD census regions") < output.index("detail draw spread")
+    detail = copy / DETAIL_TABLES
+    census = load_accuracy_detail_tsv(detail / "accuracy_detail_census.tsv")
+    assert len(census) == RUNS * 4 * 2 * 2
+    assert {r.region_draw for r in census} == {"toy_draws/census"}
+    assert {r.scope for r in census} == {"frame", "stratum"}
+    # The whole frame's counts are every hap.py record whose POS base is in it.
+    frame = load_bed(copy / "data" / "frame.bed")
+    whole = {
+        (r.accuracy.run_id, r.accuracy.caller, r.accuracy.variant_type, r.accuracy.filter_mode): r
+        for r in census
+        if r.scope == "frame"
+    }
+    frame_bases = sum(i.end - i.start for i in frame)
+    assert {r.domain_bases for r in whole.values()} == {frame_bases}
+    starts: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    for interval in frame:
+        starts[interval.chrom].append((interval.start, interval.end))
+    for job in _jobs(plan)[:9]:
+        counts: dict[tuple[str, str], Counter] = defaultdict(Counter)
+        for record in _happy_records(
+            copy / plan.happy_vcf(job.sample_id, job.caller, job.coverage, job.seed)
+        ):
+            if _inside(starts, record.chrom, record.pos - 1):
+                for variant_type, mode, count in record_increments(record):
+                    counts[(variant_type, mode)][COUNT_COLUMNS[count]] += 1
+        run_id = plan.run_id(job.sample_id, job.caller, job.coverage, job.seed)
+        for (variant_type, mode), counted in counts.items():
+            row = whole[(run_id, job.caller, variant_type, mode)].accuracy
+            assert (row.truth_tp, row.fn, row.fp) == (
+                counted["TRUTH.TP"], counted["TRUTH.FN"], counted["QUERY.FP"]
+            )
+    # Published as a dataset of its own, never among the draws.
+    sidecar = json.loads((detail / "census_cells.metadata.json").read_text())
+    assert len(sidecar["dataset"]["files"]) == RUNS
+    assert {e["region_draw"] for e in sidecar["dataset"]["files"]} == {"toy_draws/census"}
+    assert sidecar["census"]["sha256"] == region_sha256(detail / "census_regions.parquet")
+    assert sidecar["census"]["clipped"] is False
+    assert not (detail / "accuracy_cells" / "census").exists()
+    # The spread table has the census, and whether each interval covers it;
+    # the census table is one of its inputs.
+    rows = load_spread_rows(detail / "detail_draw_spread.tsv")
+    with_census = [r for r in rows if r["census"] != ""]
+    assert len(with_census) > len(rows) / 2
+    flags = Counter(r["census_covered"] for r in with_census if r["ci_low"] != "")
+    assert flags["true"] > 0 and set(flags) <= {"true", "false"}
+    spread_sidecar = json.loads((detail / "detail_draw_spread.tsv.metadata.json").read_text())
+    assert any(path.endswith("accuracy_detail_census.tsv") for path in spread_sidecar["inputs"])
+
+    # A second sitting builds nothing of the census.
+    assert run_study(copy) == 0
+    output = capsys.readouterr().out
+    assert "REUSE census regions" in output
+    assert f"DETAIL CENSUS {RUNS} run draws reused, 0 to build" in output
+    assert "REUSE accuracy detail census" in output
+    assert "REUSE detail draw spread" in output
+
+    # The census table made again: the spread table, its input, too.
+    table = detail / "accuracy_detail_census.tsv"
+    os.utime(table, ns=(table.stat().st_atime_ns, table.stat().st_mtime_ns + 10**9))
+    assert run_study(copy) == 0
+    output = capsys.readouterr().out
+    assert "REUSE accuracy detail estimates" in output
+    assert "BUILD detail draw spread" in output
+
+    # The offline interval check, from this census.
+    entry = sidecar["dataset"]["files"][0]
+    report = copy / "check" / "interval_check.tsv"
+    assert _interval_check(copy, entry, report, "--draws", "5", "--metric", "recall") == 0
+    lines = report.read_text().splitlines()
+    header = lines[0].split("\t")
+    found = [dict(zip(header, line.split("\t"), strict=True)) for line in lines[1:]]
+    assert {r["metric"] for r in found} == {"recall"}
+    assert {r["sampling_stratum"] for r in found} == {"*", "hp", "tr", "rest"}
+    assert {(r["run_id"], r["caller"], r["sample_id"], r["draw_set"]) for r in found} == {
+        (entry["run_id"], entry["caller"], entry["sample_id"], "toy_draws")
+    }
+    assert {(r["design"], r["bootstrap_replicates"], r["schema_version"]) for r in found} == {
+        ("tiles=6;hp=3;tr=3", str(BOOTSTRAP_REPLICATES), "detail-interval-check-v1")
+    }
+    assert all(0 <= int(r["covered"]) <= int(r["draws"]) <= 5 for r in found)
+    check_sidecar = json.loads(Path(f"{report}.metadata.json").read_text())
+    assert check_sidecar["parameters"]["design_seeds"] == {"first": 100000, "count": 5}
+    assert check_sidecar["parameters"]["bootstrap"]["replicates"] == BOOTSTRAP_REPLICATES
+    assert "estimates_sidecar" in check_sidecar["parameters"]["settings_source"]
+    first = report.read_bytes()
+    assert _interval_check(copy, entry, report, "--draws", "5", "--metric", "recall") == 0
+    assert report.read_bytes() == first
+    # From the run config, with an override it records.
+    assert _interval_check(
+        copy, entry, report, "--draws", "2", "--run-config", "coverage_benchmark.yaml",
+        "--replicates", "150",
+    ) == 0
+    check_sidecar = json.loads(Path(f"{report}.metadata.json").read_text())
+    assert check_sidecar["parameters"]["settings_source"]["overrides"] == {"replicates": 150}
+    # Without the estimates' sidecar or a run config: refused, no defaults.
+    estimates_sidecar = detail / "accuracy_detail_estimates.tsv.metadata.json"
+    saved = estimates_sidecar.read_text()
+    estimates_sidecar.unlink()
+    capsys.readouterr()
+    assert _interval_check(copy, entry, report, "--draws", "2") != 0
+    assert "DETAIL_INTERVAL_CHECK_INVALID" in capsys.readouterr().err
+    estimates_sidecar.write_text(saved)
+
+    # Not asked for any more: every output and cache of it goes.
+    _edit_config(copy, lambda mapping: mapping["regions"].update(detail_census=False))
+    assert run_study(copy) == 0
+    for name in ("accuracy_detail_census.tsv", "census_cells", "census_cells.metadata.json",
+                 "census_regions.parquet"):
+        assert not (detail / name).exists(), name
+    assert not [path for path in _caches(copy) if "census" in path.parts]
+    rows = load_spread_rows(detail / "detail_draw_spread.tsv")
+    assert {r["census"] for r in rows} == {""}
+
+
+def _interval_check(root: Path, entry: dict, report: Path, *arguments: str) -> int:
+    from snp_pipeline.benchmark import detail_interval_check
+
+    with _InStudy(root):
+        return detail_interval_check.main(
+            [
+                "--draw-set", str(DRAW_SET),
+                "--detail-dir", str(DETAIL_TABLES),
+                "--caller", entry["caller"],
+                "--run-id", entry["run_id"],
+                "--first-seed", "100000",
+                "--output", str(report),
+                *arguments,
+            ]
+        )
+
+
+def test_the_census_follows_the_calling_regions_and_is_refused_by_the_check_when_clipped(
+    study_copy, capsys
+) -> None:
+    copy, _ = study_copy
+    _with_census(copy)
+    assert run_study(copy) == 0
+    detail = copy / DETAIL_TABLES
+    whole = {
+        (r.accuracy.run_id, r.scope, r.sampling_stratum): r.domain_bases
+        for r in load_accuracy_detail_tsv(detail / "accuracy_detail_census.tsv")
+    }
+    for sample in SAMPLES:
+        bed = copy / "src" / f"{sample}.bed"
+        lines = bed.read_text(encoding="utf-8").splitlines(keepends=True)
+        bed.write_text("".join(line for line in lines if line.startswith("ctgA\t")), encoding="utf-8")
+    calling = write_text(copy / "src" / "calling.bed", "ctgA\t0\t5000\n")
+    machine = copy / "machine.yaml"
+    machine.write_text(
+        machine.read_text(encoding="utf-8") + "intervals:\n  ctga_calling: ${source}/calling.bed\n",
+        encoding="utf-8",
+    )
+    _edit_config(copy, lambda mapping: mapping["regions"].update(calling="ctga_calling"))
+    plan = _plan(copy)
+    write_regions_records(copy, plan, _jobs(plan))
+    capsys.readouterr()
+
+    assert run_study(copy) == 0
+
+    output = capsys.readouterr().out
+    assert "BUILD census regions" in output
+    assert f"DETAIL CENSUS 0 run draws reused, {RUNS} to build" in output
+    frame = [i for i in load_bed(copy / "data" / "frame.bed") if i.chrom == "ctgA"]
+    clipped = load_accuracy_detail_tsv(detail / "accuracy_detail_census.tsv")
+    assert {r.domain_bases for r in clipped if r.scope == "frame"} == {
+        sum(min(i.end, 5000) - i.start for i in frame if i.start < 5000)
+    }
+    assert any(
+        r.domain_bases < whole[(r.accuracy.run_id, r.scope, r.sampling_stratum)]
+        for r in clipped
+    )
+    sidecar = json.loads((detail / "census_cells.metadata.json").read_text())
+    assert sidecar["census"]["clipped"] is True
+    assert sidecar["census"]["calling_sha256"] == region_sha256(calling)
+    entry = sidecar["dataset"]["files"][0]
+    capsys.readouterr()
+    assert _interval_check(copy, entry, copy / "check.tsv", "--draws", "2") != 0
+    error = capsys.readouterr().err
+    assert "DETAIL_INTERVAL_CHECK_INVALID" in error and "clipped to calling regions" in error
+
+
+def test_a_census_dataset_not_as_its_sidecar_says_is_refused(study_copy, capsys) -> None:
+    from snp_pipeline.benchmark.detail_census import census_cells_file, open_census_cells_dataset
+    from snp_pipeline.errors import InputValidationError
+
+    copy, _ = study_copy
+    _with_census(copy)
+    assert run_study(copy) == 0
+    detail = copy / DETAIL_TABLES
+    sidecar = detail / "census_cells.metadata.json"
+    saved = sidecar.read_text(encoding="utf-8")
+    entry = json.loads(saved)["dataset"]["files"][0]
+    assert open_census_cells_dataset(detail).count_rows() > 0
+    path, found = census_cells_file(detail, caller=entry["caller"], run_id=entry["run_id"])
+    assert found == entry and path.is_file()
+
+    def refused(call, why: str, code: str) -> None:
+        with pytest.raises(InputValidationError) as raised:
+            call()
+        assert raised.value.code == code
+        assert why in str(raised.value)
+
+    refused(
+        lambda: census_cells_file(detail, caller=entry["caller"], run_id="no_such_run"),
+        "not one",
+        "CENSUS_CELLS_DATASET_MISSING",
+    )
+    record = json.loads(saved)
+    record["dataset"]["schema_version"] = "another-v9"
+    sidecar.write_text(json.dumps(record), encoding="utf-8")
+    refused(lambda: open_census_cells_dataset(detail), "another-v9", "CENSUS_CELLS_DATASET_INVALID")
+    sidecar.write_text(saved, encoding="utf-8")
+    path.unlink()
+    path.write_bytes(b"not parquet")
+    refused(
+        lambda: census_cells_file(detail, caller=entry["caller"], run_id=entry["run_id"]),
+        "is not the file its dataset's sidecar records",
+        "CENSUS_CELLS_DATASET_INVALID",
+    )
+    sidecar.unlink()
+    refused(
+        lambda: open_census_cells_dataset(detail),
+        "there is no census_cells.metadata.json",
+        "CENSUS_CELLS_DATASET_MISSING",
+    )
+
+
+def test_two_runs_published_at_one_census_place_are_refused(
+    study_copy, monkeypatch, capsys
+) -> None:
+    from snp_pipeline.benchmark import detail_builds
+
+    copy, _ = study_copy
+    _with_census(copy)
+    real = detail_builds.draw_dataset_file
+    monkeypatch.setattr(
+        detail_builds,
+        "draw_dataset_file",
+        lambda unit, run: dataclasses.replace(real(unit, run), name="same.parquet")
+        if unit.draw_key == "census"
+        else real(unit, run),
+    )
+    capsys.readouterr()
+
+    assert run_study(copy, "--skip-quality") != 0
+
+    error = capsys.readouterr().err
+    assert "CENSUS_CELLS_DATASET_FILE_CLASH" in error
+    # The estimates were made before the census failed.
+    assert (copy / DETAIL_TABLES / "accuracy_detail_estimates.tsv").is_file()
+
+
+def test_a_census_dataset_that_must_be_copied_is_refused_when_it_does_not_fit(
+    study_copy, monkeypatch, capsys
+) -> None:
+    from snp_pipeline import tables_io
+
+    copy, _ = study_copy
+    _with_census(copy)
+    monkeypatch.setattr(tables_io, "_link", lambda source, target: False)
+    real = shutil.disk_usage
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda path: real(path)._replace(free=0) if "census_cells" in str(path) else real(path),
+    )
+    capsys.readouterr()
+
+    assert run_study(copy, "--skip-quality") != 0
+
+    assert "CENSUS_CELLS_DISK_SPACE_INSUFFICIENT" in capsys.readouterr().err
 
 
 def _tiles(root: Path, seed: int) -> list[BedInterval]:
@@ -881,6 +1384,9 @@ def test_tier_2_rebuilds_exactly_what_changed(study_copy, monkeypatch, capsys) -
     assert builds.take() == []
     assert "DETAIL ACCURACY 135 run draws reused, 0 to build" in output
     assert "DETAIL QUALITY 135 run draws reused, 0 to build" in output
+    assert "DETAIL ESTIMATES 135 run draws reused, 0 to build" in output
+    assert "REUSE accuracy detail estimates" in output
+    assert "REUSE detail draw spread" in output
     assert (table.stat().st_mtime_ns, sidecar.stat().st_mtime_ns) == before
 
     # One run's hap.py VCF is made again, and one run's quality fragment
@@ -899,10 +1405,26 @@ def test_tier_2_rebuilds_exactly_what_changed(study_copy, monkeypatch, capsys) -
     assert table.stat().st_mtime_ns != before[0]
 
     # --force-accuracy and --force-quality rebuild every cache of their kind.
+    capsys.readouterr()
     assert run_study(copy, "--force-accuracy") == 0
     assert _counts(builds.take()) == (135, 0)
+    assert "DETAIL ESTIMATES 0 run draws reused, 135 to build" in capsys.readouterr().out
     assert run_study(copy, "--force-quality") == 0
     assert _counts(builds.take()) == (0, 135)
+
+    # Another bootstrap seed: the estimates alone are made again.
+    estimates = copy / DETAIL_TABLES / "accuracy_detail_estimates.tsv"
+    first = load_estimates_tsv(estimates)
+    _edit_config(
+        copy, lambda mapping: mapping["regions"]["detail_bootstrap"].update(seed=7)
+    )
+    capsys.readouterr()
+    assert run_study(copy) == 0
+    assert builds.take() == []
+    assert "DETAIL ESTIMATES 0 run draws reused, 135 to build" in capsys.readouterr().out
+    second = load_estimates_tsv(estimates)
+    assert [r.estimate for r in second] == [r.estimate for r in first]
+    assert [r.ci_low for r in second] != [r.ci_low for r in first]
 
     # A new detail_stratum relabels every row; no cache is built again.
     _edit_config(copy, lambda mapping: mapping["regions"].update(detail_stratum="TOY_DRAWS_B"))
@@ -930,8 +1452,10 @@ def test_tier_2_rebuilds_exactly_what_changed(study_copy, monkeypatch, capsys) -
     assert builds.take() == []
 
     # Draw d43's inclusion repinned with another π: d43's caches, and only
-    # they, are built again.
+    # they, are built again -- and the estimates refuse a π that is not the
+    # one its design's fractions give.
     inclusion = copy / "data" / "draws" / "toy_draws.d43.inclusion.tsv"
+    saved = {path: path.read_bytes() for path in (inclusion, copy / DRAW_SET)}
     header, *lines = inclusion.read_text(encoding="utf-8").splitlines(keepends=True)
     changed = []
     for line in lines:
@@ -939,14 +1463,20 @@ def test_tier_2_rebuilds_exactly_what_changed(study_copy, monkeypatch, capsys) -
         fields[7] = "0.75"
         changed.append("\t".join(fields) + "\n")
     inclusion.write_text(header + "".join(changed), encoding="utf-8")
-    repin(
-        copy / DRAW_SET,
-        lambda record: record["draws"]["d43"]["inclusion"].update(sha256=region_sha256(inclusion)),
-    )
-    assert run_study(copy) == 0
+    def repinned(record):
+        draw = record["draws"]["d43"]
+        draw["inclusion"].update(sha256=region_sha256(inclusion))
+        draw["inclusion_probability"] = {key: 0.75 for key in draw["inclusion_probability"]}
+
+    repin(copy / DRAW_SET, repinned)
+    capsys.readouterr()
+    assert run_study(copy) != 0
+    assert "ACCURACY_ESTIMATES_DESIGN_MISMATCH" in capsys.readouterr().err
     built = builds.take()
     assert {label for _kind, label, _ in built} == {"toy_draws/d43"}
-    assert _counts(built) == (RUNS, RUNS)
+    assert _counts(built) == (RUNS, 0)
+    assert run_study(copy, "--skip-accuracy") == 0
+    assert _counts(builds.take()) == (0, RUNS)
     assert {
         row["inclusion_probability"]
         for row in open_quality_detail_dataset(copy / DETAIL_TABLES, region_draws=["toy_draws/d43"])
@@ -954,6 +1484,34 @@ def test_tier_2_rebuilds_exactly_what_changed(study_copy, monkeypatch, capsys) -
         .to_pylist()
         if row["in_frame"]
     } == {0.75}
+    # Restored: the caches of its old regions, kept, serve again.
+    for path, data in saved.items():
+        path.write_bytes(data)
+    assert run_study(copy) == 0
+    assert {label for _kind, label, _ in builds.take()} <= {"toy_draws/d43"}
+
+    # The record alone redrawn -- a booster of another size, its π with it --
+    # over the same regions: the cell counts stay, the estimates are made
+    # again and refuse cells drawn with another π.
+    def resized(record):
+        draw = record["draws"]["d43"]
+        draw["cells"]["hp"]["cells"] = 2
+        population = record["strata"]["hp"]["population_cells"]
+        f0 = draw["tiles"]["tiles"] / record["frame"]["eligible_tiles"]
+        draw["inclusion_probability"]["hp"] = 1 - (1 - f0) * (1 - 2 / population)
+
+    repin(copy / DRAW_SET, resized)
+    capsys.readouterr()
+    assert run_study(copy, "--skip-quality") != 0
+    output = capsys.readouterr()
+    assert "DETAIL ACCURACY 135 run draws reused, 0 to build" in output.out
+    assert f"DETAIL ESTIMATES {2 * RUNS} run draws reused, {RUNS} to build" in output.out
+    assert "ACCURACY_ESTIMATES_DESIGN_MISMATCH" in output.err
+    assert "is not its stratum's in the draw set" in output.err
+    assert builds.take() == []
+    (copy / DRAW_SET).write_bytes(saved[copy / DRAW_SET])
+    assert run_study(copy) == 0
+    builds.take()
 
     # One sample's confident BED loses a base of a browse segment, outside
     # the frame: its hap.py runs, made with the old BED, are refused until
@@ -1007,14 +1565,17 @@ def test_a_parquet_study_s_draws_hold_the_rows_a_tsv_study_s_do(
         return open_quality_detail_dataset(base / DETAIL_TABLES).to_table().to_pylist()
 
     assert rows(fresh) == rows(root)
-    accuracy = (fresh / DETAIL_TABLES / "accuracy_detail.tsv").read_bytes()
-    assert accuracy == (root / DETAIL_TABLES / "accuracy_detail.tsv").read_bytes()
+    # The estimates too: the bootstrap is deterministic for a seed.
+    for name in ("accuracy_detail.tsv", "accuracy_detail_estimates.tsv", "detail_draw_spread.tsv"):
+        table = (fresh / DETAIL_TABLES / name).read_bytes()
+        assert table == (root / DETAIL_TABLES / name).read_bytes(), name
     caches = _caches(fresh)
-    assert len(caches) == 2 * RUNS * len(SEEDS)
+    assert len(caches) == 3 * RUNS * len(SEEDS)
 
     def drop(mapping):
         mapping["regions"]["detail"] = None
         mapping["regions"]["detail_stratum"] = None
+        mapping["regions"].pop("detail_bootstrap")
 
     _edit_config(fresh, drop)
     assert run_study(fresh, "--skip-quality") == 0
@@ -1055,7 +1616,7 @@ def test_a_renamed_draw_set_leaves_only_its_own_tables_and_caches(study_copy) ->
 
     assert sorted(p.name for p in (copy / TABLES / "detail").iterdir()) == ["toy_draws_b"]
     caches = _caches(copy)
-    assert len(caches) == 2 * RUNS * len(SEEDS)
+    assert len(caches) == 3 * RUNS * len(SEEDS)
     assert all("toy_draws_b" in path.parts for path in caches)
     assert sorted((copy / "out").rglob("quality/*/*.tsv")) == tier_1
 
@@ -1075,7 +1636,7 @@ def test_a_dropped_draw_leaves_nothing_of_it(study_copy) -> None:
     for name in ("quality", "accuracy_cells"):
         assert sorted(p.name for p in (detail / name).iterdir()) == ["d42", "d43"]
     caches = _caches(copy)
-    assert len(caches) == 2 * RUNS * 2
+    assert len(caches) == 3 * RUNS * 2
     assert not [path for path in caches if "d44" in path.parts]
     assert not scratch.exists()
     rows = load_accuracy_detail_tsv(detail / "accuracy_detail.tsv")
@@ -1287,3 +1848,44 @@ def test_a_dataset_that_must_be_copied_is_refused_when_it_does_not_fit(
     error = capsys.readouterr().err
     assert "QUALITY_DISK_SPACE_INSUFFICIENT" in error
     assert "cannot be hard-linked" in error
+
+
+def test_census_workers_are_counted_at_their_own_memory() -> None:
+    runner = _runner()
+    budget = runner.resolve_resource_budget(
+        jobs=1,
+        threads=None,
+        threads_per_job=1,
+        max_total_threads=None,
+        memory_per_job_gb=None,
+        max_memory_gb=2.5,
+    )
+    assert runner.resolve_quality_jobs(2, budget) == 2
+    with pytest.raises(SystemExit, match="census memory exceeds"):
+        runner.resolve_quality_jobs(2, budget, census=True)
+    assert runner.resolve_quality_jobs(1, budget, census=True) == 1
+
+
+def _thread_environment() -> dict[str, str | None]:
+    from snp_pipeline.benchmark.detail_builds import SINGLE_THREAD_ENVIRONMENT
+
+    return {name: os.environ.get(name) for name in SINGLE_THREAD_ENVIRONMENT}
+
+
+def test_tier_2_workers_start_with_one_thread_for_blas_and_openmp() -> None:
+    """Workers are spawned with the numerical libraries' thread variables at
+    1; this process's environment is as it was after."""
+    from functools import partial
+
+    from snp_pipeline.benchmark.detail_builds import (
+        SINGLE_THREAD_ENVIRONMENT,
+        single_threaded_workers,
+    )
+    from snp_pipeline.process_pool import call, ordered_results
+
+    before = _thread_environment()
+    with single_threaded_workers():
+        assert _thread_environment() == SINGLE_THREAD_ENVIRONMENT
+        seen = list(ordered_results(call, [partial(_thread_environment)] * 2, processes=2))
+    assert seen == [SINGLE_THREAD_ENVIRONMENT] * 2
+    assert _thread_environment() == before

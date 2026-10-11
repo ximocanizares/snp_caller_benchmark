@@ -30,9 +30,9 @@ readers that only need its paths do not hash a release of strata.
 Two schemas are read. ``coverage-benchmark-config-v1`` is the one above.
 ``coverage-benchmark-config-v2`` gathers the regions of the two tiers in one
 block, ``regions: {confident_field, calling, detail, detail_stratum,
-stratification}``. A key ending in ``_field`` names a per-sample field of
-the machine's dataset; any other names one interval, file or label for
-every sample:
+detail_census, detail_bootstrap, stratification}``. A key ending in
+``_field`` names a per-sample field of the machine's dataset; any other names
+one interval, file, label or option for every sample:
 
 - ``confident_field`` names the machine dataset's per-sample field hap.py
   evaluates inside (``-f``): tier 1, whose tables are v1's;
@@ -40,6 +40,11 @@ every sample:
 - ``detail`` is a draw set of detail regions (`benchmark.region_sampling`),
   relative to the run config, and ``detail_stratum`` the ``region_stratum``
   its tier-2 tables carry; absent or null, there is no tier 2;
+- ``detail_census`` (false unless true) adds the draw set's census
+  pseudo-draw to tier 2 (`benchmark.detail_census`), and
+  ``detail_bootstrap`` (``replicates``, ``confidence_level``, ``seed``, each
+  optional) sets the bootstrap of its estimates (`benchmark.detail_estimates`);
+  both are refused without ``detail``;
 - ``stratification`` is v1's ``stratification_set``.
 
 v2 accepts neither ``calling_regions`` nor ``stratification_set`` at the top
@@ -87,6 +92,7 @@ from snp_pipeline.benchmark.stratifications import (
 from snp_pipeline.benchmark.trio import DEFAULT_TRIO, Trio, trio_from_mapping
 
 if TYPE_CHECKING:
+    from snp_pipeline.benchmark.detail_estimates import BootstrapSettings
     from snp_pipeline.benchmark.detail_regions import VerifiedDetail
 from snp_pipeline.coverage import SAMTOOLS_MAX_SEED
 from snp_pipeline.coverage_alignments import AlignmentPreparation, parse_alignment_preparation
@@ -125,7 +131,17 @@ V2_TOP_LEVEL_KEYS = (
     *(key for key in TOP_LEVEL_KEYS if key not in V1_REGION_KEYS),
     "regions",
 )
-REGIONS_KEYS = ("confident_field", "calling", "detail", "detail_stratum", "stratification")
+REGIONS_KEYS = (
+    "confident_field",
+    "calling",
+    "detail",
+    "detail_stratum",
+    "detail_census",
+    "detail_bootstrap",
+    "stratification",
+)
+# v2's regions.detail_bootstrap: the bootstrap of the tier-2 estimates.
+DETAIL_BOOTSTRAP_KEYS = ("replicates", "confidence_level", "seed")
 DOWNSAMPLED_KEYS = ("coverages", "seeds")
 CALLER_SETTING_KEYS = ("params", "caller_args", "resources")
 # A caller's optional resources: what each of its manifests declares, and so
@@ -203,6 +219,14 @@ class CoverageBenchmarkConfig:
     # v2's regions.detail_stratum: the region_stratum the tier-2 tables carry;
     # None without a detail set.
     detail_stratum: str | None = None
+    # v2's regions.detail_census: whether tier 2 also counts the census
+    # pseudo-draw of the draw set (every cell of every eligible tile); false
+    # by default, and without a detail set.
+    detail_census: bool = False
+    # v2's regions.detail_bootstrap: the bootstrap of the tier-2 estimates
+    # (`detail_estimates.BootstrapSettings`, its defaults for what the block
+    # leaves out); None without a detail set.
+    detail_bootstrap: BootstrapSettings | None = None
     # Whether the run config says outputs.quality_storage (not null): a v2
     # run config that does not is refused before it converts a tables
     # directory of the other storage. Not part of what the config means.
@@ -385,6 +409,54 @@ class _Regions:
     detail_draw_set: Path | None
     detail_stratum: str | None
     stratification_set: Path | None
+    detail_census: bool = False
+    detail_bootstrap: BootstrapSettings | None = None
+
+
+def _detail_options(block: Mapping, *, path: Path, has_detail: bool):
+    """``detail_census`` and ``detail_bootstrap``: options of a detail set,
+    refused without one."""
+    from snp_pipeline.benchmark.detail_estimates import BootstrapSettings  # noqa: PLC0415
+
+    census = block.get("detail_census")
+    bootstrap = block.get("detail_bootstrap")
+    if not has_detail:
+        for key, value in (("detail_census", census), ("detail_bootstrap", bootstrap)):
+            if value is not None:
+                raise _invalid(
+                    path,
+                    f"regions.{key}",
+                    f"is {value!r} and regions.detail names no draw set: it is an option of "
+                    "the detail draws. Leave it out, or name a draw set.",
+                )
+        return False, None
+    if census is not None and not isinstance(census, bool):
+        raise _invalid(
+            path,
+            "regions.detail_census",
+            f"is {census!r}; it is true (count the draw set's census pseudo-draw too) or "
+            "false (the default).",
+        )
+    if bootstrap is None:
+        bootstrap = {}
+    if not isinstance(bootstrap, dict):
+        raise _invalid(
+            path,
+            "regions.detail_bootstrap",
+            f"is {bootstrap!r}; it is a mapping of {', '.join(DETAIL_BOOTSTRAP_KEYS)}, each "
+            "optional.",
+        )
+    _refuse_unknown(bootstrap, DETAIL_BOOTSTRAP_KEYS, path=path, prefix="regions.detail_bootstrap")
+    defaults = BootstrapSettings()
+    values = {
+        key: getattr(defaults, key) if bootstrap.get(key) is None else bootstrap[key]
+        for key in DETAIL_BOOTSTRAP_KEYS
+    }
+    try:
+        settings = BootstrapSettings(**values)
+    except ValueError as error:
+        raise _invalid(path, "regions.detail_bootstrap", f"is {bootstrap!r}: {error}.") from error
+    return bool(census), settings
 
 
 def _v2_regions(raw: Mapping, *, path: Path, region_stratum: str) -> _Regions:
@@ -447,6 +519,7 @@ def _v2_regions(raw: Mapping, *, path: Path, region_stratum: str) -> _Regions:
                 f"is {label!r}, the region_stratum of the tier-1 tables: tier-2 rows must "
                 "not be taken for tier-1 ones. Give the detail draws a label of their own.",
             )
+    census, bootstrap = _detail_options(block, path=path, has_detail=draw_set is not None)
     return _Regions(
         confident_field=confident_field,
         calling_regions=_calling_regions(block, path=path, key="calling", field="regions.calling"),
@@ -455,6 +528,8 @@ def _v2_regions(raw: Mapping, *, path: Path, region_stratum: str) -> _Regions:
         stratification_set=_stratification_set(
             block, path=path, key="stratification", field="regions.stratification"
         ),
+        detail_census=census,
+        detail_bootstrap=bootstrap,
     )
 
 
@@ -714,6 +789,8 @@ def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig
         confident_field=regions.confident_field,
         detail_draw_set=regions.detail_draw_set,
         detail_stratum=regions.detail_stratum,
+        detail_census=regions.detail_census,
+        detail_bootstrap=regions.detail_bootstrap,
         quality_storage_explicit=quality_storage_explicit,
     )
 

@@ -33,7 +33,10 @@ for per-variant tables, drawn so its estimates generalize to the whole.
   booster stream: with seeds below 2^32, no seed and no stratum id give a
   booster the tile stream of any seed. A cell is in the draw when its tile is
   (f0) or the booster picks it (f_h = n_h/N_h), so every cell of part h has
-  π_h = 1 − (1 − f0)(1 − f_h), and every ``rest`` cell π = f0.
+  π_h = 1 − (1 − f0)(1 − f_h), and every ``rest`` cell π = f0. A booster of
+  one cell of several is refused at draw time (``REGION_SAMPLE_CELLS_INVALID``):
+  a sample of one unit has no estimable variance, so the estimates it
+  touches would have no interval; the allocation never proposes one.
 - **Estimation domain.** Each draw's ``inclusion.tsv`` lists every sampled
   cell's intervals, with its part, how it was drawn and π: the sampled cells
   ∩ frame. That, not the tile BED, is the domain every estimate is over. A
@@ -584,6 +587,23 @@ class TileDraw:
         return len(self.tiles) / self.eligible_tiles
 
 
+def tile_permutation(seed: int, eligible_tiles: int) -> np.ndarray:
+    """The tile stream of ``seed``: its permutation of the ``eligible_tiles``
+    eligible tiles (by index, .fai order then start), whose first n a draw
+    of n tiles keeps. What `draw_tiles` draws, and an offline check of a
+    design redraws (`detail_interval_check`)."""
+    return np.random.Generator(np.random.PCG64(seed)).permutation(eligible_tiles)
+
+
+def booster_permutation(seed: int, stratum_id: str, population_cells: int) -> np.ndarray:
+    """A booster's stream: draw ``seed``'s permutation of stratum
+    ``stratum_id``'s ``population_cells`` cells (by their tiles' order),
+    whose first ``cells_per_draw`` the booster keeps (`draw_booster`)."""
+    entropy = booster_seed_entropy(seed, stratum_id)
+    generator = np.random.Generator(np.random.PCG64(np.random.SeedSequence(entropy)))
+    return generator.permutation(population_cells)
+
+
 def draw_tiles(
     frame: Frame, seed: int, *, count: int | None = None, target_bp: int | None = None
 ) -> TileDraw:
@@ -596,7 +616,7 @@ def draw_tiles(
             "REGION_SAMPLE_OPTIONS_CONFLICT",
         )
     eligible = frame.eligible
-    order = np.random.Generator(np.random.PCG64(seed)).permutation(len(eligible))
+    order = tile_permutation(seed, len(eligible))
     if count is not None:
         if count < 1:
             raise _invalid(
@@ -745,9 +765,20 @@ def draw_booster(stratum: StratumCells, seed: int) -> Booster:
             cells_per_draw=wanted,
             population_cells=len(population),
         )
+    if wanted == 1 and len(population) > 1:
+        # A booster of one cell is a sample of one unit: its share of an
+        # estimate's variance cannot be estimated (`detail_estimates`).
+        raise _invalid(
+            f"Stratum {stratum.stratum_id} asks for 1 cell per draw: a booster of one cell "
+            "of several leaves its variance inestimable, so no estimate it touches has an "
+            "interval. Ask for 0 (no booster) or at least 2.",
+            "REGION_SAMPLE_CELLS_INVALID",
+            stratum_id=stratum.stratum_id,
+            cells_per_draw=wanted,
+            population_cells=len(population),
+        )
     entropy = booster_seed_entropy(seed, stratum.stratum_id)
-    generator = np.random.Generator(np.random.PCG64(np.random.SeedSequence(entropy)))
-    order = generator.permutation(len(population))
+    order = booster_permutation(seed, stratum.stratum_id, len(population))
     return Booster(
         stratum_id=stratum.stratum_id,
         seed_entropy=entropy,
@@ -2634,7 +2665,8 @@ def allocate(
             cells = 0
         else:
             share = 1 - (1 - cells_needed / population) / (1 - tile_fraction)
-            cells = min(population, math.ceil(population * share))
+            # Never a booster of one cell: its variance is not estimable.
+            cells = min(population, max(2, math.ceil(population * share)))
         if census:
             achieved = 0.0
         else:

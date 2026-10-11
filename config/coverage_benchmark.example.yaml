@@ -8,7 +8,8 @@
 # with its vcfeval_sdf, come from the machine configuration
 # (config/machine.local.yaml). Nothing has a default but full_coverage.run_id,
 # trio, caller_settings, alignment_preparation, regions.calling,
-# regions.detail, regions.stratification and outputs.quality_storage, and only
+# regions.detail (with its detail_census and detail_bootstrap),
+# regions.stratification and outputs.quality_storage, and only
 # the downsampled arm may be left out -- any other missing value is an error.
 #
 # This is schema v2. A coverage-benchmark-config-v1 file is still read: it has
@@ -114,6 +115,20 @@ regions:
   # (docs/giab_coverage_benchmark.md#detail-draws-tier-2).
   # detail: region_draws/<draw set>.yaml
   # detail_stratum: <label of the detail draws>
+  # Optional, with detail only. Tier 2 also writes each run's weighted
+  # estimates of every draw, with bootstrap intervals,
+  # accuracy_detail_estimates.tsv, and their spread across the draws,
+  # detail_draw_spread.tsv. detail_bootstrap sets the bootstrap: replicates
+  # (at least 100, default 1000), confidence_level (0.95) and seed (0), each
+  # optional. detail_census: true also counts the draw set's census
+  # pseudo-draw -- every cell of every eligible tile, from each run's hap.py
+  # VCF read through the frame -- into accuracy_detail_census.tsv, and the
+  # spread table says whether each draw's interval covers it; it rebuilds
+  # the draw set's partition, so the machine must declare
+  # stratification_sources.<name>.index for the source the draw set's
+  # stratification set names. Default false.
+  # detail_bootstrap: {replicates: 1000, confidence_level: 0.95, seed: 0}
+  # detail_census: false
   # Optional. The stratification set every hap.py run gets: a file the study
   # tracks, named relative to this file's directory, made from the toolkit's
   # config/stratification_set.example.yaml and pinned. Each run then gets

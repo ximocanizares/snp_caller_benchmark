@@ -333,3 +333,60 @@ def test_a_detail_set_must_be_a_draw_set_file(tmp_path: Path) -> None:
 
     assert "regions.detail" in str(error)
     assert ".yaml" in str(error)
+
+
+def test_the_detail_census_and_bootstrap_are_options_of_a_detail_set(tmp_path: Path) -> None:
+    from snp_pipeline.benchmark.detail_estimates import BootstrapSettings
+
+    plain = load(tmp_path, v2_mapping(detail="draws.yaml", detail_stratum="TIER2_DRAWS"))
+    assert plain.detail_census is False
+    assert plain.detail_bootstrap == BootstrapSettings()
+    assert (plain.detail_bootstrap.replicates, plain.detail_bootstrap.confidence_level) == (
+        1000,
+        0.95,
+    )
+    config = load(
+        tmp_path,
+        v2_mapping(
+            detail="draws.yaml",
+            detail_stratum="TIER2_DRAWS",
+            detail_census=True,
+            detail_bootstrap={"replicates": 400, "seed": 9},
+        ),
+    )
+    assert config.detail_census is True
+    assert config.detail_bootstrap == BootstrapSettings(replicates=400, seed=9)
+    without = load(tmp_path, v2_mapping())
+    assert (without.detail_census, without.detail_bootstrap) == (False, None)
+
+
+@pytest.mark.parametrize(
+    ("regions", "field"),
+    [
+        ({"detail_census": True}, "regions.detail_census"),
+        ({"detail_bootstrap": {"replicates": 10}}, "regions.detail_bootstrap"),
+        ({"detail_census": "yes", "detail": "d.yaml", "detail_stratum": "T2"}, "detail_census"),
+        ({"detail_bootstrap": [1], "detail": "d.yaml", "detail_stratum": "T2"}, "bootstrap"),
+        (
+            {"detail_bootstrap": {"replicates": 1}, "detail": "d.yaml", "detail_stratum": "T2"},
+            "replicates",
+        ),
+        (
+            {"detail_bootstrap": {"confidence_level": 1.5}, "detail": "d.yaml",
+             "detail_stratum": "T2"},
+            "confidence level",
+        ),
+        (
+            {"detail_bootstrap": {"seed": -3}, "detail": "d.yaml", "detail_stratum": "T2"},
+            "seed",
+        ),
+        (
+            {"detail_bootstrap": {"draws": 3}, "detail": "d.yaml", "detail_stratum": "T2"},
+            "regions.detail_bootstrap has unknown",
+        ),
+    ],
+)
+def test_a_detail_option_of_another_shape_or_without_a_detail_set_is_refused(
+    tmp_path: Path, regions: dict, field: str
+) -> None:
+    assert field in str(refused(tmp_path, v2_mapping(**regions)))

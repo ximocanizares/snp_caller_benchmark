@@ -36,10 +36,12 @@ through other regions is kept: it may be another run config's.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -92,6 +94,19 @@ DETAIL_CACHE_VERSION = 2
 DRAW_DATASET_PARTITIONING = ("region_draw", "caller", "sample_id")
 DRAW_DATASET_RUN_FIELDS = ("run_id", "coverage", "seed")
 _REBUILD = "Rebuild the detail tables with run_coverage_benchmarks.py."
+# What a worker process starts with, so that a numerical library's thread
+# pools (OpenMP, OpenBLAS, MKL, BLIS, Accelerate, numexpr) are one thread:
+# N workers then use N cores, not N times every core. They are read when the
+# library loads, before any worker code runs, so they are set in the
+# environment the workers are spawned with (`single_threaded_workers`).
+SINGLE_THREAD_ENVIRONMENT = {
+    "OMP_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "BLIS_NUM_THREADS": "1",
+    "VECLIB_MAXIMUM_THREADS": "1",
+    "NUMEXPR_NUM_THREADS": "1",
+}
 
 
 def _say(message: str) -> None:
@@ -222,12 +237,32 @@ def build_detail_run(
     return sum(rows)
 
 
+@contextmanager
+def single_threaded_workers() -> Iterator[None]:
+    """`SINGLE_THREAD_ENVIRONMENT` in this process's environment while
+    worker processes are spawned in it, then the environment as it was. This
+    process's own libraries, loaded already, are not affected."""
+    saved = {name: os.environ.get(name) for name in SINGLE_THREAD_ENVIRONMENT}
+    os.environ.update(SINGLE_THREAD_ENVIRONMENT)
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 def run_detail_builds(builds: Sequence[Callable[[], int]], *, processes: int) -> None:
-    """Every build, up to ``processes`` at once (`process_pool.ordered_results`)."""
-    for _rows in ordered_results(
-        call, builds, processes=processes, worker_setup=limit_arrow_threads
-    ):
-        pass
+    """Every build, up to ``processes`` at once (`process_pool.ordered_results`),
+    each worker with one thread for Arrow (`limit_arrow_threads`) and for
+    BLAS and OpenMP (`single_threaded_workers`)."""
+    with single_threaded_workers():
+        for _rows in ordered_results(
+            call, builds, processes=processes, worker_setup=limit_arrow_threads
+        ):
+            pass
 
 
 def sweep_detail_scratch(units: Iterable[DetailUnit]) -> None:
@@ -411,6 +446,54 @@ def table_extra(
     }
 
 
+def gather_table(
+    output: Path,
+    *,
+    what: str,
+    artifact_type: str,
+    inputs: Sequence[Path],
+    parameters: Mapping[str, object],
+    command: str,
+    results_layout: ResultsLayout,
+    run_config: Path,
+    force: bool,
+    write: Callable[[Path], None],
+    extra: Callable[[], Mapping[str, object]] | Mapping[str, object] | None = None,
+) -> bool:
+    """A tier-2 table gathered from caches (or other tables), owned by a run
+    config: left as it is while its manifest is fresh -- its ``inputs`` as
+    recorded, its ``parameters`` the same -- and records this results layout
+    and run config, unless ``force``; else ``write(output)`` makes it and its
+    manifest is written last, with ``extra`` (or what ``extra()`` gives,
+    once the table is written). Return whether it was made."""
+    manifest = {
+        "manifest_path": dependency_manifest_path(output),
+        "artifact_type": artifact_type,
+        "inputs": list(inputs),
+        "outputs": (output,),
+        "parameters": dict(parameters),
+        "command": [command, cache_key(output)],
+    }
+    if (
+        not force
+        and dependency_manifest_is_fresh(**manifest)
+        and records_owner(
+            manifest["manifest_path"], results_layout=results_layout, run_config=run_config
+        )
+    ):
+        _say(f"REUSE {what} {output}")
+        return False
+    _say(f"BUILD {what} {output}")
+    write(output)
+    write_dependency_manifest(
+        **manifest,
+        results_layout=results_layout,
+        run_config=run_config,
+        extra=extra() if callable(extra) else extra,
+    )
+    return True
+
+
 def records_owner(
     manifest_path: Path, *, results_layout: ResultsLayout, run_config: Path
 ) -> bool:
@@ -445,15 +528,19 @@ def draw_dataset_file(unit: DetailUnit, run: DetailRun) -> DatasetFile:
 
 
 def by_draw(
-    detail: VerifiedDetail, pairs: Sequence[tuple[DetailRun, Sequence[DetailUnit]]]
+    detail: VerifiedDetail,
+    pairs: Sequence[tuple[DetailRun, Sequence[DetailUnit]]],
+    draw_keys: Sequence[str] | None = None,
 ) -> list[tuple[DetailUnit, DetailRun]]:
-    """Every unit with its run, draw by draw, in run order within a draw."""
+    """Every unit with its run, draw by draw -- the draw set's draws, or
+    ``draw_keys`` (the census's, say) -- in run order within a draw."""
+    keys = [draw.key for draw in detail.draws] if draw_keys is None else list(draw_keys)
     return [
         (unit, run)
-        for draw in detail.draws
+        for key in keys
         for run, units in pairs
         for unit in units
-        if unit.draw_key == draw.key
+        if unit.draw_key == key
     ]
 
 
@@ -491,14 +578,16 @@ def publish_draw_dataset(
     run_config: Path,
     force: bool,
     error: type[PipelineError] = ComparisonError,
+    draw_keys: Sequence[str] | None = None,
     **properties: object,
 ) -> Path:
     """The units' files published as the dataset, its sidecar written last;
     a dataset already published from them is left as it is (unless
-    ``force``). Return the sidecar."""
+    ``force``). Return the sidecar. The units are those of the draw set's
+    draws, or of ``draw_keys`` when given."""
     directory = dataset_directory(detail_dir, dataset.name)
     sidecar = dataset_sidecar(detail_dir, dataset.name)
-    ordered = by_draw(detail, pairs)
+    ordered = by_draw(detail, pairs, draw_keys)
     files = [draw_dataset_file(unit, run) for unit, run in ordered]
     manifest = {
         "manifest_path": sidecar,

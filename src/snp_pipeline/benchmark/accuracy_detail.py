@@ -64,6 +64,8 @@ from snp_pipeline.benchmark.accuracy import (
 )
 from snp_pipeline.benchmark.detail_builds import DrawDataset, open_draw_dataset
 from snp_pipeline.benchmark.detail_regions import (
+    ALL_STRATA,
+    SCOPE_FRAME,
     SCOPE_STRATUM,
     SCOPE_TILE_DRAW,
     TILE_DRAW_KEY,
@@ -110,10 +112,14 @@ CELL_COLUMNS = (
     "filter_mode",
     *CELL_COUNT_COLUMNS,
 )
-# hap.py's records decoded and looked up at once.
+# hap.py's records decoded and looked up at once (read at call time, here
+# and by `detail_census`).
 RECORD_CHUNK = 50_000
 # Every scope of a row, in the order a run's rows of a draw are made.
 SCOPES = (SCOPE_TILE_DRAW, SCOPE_STRATUM)
+# The scopes of the census pseudo-draw's rows (`detail_census`): its whole
+# frame in place of a draw's tile draw.
+CENSUS_SCOPES = (SCOPE_FRAME, SCOPE_STRATUM)
 
 
 @cache
@@ -325,6 +331,50 @@ def summed_counts(
     return totals
 
 
+def summed_counts_of_table(
+    table, strata: Sequence[str]
+) -> dict[ScopeKey, dict[tuple[str, str], list[int]]]:
+    """`summed_counts` of a cell file's rows as an Arrow table, summed in
+    arrays: what a census's millions of cell rows are summed with."""
+    totals = summed_counts((), strata)
+    if not table.num_rows:
+        return totals
+    known = {stratum: number for number, stratum in enumerate(strata)}
+    pairs = [(t, m) for t in HAPPY_VARIANT_TYPES for m in HAPPY_FILTER_MODES]
+
+    def codes(name: str, values: Sequence[str]) -> np.ndarray:
+        encoded = table.column(name).combine_chunks().dictionary_encode()
+        dictionary = encoded.dictionary.to_pylist()
+        unknown = sorted(set(dictionary) - set(values))
+        if unknown:
+            raise ComparisonError(
+                f"A cell of {name} {', '.join(map(str, unknown))} is not one of "
+                f"{', '.join(values)}.",
+                code="ACCURACY_DETAIL_CELLS_INVALID",
+                context={"column": name},
+            )
+        mapping = np.array([list(values).index(v) for v in dictionary], dtype=np.int64)
+        return mapping[encoded.indices.to_numpy(zero_copy_only=False)]
+
+    stratum = codes("sampling_stratum", list(known))
+    pair = codes("variant_type", HAPPY_VARIANT_TYPES) * len(HAPPY_FILTER_MODES) + codes(
+        "filter_mode", HAPPY_FILTER_MODES
+    )
+    in_tiles = table.column("in_tiles").to_numpy(zero_copy_only=False).astype(bool)
+    counts = np.stack(
+        [table.column(name).to_numpy().astype(np.int64) for name in CELL_COUNT_COLUMNS], axis=1
+    )
+    by_stratum = np.zeros((len(strata), len(pairs), len(COUNT_COLUMNS)), dtype=np.int64)
+    np.add.at(by_stratum, (stratum, pair), counts)
+    by_tiles = np.zeros((len(pairs), len(COUNT_COLUMNS)), dtype=np.int64)
+    np.add.at(by_tiles, pair[in_tiles], counts[in_tiles])
+    for number, key in enumerate(pairs):
+        totals[TILE_DRAW_KEY][key] = by_tiles[number].tolist()
+        for code, stratum_id in enumerate(strata):
+            totals[(SCOPE_STRATUM, stratum_id)][key] = by_stratum[code, number].tolist()
+    return totals
+
+
 @dataclass(frozen=True)
 class AccuracyDetailRecord:
     accuracy: AccuracyRecord
@@ -365,13 +415,14 @@ class AccuracyDetailRecord:
     def __post_init__(self) -> None:
         if not self.region_draw.strip():
             raise ComparisonError("An accuracy-detail row needs a region draw.")
-        if self.scope not in SCOPES:
+        if self.scope not in (*SCOPES, SCOPE_FRAME):
             raise ComparisonError(
-                f"An accuracy-detail row's scope is one of {', '.join(SCOPES)}, not "
-                f"{self.scope!r}."
+                f"An accuracy-detail row's scope is one of {', '.join(SCOPES)} "
+                f"({SCOPE_FRAME} in a census), not {self.scope!r}."
             )
-        if (self.scope, self.sampling_stratum) != TILE_DRAW_KEY and (
-            self.scope == SCOPE_TILE_DRAW or not self.sampling_stratum.strip()
+        whole = self.scope in (SCOPE_TILE_DRAW, SCOPE_FRAME)
+        if (whole and self.sampling_stratum != ALL_STRATA) or (
+            not whole and not self.sampling_stratum.strip()
         ):
             raise ComparisonError(
                 f"An accuracy-detail row of scope {self.scope} cannot have sampling stratum "
@@ -429,10 +480,44 @@ def accuracy_detail_records(
     """One run's rows of one draw: the tile draw's, then each stratum's in
     ``strata``'s order, each type and filter. ``domain_sizes`` is
     `detail_regions.DrawRegions.domain_sizes`; a scope it lacks has no cell."""
-    totals = summed_counts(cells, strata)
+    return accuracy_detail_records_from_totals(
+        summed_counts(cells, strata),
+        region_draw=region_draw,
+        strata=strata,
+        domain_sizes=domain_sizes,
+        caller=caller,
+        run_id=run_id,
+        sample_id=sample_id,
+        family_role=family_role,
+        region_stratum=region_stratum,
+        coverage=coverage,
+        replicate=replicate,
+    )
+
+
+def accuracy_detail_records_from_totals(
+    totals: Mapping[ScopeKey, Mapping[tuple[str, str], Sequence[int]]],
+    *,
+    region_draw: str,
+    strata: Sequence[str],
+    domain_sizes: Mapping[ScopeKey, tuple[int, int]],
+    caller: str,
+    run_id: str,
+    sample_id: str,
+    family_role: str,
+    region_stratum: str,
+    coverage: float,
+    replicate: int,
+    whole_scope: str = SCOPE_TILE_DRAW,
+) -> list[AccuracyDetailRecord]:
+    """`accuracy_detail_records` of counts already summed per scope
+    (`summed_counts`, `summed_counts_of_table`); the rows of
+    `TILE_DRAW_KEY`'s counts get the scope ``whole_scope`` (a census's
+    ``frame``)."""
     rows = []
     for key in scope_keys(strata):
         cells_count, bases = domain_sizes.get(key, (0, 0))
+        scope = whole_scope if key == TILE_DRAW_KEY else key[0]
         for record in accuracy_records(
             totals[key],
             caller=caller,
@@ -447,7 +532,7 @@ def accuracy_detail_records(
                 AccuracyDetailRecord(
                     accuracy=record,
                     region_draw=region_draw,
-                    scope=key[0],
+                    scope=scope,
                     sampling_stratum=key[1],
                     domain_cells=cells_count,
                     domain_bases=bases,

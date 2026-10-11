@@ -271,16 +271,22 @@ module is `snp_pipeline.benchmark.region_sampling`).
   ratio over the tile draw alone reads the rows drawn through their tile
   (`in_tiles`), whose π is f0. A cell drawn through its tile and its booster
   is one row, counted once. Each sample's runs read a draw ∩ its confident
-  BED. A tier-1 census a draw is compared against (CI coverage) must be over
-  the same frame: hap.py's whole-genome numbers stratified by the frame BED
-  (and by the sampling strata), not over the whole confident BED.
-- **Variance (planned, for the estimators that read the draws).** The cells
-  of one drawn tile are included together: two cells of one tile in parts h
-  and k have the joint probability π_hk = f0 + (1 − f0) f_h f_k. A bootstrap
-  must therefore resample the tile draw's cells by tile (`tile_start`) and
-  each booster's cells within its stratum. A cell is in through the tile
-  draw or the booster, so the finite-population correction of part h is
-  √(1 − π_h), not √(1 − f_h).
+  BED. A census a draw is compared against (CI coverage) must be over the
+  same frame: the coverage runner's census pseudo-draw counts every cell of
+  every eligible tile from each run's hap.py VCF
+  ([giab_coverage_benchmark.md](giab_coverage_benchmark.md#the-census-pseudo-draw)),
+  not hap.py over the whole confident BED.
+- **Variance** (as built in the coverage runner's estimates). The cells of
+  one drawn tile are included together: two cells of one tile in parts h and
+  k have the joint probability π_hk = f0 + (1 − f0) f_h f_k. Conditioning on
+  the tile draw splits the variance into a tile part, the drawn tiles
+  resampled together with the finite-population correction √(1 − f0) on
+  each cell's (1 − f_h)·y/π_h, and a part per booster, its cells resampled
+  within their stratum with √(1 − f_h)
+  ([giab_coverage_benchmark.md](giab_coverage_benchmark.md#weighted-estimates-and-their-intervals)).
+  In `rest` the correction is √(1 − π); a census part contributes nothing,
+  and a part of a single unit (one drawn tile, a booster of one cell) leaves
+  what it touches without an interval.
 - **Draw set.** `--draw-set <name>.yaml`, written with the draws, records the
   design and every file (below). A draw's label, the `region_draw` value its
   tables carry, is `<draw set name>/d<seed>`, so two draw sets -- a
@@ -364,6 +370,10 @@ declares the `reference` its strata are coordinates of, the two must be the
 same. `--cells-per-draw <id>=<n>`, repeated, sizes a sampling stratum's
 booster; a sampling stratum without one gets none (it still takes its part
 of the frame), and n_h equal to its N_h takes the stratum whole (π_h = 1).
+A booster of one cell of several is refused when drawn
+(`REGION_SAMPLE_CELLS_INVALID`): a sample of one unit has no estimable
+variance, so no estimate it touches would get an interval; ask for 0 or at
+least 2.
 `--cells-name` names each booster's BED, a template of `{seed}` and
 `{stratum}` (both required; `{stratum}` is the full stratum id) and `{n}`
 (its cells); it is required only when a booster is drawn.
@@ -421,8 +431,9 @@ coverage and run of the table:
   (default 0.95) and h the target `--half-width` (a fraction: 0.005 is
   ±0.5 points), and the cells needed m = ⌈V/y⌉;
 - `cells_per_draw`: 0 when the tiles already give f0·N_h ≥ m cells;
-  otherwise ⌈N_h·(1 − (1 − m/N_h)/(1 − f0))⌉, so that the draw's cells of the
-  stratum, N_h·π_h, reach m; and N_h, a census marked `census true`, when m
+  otherwise ⌈N_h·(1 − (1 − m/N_h)/(1 − f0))⌉, never fewer than 2, so that
+  the draw's cells of the stratum, N_h·π_h, reach m; and N_h, a census marked
+  `census true`, when m
   exceeds `--census-fraction` (default 0.5) of N_h.
 
 `half_width` is what the allocation achieves (0 for a census, which has no

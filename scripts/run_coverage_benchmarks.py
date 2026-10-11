@@ -34,7 +34,14 @@ whose rows inside the draw become the Parquet dataset
 ``detail/<draw set>/quality/`` -- with a cache per run and draw, so a sitting
 redoes only what changed (`benchmark.detail_regions`,
 `benchmark.detail_builds`, `benchmark.accuracy_detail`,
-`benchmark.quality_detail`). Every hap.py run records the ``-f`` BED it was
+`benchmark.quality_detail`). From the cell counts, each run's weighted
+estimates of every draw, with bootstrap intervals, are cached and gathered
+into ``detail/<draw set>/accuracy_detail_estimates.tsv``, and their spread
+across the draws into ``detail_draw_spread.tsv`` (`benchmark.detail_estimates`);
+with ``regions.detail_census``, every run's census pseudo-draw -- every cell
+of the draw set's frame -- into ``accuracy_detail_census.tsv``
+(`benchmark.detail_census`), which the spread table checks each draw's
+interval against. Every hap.py run records the ``-f`` BED it was
 given (``<prefix>.regions.json``), which tier 2 checks. ``--force`` over the
 whole matrix is refused with a draw set; narrowed to some runs, or with
 ``--skip-happy``, it is not.
@@ -81,9 +88,42 @@ from snp_pipeline.benchmark.accuracy_detail import (
     ACCURACY_DETAIL_SCHEMA_VERSION,
     ACCURACY_DETAIL_TABLE_NAME,
     accuracy_detail_records,
+    load_accuracy_detail_tsv,
     read_accuracy_cells,
     write_accuracy_cells,
     write_accuracy_detail_tsv,
+)
+from snp_pipeline.benchmark.detail_census import (
+    CENSUS_CELLS_DATASET,
+    CENSUS_KEY,
+    CENSUS_TABLE_NAME,
+    CENSUS_WORKER_MEMORY_GB,
+    census_label,
+    census_records,
+    census_unit,
+    domain_sizes_of_record,
+    prepare_census_regions,
+    remove_census_outputs,
+    write_census_cells,
+)
+from snp_pipeline.benchmark.detail_estimates import (
+    ESTIMATES_SCHEMA_VERSION,
+    ESTIMATES_TABLE_NAME,
+    FEW_EVENTS,
+    SPREAD_SCHEMA_VERSION,
+    SPREAD_TABLE_NAME,
+    BootstrapSettings,
+    DrawDesign,
+    build_estimates,
+    census_values,
+    estimate_records,
+    estimate_units,
+    estimation_record,
+    load_estimates_tsv,
+    read_draw_estimates,
+    spread_records,
+    write_estimates_tsv,
+    write_spread_tsv,
 )
 from snp_pipeline.benchmark.dependency_manifest import (
     RUN_CONFIG_KEY,
@@ -105,14 +145,17 @@ from snp_pipeline.benchmark.coverage_benchmark_config import (
 )
 from snp_pipeline.benchmark.detail_builds import (
     DetailRun,
+    DetailUnit,
     detail_tables_directory,
     detail_units,
+    gather_table,
     plan_builds,
     publish_draw_dataset,
     records_owner,
     remove_detail_tables,
     remove_stale_detail_caches,
     run_detail_builds,
+    sweep_detail_scratch,
     table_extra,
     table_parameters,
     write_detail_regions,
@@ -645,7 +688,9 @@ def describe_resource_budget(budget: ResourceBudget) -> str:
     return ", ".join(parts)
 
 
-def resolve_quality_jobs(requested: int | None, budget: ResourceBudget) -> int:
+def resolve_quality_jobs(
+    requested: int | None, budget: ResourceBudget, *, census: bool = False
+) -> int:
     """The quality builder's worker processes: ``--quality-jobs``, or
     ``--jobs`` when it is not given, checked against the declared budget.
 
@@ -653,7 +698,9 @@ def resolve_quality_jobs(requested: int | None, budget: ResourceBudget) -> int:
     ``--memory-per-job-gb``; a builder worker is not a hap.py job, so it is
     counted at its own size (`QUALITY_WORKER_THREADS`,
     `QUALITY_WORKER_MEMORY_GB`). The builder runs after hap.py in a sitting,
-    so the two are checked against the budget each on its own. Neither
+    so the two are checked against the budget each on its own. With
+    ``census`` (``regions.detail_census``), the same workers count the
+    census, each at `detail_census.CENSUS_WORKER_MEMORY_GB`. Neither
     reserves caller slots: a caller campaign running beside a sitting must
     leave room for both.
     """
@@ -673,6 +720,13 @@ def resolve_quality_jobs(requested: int | None, budget: ResourceBudget) -> int:
             "Requested quality builder memory exceeds --max-memory-gb: "
             f"quality_jobs({jobs}) x {QUALITY_WORKER_MEMORY_GB:g} GB per worker = "
             f"{memory:g} > {budget.max_memory_gb:g}"
+        )
+    census_memory = jobs * CENSUS_WORKER_MEMORY_GB
+    if census and budget.max_memory_gb is not None and census_memory > budget.max_memory_gb:
+        raise SystemExit(
+            "Requested census memory exceeds --max-memory-gb: "
+            f"quality_jobs({jobs}) x {CENSUS_WORKER_MEMORY_GB:g} GB per census worker = "
+            f"{census_memory:g} > {budget.max_memory_gb:g}"
         )
     return jobs
 
@@ -2727,10 +2781,11 @@ def build_accuracy_detail_table(
     bcftools: str,
     force_accuracy: bool,
     processes: int = 1,
-) -> Path:
+) -> list[tuple[DetailRun, list[DetailUnit]]]:
     """``detail/<draw set>/accuracy_detail.tsv`` and the dataset
     ``accuracy_cells/`` it sums: every run's hap.py counts per sampled cell
-    of each draw, and its rows per scope.
+    of each draw, and its rows per scope; return each run with its cell
+    caches, which the estimates are made from.
 
     Each run's counts per cell of each draw are cached
     (`accuracy_detail.write_accuracy_cells`), built again only when hap.py's
@@ -2801,7 +2856,7 @@ def build_accuracy_detail_table(
         )
     ):
         print(f"REUSE accuracy detail table {output}", flush=True)
-        return output
+        return [(run, units) for run, units, _source in pairs]
     print(f"BUILD accuracy detail table {output}", flush=True)
     draws = {draw.key: draw for draw in detail.draws}
     records = []
@@ -2827,6 +2882,268 @@ def build_accuracy_detail_table(
         results_layout=plan.layout,
         run_config=plan.config.path,
         extra=extra,
+    )
+    return [(run, units) for run, units, _source in pairs]
+
+
+def bootstrap_settings(plan: CoverageBenchmarkPlan) -> BootstrapSettings:
+    """The run config's ``regions.detail_bootstrap``, its defaults filled in."""
+    return plan.config.detail_bootstrap or BootstrapSettings()
+
+
+def build_accuracy_estimates_table(
+    *,
+    plan: CoverageBenchmarkPlan,
+    pairs: Sequence[tuple[DetailRun, Sequence[DetailUnit]]],
+    samples: Sequence[str],
+    tables_dir: Path,
+    force_accuracy: bool,
+    processes: int = 1,
+) -> Path:
+    """``detail/<draw set>/accuracy_detail_estimates.tsv``: every run's
+    weighted estimates of each draw with their bootstrap intervals
+    (`detail_estimates`), made from its cell counts and the draw's regions.
+
+    Each run's estimates of each draw are cached
+    (`detail_estimates.estimate_units`), made again only when its cell
+    counts, the regions, its labels, the bootstrap settings, numpy's version
+    or the draw's design changed, or with ``force_accuracy``; one task per
+    run and draw, up to ``processes`` at once, each holding one draw's
+    cells. The table is their rows, and is not rewritten when it already
+    is (`detail_builds.gather_table`)."""
+    detail = plan.detail
+    assert detail is not None
+    settings = bootstrap_settings(plan)
+    draws = {draw.key: draw for draw in detail.draws}
+    primary = detail.draw_set.primary
+    designs = {
+        key: DrawDesign.of_draw(detail.draw_set.record, key, detail.strata) for key in draws
+    }
+    estimate_pairs = [
+        (run, estimate_units(run, units, settings=settings, designs=designs))
+        for run, units in pairs
+    ]
+    all_units = [unit for _run, units in estimate_pairs for unit in units]
+    builds = []
+    for run, units in estimate_pairs:
+        for unit in units:
+            if force_accuracy or not dependency_manifest_is_fresh(**unit.manifest):
+                builds.append(
+                    partial(
+                        build_estimates,
+                        unit,
+                        design=designs[unit.draw_key],
+                        domain_sizes=detail.draw_regions(
+                            draws[unit.draw_key], run.sample_id
+                        ).domain_sizes(),
+                        settings=settings,
+                        run_id=run.run_id,
+                        caller=run.caller,
+                    )
+                )
+    sweep_detail_scratch(all_units)
+    print(
+        f"DETAIL ESTIMATES {len(all_units) - len(builds)} run draws reused, "
+        f"{len(builds)} to build",
+        flush=True,
+    )
+    run_detail_builds(builds, processes=processes)
+    output = detail_tables_dir(plan, tables_dir) / ESTIMATES_TABLE_NAME
+    runs = [run for run, _units in estimate_pairs]
+
+    def write(path: Path) -> None:
+        records = []
+        for run, units in estimate_pairs:
+            for unit in units:
+                records += estimate_records(
+                    read_draw_estimates(unit.target.output),
+                    settings=settings,
+                    region_draw=unit.target.region_draw,
+                    is_primary=unit.draw_key == primary,
+                    caller=run.caller,
+                    run_id=run.run_id,
+                    sample_id=run.sample_id,
+                    family_role=run.family_role,
+                    region_stratum=plan.config.detail_stratum,
+                    coverage=run.coverage,
+                    replicate=run.replicate,
+                )
+        write_estimates_tsv(records, path)
+
+    gather_table(
+        output,
+        what="accuracy detail estimates",
+        artifact_type="accuracy_detail_estimates_table",
+        inputs=[unit.target.output for unit in all_units],
+        parameters={
+            **table_parameters(
+                detail,
+                runs,
+                detail_stratum=plan.config.detail_stratum,
+                bootstrap=settings.record(),
+                primary=primary,
+                few_events_below=FEW_EVENTS,
+            ),
+            "schema_version": ESTIMATES_SCHEMA_VERSION,
+        },
+        command="gather_accuracy_detail_estimates",
+        results_layout=plan.layout,
+        run_config=plan.config.path,
+        force=force_accuracy,
+        write=write,
+        extra=lambda: {
+            **table_extra(detail, samples, all_units),
+            "estimation": estimation_record(settings),
+        },
+    )
+    return output
+
+
+def build_census_table(
+    *,
+    plan: CoverageBenchmarkPlan,
+    machine: MachineConfig,
+    jobs: Sequence[BenchmarkJob],
+    samples: Sequence[str],
+    tables_dir: Path,
+    bcftools: str,
+    force_accuracy: bool,
+    processes: int = 1,
+) -> Path:
+    """``detail/<draw set>/accuracy_detail_census.tsv`` and the dataset
+    ``census_cells/`` it sums: every run's counts per cell of the census
+    pseudo-draw (`detail_census`), cached per run like a draw's, built again
+    when hap.py's VCF, the census regions or the run's labels changed, or
+    with ``force_accuracy``."""
+    detail = plan.detail
+    assert detail is not None
+    detail_dir = detail_tables_dir(plan, tables_dir)
+    regions, record = prepare_census_regions(detail, machine, detail_dir)
+    label = census_label(detail.name)
+    pairs = []
+    for job in jobs:
+        run = detail_run(plan, job)
+        happy_vcf = plan.happy_vcf(job.sample_id, job.caller, job.coverage, job.seed)
+        unit = census_unit(
+            run,
+            label=label,
+            regions=regions,
+            regions_sha256=str(record["sha256"]),
+            happy_vcf=happy_vcf,
+        )
+        pairs.append((run, [unit], happy_vcf))
+    builds = plan_builds(
+        pairs,
+        what="CENSUS",
+        force=force_accuracy,
+        write=write_census_cells,
+        source_key="happy_vcf",
+        bcftools=bcftools,
+    )
+    run_detail_builds(builds, processes=processes)
+    runs = [run for run, _units, _source in pairs]
+    all_units = [unit for _run, units, _source in pairs for unit in units]
+    parameters = table_parameters(
+        detail,
+        runs,
+        detail_stratum=plan.config.detail_stratum,
+        census={"label": label, "sha256": record["sha256"]},
+    )
+    extra = {**table_extra(detail, samples, all_units), "census": record}
+    publish_draw_dataset(
+        CENSUS_CELLS_DATASET,
+        detail_dir=detail_dir,
+        detail=detail,
+        pairs=[(run, units) for run, units, _source in pairs],
+        parameters=parameters,
+        extra=extra,
+        results_layout=plan.layout,
+        run_config=plan.config.path,
+        force=force_accuracy,
+        draw_keys=[CENSUS_KEY],
+    )
+    output = detail_dir / CENSUS_TABLE_NAME
+    sizes = domain_sizes_of_record(record)
+
+    def write(path: Path) -> None:
+        records = []
+        for run, units, _source in pairs:
+            for unit in units:
+                records += census_records(
+                    unit.target.output,
+                    run=run,
+                    label=label,
+                    strata=detail.strata,
+                    sizes=sizes,
+                    region_stratum=plan.config.detail_stratum,
+                )
+        write_accuracy_detail_tsv(records, path)
+
+    gather_table(
+        output,
+        what="accuracy detail census",
+        artifact_type="accuracy_detail_census_table",
+        inputs=[unit.target.output for unit in all_units],
+        parameters={**parameters, "schema_version": ACCURACY_DETAIL_SCHEMA_VERSION},
+        command="aggregate_census_cells",
+        results_layout=plan.layout,
+        run_config=plan.config.path,
+        force=force_accuracy,
+        write=write,
+        extra=extra,
+    )
+    return output
+
+
+def build_draw_spread_table(
+    *,
+    plan: CoverageBenchmarkPlan,
+    runs: Sequence[DetailRun],
+    tables_dir: Path,
+    estimates: Path,
+    census: Path | None,
+    force_accuracy: bool,
+) -> Path:
+    """``detail/<draw set>/detail_draw_spread.tsv``: per run, domain, type,
+    filter, metric and draw with a defined estimate, the draw's estimate
+    beside the spread of every draw's (`detail_estimates.spread_records`),
+    and the census's value with whether each draw's interval covers it when
+    there is a census. Both tables are its inputs."""
+    detail = plan.detail
+    assert detail is not None
+    output = detail_tables_dir(plan, tables_dir) / SPREAD_TABLE_NAME
+    inputs = [estimates] + ([] if census is None else [census])
+
+    def write(path: Path) -> None:
+        records = spread_records(
+            load_estimates_tsv(estimates),
+            draw_order=[draw.label for draw in detail.draws],
+            census=None if census is None else census_values(load_accuracy_detail_tsv(census)),
+        )
+        write_spread_tsv(records, path)
+
+    gather_table(
+        output,
+        what="detail draw spread",
+        artifact_type="detail_draw_spread_table",
+        inputs=inputs,
+        parameters={
+            **table_parameters(
+                detail,
+                runs,
+                detail_stratum=plan.config.detail_stratum,
+                census=census is not None,
+            ),
+            "schema_version": SPREAD_SCHEMA_VERSION,
+        },
+        command="spread_accuracy_detail_estimates",
+        results_layout=plan.layout,
+        run_config=plan.config.path,
+        force=force_accuracy,
+        write=write,
+        extra=lambda: {
+            "sources": {cache_key(path): {"sha256": file_sha256(path)} for path in inputs}
+        },
     )
     return output
 
@@ -2906,15 +3223,19 @@ def build_detail_tables(
     force_accuracy: bool,
     force_quality: bool,
     processes: int = 1,
+    machine: MachineConfig | None = None,
 ) -> None:
     """Tier 2 of a sitting, under the quality builder's lock on the tables
     directory: hap.py's outputs checked, when the accuracy tables are built
     (`refuse_unusable_happy_outputs`); the selected runs' caches of draws
-    the draw set no longer has removed; each draw's regions for each sample;
-    then ``accuracy_detail.tsv`` with its cell dataset, and the per-draw
-    quality dataset."""
+    the draw set no longer has removed (the census's too, unless the run
+    config asks for it, and its tables); each draw's regions for each
+    sample; then ``accuracy_detail.tsv`` with its cell dataset, the
+    estimates, the census when asked for (``machine`` rebuilds its cells)
+    and the spread table, and the per-draw quality dataset."""
     detail = plan.detail
     assert detail is not None
+    census = plan.config.detail_census
     jobs = list(
         selected_jobs(plan=plan, samples=samples, callers=callers, coverages=coverages, seeds=seeds)
     )
@@ -2925,11 +3246,13 @@ def build_detail_tables(
         remove_stale_detail_caches(
             [detail_run(plan, job) for job in jobs],
             keep_set=detail.name,
-            keep_draws=[draw.key for draw in detail.draws],
+            keep_draws=[draw.key for draw in detail.draws] + ([CENSUS_KEY] if census else []),
         )
+        if not census:
+            remove_census_outputs(detail_dir)
         regions = write_detail_regions(detail, samples, detail_dir)
         if build_accuracy:
-            build_accuracy_detail_table(
+            pairs = build_accuracy_detail_table(
                 plan=plan,
                 jobs=jobs,
                 tables_dir=tables_dir,
@@ -2937,6 +3260,36 @@ def build_detail_tables(
                 bcftools=bcftools,
                 force_accuracy=force_accuracy,
                 processes=processes,
+            )
+            # The estimates first: a census that fails leaves them written.
+            estimates = build_accuracy_estimates_table(
+                plan=plan,
+                pairs=pairs,
+                samples=samples,
+                tables_dir=tables_dir,
+                force_accuracy=force_accuracy,
+                processes=processes,
+            )
+            census_table = None
+            if census:
+                assert machine is not None
+                census_table = build_census_table(
+                    plan=plan,
+                    machine=machine,
+                    jobs=jobs,
+                    samples=samples,
+                    tables_dir=tables_dir,
+                    bcftools=bcftools,
+                    force_accuracy=force_accuracy,
+                    processes=processes,
+                )
+            build_draw_spread_table(
+                plan=plan,
+                runs=[run for run, _units in pairs],
+                tables_dir=tables_dir,
+                estimates=estimates,
+                census=census_table,
+                force_accuracy=force_accuracy,
             )
         if build_quality:
             build_quality_detail_dataset(
@@ -3184,7 +3537,8 @@ def build_parser() -> argparse.ArgumentParser:
             "Worker processes of the quality builder (default: --jobs). Each is "
             f"counted as {QUALITY_WORKER_THREADS} threads and "
             f"{QUALITY_WORKER_MEMORY_GB:g} GB against --max-total-threads and "
-            "--max-memory-gb. Neither it nor hap.py reserves caller slots."
+            f"--max-memory-gb ({CENSUS_WORKER_MEMORY_GB:g} GB when they count a census, "
+            "regions.detail_census). Neither it nor hap.py reserves caller slots."
         ),
     )
     parser.add_argument("--happy-image", default=DEFAULT_HAPPY_IMAGE)
@@ -3275,7 +3629,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         memory_per_job_gb=args.memory_per_job_gb,
         max_memory_gb=args.max_memory_gb,
     )
-    quality_jobs = resolve_quality_jobs(args.quality_jobs, resource_budget)
+    quality_jobs = resolve_quality_jobs(
+        args.quality_jobs,
+        resource_budget,
+        census=config.detail_census and not args.skip_accuracy,
+    )
 
     if not args.skip_happy:
         sdf_dir = args.sdf_dir if args.sdf_dir is not None else plan.vcfeval_sdf
@@ -3425,6 +3783,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 force_accuracy=args.force_accuracy,
                 force_quality=args.force_quality,
                 processes=quality_jobs,
+                machine=machine,
             )
         except PipelineError as error:
             print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)
