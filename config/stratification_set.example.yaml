@@ -15,6 +15,9 @@
 #   id: <id>                    exactly that stratum
 #   id_glob: <pattern>          every id matching it (fnmatch, case-sensitive)
 #   directory + id_glob         both
+# and may add `group: <label>`, a sub-family the dashboards list what it
+# selects under (beside the family, the first directory of each stratum's
+# path); it selects nothing and is not pinned.
 # Each selector must select at least one stratum, and no stratum may be
 # selected twice for one sample. A selected id must not be one hap.py uses
 # itself (*, CONF, TS_contained, TS_boundary), nor contain whitespace or any of
@@ -43,6 +46,7 @@ common:
   - directory: Repeats
   - directory: Mappability
   - id: segmental_duplications
+    group: duplications
 
 # Strata only that sample's runs get.
 samples:

@@ -366,6 +366,10 @@ def test_a_malformed_set_is_refused_naming_the_field(
         {"directory": "/abs"},
         {"directory": "../up"},
         {"regex": "a.*"},
+        # A label selects nothing on its own, and is a non-empty string.
+        {"group": "repeats"},
+        {"directory": "Repeats", "group": ""},
+        {"directory": "Repeats", "group": 3},
         "Repeats",
     ],
 )
@@ -1212,3 +1216,57 @@ def test_the_pin_command_reports_the_sampling_strata(tmp_path: Path, machine, ca
     out = capsys.readouterr().out
     assert "sampling: 3 strata by priority: rep_homopolymer, rep_tandem, map_low" in out
     assert "pinned: " in out
+
+
+# -- group labels, and what a per-stratum table's sidecar records ----------------------
+
+
+def test_a_selector_s_group_label_names_what_it_selects_and_is_not_pinned(
+    tmp_path: Path, machine
+) -> None:
+    labelled = _verified(
+        tmp_path,
+        machine,
+        common=[
+            {"directory": "Repeats", "id_glob": "rep_h*", "group": "homopolymers"},
+            {"directory": "Repeats", "id_glob": "rep_t*"},
+            {"id": "map_low", "group": "low mappability"},
+        ],
+    )
+    pins = labelled.pins_path.read_text(encoding="utf-8")
+
+    assert labelled.stratum_index() == [
+        {"stratum_id": "rep_homopolymer", "path": "Repeats/rep_homopolymer.bed", "group": "homopolymers"},
+        {"stratum_id": "rep_tandem", "path": "Repeats/rep_tandem.bed.gz", "group": None},
+        {"stratum_id": "map_low", "path": "Mappability/map_low.bed", "group": "low mappability"},
+        {"stratum_id": "sampleA_cnv", "path": "PerSample/sampleA_cnv.bed", "group": None},
+        {"stratum_id": "sampleA_sv", "path": "PerSample/sampleA_sv.bed", "group": None},
+        {"stratum_id": "sampleB_cnv", "path": "PerSample/sampleB_cnv.bed", "group": None},
+    ]
+    # The same selection without labels pins the same bytes.
+    unlabelled = _verified(
+        tmp_path,
+        machine,
+        common=[
+            {"directory": "Repeats", "id_glob": "rep_h*"},
+            {"directory": "Repeats", "id_glob": "rep_t*"},
+            {"id": "map_low"},
+        ],
+    )
+    assert unlabelled.pins_path.read_text(encoding="utf-8") == pins
+    assert all(entry["group"] is None for entry in unlabelled.stratum_index())
+
+
+def test_a_sample_selector_labels_a_stratum_only_it_selects(tmp_path: Path, machine) -> None:
+    verified = _verified(
+        tmp_path,
+        machine,
+        samples={
+            "sampleA": [{"directory": "PerSample", "id_glob": "sampleA_*", "group": "own"}],
+            "sampleB": [{"directory": "PerSample", "id_glob": "sampleB_*"}],
+        },
+    )
+
+    groups = {entry["stratum_id"]: entry["group"] for entry in verified.stratum_index()}
+    assert groups["sampleA_cnv"] == "own"
+    assert groups["sampleB_cnv"] is None

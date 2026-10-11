@@ -65,9 +65,21 @@ from snp_pipeline.errors import InputValidationError
 DEFAULT_RESULTS_ROOT = Path("results")
 
 # v2 records which run id the full-coverage records carry (`run_id`); a v1
-# record, written before the choice existed, reads as the coverage label.
+# record, written before the choice existed, reads as the coverage label. A
+# layout with a full-coverage arm still writes v2, byte for byte.
 RESULTS_LAYOUT_SCHEMA_VERSION = "results-layout-v2"
 RESULTS_LAYOUT_SCHEMA_VERSION_V1 = "results-layout-v1"
+# v3 is written only for a layout without a full-coverage arm, whose record
+# says ``full_coverage: null``: a reader that predates such layouts accepts v1
+# and v2 alone, so it refuses the record by its version instead of misreading
+# the null. A v3 record that does carry an arm reads as v2 does.
+RESULTS_LAYOUT_SCHEMA_VERSION_V3 = "results-layout-v3"
+# Every version `ResultsLayout.from_record` reads, newest first.
+RESULTS_LAYOUT_SCHEMA_VERSIONS = (
+    RESULTS_LAYOUT_SCHEMA_VERSION_V3,
+    RESULTS_LAYOUT_SCHEMA_VERSION,
+    RESULTS_LAYOUT_SCHEMA_VERSION_V1,
+)
 # The sidecar key a published table records its layout under.
 RESULTS_LAYOUT_KEY = "results_layout"
 # How many hex digits of its regions' sha256 a tier-2 cache's name carries.
@@ -197,15 +209,38 @@ class ResultsLayout:
     by default; or ``directory``, the run directory's name, for an arm that is
     a run of its own rather than a cell of a coverage sweep. A ``directory``
     arm also keeps its own fragment and truth caches (see `RunPaths`).
+
+    A study may have no full-coverage arm at all -- a run config without a
+    ``full_coverage`` block, whose runs are all downsampled. Its layout is
+    `without_full_coverage`: the four values above are None, no coverage is
+    the full one, its record says ``full_coverage: null`` under
+    ``results-layout-v3``, and asking it for the arm's directory or run ids is
+    refused (``RESULTS_LAYOUT_NO_FULL_COVERAGE``).
     """
 
-    full_coverage: float
-    full_coverage_seed: int
-    run_directory: str
-    query_cache_directory: str
+    full_coverage: float | None
+    full_coverage_seed: int | None
+    run_directory: str | None
+    query_cache_directory: str | None
     run_id_style: str = RUN_ID_COVERAGE
 
     def __post_init__(self) -> None:
+        arm = (
+            self.full_coverage,
+            self.full_coverage_seed,
+            self.run_directory,
+            self.query_cache_directory,
+        )
+        if all(value is None for value in arm):
+            # A study without a full-coverage arm: every run is downsampled.
+            if self.run_id_style != RUN_ID_COVERAGE:
+                raise _layout_error(
+                    "ResultsLayout",
+                    _RUN_ID_KEY,
+                    f"is {self.run_id_style!r}, but a layout without a full-coverage arm "
+                    "has no run directory to name runs by.",
+                )
+            return
         _check_layout_values(
             where="ResultsLayout",
             coverage=self.full_coverage,
@@ -220,6 +255,30 @@ class ResultsLayout:
     # -- reading and recording -------------------------------------------
 
     @classmethod
+    def without_full_coverage(cls) -> ResultsLayout:
+        """The layout of a study whose runs are all downsampled."""
+        return cls(
+            full_coverage=None,
+            full_coverage_seed=None,
+            run_directory=None,
+            query_cache_directory=None,
+        )
+
+    @property
+    def has_full_coverage(self) -> bool:
+        """Whether the study has a full-coverage arm at all."""
+        return self.full_coverage is not None
+
+    def _require_arm(self, what: str) -> None:
+        if not self.has_full_coverage:
+            raise InputValidationError(
+                f"The results layout has no full-coverage arm (its run config declares no "
+                f"full_coverage block), so it has no {what}.",
+                code="RESULTS_LAYOUT_NO_FULL_COVERAGE",
+                context={"asked_for": what},
+            )
+
+    @classmethod
     def from_mapping(
         cls, mapping: object, *, where: str, run_id_key: str = "optional"
     ) -> ResultsLayout:
@@ -227,7 +286,7 @@ class ResultsLayout:
         ``run_id``, which defaults to the coverage label.
 
         ``run_id_key`` says how the record being read treats that key: "optional"
-        (a run config), "required" (a v2 record, which always writes it) or
+        (a run config), "required" (a v2 or v3 record, which always writes it) or
         "absent" (a v1 record, which predates it).
         """
         known = _LAYOUT_KEYS if run_id_key == "absent" else (*_LAYOUT_KEYS, _RUN_ID_KEY)
@@ -260,8 +319,11 @@ class ResultsLayout:
             run_id_style=style,
         )
 
-    def as_mapping(self) -> dict[str, object]:
-        """The ``full_coverage`` block this layout was read from, run id style included."""
+    def as_mapping(self) -> dict[str, object] | None:
+        """The ``full_coverage`` block this layout was read from, run id style
+        included; None for a layout without the arm."""
+        if not self.has_full_coverage:
+            return None
         return {
             "coverage": self.full_coverage,
             "seed": self.full_coverage_seed,
@@ -270,10 +332,22 @@ class ResultsLayout:
             _RUN_ID_KEY: self.run_id_style,
         }
 
+    def describe(self) -> str:
+        """The layout as a message names it: its ``full_coverage`` block, or
+        that it has none."""
+        mapping = self.as_mapping()
+        return "(no full-coverage arm)" if mapping is None else str(mapping)
+
     def as_record(self) -> dict[str, object]:
-        """What a table's sidecar records, under ``results_layout``."""
+        """What a table's sidecar records, under ``results_layout``: a v2 record
+        for a layout with a full-coverage arm, a v3 one, ``full_coverage: null``,
+        for a layout without it (see `RESULTS_LAYOUT_SCHEMA_VERSION_V3`)."""
         return {
-            "schema_version": RESULTS_LAYOUT_SCHEMA_VERSION,
+            "schema_version": (
+                RESULTS_LAYOUT_SCHEMA_VERSION
+                if self.has_full_coverage
+                else RESULTS_LAYOUT_SCHEMA_VERSION_V3
+            ),
             "full_coverage": self.as_mapping(),
         }
 
@@ -286,31 +360,45 @@ class ResultsLayout:
                 context={"where": where},
             )
         version = record.get("schema_version")
-        if version == RESULTS_LAYOUT_SCHEMA_VERSION:
+        if version in (RESULTS_LAYOUT_SCHEMA_VERSION_V3, RESULTS_LAYOUT_SCHEMA_VERSION):
             run_id_key = "required"
         elif version == RESULTS_LAYOUT_SCHEMA_VERSION_V1:
             run_id_key = "absent"
         else:
             raise InputValidationError(
                 f"{where}: {RESULTS_LAYOUT_KEY} is of schema {version!r}; this reader "
-                f"accepts {RESULTS_LAYOUT_SCHEMA_VERSION} and "
-                f"{RESULTS_LAYOUT_SCHEMA_VERSION_V1}. Rebuild the table with "
-                f"{RECORD_LAYOUT_COMMAND}.",
+                f"accepts {', '.join(RESULTS_LAYOUT_SCHEMA_VERSIONS)}. Rebuild the table "
+                f"with {RECORD_LAYOUT_COMMAND}.",
                 code="RESULTS_LAYOUT_INVALID",
-                context={"where": where, "schema_version": version},
+                context={
+                    "where": where,
+                    "schema_version": version,
+                    "accepted": list(RESULTS_LAYOUT_SCHEMA_VERSIONS),
+                },
             )
+        if run_id_key == "required" and "full_coverage" in record and (
+            record["full_coverage"] is None
+        ):
+            # Written for a run config without a full-coverage arm: v3 says so.
+            # A v2 record saying it too was written only by development builds
+            # of this toolkit, before such layouts were recorded as v3; it is
+            # read the same way rather than refused, since such sidecars may
+            # remain in development output trees. v1 predates layouts without
+            # the arm, so its null is refused below as a missing mapping.
+            return cls.without_full_coverage()
         return cls.from_mapping(record.get("full_coverage"), where=where, run_id_key=run_id_key)
 
     # -- resolving -------------------------------------------------------
 
     def is_full_coverage(self, coverage: float) -> bool:
-        """Whether this coverage is the undownsampled arm, which has its own layout."""
-        return float(coverage) == self.full_coverage
+        """Whether this coverage is the undownsampled arm, which has its own layout.
+        Never, for a layout without the arm."""
+        return self.has_full_coverage and float(coverage) == self.full_coverage
 
     @property
     def run_directory_is_per_sample(self) -> bool:
         """Whether each sample's full-coverage runs have a directory of their own."""
-        return bool(_template_fields(self.run_directory))
+        return self.run_directory is not None and bool(_template_fields(self.run_directory))
 
     @property
     def run_ids_are_directories(self) -> bool:
@@ -320,6 +408,8 @@ class ResultsLayout:
     def run_directory_name(self, sample_id: str) -> str:
         """The run directory of a sample's full-coverage runs, before any caller
         variant suffix."""
+        self._require_arm("run directory")
+        assert self.run_directory is not None
         return self.run_directory.format(sample=sample_id, sample_lower=sample_id.lower())
 
     def full_coverage_run_id(self, sample_id: str, caller: str) -> str:
@@ -336,6 +426,8 @@ class ResultsLayout:
         The coverage matrix's label by default; the run directory's name -- the
         one its bundle records -- when the layout says ``run_id: directory``.
         """
+        self._require_arm("full-coverage run id")
+        assert self.full_coverage is not None and self.full_coverage_seed is not None
         if self.run_ids_are_directories:
             return self.full_coverage_run_id(sample_id, caller)
         return coverage_run_id(sample_id, self.full_coverage, self.full_coverage_seed)
@@ -348,6 +440,7 @@ class ResultsLayout:
         for a directory-named layout. Without a caller, either caller spelling
         of the directory is one.
         """
+        self._require_arm("full-coverage run ids")
         callers = (caller,) if caller is not None else ("", _VARIANT_CALLER)
         return frozenset(
             run_id
@@ -371,6 +464,7 @@ class ResultsLayout:
         """
         accepted = self.full_coverage_run_ids(sample_id, caller)
         if run_id not in accepted:
+            assert self.full_coverage is not None
             raise InputValidationError(
                 f"Run id {run_id!r} at {self.full_coverage:g}x is not a full-coverage run "
                 f"id of the results layout it is read with (run_directory "

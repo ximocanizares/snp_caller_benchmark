@@ -9,8 +9,9 @@
 # (config/machine.local.yaml). Nothing has a default but full_coverage.run_id,
 # trio, caller_settings, alignment_preparation, regions.calling,
 # regions.detail (with its detail_census and detail_bootstrap),
-# regions.stratification and outputs.quality_storage, and only
-# the downsampled arm may be left out -- any other missing value is an error.
+# regions.stratification and outputs.quality_storage; either arm, the
+# downsampled one or full_coverage, may be left out, not both -- any other
+# missing value is an error.
 #
 # This is schema v2. A coverage-benchmark-config-v1 file is still read: it has
 # no regions block, names its calling regions and stratification set as the
@@ -148,6 +149,11 @@ downsampled:
   coverages: [5, 10, 15, 20, 30, 50]
   seeds: [42, 43, 44]
 
+# Optional. Left out (or null), the study has no full-coverage arm: every run
+# is downsampled, the matrix is the downsampled arm alone, and no sitting has
+# to pass --coverage to keep an arm out. The tables then record a results
+# layout without the arm, and the HipSTR and SSR stages, which need it, refuse
+# this file as their results_layout.
 full_coverage:
   # The undownsampled alignment, labelled with this nominal coverage and seed
   # (its records' run id is coverage_<sample>_<coverage>x_seed<seed>, unless

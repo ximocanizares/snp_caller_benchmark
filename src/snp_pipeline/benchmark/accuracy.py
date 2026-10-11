@@ -30,6 +30,8 @@ CALLER_ORDER = (
 # for a sample outside the trio its run config declares (`benchmark.trio`).
 ACCURACY_FAMILY_ROLES = (*FAMILY_ROLES, NO_FAMILY_ROLE)
 VARIANT_TYPES = {"SNP", "INDEL", "ALL"}
+# The metrics `AccuracyRecord.metric_or_none` reads, each None where undefined.
+DEFINED_METRICS = ("f1", "recall", "precision", "genotype_concordance")
 FILTER_MODES = {"ALL", "PASS"}
 
 
@@ -130,6 +132,56 @@ class AccuracyRecord:
     def f1(self) -> float:
         denominator = self.precision + self.recall
         return 2 * self.precision * self.recall / denominator if denominator else 0.0
+
+    def metric_or_none(self, metric: str) -> float | None:
+        """``metric`` where it is defined, None only where it is not.
+
+        The properties above report 0.0 for a metric without a denominator,
+        which the whole-region tables have always written. A stratum may hold
+        no variant at all, though, and a zero there would rank it as the
+        worst. Here: precision is None only without a call (TP + FP = 0),
+        recall only without a truth variant (TP + FN = 0), and F1 only with
+        neither (TP + FP + FN = 0) -- a caller that misses every truth
+        variant of a stratum and calls nothing has recall 0 and F1 0, and one
+        whose every call is false has precision 0 and F1 0. Genotype
+        concordance is None where hap.py reported none.
+        """
+        self.metric_denominator(metric)  # refuses an unknown metric
+        if metric == "precision":
+            return self.precision if self.query_tp + self.fp else None
+        if metric == "recall":
+            return self.recall if self.truth_tp + self.fn else None
+        if metric == "f1":
+            return self.f1 if self.truth_tp + self.query_tp + self.fp + self.fn else None
+        return self.genotype_concordance
+
+    def metric_counts(self, metric: str) -> tuple[int, int] | None:
+        """The successes and the denominator ``metric`` is a proportion of:
+        TP and TP + FP for precision, TP and TP + FN for recall. None for F1
+        and genotype concordance, which are not one proportion of counts."""
+        if metric == "precision":
+            return self.query_tp, self.query_tp + self.fp
+        if metric == "recall":
+            return self.truth_tp, self.truth_tp + self.fn
+        return None
+
+    def metric_denominator(self, metric: str) -> int:
+        """How many variants ``metric`` rests on: TP + FP for precision,
+        TP + FN for recall, TP + FP + FN for F1, and the truth TP -- the
+        matched variants whose genotypes it compares -- for genotype
+        concordance."""
+        if metric == "precision":
+            return self.query_tp + self.fp
+        if metric == "recall":
+            return self.truth_tp + self.fn
+        if metric == "f1":
+            return self.truth_tp + self.fp + self.fn
+        if metric == "genotype_concordance":
+            return self.truth_tp
+        raise ComparisonError(
+            f"Unsupported accuracy metric: {metric} (expected one of "
+            f"{', '.join(DEFINED_METRICS)})"
+        )
 
     def as_row(self) -> dict[str, str | int | float]:
         return {

@@ -217,7 +217,9 @@ def locate_bundle(row: Mapping[str, str], layout: ResultsLayout) -> BundleAddres
                 context=context,
             )
 
-    full_coverage_run_id = layout.full_coverage_run_id(sample_id, caller)
+    full_coverage_run_id = (
+        layout.full_coverage_run_id(sample_id, caller) if layout.has_full_coverage else None
+    )
     if layout.is_full_coverage(coverage):
         # At full coverage the bundle is the layout's run directory whatever
         # the run id says, so the run id must be one the layout names it by --
@@ -226,6 +228,7 @@ def locate_bundle(row: Mapping[str, str], layout: ResultsLayout) -> BundleAddres
         paths = RunPaths(
             sample_id=sample_id, coverage=coverage, layout=layout, results_root=Path()
         )
+        assert full_coverage_run_id is not None
         return BundleAddress(
             paths.caller_run_dir(caller).as_posix(), frozenset({full_coverage_run_id})
         )
@@ -383,7 +386,7 @@ def comparison_results_layout(
     if baseline != layout:
         raise InputValidationError(
             f"{baseline_accuracy} records another results layout than {current_accuracy} "
-            f"({baseline.as_mapping()} against {layout.as_mapping()}), so one comparison "
+            f"({baseline.describe()} against {layout.describe()}), so one comparison "
             "cannot locate both trees' runs. Compare tables of one layout.",
             code="RESULTS_LAYOUT_MISMATCH",
             context={

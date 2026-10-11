@@ -673,6 +673,232 @@ def test_container_mounts_cli_takes_reserved_destinations(
     assert "container.data_mounts.disk.root" in capsys.readouterr().err
 
 
+def test_container_mounts_cli_lists_the_data_roots_read_only_for_a_reader(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """A read-only page needs the data, not the outputs carved out of it nor
+    the pop_var_caller checkout: every data root once, read-only."""
+    from snp_pipeline.project_config import main
+
+    first = tmp_path / "disk_one"
+    second = tmp_path / "disk_two"
+    checkout = tmp_path / "checkout"
+    for directory in (first, second, checkout):
+        directory.mkdir()
+    config = _container_config(
+        tmp_path,
+        f"container:\n  pop_var_caller_repo: {checkout}\n  data_mounts:\n"
+        f"    one:\n      root: {first}\n      writable: [outputs]\n"
+        f"    two:\n      root: {second}\n",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    assert main(["--config", str(config), "--container-mounts", "--data-only"]) == 0
+
+    assert capsys.readouterr().out.splitlines() == [
+        f"{first}\t{first}\tro",
+        f"{second}\t{second}\tro",
+    ]
+
+
+def test_data_only_is_an_option_of_the_mount_listing(tmp_path: Path, capsys) -> None:
+    from snp_pipeline.project_config import main
+
+    config = _container_config(tmp_path, "")
+
+    with pytest.raises(SystemExit):
+        main(["--config", str(config), "--data-only"])
+    assert "--container-mounts" in capsys.readouterr().err
+
+
+def test_data_only_neither_lists_nor_requires_the_caller_checkout(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """The data roots are all a reader needs, so a checkout this machine does
+    not have is no reason to refuse them; the full listing still refuses it."""
+    from snp_pipeline.project_config import main
+
+    disk = tmp_path / "disk"
+    disk.mkdir()
+    config_path = _container_config(
+        tmp_path,
+        f"container:\n  pop_var_caller_repo: {tmp_path / 'absent_checkout'}\n"
+        f"  data_mounts:\n    disk:\n      root: {disk}\n      writable: [outputs]\n",
+    )
+    config = load_machine_config(config_path)
+
+    assert [
+        (mount.key, mount.host, mount.mode)
+        for mount in config.container_mounts(base=tmp_path, data_only=True)
+    ] == [("container.data_mounts.disk.root", disk, "ro")]
+    with pytest.raises(InputValidationError) as raised:
+        config.container_mounts(base=tmp_path)
+    assert raised.value.code == "MACHINE_CONFIG_MOUNT_MISSING"
+
+    monkeypatch.chdir(tmp_path)
+    assert main(["--config", str(config_path), "--container-mounts", "--data-only"]) == 0
+    assert capsys.readouterr().out.splitlines() == [f"{disk}\t{disk}\tro"]
+    assert main(["--config", str(config_path), "--container-mounts"]) == 2
+    assert "container.pop_var_caller_repo" in capsys.readouterr().err
+
+
+# -- what a read-only page mounts -----------------------------------------------
+
+
+def _page_layout(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """A workspace whose results/ links into a "disk" beside it, which also
+    holds a directory the page has no business reading, and a toolkit."""
+    tmp_path = tmp_path.resolve()
+    workspace = tmp_path / "study"
+    toolkit = tmp_path / "toolkit"
+    disk = tmp_path / "disk"
+    for directory in (workspace, toolkit, disk / "runs" / "second", disk / "other_project"):
+        directory.mkdir(parents=True)
+    (workspace / "results").symlink_to(disk / "runs")
+    return workspace, toolkit, disk
+
+
+def test_a_page_mounts_the_real_path_of_what_it_reads_and_nothing_around_it(
+    tmp_path: Path,
+) -> None:
+    from snp_pipeline.project_config import page_mounts
+
+    workspace, toolkit, disk = _page_layout(tmp_path)
+
+    found = page_mounts(
+        [("roots.results", Path("results/second"))],
+        base=workspace,
+        visible=[workspace, toolkit],
+    )
+
+    assert [(m.key, m.host, m.destination, m.mode) for m in found.mounts] == [
+        ("roots.results", disk / "runs" / "second", str(disk / "runs" / "second"), "ro")
+    ]
+    assert found.absent == []
+
+
+def test_a_page_mounts_nothing_the_workspace_or_another_mount_already_shows(
+    tmp_path: Path,
+) -> None:
+    from snp_pipeline.project_config import page_mounts
+
+    workspace, toolkit, disk = _page_layout(tmp_path)
+    (workspace / "tables").mkdir()
+
+    found = page_mounts(
+        [
+            ("roots.results", Path("results/second")),
+            ("--also", disk / "runs"),
+            ("--also", Path("tables")),
+            ("--also", toolkit),
+            ("--also", disk / "runs"),
+        ],
+        base=workspace,
+        visible=[workspace, toolkit],
+    )
+
+    assert [(m.key, str(m.host)) for m in found.mounts] == [("--also", str(disk / "runs"))]
+
+
+def test_a_page_root_this_machine_does_not_have_is_reported_not_mounted(
+    tmp_path: Path,
+) -> None:
+    from snp_pipeline.project_config import page_mounts
+
+    workspace, toolkit, _disk = _page_layout(tmp_path)
+
+    found = page_mounts(
+        [("roots.results", Path("results/never_written"))],
+        base=workspace,
+        visible=[workspace, toolkit],
+    )
+
+    assert found.mounts == []
+    assert found.absent == [("roots.results", workspace / "results" / "never_written")]
+
+
+def test_a_page_mount_over_a_reserved_path_is_refused(tmp_path: Path) -> None:
+    from snp_pipeline.project_config import page_mounts
+
+    workspace, toolkit, disk = _page_layout(tmp_path)
+    second = disk / "runs" / "second"
+
+    for reserved in (str(disk), str(second), str(second / "x")):
+        with pytest.raises(InputValidationError) as raised:
+            page_mounts(
+                [("roots.results", Path("results/second"))],
+                base=workspace,
+                visible=[workspace, toolkit],
+                reserved=[reserved],
+            )
+        assert raised.value.code == "PAGE_MOUNT_REFUSED"
+        assert reserved in str(raised.value)
+
+
+def test_a_page_mount_podman_cannot_be_handed_is_refused(tmp_path: Path) -> None:
+    from snp_pipeline.project_config import page_mounts
+
+    workspace, toolkit, _disk = _page_layout(tmp_path)
+    colon = tmp_path / "a:b"
+    colon.mkdir()
+
+    with pytest.raises(InputValidationError) as raised:
+        page_mounts([("--also", colon)], base=workspace, visible=[workspace, toolkit])
+    assert raised.value.code == "PAGE_MOUNT_REFUSED"
+    assert "a colon" in str(raised.value)
+
+
+def test_page_mounts_cli_lists_the_configured_roots_and_the_extra_ones(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from snp_pipeline.project_config import main
+
+    workspace, toolkit, disk = _page_layout(tmp_path)
+    (disk / "baseline").mkdir()
+    config = workspace / "machine.yaml"
+    config.write_text(
+        "machine:\n  id: page\nroots:\n  source: source\n  results: results/second\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(workspace)
+    common = ["--config", str(config), "--visible", str(workspace), "--visible", str(toolkit)]
+
+    # The results root by default, and a further directory with --also.
+    assert main([*common, "--page-mounts", "--also", str(disk / "baseline")]) == 0
+    captured = capsys.readouterr()
+    assert captured.out.splitlines() == [
+        f"{disk / 'baseline'}\t{disk / 'baseline'}\tro",
+        f"{disk / 'runs' / 'second'}\t{disk / 'runs' / 'second'}\tro",
+    ]
+    assert captured.err == ""
+
+    # The roots asked for instead; one that is absent is a line of its own,
+    # and a note, not a failure.
+    assert main([*common, "--page-mounts", "--page-root", "source"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out.splitlines() == [f"{workspace / 'source'}\t-\tabsent"]
+    assert "roots.source" in captured.err
+
+    assert main([*common, "--page-mounts", "--reserve", str(disk)]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "PAGE_MOUNT_REFUSED" in captured.err
+
+
+def test_page_mount_options_belong_to_the_page_listing(tmp_path: Path, capsys) -> None:
+    from snp_pipeline.project_config import main
+
+    config = _container_config(tmp_path, "")
+
+    for options in (["--also", "x"], ["--visible", "x"], ["--page-root", "results"]):
+        with pytest.raises(SystemExit):
+            main(["--config", str(config), *options])
+        assert "--page-mounts" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        main(["--config", str(config), "--page-mounts", "--container-mounts"])
+    capsys.readouterr()
+
+
 # -- the vcfeval SDF a reference may declare ------------------------------------
 
 

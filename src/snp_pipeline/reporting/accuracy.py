@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from collections import defaultdict
 from math import isfinite, nan
 from statistics import mean, stdev
+from collections.abc import Mapping, Sequence
 from typing import Iterable
 
+from matplotlib import colors
 from matplotlib import pyplot as plt
+from matplotlib.patches import Rectangle
 from matplotlib.figure import Figure
 
 from snp_pipeline.benchmark.accuracy import AccuracyRecord, ordered_callers
@@ -71,6 +75,10 @@ ERROR_TYPE_COLORS = {
     "fp": "#EB6834",
 }
 METRICS = ("precision", "recall", "f1")
+# The stratum a stratified summary groups on: the run config's label for the
+# regions hap.py evaluated in (accuracy.tsv), or the hap.py stratum
+# (accuracy_by_stratum.tsv).
+STRATUM_KEYS = ("region_stratum", "stratum_id")
 
 
 def caller_color(caller: str) -> str:
@@ -355,11 +363,25 @@ def summarize_coverage_accuracy(
     return rows
 
 
+def _stratum_key(key: str) -> str:
+    if key not in STRATUM_KEYS:
+        raise ReportingError(
+            f"Unsupported stratum key: {key} (expected one of {', '.join(STRATUM_KEYS)})"
+        )
+    return key
+
+
 def summarize_stratified_accuracy(
     records: Iterable[AccuracyRecord],
     *,
     metric: str = "f1",
 ) -> list[dict[str, object]]:
+    """Per caller and ``region_stratum`` -- the run config's label for the
+    regions hap.py evaluated in -- the metric's mean and SD over the runs
+    given, as ``accuracy.tsv`` reports it. The hap.py strata of
+    ``accuracy_by_stratum.tsv`` are summarized by
+    `stratum_accuracy.stratum_summary_rows`, whose rows this module draws too.
+    """
     if metric not in (*METRICS, "genotype_concordance"):
         raise ReportingError(f"Unsupported stratification metric: {metric}")
     grouped: dict[tuple[str, str], list[float]] = defaultdict(list)
@@ -454,22 +476,160 @@ def plot_coverage_accuracy(
         return fig
 
 
+# How a stratification heatmap maps a value to a colour: the value itself on a
+# linear scale between vmin and vmax, or its error rate (1 - value) on a log
+# scale, where 0.99 and 0.985 differ as much as 0.90 and 0.85.
+HEATMAP_SCALE_LINEAR = "linear"
+HEATMAP_SCALE_ERROR_LOG = "error_log"
+HEATMAP_SCALES = (HEATMAP_SCALE_LINEAR, HEATMAP_SCALE_ERROR_LOG)
+# Inches per stratum row of a heatmap drawn with the strata along y.
+STRATUM_ROW_HEIGHT_INCHES = 0.3
+# The grey, hatched veil over a cell whose value is too uncertain to read.
+UNCERTAIN_CELL_FACE = (0.85, 0.85, 0.85, 0.75)
+UNCERTAIN_CELL_HATCH = "///"
+
+
+def error_rate_floor(values: Iterable[float | None]) -> float:
+    """The lower end of an error-rate (1 - value) log scale for ``values``:
+    the power of ten at or below the smallest positive error, never below
+    1e-4. A perfect value is drawn at it."""
+    errors = [1.0 - float(value) for value in values if value is not None and value < 1.0]
+    if not errors:
+        return 1e-4
+    floor = 10 ** math.floor(math.log10(min(errors)))
+    return max(1e-4, min(floor, 0.1))
+
+
+def linear_scale_floor(values: Iterable[float | None], *, step: float = 0.05) -> float:
+    """A data-driven lower end for a linear 0-1 scale: the smallest value
+    rounded down to ``step``."""
+    present = [float(value) for value in values if value is not None]
+    if not present:
+        return 0.0
+    return max(0.0, math.floor(min(present) / step) * step)
+
+
 def plot_stratification_heatmap(
     summary_rows: list[dict[str, object]],
     *,
     title: str,
+    key: str = "region_stratum",
+    strata_order: Sequence[str] | None = None,
+    strata_axis: str = "x",
+    stratum_labels: Mapping[str, str] | None = None,
+    vmin: float | None = None,
+    vmax: float | None = None,
+    cmap: str | None = None,
+    scale: str = HEATMAP_SCALE_LINEAR,
+    cell_labels: Mapping[tuple[str, str], str] | None = None,
+    uncertain: Iterable[tuple[str, str]] = (),
+    colorbar_label: str | None = None,
 ) -> Figure:
+    """The metric of stratified summary rows, one cell per caller and stratum.
+
+    The rows are `summarize_stratified_accuracy`'s (``key`` ``region_stratum``)
+    or `stratum_accuracy.stratum_summary_rows`' (``stratum_id``). The strata
+    are drawn in ``strata_order`` when given -- a ranking, say -- else by
+    name; along x (the default) or, for many of them, along y, one row each.
+    ``stratum_labels`` names them on the axis (with their size, say), by
+    default their ids.
+
+    The colour scale is the value between ``vmin`` and ``vmax`` (0 and 1 by
+    default; a value below vmin takes vmin's colour, and the colour bar says
+    where the scale starts), or with ``scale="error_log"`` the error rate
+    1 - value on a log scale from ``vmin`` (by default `error_rate_floor` of
+    the values) to ``vmax`` (1), where a perfect value takes vmin's colour.
+    ``cmap`` defaults to viridis, reversed on the error scale so that a good
+    value is bright on both. Each cell says its value, or ``cell_labels``'
+    text for it (with its counts, say); a cell of ``uncertain`` is veiled
+    grey and hatched. A cell with no value is left blank, and so is a
+    stratum of ``strata_order`` without a row.
+    """
     if not summary_rows:
         raise ReportingError("At least one stratification summary row is required.")
+    key = _stratum_key(key)
+    if strata_axis not in {"x", "y"}:
+        raise ReportingError(f"Unsupported strata axis: {strata_axis}")
+    if scale not in HEATMAP_SCALES:
+        raise ReportingError(
+            f"Unsupported heatmap scale: {scale} (expected one of {', '.join(HEATMAP_SCALES)})"
+        )
     callers = list(ordered_callers(str(row["caller"]) for row in summary_rows))
-    strata = sorted({str(row["region_stratum"]) for row in summary_rows})
+    # An ordered stratum the rows hold no value for is drawn as a blank row:
+    # a ranking lists a stratum without a variant, last, rather than drop it.
+    strata = (
+        list(dict.fromkeys(strata_order))
+        if strata_order is not None
+        else sorted({str(row[key]) for row in summary_rows})
+    )
     values_by_key = {
-        (str(row["caller"]), str(row["region_stratum"])): float(row["value_mean"])
+        (str(row["caller"]), str(row[key])): float(row["value_mean"])  # type: ignore[arg-type]
         for row in summary_rows
+        if row.get("value_mean") is not None
     }
+    names = [(stratum_labels or {}).get(stratum, stratum) for stratum in strata]
+    metric = str(summary_rows[0]["metric"]).replace("_", " ")
+    if scale == HEATMAP_SCALE_ERROR_LOG:
+        low = error_rate_floor(values_by_key.values()) if vmin is None else float(vmin)
+        high = 1.0 if vmax is None else float(vmax)
+        norm: colors.Normalize = colors.LogNorm(vmin=low, vmax=high, clip=True)
+        colormap = plt.get_cmap(cmap or "viridis_r")
+
+        def shade(value: float) -> float:
+            return min(max(1.0 - value, low), high)
+
+        label = colorbar_label or (
+            f"1 - {metric.upper() if metric == 'f1' else metric} (error rate, log scale; "
+            f"{low:g} or less at the floor)"
+        )
+    else:
+        low = 0.0 if vmin is None else float(vmin)
+        high = 1.0 if vmax is None else float(vmax)
+        norm = colors.Normalize(vmin=low, vmax=high, clip=True)
+        colormap = plt.get_cmap(cmap or "viridis")
+
+        def shade(value: float) -> float:
+            return value
+
+        label = colorbar_label or (
+            metric.upper()
+            + (f" (scale from {low:g}; lower values at its floor)" if low > 0 else "")
+        )
+    hatched = set(uncertain)
+    texts = {
+        cell: (cell_labels or {}).get(cell, f"{value:.3f}")
+        for cell, value in values_by_key.items()
+    }
+    longest = max((len(text) for text in texts.values()), default=5)
+    if strata_axis == "y":
+        rows_axis, columns_axis = strata, callers
+
+        def cell(row_item: str, column_item: str) -> tuple[str, str]:
+            return column_item, row_item
+
+        column_width = max(1.3, 0.075 * longest)
+        figsize = (
+            max(6.0, 2.5 + len(callers) * column_width),
+            max(2.5, 1.5 + len(strata) * STRATUM_ROW_HEIGHT_INCHES),
+        )
+    else:
+        rows_axis, columns_axis = callers, strata
+
+        def cell(row_item: str, column_item: str) -> tuple[str, str]:
+            return row_item, column_item
+
+        figsize = (
+            max(7.0, len(strata) * max(1.25, 0.075 * longest)),
+            max(3.0, len(callers) * 0.75),
+        )
     matrix = [
-        [values_by_key.get((caller, stratum), nan) for stratum in strata]
-        for caller in callers
+        [
+            shade(values_by_key[cell(row_item, column_item)])
+            if cell(row_item, column_item) in values_by_key
+            else nan
+            for column_item in columns_axis
+        ]
+        for row_item in rows_axis
     ]
     with plt.rc_context(
         {
@@ -480,27 +640,51 @@ def plot_stratification_heatmap(
             "savefig.dpi": 300,
         }
     ):
-        fig, axis = plt.subplots(
-            figsize=(max(7.0, len(strata) * 1.25), max(3.0, len(callers) * 0.75))
-        )
-        image = axis.imshow(matrix, vmin=0, vmax=1, cmap="viridis", aspect="auto")
-        axis.set_xticks(range(len(strata)), strata, rotation=35, ha="right")
-        axis.set_yticks(range(len(callers)), [caller_label(caller) for caller in callers])
-        for row_index, caller in enumerate(callers):
-            for column_index, stratum in enumerate(strata):
-                value = values_by_key.get((caller, stratum))
-                if value is not None:
-                    axis.text(
-                        column_index,
-                        row_index,
-                        f"{value:.3f}",
-                        ha="center",
-                        va="center",
-                        color="white" if value < 0.7 else "black",
+        fig, axis = plt.subplots(figsize=figsize)
+        image = axis.imshow(matrix, norm=norm, cmap=colormap, aspect="auto")
+        caller_names = [caller_label(caller) for caller in callers]
+        if strata_axis == "y":
+            axis.set_xticks(range(len(callers)), caller_names)
+            axis.set_yticks(range(len(strata)), names)
+            axis.set_ylabel("Stratum")
+        else:
+            axis.set_xticks(range(len(strata)), names, rotation=35, ha="right")
+            axis.set_yticks(range(len(callers)), caller_names)
+            axis.set_xlabel("Region stratum" if key == "region_stratum" else "Stratum")
+        for row_index, row_item in enumerate(rows_axis):
+            for column_index, column_item in enumerate(columns_axis):
+                key_of_cell = cell(row_item, column_item)
+                value = values_by_key.get(key_of_cell)
+                if value is None:
+                    continue
+                if key_of_cell in hatched:
+                    axis.add_patch(
+                        Rectangle(
+                            (column_index - 0.5, row_index - 0.5),
+                            1.0,
+                            1.0,
+                            facecolor=UNCERTAIN_CELL_FACE,
+                            hatch=UNCERTAIN_CELL_HATCH,
+                            edgecolor="#808080",
+                            linewidth=0.0,
+                        )
                     )
-        axis.set_xlabel("GIAB genomic stratum")
+                    text_color = "black"
+                else:
+                    red, green, blue, _alpha = colormap(norm(shade(value)))
+                    text_color = (
+                        "white" if 0.299 * red + 0.587 * green + 0.114 * blue < 0.5 else "black"
+                    )
+                axis.text(
+                    column_index,
+                    row_index,
+                    texts[key_of_cell],
+                    ha="center",
+                    va="center",
+                    color=text_color,
+                )
         axis.set_title(title)
-        fig.colorbar(image, ax=axis, label=str(summary_rows[0]["metric"]).upper())
+        fig.colorbar(image, ax=axis, label=label)
         fig.tight_layout()
         return fig
 

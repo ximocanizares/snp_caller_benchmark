@@ -1,12 +1,28 @@
+"""A consolidated manifest of the managed run bundles under a results root.
+
+The results root is the machine configuration's -- read from
+``<project root>/config/machine.local.yaml`` (or SNP_PIPELINE_CONFIG), not
+from the working directory -- or ``--results-dir``, relative to the project
+root. The walk follows a symlinked directory only into the results root's
+real tree or a declared data mount, and lists every other link under the
+manifest's ``skipped_links``; it enters each real directory once, keeps one
+deterministic path per run, and skips the heavy directories of
+PRUNED_DIRECTORY_NAMES (see `discover_run_dirs`).
+"""
+
 from __future__ import annotations
 
 import argparse
+import heapq
 import json
+import os
 import re
 import sys
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, NamedTuple
 
 import yaml
 
@@ -39,6 +55,14 @@ OUTPUT_ARTIFACTS = (
     "raw.g.vcf.gz",
     "raw.g.vcf.gz.tbi",
 )
+# Directories the run walk does not enter, by name: what the toolkit writes
+# under a results root that is large and never holds a run bundle. A run's
+# caller intermediates (`intermediate/`: pvc's per-sample psp files, a
+# population caller's GVCFs and GenomicsDB workspaces), the truth and
+# full-coverage query caches (`analysis_cache/`), and a downsampled run's query
+# caches (`cache/`). A population caller's `parts/` is walked: its partitions
+# keep run metadata of their own.
+PRUNED_DIRECTORY_NAMES = ("analysis_cache", "cache", "intermediate")
 MANAGED_CALLER_DEFAULTS: dict[str, dict[str, Any]] = {
     "params": {
         "model_type": None,
@@ -58,26 +82,51 @@ MANAGED_CALLER_DEFAULTS: dict[str, dict[str, Any]] = {
 }
 
 
+@dataclass(frozen=True)
+class SkippedLink:
+    """A symlinked directory the run walk did not follow: ``path`` is where
+    the link is, ``target`` where it really leads."""
+
+    path: Path
+    target: Path
+
+
+class RunDiscovery(NamedTuple):
+    run_dirs: list[Path]
+    skipped_links: list[SkippedLink]
+
+
 def build_run_manifest(
     project_root: Path,
     *,
     created_at: str | None = None,
     results_dir: Path | None = None,
+    allowed_roots: Sequence[Path] = (),
     trio: Trio = DEFAULT_TRIO,
 ) -> dict[str, Any]:
     """Build a consolidated manifest from per-run caller output bundles.
 
-    ``trio`` gives the family roles: its three samples are the manifest's
-    ``samples``, and a run of a sample outside it has no ``family_role``.
+    ``results_dir`` is the results root the runs are found under -- the
+    machine configuration's, which may be a symlink, or lie outside the
+    project -- and defaults to ``<project_root>/results``; a relative one is
+    the project's. Links are followed into it and into ``allowed_roots``
+    only (see `discover_run_dirs`); the others are listed in
+    ``skipped_links``. Every run is recorded by the path it is reached through
+    from there: relative to the project when that path lies inside it,
+    absolute otherwise. ``trio`` gives the family roles: its three samples are
+    the manifest's ``samples``, and a run of a sample outside it has no
+    ``family_role``.
     """
     root = project_root.resolve()
-    resolved_results_dir = (
-        (root / "results") if results_dir is None else _resolve_under_root(root, results_dir)
-    )
-    run_dirs = discover_run_dirs(root, results_dir=resolved_results_dir)
-    runs = [summarize_run_dir(root, run_dir, trio=trio) for run_dir in run_dirs]
+    search_root = _results_dir(root, results_dir)
+    discovery = discover_run_dirs(root, results_dir=search_root, allowed_roots=allowed_roots)
+    run_dirs = discovery.run_dirs
+    runs = [
+        summarize_run_dir(root, run_dir, trio=trio, results_dir=search_root)
+        for run_dir in run_dirs
+    ]
     experiments = _group_runs_by_experiment(runs)
-    canonical_tables = collect_canonical_tables(root)
+    canonical_tables = collect_canonical_tables(root, results_dir=search_root)
 
     status_counts: dict[str, int] = {}
     for run in runs:
@@ -100,34 +149,114 @@ def build_run_manifest(
         },
         "experiments": experiments,
         "canonical_tables": canonical_tables,
+        "skipped_links": [
+            {"path": _relative_path(root, link.path), "target": link.target.as_posix()}
+            for link in discovery.skipped_links
+        ],
     }
 
 
-def discover_run_dirs(project_root: Path, *, results_dir: Path | None = None) -> list[Path]:
-    """Find directories containing a managed caller bundle."""
+def discover_run_dirs(
+    project_root: Path,
+    *,
+    results_dir: Path | None = None,
+    allowed_roots: Sequence[Path] = (),
+) -> RunDiscovery:
+    """Find directories containing a managed caller bundle: ``run_metadata.json``
+    beside ``effective_config.yaml`` or ``exit_status.json``.
+
+    The results root may itself be a symlink -- to a data disk, say -- and is
+    taken for where it really is. Below it, a symlinked directory is followed
+    only when its real target lies under the results root's real path or under
+    one of ``allowed_roots`` (the machine configuration's data mounts, made
+    absolute against the project root): a link out of the tree -- up to the
+    project, onto another study's disk -- would otherwise make the walk read
+    whatever it points at. The links not followed are returned, so the
+    manifest can say what it did not look at.
+
+    Each real directory is entered once, so a link back up the tree ends
+    rather than loops. When several paths reach the same directory, the one
+    kept does not depend on the order the file system lists entries in: the
+    path with no symlink below the results root if there is one, else the
+    lexically first (comparing path components). Directories are visited in
+    that order -- link-free before linked, then lexically -- so the first path
+    that reaches a directory is that one, and so is each run's.
+
+    Directories named in PRUNED_DIRECTORY_NAMES are not entered: they are
+    large and never hold a run bundle.
+    """
     root = project_root.resolve()
-    search_root = root / "results" if results_dir is None else results_dir
-    if not search_root.exists():
-        return []
+    search_root = _results_dir(root, results_dir)
+    if not search_root.is_dir():
+        return RunDiscovery([], [])
+    real_roots = [Path(os.path.realpath(search_root))]
+    real_roots += [Path(os.path.realpath(_lexical(root, Path(path)))) for path in allowed_roots]
+
+    def allowed(target: Path) -> bool:
+        return any(target == real_root or real_root in target.parents for real_root in real_roots)
 
     run_dirs: list[Path] = []
-    for metadata_path in sorted(search_root.rglob("run_metadata.json")):
-        run_dir = metadata_path.parent
-        if (run_dir / "effective_config.yaml").is_file() or (run_dir / "exit_status.json").is_file():
-            run_dirs.append(run_dir)
-    return run_dirs
+    skipped: list[SkippedLink] = []
+    visited: set[tuple[int, int]] = set()
+    # (through a link?, path components): the order the walk takes directories in.
+    pending: list[tuple[bool, tuple[str, ...]]] = [(False, search_root.parts)]
+    while pending:
+        through_link, parts = heapq.heappop(pending)
+        directory = Path(*parts)
+        try:
+            status = os.stat(directory)
+            if (status.st_dev, status.st_ino) in visited:
+                continue
+            visited.add((status.st_dev, status.st_ino))
+            with os.scandir(directory) as listing:
+                entries = list(listing)
+        except OSError:
+            continue
+        files: set[str] = set()
+        for entry in entries:
+            try:
+                is_directory = entry.is_dir()
+                is_link = entry.is_symlink()
+            except OSError:
+                continue
+            if not is_directory:
+                files.add(entry.name)
+                continue
+            if entry.name in PRUNED_DIRECTORY_NAMES:
+                continue
+            child = directory / entry.name
+            if is_link:
+                target = Path(os.path.realpath(child))
+                if not allowed(target):
+                    skipped.append(SkippedLink(child, target))
+                    continue
+            heapq.heappush(pending, (through_link or is_link, child.parts))
+        if "run_metadata.json" in files and (
+            "effective_config.yaml" in files or "exit_status.json" in files
+        ):
+            run_dirs.append(directory)
+    return RunDiscovery(
+        sorted(run_dirs), sorted(skipped, key=lambda link: (link.path.parts, link.target))
+    )
 
 
 def summarize_run_dir(
-    project_root: Path, run_dir: Path, *, trio: Trio = DEFAULT_TRIO
+    project_root: Path,
+    run_dir: Path,
+    *,
+    trio: Trio = DEFAULT_TRIO,
+    results_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Summarize one managed caller output directory."""
+    """Summarize one managed caller output directory, found under ``results_dir``
+    (by default ``<project_root>/results``)."""
     root = project_root.resolve()
-    resolved_run_dir = _resolve_under_root(root, run_dir)
+    resolved_run_dir = _lexical(root, run_dir)
     metadata = _read_json(resolved_run_dir / "run_metadata.json")
     effective_config = _read_yaml_if_exists(resolved_run_dir / "effective_config.yaml")
     exit_status = _read_json_if_exists(resolved_run_dir / "exit_status.json") or {}
-    experiment_id, experiment_kind = infer_experiment(root, resolved_run_dir, metadata)
+    experiment_id, experiment_kind = infer_experiment(
+        root, resolved_run_dir, metadata, results_dir=results_dir
+    )
 
     caller_engine = _first_string(metadata, effective_config, ("caller",), ("run", "caller"))
     caller_args = _string_list(effective_config.get("caller_args"))
@@ -185,13 +314,23 @@ def infer_experiment(
     project_root: Path,
     run_dir: Path,
     metadata: dict[str, Any],
+    *,
+    results_dir: Path | None = None,
 ) -> tuple[str, str]:
-    rel_parts = Path(_relative_path(project_root, run_dir)).parts
-    if len(rel_parts) >= 3 and rel_parts[0] == "results" and rel_parts[1] == "repeatability":
-        return f"repeatability/{rel_parts[2]}", "repeatability"
+    """The experiment a run belongs to: the first directory of its path under
+    the results root (``results_dir``, by default ``<project_root>/results``),
+    or ``repeatability/<experiment>``; its run id when it lies outside it."""
+    root = Path(project_root).resolve()
+    search_root = _results_dir(root, results_dir)
+    try:
+        rel_parts = _lexical(root, run_dir).relative_to(search_root).parts
+    except ValueError:
+        rel_parts = ()
+    if len(rel_parts) >= 2 and rel_parts[0] == "repeatability":
+        return f"repeatability/{rel_parts[1]}", "repeatability"
 
-    if len(rel_parts) >= 2 and rel_parts[0] == "results":
-        experiment_id = rel_parts[1]
+    if len(rel_parts) >= 1:
+        experiment_id = rel_parts[0]
     else:
         run_id = metadata.get("run_id")
         experiment_id = run_id if isinstance(run_id, str) and run_id else "unknown"
@@ -299,8 +438,12 @@ def summarize_non_default_options(effective_config: dict[str, Any]) -> dict[str,
     return non_default
 
 
-def collect_canonical_tables(project_root: Path) -> dict[str, dict[str, Any]]:
-    tables_dir = project_root / "results" / "trio_benchmark" / "tables"
+def collect_canonical_tables(
+    project_root: Path, *, results_dir: Path | None = None
+) -> dict[str, dict[str, Any]]:
+    """The tables of ``<results>/trio_benchmark/tables``, ``results_dir`` being
+    the results root (by default ``<project_root>/results``)."""
+    tables_dir = _results_dir(Path(project_root), results_dir) / "trio_benchmark" / "tables"
     if not tables_dir.exists():
         return {}
 
@@ -383,9 +526,30 @@ def main(argv: Iterable[str] | None = None) -> int:
     )
     parser.add_argument("--project-root", type=Path, default=Path("."))
     parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help=(
+            "Machine configuration, whose results root the runs are found under "
+            "and whose data mounts links may lead into (default: "
+            "<project root>/config/machine.local.yaml, or SNP_PIPELINE_CONFIG)."
+        ),
+    )
+    parser.add_argument(
+        "--results-dir",
+        type=Path,
+        default=None,
+        help=(
+            "The results root to walk, instead of the machine configuration's; "
+            "relative to the project root. Without --config, only links into "
+            "it are followed."
+        ),
+    )
+    parser.add_argument(
         "--output",
         type=Path,
-        default=Path("results/trio_benchmark/run_manifest.json"),
+        default=None,
+        help="Where to write the manifest (default: <results root>/trio_benchmark/run_manifest.json).",
     )
     parser.add_argument(
         "--created-at",
@@ -396,11 +560,44 @@ def main(argv: Iterable[str] | None = None) -> int:
 
     try:
         project_root = args.project_root.resolve()
-        manifest = build_run_manifest(
-            project_root, created_at=args.created_at, trio=trio_from_arguments(args)
+        allowed_roots: list[Path] = []
+        results_dir = (
+            None if args.results_dir is None else _results_dir(project_root, args.results_dir)
         )
+        # An explicit --results-dir needs no machine configuration; one is
+        # read only when named, or when it is where the results root comes
+        # from -- the project's own, not the working directory's.
+        if args.config is not None or results_dir is None:
+            from snp_pipeline.project_config import (  # noqa: PLC0415
+                load_machine_config,
+                resolve_config_path,
+            )
+
+            machine = load_machine_config(
+                args.config if args.config is not None else resolve_config_path(project_root)
+            )
+            if results_dir is None:
+                results_dir = _results_dir(project_root, machine.results_root)
+            allowed_roots = [
+                _lexical(project_root, mount.root) for mount in machine.data_mounts.values()
+            ]
+        manifest = build_run_manifest(
+            project_root,
+            created_at=args.created_at,
+            results_dir=results_dir,
+            allowed_roots=allowed_roots,
+            trio=trio_from_arguments(args),
+        )
+        for link in manifest["skipped_links"]:
+            print(
+                f"WARNING: not following {link['path']} -> {link['target']}: its target "
+                "lies outside the results root and every declared data mount.",
+                file=sys.stderr,
+            )
         output = args.output
-        if not output.is_absolute():
+        if output is None:
+            output = results_dir / "trio_benchmark" / "run_manifest.json"
+        elif not output.is_absolute():
             output = project_root / output
         write_run_manifest(manifest, output)
     except PipelineError as exc:
@@ -607,29 +804,28 @@ def _read_yaml_if_exists(path: Path) -> dict[str, Any]:
     return payload
 
 
-def _resolve_under_root(project_root: Path, path: Path) -> Path:
-    candidate = path if path.is_absolute() else project_root / path
-    resolved = candidate.resolve()
-    try:
-        resolved.relative_to(project_root)
-    except ValueError as exc:
-        raise ComparisonError(
-            f"Path is outside the project root: {path}",
-            code="RUN_MANIFEST_PATH_OUTSIDE_ROOT",
-            context={"path": str(path), "project_root": str(project_root)},
-        ) from exc
-    return resolved
+def _lexical(project_root: Path, path: Path) -> Path:
+    """``path``, made absolute against the project root and normalized
+    without resolving a symlink: the path a run is reached through."""
+    candidate = Path(path) if Path(path).is_absolute() else Path(project_root) / path
+    return Path(os.path.normpath(candidate))
+
+
+def _results_dir(project_root: Path, results_dir: Path | None) -> Path:
+    """The results root to walk: ``results_dir``, or ``<project_root>/results``."""
+    return _lexical(project_root, Path("results") if results_dir is None else results_dir)
 
 
 def _relative_path(project_root: Path, path: Path) -> str:
+    """How the manifest records ``path``: relative to the project when the
+    path it is reached through lies inside it -- through a symlinked results
+    root, say -- and absolute when it does not."""
+    logical = _lexical(project_root, path)
+    root = Path(os.path.normpath(project_root))
     try:
-        return path.resolve().relative_to(project_root.resolve()).as_posix()
-    except ValueError as exc:
-        raise ComparisonError(
-            f"Path is outside the project root: {path}",
-            code="RUN_MANIFEST_PATH_OUTSIDE_ROOT",
-            context={"path": str(path), "project_root": str(project_root)},
-        ) from exc
+        return logical.relative_to(root).as_posix()
+    except ValueError:
+        return logical.as_posix()
 
 
 def _utc_now_iso() -> str:

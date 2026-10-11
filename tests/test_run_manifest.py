@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import signal
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -290,6 +293,7 @@ def test_run_manifest_takes_the_family_roles_from_the_trio_it_is_given(
 
     output = tmp_path / "manifest.json"
     arguments = ["--project-root", str(tmp_path), "--output", str(output)]
+    arguments += ["--results-dir", str(tmp_path / "results")]
     arguments += ["--created-at", "2026-06-16T00:00:00Z"]
     arguments += ["--child-sample-id", "HG005", "--father-sample-id", "HG006"]
     arguments += ["--mother-sample-id", "HG007"]
@@ -301,3 +305,381 @@ def test_run_manifest_takes_the_family_roles_from_the_trio_it_is_given(
         "HG003": {"family_role": "father"},
         "HG004": {"family_role": "mother"},
     }
+
+
+# -- a results root elsewhere, reached through a symlink ---------------------------
+
+
+def _symlinked_results(tmp_path: Path) -> tuple[Path, Path]:
+    """A study whose results/ holds only a link to a tree on another disk."""
+    study = tmp_path / "study"
+    disk = tmp_path / "disk" / "benchmark_results"
+    (study / "results").mkdir(parents=True)
+    disk.mkdir(parents=True)
+    (study / "results" / "on_disk").symlink_to(disk, target_is_directory=True)
+    return study, disk
+
+
+def test_runs_behind_a_symlinked_results_root_are_found(tmp_path: Path) -> None:
+    study, disk = _symlinked_results(tmp_path)
+    write_run_bundle(
+        disk,
+        Path("cohort_a/caller_one/SAMPLE1"),
+        run_id="cohort_a",
+        caller="caller_one",
+        sample_id="SAMPLE1",
+        reads_bam="source/SAMPLE1.bam",
+        intervals_bed="source/regions.bed",
+    )
+
+    manifest = build_run_manifest(
+        study, created_at="2026-06-16T00:00:00Z", results_dir=study / "results" / "on_disk"
+    )
+
+    assert manifest["summary"]["run_count"] == 1
+    (experiment,) = manifest["experiments"]
+    # The experiment is the first directory under the results root, not under
+    # the study's results/.
+    assert experiment["experiment_id"] == "cohort_a"
+    run = experiment["runs"][0]
+    # Recorded by the path the study reaches it through, not where the link
+    # resolves.
+    assert run["output_dir"] == "results/on_disk/cohort_a/caller_one/SAMPLE1"
+
+
+def _linked_run_outside_the_results_root(tmp_path: Path) -> Path:
+    """results/linked_run, a link to a run tree beside the results root."""
+    elsewhere = tmp_path / "elsewhere"
+    (tmp_path / "results").mkdir()
+    write_run_bundle(
+        elsewhere,
+        Path("caller_two/SAMPLE2"),
+        run_id="linked_run",
+        caller="caller_two",
+        sample_id="SAMPLE2",
+        reads_bam="source/SAMPLE2.bam",
+        intervals_bed="source/regions.bed",
+    )
+    (tmp_path / "results" / "linked_run").symlink_to(elsewhere, target_is_directory=True)
+    return elsewhere
+
+
+def test_a_link_whose_target_lies_outside_the_results_root_is_skipped_and_reported(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from snp_pipeline.benchmark.run_manifest import main
+
+    elsewhere = _linked_run_outside_the_results_root(tmp_path)
+
+    manifest = build_run_manifest(tmp_path, created_at="2026-06-16T00:00:00Z")
+
+    assert manifest["experiments"] == []
+    assert manifest["skipped_links"] == [
+        {"path": "results/linked_run", "target": str(elsewhere.resolve())}
+    ]
+
+    output = tmp_path / "manifest.json"
+    arguments = ["--project-root", str(tmp_path), "--results-dir", "results"]
+    assert main([*arguments, "--output", str(output)]) == 0
+    assert load_run_manifest(output)["skipped_links"] == manifest["skipped_links"]
+    warnings = [line for line in capsys.readouterr().err.splitlines() if "WARNING" in line]
+    assert len(warnings) == 1
+    assert "results/linked_run" in warnings[0]
+
+
+def test_a_link_whose_target_lies_under_an_allowed_root_is_followed(tmp_path: Path) -> None:
+    _linked_run_outside_the_results_root(tmp_path)
+
+    manifest = build_run_manifest(
+        tmp_path, created_at="2026-06-16T00:00:00Z", allowed_roots=[tmp_path / "elsewhere"]
+    )
+
+    assert [experiment["experiment_id"] for experiment in manifest["experiments"]] == [
+        "linked_run"
+    ]
+    assert manifest["experiments"][0]["runs"][0]["output_dir"] == (
+        "results/linked_run/caller_two/SAMPLE2"
+    )
+    assert manifest["skipped_links"] == []
+
+
+@contextmanager
+def _within_seconds(seconds: int) -> Iterator[None]:
+    """Fail, rather than hang, when the block runs longer than ``seconds``."""
+
+    def expire(_signum: int, _frame: object) -> None:
+        raise AssertionError(f"the walk did not end within {seconds} s")
+
+    previous = signal.signal(signal.SIGALRM, expire)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def _loop_run(tmp_path: Path) -> Path:
+    write_run_bundle(
+        tmp_path,
+        Path("results/loop_run/caller_one/SAMPLE1"),
+        run_id="loop_run",
+        caller="caller_one",
+        sample_id="SAMPLE1",
+        reads_bam="source/SAMPLE1.bam",
+        intervals_bed="source/regions.bed",
+    )
+    return tmp_path / "results"
+
+
+def test_a_link_from_a_run_back_up_to_the_results_root_is_walked_once(tmp_path: Path) -> None:
+    results = _loop_run(tmp_path)
+    # A walk that follows links without remembering where it has been never ends.
+    (results / "loop_run" / "caller_one" / "back").symlink_to(results, target_is_directory=True)
+
+    with _within_seconds(5):
+        manifest = build_run_manifest(tmp_path, created_at="2026-06-16T00:00:00Z")
+
+    assert manifest["summary"]["run_count"] == 1
+    assert manifest["experiments"][0]["runs"][0]["output_dir"] == (
+        "results/loop_run/caller_one/SAMPLE1"
+    )
+    assert manifest["skipped_links"] == []
+
+
+def test_a_link_from_the_results_root_to_itself_is_walked_once(tmp_path: Path) -> None:
+    results = _loop_run(tmp_path)
+    (results / "self").symlink_to(results, target_is_directory=True)
+
+    with _within_seconds(5):
+        manifest = build_run_manifest(tmp_path, created_at="2026-06-16T00:00:00Z")
+
+    assert manifest["summary"]["run_count"] == 1
+    assert manifest["experiments"][0]["runs"][0]["output_dir"] == (
+        "results/loop_run/caller_one/SAMPLE1"
+    )
+
+
+def test_a_bundle_without_an_effective_config_is_found(tmp_path: Path) -> None:
+    run_dir = tmp_path / "results" / "cohort_d" / "caller_one" / "SAMPLE1"
+    run_dir.mkdir(parents=True)
+    (run_dir / "run_metadata.json").write_text(
+        json.dumps({"run_id": "cohort_d", "caller": "caller_one", "sample_id": "SAMPLE1"}) + "\n",
+        encoding="utf-8",
+    )
+    (run_dir / "exit_status.json").write_text('{"success": true}\n', encoding="utf-8")
+
+    manifest = build_run_manifest(tmp_path, created_at="2026-06-16T00:00:00Z")
+
+    (run,) = manifest["experiments"][0]["runs"]
+    assert run["output_dir"] == "results/cohort_d/caller_one/SAMPLE1"
+    assert run["status"] == "success"
+
+
+def test_heavy_directories_without_run_bundles_are_not_walked(tmp_path: Path) -> None:
+    for run_dir in (
+        "results/cohort_e/caller_one/SAMPLE1",
+        # Bundle-shaped decoys: the walk must not enter these directories.
+        "results/cohort_e/caller_one/SAMPLE1/intermediate/decoy",
+        "results/analysis_cache/truth/decoy",
+        "results/coverage_5x.seed1/cache/decoy",
+    ):
+        write_run_bundle(
+            tmp_path,
+            Path(run_dir),
+            run_id="cohort_e",
+            caller="caller_one",
+            sample_id="SAMPLE1",
+            reads_bam="source/SAMPLE1.bam",
+            intervals_bed="source/regions.bed",
+        )
+
+    manifest = build_run_manifest(tmp_path, created_at="2026-06-16T00:00:00Z")
+
+    assert [
+        run["output_dir"] for experiment in manifest["experiments"] for run in experiment["runs"]
+    ] == ["results/cohort_e/caller_one/SAMPLE1"]
+
+
+def test_a_run_reached_through_links_and_directly_keeps_its_direct_path(tmp_path: Path) -> None:
+    results = tmp_path / "results"
+    write_run_bundle(
+        tmp_path,
+        Path("results/cohort_f/caller_one/SAMPLE1"),
+        run_id="cohort_f",
+        caller="caller_one",
+        sample_id="SAMPLE1",
+        reads_bam="source/SAMPLE1.bam",
+        intervals_bed="source/regions.bed",
+    )
+    # Both sort before or after the real directory; neither wins over it.
+    (results / "a_alias").symlink_to(results / "cohort_f", target_is_directory=True)
+    (results / "z_alias").symlink_to(results / "cohort_f", target_is_directory=True)
+
+    manifest = build_run_manifest(tmp_path, created_at="2026-06-16T00:00:00Z")
+
+    assert manifest["summary"]["run_count"] == 1
+    assert manifest["experiments"][0]["experiment_id"] == "cohort_f"
+    assert manifest["experiments"][0]["runs"][0]["output_dir"] == (
+        "results/cohort_f/caller_one/SAMPLE1"
+    )
+
+
+def test_a_run_reached_only_through_links_keeps_the_lexically_first(tmp_path: Path) -> None:
+    shared = tmp_path / "disk" / "shared"
+    write_run_bundle(
+        shared,
+        Path("caller_one/SAMPLE1"),
+        run_id="cohort_g",
+        caller="caller_one",
+        sample_id="SAMPLE1",
+        reads_bam="source/SAMPLE1.bam",
+        intervals_bed="source/regions.bed",
+    )
+    results = tmp_path / "results"
+    results.mkdir()
+    # Made in reverse order, so creation order does not decide either.
+    (results / "link_b").symlink_to(shared, target_is_directory=True)
+    (results / "link_a").symlink_to(shared, target_is_directory=True)
+
+    manifest = build_run_manifest(
+        tmp_path, created_at="2026-06-16T00:00:00Z", allowed_roots=[tmp_path / "disk"]
+    )
+
+    assert manifest["summary"]["run_count"] == 1
+    assert manifest["experiments"][0]["runs"][0]["output_dir"] == (
+        "results/link_a/caller_one/SAMPLE1"
+    )
+
+
+def test_a_relative_results_dir_is_relative_to_the_project_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from snp_pipeline.benchmark.run_manifest import main
+
+    study = tmp_path / "study"
+    write_run_bundle(
+        study,
+        Path("store/results/cohort_h/caller_one/SAMPLE1"),
+        run_id="cohort_h",
+        caller="caller_one",
+        sample_id="SAMPLE1",
+        reads_bam="source/SAMPLE1.bam",
+        intervals_bed="source/regions.bed",
+    )
+    elsewhere = tmp_path / "unrelated"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    arguments = ["--project-root", str(study), "--results-dir", "store/results"]
+    assert main([*arguments, "--created-at", "2026-06-16T00:00:00Z"]) == 0
+
+    manifest = load_run_manifest(study / "store/results/trio_benchmark/run_manifest.json")
+    assert manifest["experiments"][0]["runs"][0]["output_dir"] == (
+        "store/results/cohort_h/caller_one/SAMPLE1"
+    )
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_the_cli_without_config_reads_the_project_root_s_machine_configuration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its results root and data mounts both: a link onto a declared data
+    mount is followed."""
+    from snp_pipeline.benchmark.run_manifest import main
+
+    study = tmp_path / "study"
+    write_run_bundle(
+        tmp_path,
+        Path("disk/runs/caller_one/SAMPLE1"),
+        run_id="cohort_i",
+        caller="caller_one",
+        sample_id="SAMPLE1",
+        reads_bam="source/SAMPLE1.bam",
+        intervals_bed="source/regions.bed",
+    )
+    (study / "config").mkdir(parents=True)
+    (study / "run_store").mkdir()
+    (study / "run_store" / "cohort_i").symlink_to(
+        tmp_path / "disk" / "runs", target_is_directory=True
+    )
+    (study / "config" / "machine.local.yaml").write_text(
+        "machine:\n  id: manifest\n"
+        "roots:\n  source: source\n  data: data\n  results: run_store\n"
+        "container:\n  data_mounts:\n    disk:\n      root: ../disk\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("SNP_PIPELINE_CONFIG", raising=False)
+    elsewhere = tmp_path / "unrelated"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    assert main(["--project-root", str(study), "--created-at", "2026-06-16T00:00:00Z"]) == 0
+
+    manifest = load_run_manifest(study / "run_store/trio_benchmark/run_manifest.json")
+    assert manifest["experiments"][0]["experiment_id"] == "cohort_i"
+    assert manifest["experiments"][0]["runs"][0]["output_dir"] == (
+        "run_store/cohort_i/caller_one/SAMPLE1"
+    )
+    assert manifest["skipped_links"] == []
+
+
+def test_the_cli_reads_the_machine_configuration_s_results_root(tmp_path: Path) -> None:
+    from snp_pipeline.benchmark.run_manifest import main
+
+    study, disk = _symlinked_results(tmp_path)
+    write_run_bundle(
+        disk,
+        Path("cohort_b/caller_one/SAMPLE1"),
+        run_id="cohort_b",
+        caller="caller_one",
+        sample_id="SAMPLE1",
+        reads_bam="source/SAMPLE1.bam",
+        intervals_bed="source/regions.bed",
+    )
+    tables = disk / "trio_benchmark" / "tables"
+    tables.mkdir(parents=True)
+    (tables / "accuracy.tsv").write_text("schema_version\n", encoding="utf-8")
+    machine = tmp_path / "machine.yaml"
+    machine.write_text(
+        "machine:\n  id: manifest\n"
+        f"roots:\n  source: {tmp_path / 'src'}\n  data: {tmp_path / 'data'}\n"
+        f"  results: {study / 'results' / 'on_disk'}\n",
+        encoding="utf-8",
+    )
+
+    arguments = ["--project-root", str(study), "--config", str(machine)]
+    assert main([*arguments, "--created-at", "2026-06-16T00:00:00Z"]) == 0
+
+    # Written under the results root by default, where its tables are.
+    manifest = load_run_manifest(disk / "trio_benchmark" / "run_manifest.json")
+    assert [experiment["experiment_id"] for experiment in manifest["experiments"]] == [
+        "cohort_b"
+    ]
+    assert set(manifest["canonical_tables"]) == {"accuracy"}
+    assert manifest["canonical_tables"]["accuracy"]["path"] == (
+        "results/on_disk/trio_benchmark/tables/accuracy.tsv"
+    )
+
+
+def test_a_results_root_outside_the_study_is_recorded_by_its_absolute_path(
+    tmp_path: Path,
+) -> None:
+    study = tmp_path / "study"
+    study.mkdir()
+    results = tmp_path / "data_disk" / "results"
+    write_run_bundle(
+        results,
+        Path("cohort_c/caller_one/SAMPLE1"),
+        run_id="cohort_c",
+        caller="caller_one",
+        sample_id="SAMPLE1",
+        reads_bam="source/SAMPLE1.bam",
+        intervals_bed="source/regions.bed",
+    )
+
+    manifest = build_run_manifest(study, created_at="2026-06-16T00:00:00Z", results_dir=results)
+
+    run = manifest["experiments"][0]["runs"][0]
+    assert manifest["experiments"][0]["experiment_id"] == "cohort_c"
+    assert run["output_dir"] == f"{results}/cohort_c/caller_one/SAMPLE1"

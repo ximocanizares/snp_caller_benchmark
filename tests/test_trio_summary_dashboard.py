@@ -884,3 +884,18 @@ def test_the_runtime_panel_reads_the_samples_the_summary_recorded(tmp_path: Path
     assert sorted(row["duration_seconds"] for row in runtime) == [
         200.0 + offset for offset in range(len(CALLERS))
     ]
+
+
+def test_a_layout_without_a_full_coverage_arm_says_the_panel_has_no_runs(
+    tmp_path: Path,
+) -> None:
+    """A study whose runs are all downsampled records a layout without the
+    arm (results-layout-v3); the panel, which reads that arm's runs only,
+    says so and where each coverage's costs are, and no cell fails."""
+    from snp_pipeline.benchmark.run_paths import ResultsLayout
+
+    page = _runtime_page(tmp_path, ResultsLayout.without_full_coverage(), samples=())
+
+    shown = " ".join(_outside_accordions(_cell_html(cell)) for cell in session_cells(page))
+    assert "declares no full-coverage arm" in shown
+    assert "run_resources.tsv" in shown

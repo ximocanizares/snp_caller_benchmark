@@ -18,9 +18,13 @@ which every sample is then called over instead;
 `resolve_coverage_benchmark_plan` joins the two into the plan the runner
 executes: every path it names is the machine's or the layout's. Only the
 optional keys -- ``trio``, ``caller_settings``, ``calling_regions``,
-``alignment_preparation``, ``stratification_set``, the ``downsampled`` arm and
-``full_coverage.run_id`` -- may be left out, each with
-the meaning documented beside it; any other missing value is an error naming it.
+``alignment_preparation``, ``stratification_set``, the ``downsampled`` arm,
+the ``full_coverage`` arm and ``full_coverage.run_id`` -- may be left out, each
+with the meaning documented beside it; any other missing value is an error
+naming it. A run config without a ``full_coverage`` block (or with it null)
+has no full-coverage arm: its matrix is the downsampled arm alone, and its
+layout is `ResultsLayout.without_full_coverage`. One of the two arms is
+required.
 
 A ``stratification_set`` (`benchmark.stratification_set`) is resolved and
 checked against its pins by `attach_stratification`, which the hap.py runner
@@ -242,7 +246,10 @@ class CoverageBenchmarkConfig:
     @property
     def coverages(self) -> tuple[float, ...]:
         """Every coverage of the matrix, in the order its jobs run: the
-        downsampled ones as declared, then the full-coverage arm."""
+        downsampled ones as declared, then the full-coverage arm, when the run
+        config declares one."""
+        if self.layout.full_coverage is None:
+            return self.downsampled_coverages
         return (*self.downsampled_coverages, self.layout.full_coverage)
 
 
@@ -718,9 +725,19 @@ def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig
             stratification_set=_stratification_set(raw, path=path),
         )
     coverages, seeds = _downsampled_arm(raw, path=path)
-    layout = ResultsLayout.from_mapping(
-        _required(raw, "full_coverage", path=path), where=str(path)
-    )
+    # Optional: left out, or null, the study has no full-coverage arm and its
+    # matrix is the downsampled arm alone.
+    if raw.get("full_coverage") is None:
+        if not coverages:
+            raise _invalid(
+                path,
+                "full_coverage",
+                "is left out and downsampled declares no coverage, so the run config "
+                "measures nothing: declare a full_coverage arm, a downsampled arm, or both.",
+            )
+        layout = ResultsLayout.without_full_coverage()
+    else:
+        layout = ResultsLayout.from_mapping(raw["full_coverage"], where=str(path))
     outputs = _required(raw, "outputs", path=path)
     if not isinstance(outputs, dict):
         raise _invalid(path, "outputs", "must be a mapping of tables_directory and matrix.")
@@ -1164,6 +1181,13 @@ def check_full_coverage_cell(
 ) -> None:
     """The full-coverage cell a stage runs must be the layout's arm, or its runs
     would be filed where nothing reads the full-coverage arm."""
+    if not layout.has_full_coverage:
+        raise fail(
+            f"full_coverage.coverage is {coverage!r}, but the results layout "
+            "(results_layout) has no full-coverage arm: its run config declares no "
+            "full_coverage block. Declare the arm there, or name a run config that has one.",
+            "full_coverage.coverage",
+        )
     if not isinstance(coverage, (int, float)) or isinstance(coverage, bool) or (
         float(coverage) != layout.full_coverage
     ):
@@ -1227,8 +1251,8 @@ def check_tables_layout(config: CoverageBenchmarkConfig, results_root: Path) -> 
             raise
         if recorded != config.layout:
             raise InputValidationError(
-                f"{table} was built with the results layout {recorded.as_mapping()}, and "
-                f"its run config {config.path} now declares {config.layout.as_mapping()}. "
+                f"{table} was built with the results layout {recorded.describe()}, and "
+                f"its run config {config.path} now declares {config.layout.describe()}. "
                 "Rebuild the coverage tables with the config, or restore the config, "
                 "before reading or writing runs through it.",
                 code="RESULTS_LAYOUT_MISMATCH",

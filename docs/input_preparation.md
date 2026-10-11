@@ -124,7 +124,11 @@ the coverage benchmark runner is what uses them
    sample's own selectors keyed by sample id, and the `pins` file beside it.
    A selector is a `directory` of the index's paths (every stratum under it,
    by whole path components), an exact `id`, an `id_glob` (`fnmatch`,
-   case-sensitive), or a `directory` with an `id_glob`. A sample's strata are
+   case-sensitive), or a `directory` with an `id_glob`; any of them may add a
+   `group: <label>`, a sub-family the dashboards list what it selects under
+   (beside the family, the first directory of each stratum's path). A label
+   selects nothing and is not pinned: adding one changes no pin, in v1 and v2
+   alike. A sample's strata are
    the common ones and its own, in the index's order; another sample's are
    never applied to it. Every sample a run uses the set for must be listed
    (an empty list for one with only the common strata).

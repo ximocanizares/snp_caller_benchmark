@@ -16,7 +16,7 @@ def _():
     from snp_pipeline.benchmark.quality import load_quality_tsv
     from snp_pipeline.benchmark.quality_parquet import export_command, require_quality_tsv
     from snp_pipeline.benchmark.run_paths import RunPaths, recorded_results_layout
-    from snp_pipeline.errors import ComparisonError, InputValidationError
+    from snp_pipeline.errors import ComparisonError, InputValidationError, ReportingError
     from snp_pipeline.reporting.accuracy import (
         CALLER_LABELS,
         plot_accuracy_metrics,
@@ -86,6 +86,7 @@ def _():
         GENOTYPE_QUALITY_TABLE_COMMAND,
         InputValidationError,
         Path,
+        ReportingError,
         RunPaths,
         best_genotype_quality_thresholds,
         best_quality_thresholds,
@@ -227,7 +228,8 @@ def _(
     # VCFs is the behaviour being removed.
     genotype_histogram_path = genotype_quality_histogram_path(tables_root)
     false_negative_snps_path = tables_root / "false_negative_snps.tsv"
-    fixed_sample_id = os.environ.get("GIAB_SAMPLE_ID")
+    # An empty value clears it, as `VAR= launcher` does for one command.
+    fixed_sample_id = os.environ.get("GIAB_SAMPLE_ID") or None
     accuracy_records = (
         [
             record
@@ -322,6 +324,7 @@ def _(
         quality_records,
         results_layout,
         results_layout_problem,
+        tables_root,
     )
 
 
@@ -820,9 +823,10 @@ def _(
 @app.cell
 def _(mo):
     mo.md("""
-    ## GIAB genomic stratifications
+    ## Region strata
 
-    F1 by caller and evaluable GIAB stratum at the selected coverage.
+    F1 by caller and region stratum -- the run config's label for the regions
+    hap.py evaluated in (`accuracy.tsv`) -- at the selected coverage.
     """)
     return
 
@@ -851,7 +855,7 @@ def _(
         _first = _records[0]
         _figure = plot_stratification_heatmap(
             _rows,
-            title=f"{_first.sample_id} {_variant_type} F1 by GIAB stratum",
+            title=f"{_first.sample_id} {_variant_type} F1 by region stratum",
         )
         _metadata = {
             "figure_id": f"stratification_f1_{_variant_type.lower()}",
@@ -901,6 +905,806 @@ def _(
 
 
 @app.cell
+def _(ComparisonError, fixed_sample_id, report_callers, tables_root):
+    # hap.py's accuracy in each stratum of the run config's stratification
+    # set: a table of its own, written only when the run config names one.
+    from snp_pipeline.benchmark.accuracy_by_stratum import (
+        load_accuracy_by_stratum_tsv as _load_accuracy_by_stratum_tsv,
+        load_stratum_index_record as _load_stratum_index_record,
+    )
+    from snp_pipeline.reporting.stratum_accuracy import StratumIndex as _StratumIndex
+
+    stratum_table_path = tables_root / "accuracy_by_stratum.tsv"
+    stratum_records = []
+    stratum_table_problem = None
+    if not stratum_table_path.is_file():
+        stratum_table_problem = (
+            f"`{stratum_table_path}` is not there. `run_coverage_benchmarks.py` writes it "
+            "when the run config names a stratification set (`regions.stratification`, "
+            "or v1's `stratification_set`)."
+        )
+    else:
+        try:
+            stratum_records = [
+                record
+                for record in _load_accuracy_by_stratum_tsv(stratum_table_path)
+                if record.accuracy.caller in report_callers
+                and (fixed_sample_id is None or record.accuracy.sample_id == fixed_sample_id)
+            ]
+        except (ComparisonError, KeyError, ValueError, OSError) as _stratum_error:
+            stratum_table_problem = f"`{stratum_table_path}` could not be read: {_stratum_error}"
+    # Each stratum's path in its index and its selector's label, in the set's
+    # order, as the table's writer recorded them in its sidecar: what the
+    # strata are grouped and ordered by. A table written before has none, and
+    # the strata are grouped by their ids' leading letters instead.
+    stratum_index = _StratumIndex.from_record(_load_stratum_index_record(stratum_table_path))
+    return stratum_index, stratum_records, stratum_table_problem
+
+
+@app.cell
+def _(mo):
+    mo.md("""
+    ## Per-stratum accuracy
+
+    hap.py's accuracy in each stratum of the run config's stratification set
+    (`accuracy_by_stratum.tsv`): where, for which variant type and at which
+    coverage a caller loses against the others, and by how much. Pick a
+    **reference caller** to rank the strata by its deficit against the best
+    other caller and to see that deficit at every coverage. A set holds
+    dozens of strata, so they are ranked, found by text or by family (the
+    first directory of a stratum's file in its index, or the label its set
+    gives it), paged, and named with their truth variants. Each cell says the
+    counts its value rests on, and a cell whose 95% interval is too wide to
+    read is greyed. The lowest coverage is shown first: there the callers
+    differ most. Pick one stratum below to see it by coverage.
+    """)
+    return
+
+
+@app.cell
+def _(accuracy_records, mo, os, sample_selector, stratum_records):
+    from snp_pipeline.benchmark.accuracy import ordered_callers as _ordered_callers
+    from snp_pipeline.reporting.caller_labels import caller_label as _caller_label
+
+    # One reference caller for the per-stratum figures and the run cost
+    # ratios. None by default -- the page does not know which caller a study
+    # is about -- unless GIAB_REFERENCE_CALLER names one the tables have.
+    _callers = _ordered_callers(
+        [record.caller for record in accuracy_records]
+        + [record.accuracy.caller for record in stratum_records]
+    )
+    _reference = os.environ.get("GIAB_REFERENCE_CALLER") or None
+    reference_selector = mo.ui.dropdown(
+        options={"none": None, **{_caller_label(caller): caller for caller in _callers}},
+        value=_caller_label(_reference) if _reference in _callers else "none",
+        label="Reference caller",
+    )
+    # The per-stratum sections read one sample, the page's by default, or
+    # every sample's counts pooled.
+    pooled_samples_option = "trio (pooled counts)"
+    _samples = sorted({record.accuracy.sample_id for record in stratum_records})
+    _sample_options = list(
+        dict.fromkeys(
+            ([sample_selector.value] if sample_selector.value in _samples else []) + _samples
+        )
+    )
+    if len(_samples) > 1:
+        _sample_options.append(pooled_samples_option)
+    stratum_sample_choice = mo.ui.dropdown(
+        options=_sample_options or ["none"],
+        value=(_sample_options or ["none"])[0],
+        label="Samples",
+    )
+    mo.hstack([reference_selector, stratum_sample_choice], justify="start")
+    return pooled_samples_option, reference_selector, stratum_sample_choice
+
+
+@app.cell
+def _(pooled_samples_option, stratum_records, stratum_sample_choice):
+    from snp_pipeline.reporting.stratum_accuracy import pool_samples as _pool_samples
+
+    # The pooled view sums TP, FP and FN over the samples, for the strata
+    # every one of them has; a sample's own strata are shown per sample only.
+    stratum_samples_left_out = []
+    if stratum_sample_choice.value == pooled_samples_option:
+        stratum_view_samples = sorted({record.accuracy.sample_id for record in stratum_records})
+        sample_stratum_records, stratum_samples_left_out = _pool_samples(
+            stratum_records, stratum_view_samples, sample_id="trio"
+        )
+        stratum_view_label = "trio (pooled)"
+    else:
+        stratum_view_samples = [stratum_sample_choice.value]
+        sample_stratum_records = [
+            record
+            for record in stratum_records
+            if record.accuracy.sample_id == stratum_sample_choice.value
+        ]
+        stratum_view_label = str(stratum_sample_choice.value)
+    return (
+        sample_stratum_records,
+        stratum_samples_left_out,
+        stratum_view_label,
+        stratum_view_samples,
+    )
+
+
+@app.cell
+def _(mo, sample_stratum_records, stratum_index):
+    from snp_pipeline.reporting.stratum_accuracy import (
+        STRATUM_METRICS as _STRATUM_METRICS,
+    )
+
+    _types = [
+        variant_type
+        for variant_type in ("SNP", "INDEL")
+        if any(record.accuracy.variant_type == variant_type for record in sample_stratum_records)
+    ] or ["SNP"]
+    # Both types side by side by default, where the table has both.
+    stratum_both_types = "SNP + INDEL"
+    _type_options = ([stratum_both_types] if len(_types) == 2 else []) + _types
+    stratum_variant_type = mo.ui.dropdown(
+        options=_type_options, value=_type_options[0], label="Variant type"
+    )
+    stratum_rank_type = mo.ui.dropdown(
+        options=_types, value=_types[0], label="Ranked by (SNP + INDEL)"
+    )
+    _filters = [
+        mode
+        for mode in ("PASS", "ALL")
+        if any(record.accuracy.filter_mode == mode for record in sample_stratum_records)
+    ] or ["PASS"]
+    stratum_filter = mo.ui.dropdown(options=_filters, value=_filters[0], label="Filter mode")
+    _coverages = {
+        f"{coverage:g}x": coverage
+        for coverage in sorted({record.accuracy.coverage for record in sample_stratum_records})
+    } or {"none": 0.0}
+    # The lowest coverage first: there the callers differ most.
+    stratum_coverage = mo.ui.dropdown(
+        options=_coverages, value=list(_coverages)[0], label="Coverage (lowest by default)"
+    )
+    stratum_metric_choice = mo.ui.dropdown(
+        options={
+            {
+                "f1": "F1",
+                "recall": "Recall",
+                "precision": "Precision",
+                "genotype_concordance": "Genotype concordance",
+            }[metric]: metric
+            for metric in _STRATUM_METRICS
+        },
+        value="F1",
+        label="Metric",
+    )
+    stratum_order = mo.ui.dropdown(
+        options={
+            "worst caller first": "worst",
+            "largest caller difference first": "spread",
+            "reference's deficit first": "deficit",
+            "stratification set order": "set",
+            "name": "name",
+        },
+        value="worst caller first",
+        label="Order",
+    )
+    stratum_query = mo.ui.text(value="", placeholder="text in the id", label="Find")
+    _strata = sorted({record.stratum_id for record in sample_stratum_records})
+    _groups = sorted(
+        {stratum_index.group(stratum) for stratum in _strata}
+        | {stratum_index.family(stratum) for stratum in _strata}
+    )
+    stratum_group_choice = mo.ui.dropdown(
+        options={"all families": None, **{group: group for group in _groups}},
+        value="all families",
+        searchable=True,
+        label="Family",
+    )
+    stratum_min_denominator = mo.ui.number(
+        start=0, step=1, value=0, label="Fewest variants under the metric"
+    )
+    stratum_small_below = mo.ui.number(
+        start=0, step=10, value=100, label="Mark * below (variants)"
+    )
+    # Default 0.1: a recall of 0.9 rests on about 140 variants by then.
+    stratum_max_width = mo.ui.number(
+        start=0.0, stop=1.0, step=0.01, value=0.1, label="Grey cells whose 95% interval is wider than"
+    )
+    stratum_hide_complements = mo.ui.checkbox(value=True, label="Hide complements holding more than")
+    stratum_complement_share = mo.ui.number(
+        start=1, stop=100, step=1, value=50, label="% of the evaluated region's truth variants"
+    )
+    stratum_cell_counts = mo.ui.checkbox(value=True, label="Counts in cells")
+    stratum_per_page = mo.ui.number(start=5, stop=200, step=5, value=40, label="Strata per page")
+    stratum_page = mo.ui.number(start=1, step=1, value=1, label="Page")
+    mo.vstack(
+        [
+            mo.hstack(
+                [
+                    stratum_variant_type,
+                    stratum_rank_type,
+                    stratum_filter,
+                    stratum_coverage,
+                    stratum_metric_choice,
+                ],
+                justify="start",
+            ),
+            mo.hstack(
+                [stratum_order, stratum_query, stratum_group_choice],
+                justify="start",
+            ),
+            mo.hstack(
+                [
+                    stratum_min_denominator,
+                    stratum_small_below,
+                    stratum_max_width,
+                    stratum_cell_counts,
+                ],
+                justify="start",
+            ),
+            mo.hstack(
+                [
+                    stratum_hide_complements,
+                    stratum_complement_share,
+                    stratum_per_page,
+                    stratum_page,
+                ],
+                justify="start",
+            ),
+        ]
+    ) if sample_stratum_records else None
+    return (
+        stratum_both_types,
+        stratum_cell_counts,
+        stratum_complement_share,
+        stratum_coverage,
+        stratum_filter,
+        stratum_group_choice,
+        stratum_hide_complements,
+        stratum_max_width,
+        stratum_metric_choice,
+        stratum_min_denominator,
+        stratum_order,
+        stratum_page,
+        stratum_per_page,
+        stratum_query,
+        stratum_rank_type,
+        stratum_small_below,
+        stratum_variant_type,
+    )
+
+
+@app.cell
+def _(
+    accuracy_records,
+    figure_to_svg_bytes,
+    folded_table,
+    metadata_to_json_bytes,
+    mo,
+    plot_stratification_heatmap,
+    reference_selector,
+    rows_to_tsv_bytes,
+    sample_stratum_records,
+    stratum_both_types,
+    stratum_cell_counts,
+    stratum_complement_share,
+    stratum_coverage,
+    stratum_filter,
+    stratum_group_choice,
+    stratum_hide_complements,
+    stratum_index,
+    stratum_max_width,
+    stratum_metric_choice,
+    stratum_min_denominator,
+    stratum_order,
+    stratum_page,
+    stratum_per_page,
+    stratum_query,
+    stratum_rank_type,
+    stratum_records,
+    stratum_samples_left_out,
+    stratum_small_below,
+    stratum_table_problem,
+    stratum_variant_type,
+    stratum_view_label,
+    stratum_view_samples,
+):
+    from snp_pipeline.reporting.accuracy import (
+        HEATMAP_SCALE_ERROR_LOG as _HEATMAP_SCALE_ERROR_LOG,
+        error_rate_floor as _error_rate_floor,
+    )
+    from snp_pipeline.reporting.caller_labels import caller_label as _caller_label
+    from snp_pipeline.reporting.stratum_accuracy import (
+        STRATUM_ORDER_DEFICIT as _STRATUM_ORDER_DEFICIT,
+        STRATUM_ORDER_WORST as _STRATUM_ORDER_WORST,
+        aligned_ranking as _aligned_ranking,
+        combine_type_rankings as _combine_type_rankings,
+        evaluated_truth_variants as _evaluated_truth_variants,
+        paginate as _paginate,
+        rank_strata as _rank_strata,
+        stratum_count_rows as _stratum_count_rows,
+        stratum_heatmap as _stratum_heatmap,
+    )
+
+    ranked_strata = []
+    stratum_ranked_type = None
+    if stratum_table_problem is not None:
+        _stratum_view = mo.callout(mo.md(stratum_table_problem), kind="warn")
+    elif not sample_stratum_records:
+        _stratum_view = mo.md(
+            "_No per-stratum rows for this selection._"
+            if stratum_records
+            else "_The per-stratum table has no rows._"
+        )
+    else:
+        _metric = stratum_metric_choice.value
+        _coverage = stratum_coverage.value
+        _filter = stratum_filter.value
+        _reference = reference_selector.value
+        _order = stratum_order.value
+        _notes = []
+        if _order == _STRATUM_ORDER_DEFICIT and _reference is None:
+            _order = _STRATUM_ORDER_WORST
+            _notes.append(
+                "The reference's deficit needs a reference caller: ranked by the worst "
+                "caller instead."
+            )
+        _combined = stratum_variant_type.value == stratum_both_types
+        _types = ["SNP", "INDEL"] if _combined else [stratum_variant_type.value]
+        _primary = stratum_rank_type.value if _combined else _types[0]
+        _region_strata = sorted(
+            {record.accuracy.region_stratum for record in sample_stratum_records}
+        )
+        _share = (
+            float(stratum_complement_share.value or 100) / 100
+            if stratum_hide_complements.value
+            else None
+        )
+
+        def _rank(variant_type, hide):
+            return _rank_strata(
+                sample_stratum_records,
+                variant_type=variant_type,
+                filter_mode=_filter,
+                coverage=_coverage,
+                metric=_metric,
+                order=_order,
+                query=stratum_query.value,
+                group=stratum_group_choice.value,
+                index=stratum_index,
+                min_denominator=float(stratum_min_denominator.value or 0),
+                small_below=float(stratum_small_below.value or 0),
+                reference=_reference,
+                evaluated_truth_variants=_evaluated_truth_variants(
+                    accuracy_records,
+                    samples=stratum_view_samples,
+                    variant_type=variant_type,
+                    filter_mode=_filter,
+                    coverage=_coverage,
+                    region_strata=_region_strata,
+                ),
+                hide_share_above=hide,
+            )
+
+        _rankings = {_type: _rank(_type, _share) for _type in _types}
+        ranked_strata = _rankings[_primary]
+        stratum_ranked_type = _primary
+        _hidden = len(_rank(_primary, None)) - len(ranked_strata) if _share is not None else 0
+        _shown, _pages = _paginate(
+            ranked_strata,
+            page=int(stratum_page.value or 1),
+            per_page=int(stratum_per_page.value or 40),
+        )
+        _shown_ids = [str(row["stratum_id"]) for row in _shown]
+        _heatmaps = {
+            _type: _stratum_heatmap(
+                sample_stratum_records,
+                _shown if _type == _primary else _aligned_ranking(_rankings[_type], _shown_ids),
+                variant_type=_type,
+                filter_mode=_filter,
+                coverage=_coverage,
+                metric=_metric,
+                max_interval_width=float(stratum_max_width.value or 0) or None,
+                with_counts=bool(stratum_cell_counts.value),
+            )
+            for _type in _types
+        }
+        # One colour scale for every figure of the selection.
+        _floor = _error_rate_floor(
+            row["value_mean"] for _heatmap in _heatmaps.values() for row in _heatmap.rows
+        )
+        _panels = []
+        for _type, _heatmap in _heatmaps.items():
+            if not _heatmap.rows:
+                _panels.append(mo.md(f"_{_type}: no stratum shown has a value to draw._"))
+                continue
+            _title = (
+                f"{stratum_view_label} {_type} {stratum_metric_choice.selected_key} by "
+                f"stratum ({_coverage:g}x, {_filter})"
+            )
+            _figure = plot_stratification_heatmap(
+                _heatmap.rows,
+                title=_title,
+                key="stratum_id",
+                strata_order=_heatmap.strata,
+                strata_axis="y",
+                stratum_labels=_heatmap.labels,
+                scale=_HEATMAP_SCALE_ERROR_LOG,
+                vmin=_floor,
+                cell_labels=_heatmap.cell_labels,
+                uncertain=_heatmap.uncertain,
+            )
+            _stem = f"stratum_{_metric}_{_type.lower()}"
+            _metadata = {
+                "figure_id": _stem,
+                "table": "accuracy_by_stratum.tsv",
+                "samples": stratum_view_samples,
+                "variant_type": _type,
+                "ranked_by": _primary,
+                "filter_mode": _filter,
+                "coverage": _coverage,
+                "metric": _metric,
+                "colour_scale": f"1 - {_metric}, log, from {_floor:g}",
+                "order": _order,
+                "reference": _reference,
+                "query": stratum_query.value,
+                "family": stratum_group_choice.value,
+                "max_interval_width": stratum_max_width.value,
+                "strata_matching": len(ranked_strata),
+                "strata_shown": _heatmap.strata,
+                "uncertain_cells": sorted(list(cell) for cell in _heatmap.uncertain),
+                "data_rows": len(_heatmap.rows),
+            }
+            _panels.append(
+                mo.vstack(
+                    [
+                        _figure,
+                        mo.hstack(
+                            [
+                                mo.download(
+                                    data=lambda figure=_figure: figure_to_svg_bytes(figure),
+                                    filename=f"{_stem}.svg",
+                                    mimetype="image/svg+xml",
+                                    label="SVG",
+                                ),
+                                mo.download(
+                                    data=lambda rows=_heatmap.rows: rows_to_tsv_bytes(rows),
+                                    filename=f"{_stem}.tsv",
+                                    mimetype="text/tab-separated-values",
+                                    label="TSV",
+                                ),
+                                mo.download(
+                                    data=lambda metadata=_metadata: metadata_to_json_bytes(
+                                        metadata
+                                    ),
+                                    filename=f"{_stem}.json",
+                                    mimetype="application/json",
+                                    label="Metadata",
+                                ),
+                            ],
+                            justify="start",
+                        ),
+                    ]
+                )
+            )
+        _shown_set = set(_shown_ids)
+        _ranking_table = [
+            row
+            for row in (
+                _combine_type_rankings(_rankings, primary=_primary) if _combined else ranked_strata
+            )
+            if row["stratum_id"] in _shown_set
+        ]
+        _counts = [
+            row
+            for _type in _types
+            for row in _stratum_count_rows(
+                sample_stratum_records,
+                strata=_shown_ids,
+                variant_type=_type,
+                filter_mode=_filter,
+                coverage=_coverage,
+            )
+        ]
+        _regions = ", ".join(_region_strata)
+        if len(stratum_view_samples) > 1:
+            _notes.append(
+                f"Pooled over {', '.join(stratum_view_samples)}: TP, FP and FN summed per "
+                "caller, coverage and replicate, over the strata every sample has"
+                + (
+                    f"; {len(stratum_samples_left_out)} stratum(s) of single samples left "
+                    "out (pick a sample to see them)."
+                    if stratum_samples_left_out
+                    else "."
+                )
+            )
+        if _share is not None and not any(
+            row.get("truth_share") is not None for row in ranked_strata
+        ) and ranked_strata:
+            _notes.append(
+                "`accuracy.tsv` has no whole-region row for this selection, so no "
+                "complement could be told and none is hidden."
+            )
+        _note = mo.md(
+            f"Inside the evaluated regions ({_regions}), {stratum_view_label}. "
+            f"{len(ranked_strata)} strata match"
+            + (f" ({_hidden} complement(s) hidden)" if _hidden else "")
+            + f"; page {min(max(1, int(stratum_page.value or 1)), _pages)} of {_pages}, "
+            f"{len(_shown)} shown"
+            + (f", ranked by {_primary}" if _combined else "")
+            + (f", against {_caller_label(_reference)}" if _reference else "")
+            + ". Colour: the error rate 1 - metric on a log scale, so close values near 1 "
+            "differ visibly; each cell says its value"
+            + (" and the counts it rests on" if stratum_cell_counts.value else "")
+            + f". Grey and hatched: a 95% interval wider than {stratum_max_width.value}. "
+            f"\\* fewer than {stratum_small_below.value} variants under the metric. A "
+            "blank cell is a metric without a denominator for that caller: precision "
+            "without a call, recall without a truth variant, F1 without either. A caller "
+            "that calls nothing where there are truth variants has recall 0 and F1 0, "
+            "drawn, never blank."
+            + "".join(f"\n\n{note}" for note in _notes)
+        )
+        _stratum_view = mo.vstack(
+            [_note, mo.hstack(_panels, widths="equal") if _combined else _panels[0]]
+            + (
+                [folded_table("Stratum ranking", _ranking_table)]
+                if _ranking_table
+                else []
+            )
+            + ([folded_table("Stratum counts", _counts)] if _counts else [])
+        )
+    _stratum_view
+    return ranked_strata, stratum_ranked_type
+
+
+@app.cell
+def _(
+    figure_to_svg_bytes,
+    folded_table,
+    metadata_to_json_bytes,
+    mo,
+    ranked_strata,
+    reference_selector,
+    rows_to_tsv_bytes,
+    sample_stratum_records,
+    stratum_filter,
+    stratum_metric_choice,
+    stratum_page,
+    stratum_per_page,
+    stratum_ranked_type,
+    stratum_view_label,
+):
+    from snp_pipeline.reporting.caller_labels import caller_label as _caller_label
+    from snp_pipeline.reporting.stratum_accuracy import (
+        order_by_minimum_delta as _order_by_minimum_delta,
+        paginate as _paginate,
+        plot_reference_delta_heatmap as _plot_reference_delta_heatmap,
+        reference_delta_rows as _reference_delta_rows,
+    )
+
+    # The reference caller against the best other one, stratum by coverage:
+    # where it loses, and from which coverage on it stops losing.
+    _delta_view = None
+    if ranked_strata and reference_selector.value is None:
+        _delta_view = mo.md(
+            "_Pick a reference caller above to see, per stratum and coverage, its "
+            "difference from the best other caller._"
+        )
+    elif ranked_strata:
+        _reference = reference_selector.value
+        _rows = _reference_delta_rows(
+            sample_stratum_records,
+            reference=_reference,
+            strata=[str(row["stratum_id"]) for row in ranked_strata],
+            variant_type=stratum_ranked_type,
+            filter_mode=stratum_filter.value,
+            metric=stratum_metric_choice.value,
+        )
+        _order = _order_by_minimum_delta(_rows)
+        _shown, _pages = _paginate(
+            _order,
+            page=int(stratum_page.value or 1),
+            per_page=int(stratum_per_page.value or 40),
+        )
+        _shown_set = set(_shown)
+        _shown_rows = [row for row in _rows if row["stratum_id"] in _shown_set]
+        if not any(row["delta_vs_best_other"] is not None for row in _shown_rows):
+            _delta_view = mo.md(
+                f"_{_caller_label(_reference)} has no value beside another caller's in "
+                "the strata shown._"
+            )
+        else:
+            _figure = _plot_reference_delta_heatmap(
+                _shown_rows,
+                strata_order=_shown,
+                title=(
+                    f"{stratum_view_label} {stratum_ranked_type} "
+                    f"{stratum_metric_choice.selected_key}: {_caller_label(_reference)} minus "
+                    f"the best other caller ({stratum_filter.value})"
+                ),
+            )
+            _stem = f"stratum_reference_delta_{stratum_ranked_type.lower()}"
+            _metadata = {
+                "figure_id": _stem,
+                "table": "accuracy_by_stratum.tsv",
+                "reference": _reference,
+                "variant_type": stratum_ranked_type,
+                "filter_mode": stratum_filter.value,
+                "metric": stratum_metric_choice.value,
+                "order": "minimum delta over coverages first",
+                "strata_shown": _shown,
+                "data_rows": len(_shown_rows),
+            }
+            _delta_view = mo.vstack(
+                [
+                    mo.md(
+                        f"### {_caller_label(_reference)} against the best other caller, "
+                        "by coverage\n\nEach cell: the reference's value minus the best "
+                        "other caller's, red where it loses. Strata ranked by their worst "
+                        f"deficit over the coverages; page {min(max(1, int(stratum_page.value or 1)), _pages)} "
+                        f"of {_pages}."
+                    ),
+                    _figure,
+                    mo.hstack(
+                        [
+                            mo.download(
+                                data=lambda figure=_figure: figure_to_svg_bytes(figure),
+                                filename=f"{_stem}.svg",
+                                mimetype="image/svg+xml",
+                                label="SVG",
+                            ),
+                            mo.download(
+                                data=lambda rows=_shown_rows: rows_to_tsv_bytes(rows),
+                                filename=f"{_stem}.tsv",
+                                mimetype="text/tab-separated-values",
+                                label="TSV",
+                            ),
+                            mo.download(
+                                data=lambda metadata=_metadata: metadata_to_json_bytes(metadata),
+                                filename=f"{_stem}.json",
+                                mimetype="application/json",
+                                label="Metadata",
+                            ),
+                        ],
+                        justify="start",
+                    ),
+                    folded_table("Reference deficit by coverage", _shown_rows),
+                ]
+            )
+    _delta_view
+    return
+
+
+@app.cell
+def _(mo, ranked_strata):
+    _options = [str(row["stratum_id"]) for row in ranked_strata]
+    stratum_detail = mo.ui.dropdown(
+        options=_options,
+        value=_options[0] if _options else None,
+        searchable=True,
+        label="Stratum by coverage",
+    )
+    stratum_detail if _options else None
+    return (stratum_detail,)
+
+
+@app.cell
+def _(
+    coverage_x_scale,
+    figure_to_svg_bytes,
+    folded_table,
+    metadata_to_json_bytes,
+    mo,
+    plot_coverage_accuracy,
+    rows_to_tsv_bytes,
+    sample_stratum_records,
+    stratum_detail,
+    stratum_filter,
+    stratum_ranked_type,
+    stratum_view_label,
+    summarize_coverage_accuracy,
+):
+    from snp_pipeline.reporting.stratum_accuracy import (
+        stratum_count_rows as _detail_count_rows,
+        stratum_coverage_records as _stratum_coverage_records,
+    )
+
+    _detail_view = None
+    if stratum_detail.value is not None and sample_stratum_records and stratum_ranked_type:
+        _records = _stratum_coverage_records(
+            sample_stratum_records,
+            stratum_id=stratum_detail.value,
+            variant_type=stratum_ranked_type,
+            filter_mode=stratum_filter.value,
+        )
+        _panels = []
+        for _metric, _label in (
+            ("recall", "Recall"),
+            ("precision", "Precision"),
+            ("f1", "F1"),
+            ("genotype_concordance", "Genotype concordance"),
+        ):
+            # A run without a denominator for the metric has no value, not zero.
+            _defined = [record for record in _records if record.metric_or_none(_metric) is not None]
+            _rows = summarize_coverage_accuracy(_defined, metric=_metric)
+            if not _rows:
+                _panels.append(mo.md(f"_{_label}: no value in this stratum._"))
+                continue
+            _figure = plot_coverage_accuracy(
+                _rows,
+                title=(
+                    f"{stratum_detail.value}: {stratum_view_label} "
+                    f"{stratum_ranked_type} {_label} ({stratum_filter.value})"
+                ),
+                x_scale=coverage_x_scale.value,
+                y_min=None,
+                y_max=None,
+            )
+            _stem = f"stratum_coverage_{_metric}_{stratum_ranked_type.lower()}"
+            _metadata = {
+                "figure_id": _stem,
+                "table": "accuracy_by_stratum.tsv",
+                "stratum_id": stratum_detail.value,
+                "samples": stratum_view_label,
+                "variant_type": stratum_ranked_type,
+                "filter_mode": stratum_filter.value,
+                "metric": _metric,
+                "data_rows": len(_rows),
+            }
+            _panels.append(
+                mo.vstack(
+                    [
+                        _figure,
+                        mo.hstack(
+                            [
+                                mo.download(
+                                    data=lambda figure=_figure: figure_to_svg_bytes(figure),
+                                    filename=f"{_stem}.svg",
+                                    mimetype="image/svg+xml",
+                                    label="SVG",
+                                ),
+                                mo.download(
+                                    data=lambda rows=_rows: rows_to_tsv_bytes(rows),
+                                    filename=f"{_stem}.tsv",
+                                    mimetype="text/tab-separated-values",
+                                    label="TSV",
+                                ),
+                                mo.download(
+                                    data=lambda metadata=_metadata: metadata_to_json_bytes(
+                                        metadata
+                                    ),
+                                    filename=f"{_stem}.json",
+                                    mimetype="application/json",
+                                    label="Metadata",
+                                ),
+                            ],
+                            justify="start",
+                        ),
+                    ]
+                )
+            )
+        _counts = [
+            row
+            for _coverage in sorted({record.coverage for record in _records})
+            for row in _detail_count_rows(
+                sample_stratum_records,
+                strata=[stratum_detail.value],
+                variant_type=stratum_ranked_type,
+                filter_mode=stratum_filter.value,
+                coverage=_coverage,
+            )
+        ]
+        _detail_view = mo.vstack(
+            [
+                mo.md(f"### {stratum_detail.value} by coverage ({stratum_ranked_type})"),
+                mo.hstack(_panels[:2], widths="equal"),
+                mo.hstack(_panels[2:], widths="equal"),
+            ]
+            + ([folded_table("Stratum counts by coverage", _counts)] if _counts else [])
+        )
+    _detail_view
+    return
+
+
+@app.cell
 def _(CALLER_LABELS, mo):
     mo.md(f"""
     ---
@@ -921,7 +1725,7 @@ def _(CALLER_LABELS, mo):
 
 
 @app.cell
-def _(RunPaths, load_runtime_rows, results_layout, selected_records):
+def _(ReportingError, RunPaths, load_runtime_rows, results_layout, selected_records):
     # A run id is a label, not an address. `run_coverage_benchmarks` mints
     # `coverage_<sample>_<label>_seed<seed>` for the full-coverage arm but
     # writes that arm under the study's own run directory, so resolving the
@@ -931,6 +1735,8 @@ def _(RunPaths, load_runtime_rows, results_layout, selected_records):
     # records, exactly as the writer does.
     from snp_pipeline.project_config import results_root as _results_root
 
+    runtime_rows = []
+    runtime_problem = None
     if selected_records and results_layout is not None:
         _paths = RunPaths.for_record(
             selected_records[0],
@@ -947,10 +1753,12 @@ def _(RunPaths, load_runtime_rows, results_layout, selected_records):
                 "pop_var_caller_no_dust_no_baq",
             )
         }
-        runtime_rows = load_runtime_rows(_runtime_paths)
-    else:
-        runtime_rows = []
-    return (runtime_rows,)
+        try:
+            runtime_rows = load_runtime_rows(_runtime_paths)
+        except ReportingError as _runtime_error:
+            # One unreadable record costs this panel, not the page.
+            runtime_problem = f"[{_runtime_error.code}] {_runtime_error}"
+    return runtime_problem, runtime_rows
 
 
 @app.cell
@@ -962,10 +1770,18 @@ def _(
     plot_runtime_resources,
     results_layout_problem,
     rows_to_tsv_bytes,
+    runtime_problem,
     runtime_rows,
     selected_records,
 ):
-    if runtime_rows:
+    if runtime_problem is not None:
+        _runtime_view = mo.vstack(
+            [
+                mo.md("_The run metadata of this selection could not be read._"),
+                mo.callout(mo.md(runtime_problem), kind="warn"),
+            ]
+        )
+    elif runtime_rows:
         _first = selected_records[0]
         _runtime_figure = plot_runtime_resources(
             runtime_rows,
@@ -1025,6 +1841,218 @@ def _(
     else:
         _runtime_view = mo.md("_No run metadata found for this selection._")
     _runtime_view
+    return
+
+
+@app.cell
+def _(ComparisonError, fixed_sample_id, report_callers, tables_root):
+    # What every run of the coverage benchmark cost, as its own record says:
+    # written by run_coverage_benchmarks.py beside accuracy.tsv.
+    from snp_pipeline.benchmark.run_resources import (
+        RUN_RESOURCES_TABLE_NAME as _RUN_RESOURCES_TABLE_NAME,
+        load_run_resources_tsv as _load_run_resources_tsv,
+    )
+
+    run_resources_path = tables_root / _RUN_RESOURCES_TABLE_NAME
+    run_resource_rows = []
+    run_resources_problem = None
+    if not run_resources_path.is_file():
+        run_resources_problem = (
+            f"`{run_resources_path}` is not there. `run_coverage_benchmarks.py` writes it "
+            "beside `accuracy.tsv`, on every sitting of the run config."
+        )
+    else:
+        try:
+            run_resource_rows = [
+                row
+                for row in _load_run_resources_tsv(run_resources_path)
+                if row["caller"] in report_callers
+                and (fixed_sample_id is None or row["sample_id"] == fixed_sample_id)
+            ]
+        except (ComparisonError, KeyError, ValueError, OSError) as _resources_error:
+            run_resources_problem = f"`{run_resources_path}` could not be read: {_resources_error}"
+    return run_resource_rows, run_resources_problem
+
+
+@app.cell
+def _(mo):
+    mo.md("""
+    ### Run resources by coverage
+
+    What every run of the selected sample cost, by coverage, one line per
+    caller (the mean over replicates, with their SD), from
+    `run_resources.tsv`: each run's `run_metadata.json`, or the
+    `run_resources.json` a run made by hand left beside its VCF. CPU time
+    comes first -- wall time times the mean CPU use the run recorded; a run
+    that recorded none has no CPU time, never one inferred from its threads
+    -- then wall-clock time and peak resident memory. The legend gives each
+    caller's threads. Everything that keeps the runs from comparing (hosts,
+    threads, records of two kinds, missing measures, concurrent jobs) is
+    listed above the figure, with the notes the records carry; with a
+    reference caller, each caller's cost is also a ratio to the reference's.
+    Where a record names its stages, they are broken down below.
+    """)
+    return
+
+
+@app.cell
+def _(
+    coverage_x_scale,
+    figure_to_svg_bytes,
+    folded_table,
+    metadata_to_json_bytes,
+    mo,
+    reference_selector,
+    rows_to_tsv_bytes,
+    run_resource_rows,
+    run_resources_problem,
+    sample_selector,
+):
+    from snp_pipeline.reporting.caller_labels import caller_label as _caller_label
+    from snp_pipeline.reporting.run_resources import (
+        plot_run_resources_by_coverage as _plot_run_resources_by_coverage,
+        plot_stage_breakdown as _plot_stage_breakdown,
+        resource_caveats as _resource_caveats,
+        resource_ratio_rows as _resource_ratio_rows,
+        run_notes as _run_notes,
+        summarize_run_resources as _summarize_run_resources,
+        summarize_stage_seconds as _summarize_stage_seconds,
+    )
+
+    _rows = [row for row in run_resource_rows if row["sample_id"] == sample_selector.value]
+    if run_resources_problem is not None:
+        _resources_view = mo.callout(mo.md(run_resources_problem), kind="warn")
+    elif not _rows:
+        _resources_view = mo.md("_No run resources for this sample._")
+    else:
+        _summary = _summarize_run_resources(_rows)
+        _figure = _plot_run_resources_by_coverage(
+            _summary,
+            title=f"{sample_selector.value} caller resources by coverage",
+            x_scale=coverage_x_scale.value,
+        )
+        _caveats = _resource_caveats(_rows)
+        _notes = _run_notes(_rows)
+        _missing = sorted(
+            {
+                f"{row['caller']} {row['coverage']:g}x ({row['source']})"
+                for row in _rows
+                if row["duration_seconds"] is None
+            }
+        )
+        _metadata = {
+            "figure_id": "run_resources_by_coverage",
+            "table": "run_resources.tsv",
+            "sample_id": sample_selector.value,
+            "cpu_time": "duration_seconds * mean_cpu_percent / 100",
+            "memory_metric": "maximum_rss",
+            "hosts": sorted({row["host"] or "unknown" for row in _rows}),
+            "caveats": _caveats,
+            "data_rows": len(_summary),
+        }
+        _parts = []
+        if _caveats:
+            _parts.append(
+                mo.callout(
+                    mo.md(
+                        "**Before comparing these costs:**\n\n"
+                        + "\n".join(f"- {caveat}" for caveat in _caveats)
+                    ),
+                    kind="warn",
+                )
+            )
+        if _notes:
+            _parts.append(
+                mo.callout(
+                    mo.md(
+                        "**What the records say:**\n\n"
+                        + "\n".join(
+                            f"- {row['caller_label']} ({row['runs']} run"
+                            f"{'' if row['runs'] == 1 else 's'}): {row['note']}"
+                            for row in _notes
+                        )
+                    ),
+                    kind="neutral",
+                )
+            )
+        if _missing:
+            _parts.append(
+                mo.callout(
+                    mo.md(
+                        "Runs without a recorded wall time, left out of the means: "
+                        + ", ".join(_missing)
+                    ),
+                    kind="neutral",
+                )
+            )
+        _parts += [
+            _figure,
+            mo.hstack(
+                [
+                    mo.download(
+                        data=lambda figure=_figure: figure_to_svg_bytes(figure),
+                        filename="run_resources_by_coverage.svg",
+                        mimetype="image/svg+xml",
+                        label="SVG",
+                    ),
+                    mo.download(
+                        data=lambda rows=_summary: rows_to_tsv_bytes(rows),
+                        filename="run_resources_by_coverage.tsv",
+                        mimetype="text/tab-separated-values",
+                        label="TSV",
+                    ),
+                    mo.download(
+                        data=lambda metadata=_metadata: metadata_to_json_bytes(metadata),
+                        filename="run_resources_by_coverage.json",
+                        mimetype="application/json",
+                        label="Metadata",
+                    ),
+                ],
+                justify="start",
+            ),
+            folded_table("Run resources by coverage", _summary),
+        ]
+        if reference_selector.value is not None:
+            _ratios = _resource_ratio_rows(_summary, reference=reference_selector.value)
+            _parts.append(
+                folded_table(
+                    f"Cost relative to {_caller_label(reference_selector.value)}", _ratios
+                )
+                if _ratios
+                else mo.md("_No other caller to compare with the reference._")
+            )
+        _stages = _summarize_stage_seconds(_rows)
+        if _stages:
+            _stage_figure = _plot_stage_breakdown(
+                _stages, title=f"{sample_selector.value} caller stages by coverage"
+            )
+            _parts += [
+                _stage_figure,
+                mo.download(
+                    data=lambda rows=_stages: rows_to_tsv_bytes(rows),
+                    filename="run_resource_stages.tsv",
+                    mimetype="text/tab-separated-values",
+                    label="TSV",
+                ),
+                folded_table("Caller stages by coverage", _stages),
+            ]
+        _parts.append(
+            folded_table(
+                "Run resources per run",
+                [
+                    {
+                        **row,
+                        "caller_stages": "; ".join(
+                            f"{stage['name']}={stage['seconds']:g}s"
+                            for stage in row["caller_stages"]
+                        ),
+                    }
+                    for row in _rows
+                ],
+            )
+        )
+        _resources_view = mo.vstack(_parts)
+    _resources_view
     return
 
 

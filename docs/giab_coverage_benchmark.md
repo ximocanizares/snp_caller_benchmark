@@ -40,9 +40,9 @@ From the study's run config, made from the toolkit's
 [below](#run-config-schemas-v1-and-v2)): the dataset, samples, callers, the
 `region_stratum` label, the downsampled coverages and seeds, the
 full-coverage arm's layout (`full_coverage`: its nominal coverage and seed,
-`run_directory`, `query_cache_directory`, and `run_id`), and the outputs
-(`tables_directory`, under the results root, and `matrix`, beside the run
-config). The trio dashboards read `<results>/trio_benchmark/tables/`, so a
+`run_directory`, `query_cache_directory`, and `run_id`; optional, below),
+and the outputs (`tables_directory`, under the results root, and `matrix`,
+beside the run config). The trio dashboards read `<results>/trio_benchmark/tables/`, so a
 study whose tables they should show sets `tables_directory:
 trio_benchmark/tables`.
 
@@ -346,6 +346,7 @@ then rebuilds every table from all of them:
 | `caller_overlap.tsv` | calls shared between callers |
 | `coverage_benchmark_run_history.tsv`, `coverage_benchmark_run_summary.json` | what each invocation did |
 | `accuracy_by_stratum.tsv` | only with a stratification set (`regions.stratification`, or v1's `stratification_set`): hap.py's `ALL` and `PASS` rows per stratum, from its `extended.csv` ([below](#per-stratum-accuracy)) |
+| `run_resources.tsv` | what each selected run cost -- wall time, peak RSS, mean CPU, CPU hours, declared threads, concurrent jobs, host, stages and parameter source -- from its `run_metadata.json`, or the `run_resources.json` of a run made by hand; rewritten on every sitting, `--skip-accuracy` too ([below](#run-resources)) |
 | `detail/<draw set>/accuracy_detail.tsv`, `detail/<draw set>/accuracy_cells/`, `detail/<draw set>/quality/`, `detail/<draw set>/regions/` | only with a v2 `regions.detail`: hap.py's counts, per cell and summed, the quality rows and the regions of each detail draw ([below](#detail-draws-tier-2)) |
 | `detail/<draw set>/accuracy_detail_estimates.tsv`, `detail/<draw set>/detail_draw_spread.tsv` | with `regions.detail`: each draw's weighted estimates with bootstrap intervals, and their spread across the draws ([below](#weighted-estimates-and-their-intervals)) |
 | `detail/<draw set>/accuracy_detail_census.tsv`, `detail/<draw set>/census_cells/`, `detail/<draw set>/census_regions.parquet` | with `regions.detail_census: true`: the census pseudo-draw, every cell of the frame, summed, per cell, and its cells ([below](#the-census-pseudo-draw)) |
@@ -700,6 +701,29 @@ hap.py summary and rewrites the tables byte for byte, then rebuild the
 caller-version comparison and the trio summary tables so their sidecars carry
 it too.
 
+**A study without a full-coverage arm** -- callers compared on downsampled
+alignments only -- leaves the `full_coverage` block out (or writes it
+`null`), in v1 and v2 alike. Its matrix is the downsampled arm alone, so a
+sitting with no `--coverage` runs every downsampled coverage and no other;
+one of the two arms is required (`COVERAGE_BENCHMARK_CONFIG_INVALID`). The
+sidecars record the layout as `{"schema_version": "results-layout-v3",
+"full_coverage": null}`, which every reader takes to mean that no coverage
+is the full one: the runs are found where downsampled runs are, and the
+runner claims no query cache directory. The new schema version is what
+keeps readers older than this toolkit safe: they accept v1 and v2 alone, so
+they refuse such a layout by its version rather than misread the null.
+Readers accept v1, v2 and v3, a v3 record that carries an arm reading as
+v2 does, and a v2 record with `full_coverage: null`, as development builds
+wrote it, reading as v3. What needs the arm refuses such a
+layout by name: the HipSTR and SSR run configs that name it as their
+`results_layout`, and anything asking the layout for the arm's directory or
+run ids (`RESULTS_LAYOUT_NO_FULL_COVERAGE`). The trio summary's runtime
+panel, which reads the full-coverage runs only, says so; the per-sample
+page's run resources panel shows every coverage
+([below](#run-resources)). A run config that has the block is unchanged:
+its tables and sidecars, the `results-layout-v2` record included, are byte
+for byte what they were.
+
 ### Per-stratum accuracy
 
 When the run config names a stratification set (`regions.stratification`, or v1's `stratification_set`), every hap.py run is given
@@ -775,7 +799,12 @@ fragment, and rebuilt when its `extended.csv` or its record changes, when
 the set's name or pins or the sample's strata change, or with
 `--force-accuracy`. `--skip-accuracy` skips the table too. The sidecar
 records the set's name, source and pins sha256, and a sha256 of each
-sample's strata.
+sample's strata; and, under `stratum_index`, every stratum of the set in the
+pins' order as `{"stratum_id", "path", "group"}` -- its file's path in the
+index, whose first directory is its family on the pages, and the `group:`
+label its selector gave it, or null. The table's columns and bytes do not
+change; a sidecar written before `stratum_index` lacks it, and the pages fall
+back to grouping strata by their ids' leading letters.
 
 A build of the table that fails after that check removes the table and its
 sidecar, which would otherwise describe other runs. A run config without a
@@ -785,7 +814,8 @@ changes with a set: `accuracy.tsv` is byte for byte the one a run without it
 writes, given the same `summary.csv`, and hap.py's `summary.csv` is itself
 the same with `--stratification` and without -- checked byte for byte on a
 synthetic run with hap.py v0.3.12 (`tests/fixtures/happy_stratified_edge`),
-not on whole-genome data. The dashboards do not read the new table yet.
+not on whole-genome data. The per-sample trio page draws it
+([dashboards.md](dashboards.md#per-stratum-accuracy-and-run-resources)).
 
 **Not measured yet.** The cost of about a hundred whole-genome strata:
 hap.py's time and peak memory per job with them (for about a hundred GIAB
@@ -793,6 +823,85 @@ v3.3 strata, about 1 GB of gzipped BEDs per sample, which every job reads) at
 the planned `--jobs`; the size of each
 `extended.csv`; and the size of hap.py's annotated output VCF, whose `Regions`
 INFO lists every stratum a record lies in.
+
+### Run resources
+
+Every sitting -- with `--skip-accuracy` too: it reads a few small files --
+rewrites `run_resources.tsv` (`run-resources-v1`, `benchmark/run_resources.py`):
+one row per selected run, in the accuracy table's order, from the record in
+the run's directory -- the directory its query VCF is in
+(`<coverage run>/<caller>/<sample>/`, or the full-coverage arm's
+`<run_directory>/<caller>/<sample>/`). Its sidecar names the records read and
+the results layout. A table that cannot be written (or an input that cannot
+be fingerprinted) is a `WARNING` on stderr, and the stale table and sidecar
+are removed; the sitting goes on.
+
+| Column | Content |
+| --- | --- |
+| `run_id`, `caller`, `sample_id`, `coverage`, `replicate`, `seed` | the run, as `accuracy.tsv` names it |
+| `source` | the record read: `run_metadata.json`, `run_resources.json`, or `none` |
+| `missing_fields` | which of `duration_seconds`, `max_rss_mb`, `mean_cpu_percent`, `declared_threads`, `host` the row lacks -- all five for `none` |
+| `host` | the machine (`run_metadata.json`'s `host.hostname`; runs made before it was recorded have none) |
+| `duration_seconds`, `max_rss_mb`, `mean_cpu_percent` | wall time (seconds), peak resident memory (MiB), mean CPU use (100 per busy core) |
+| `cpu_hours` | wall hours times `mean_cpu_percent / 100`, when both are known; never inferred from the threads |
+| `declared_threads` | the threads the run was given |
+| `concurrent_jobs` | the jobs on the machine when the run started, itself included: a managed run's `caller_slot.admitted_beside.count` + 1, or a hand record's `concurrent_jobs` |
+| `caller_stages` | each completed stage's seconds, `[{"name", "seconds"}]` as compact JSON (pop_var_caller's `generate-psps`, `estimate-parameters`, `call-from-psps`; or a hand record's `stages`) |
+| `caller_parameters_source`, `caller_parameters_sha256` | where pop_var_caller's numbers came from (`defaults`, `fit` or `file`) and the file's sha256 |
+| `note` | what was ignored, invalid, failed or unreadable, and a hand record's own note |
+| `run_dir` | the run's directory, relative to the results root |
+
+Nothing is required: a run without a record, an unreadable record or one
+without some field is a row with those values empty that says so -- never a
+refusal. A value is used when it is a finite, non-negative number (a whole
+number of at least 1 for threads and jobs) or a non-blank string; a
+boolean, NaN, infinity, a negative number, a number written as text or a
+blank string is read as missing and named in `note` (`invalid
+duration_seconds: -5`). A null is "not measured": missing, with no note. A
+stage with a non-zero `exit_code` failed: it is left out of `caller_stages`
+and named in the note. An unreadable `run_metadata.json` (not JSON, or not an
+object) is noted, and a valid `run_resources.json` beside it is read instead.
+
+A run made outside the managed runner -- by hand, with `/usr/bin/time`, say --
+records itself in a file of its own, beside the VCF the benchmark reads:
+`<run directory>/run_resources.json`, a JSON object whose keys are all
+optional (`run-resources-input-v1`). Without `duration_seconds` the run has no
+wall time, and no CPU-hours: the pages leave it out of their means and say
+so.
+
+```json
+{
+  "schema_version": "run-resources-input-v1",
+  "duration_seconds": 5400,
+  "max_rss_mb": 30720,
+  "mean_cpu_percent": 1450,
+  "threads": 16,
+  "concurrent_jobs": 1,
+  "host": "<machine name>",
+  "stages": [
+    {"name": "generate-psps", "seconds": 4200},
+    {"name": "call-from-psps", "seconds": 1100, "exit_code": 0}
+  ],
+  "note": "run by hand with /usr/bin/time -v"
+}
+```
+
+`duration_seconds` (seconds), `max_rss_mb` (MiB: 1024 x 1024 bytes) and
+`mean_cpu_percent` are numbers (null when not measured), `threads` and
+`concurrent_jobs` whole numbers, `host` and `note` strings, `stages` a list of
+`{name, seconds[, exit_code]}`. From GNU `/usr/bin/time -v`:
+
+| `/usr/bin/time -v` prints | key |
+| --- | --- |
+| `Elapsed (wall clock) time (h:mm:ss or m:ss)` | `duration_seconds`, converted to seconds |
+| `Maximum resident set size (kbytes)` | `max_rss_mb` = kbytes / 1024 |
+| `Percent of CPU this job got` | `mean_cpu_percent`, without the `%` |
+
+Name a stage as the managed runner does -- for pop_var_caller
+`generate-psps`, `estimate-parameters` and `call-from-psps`, the names
+`run_pop_var_caller.sh` records -- so it stacks beside the managed runs'
+stages. An unknown key is ignored and named in the note. A `run_metadata.json`
+in the same directory wins, and the note says the hand record was not read.
 
 ### Detail draws (tier 2)
 
@@ -1456,6 +1565,27 @@ podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build
   --manifest results/trio_benchmark/run_manifest.json \
   --output results/trio_benchmark/tables/runtime.tsv
 ```
+
+`build_run_manifest.py` walks the machine configuration's results root
+(`roots.results`). The configuration is `<project root>/config/machine.local.yaml`
+(or `SNP_PIPELINE_CONFIG`), whatever the working directory; `--config` names
+another, and `--results-dir`, relative to `--project-root`, another root
+(without `--config`, no configuration is read). The results root may itself be
+a link to a data disk. Below it a symlinked directory is followed only when its
+real target lies under the results root's real path or under one of the
+configuration's `container.data_mounts` roots; any other link is not followed,
+is listed in the manifest's `skipped_links` (`path`, `target`) and draws a
+`WARNING` on stderr. Each real directory is entered once, so a link back up
+the tree does not loop, and a run reached by several paths keeps the one with
+no link below the results root, else the lexically first. Directories named
+`intermediate`, `analysis_cache` or `cache` (caller intermediates and query
+and truth caches: large, never a run bundle) are not entered. A run's
+experiment is the first directory of its path under that root
+(`repeatability/<experiment>` under `repeatability/`), and every path is
+recorded as it is reached from the study: relative to it when that path lies
+inside it, through a link or not, absolute otherwise. Without `--output` the
+manifest is written to `<results root>/trio_benchmark/run_manifest.json`, and
+its canonical tables are those of `<results root>/trio_benchmark/tables/`.
 
 To have `run_manifest.json` list `runtime.tsv` among its canonical tables, run
 `build_run_manifest.py` once more after the runtime table. Its `samples` and

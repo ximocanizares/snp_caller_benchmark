@@ -127,7 +127,8 @@ def test_a_config_that_is_not_there_is_named(tmp_path: Path) -> None:
         "samples",
         "callers",
         "region_stratum",
-        "full_coverage",
+        # Not full_coverage, which is optional: without it there is no
+        # full-coverage arm (test_coverage_benchmark_without_full_coverage.py).
         "outputs",
         "downsampled.coverages",
         "downsampled.seeds",

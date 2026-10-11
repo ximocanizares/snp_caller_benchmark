@@ -43,6 +43,7 @@ class TrioDashboardLauncherTest(unittest.TestCase):
             log.touch()
 
             env = dict(os.environ)
+            env.pop("SNP_PIPELINE_DASHBOARD_CONFIG", None)
             env.update(environment)
             env["PODMAN_ARGS_LOG"] = str(log)
             env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
@@ -145,11 +146,12 @@ class TrioDashboardLauncherTest(unittest.TestCase):
 
     def test_both_pages_get_the_variables_they_read(self) -> None:
         # The pages read their tables root from GIAB_TRIO_BENCHMARK_ROOT, and
-        # the per-sample page its sample from GIAB_SAMPLE_ID. A container sees
+        # the per-sample page its sample from GIAB_SAMPLE_ID and its reference
+        # caller from GIAB_REFERENCE_CALLER. A container sees
         # none of the host's environment, so each one that is set is passed
         # on, to both containers, and nothing else is.
         with patch.dict(os.environ):
-            for name in ("GIAB_TRIO_BENCHMARK_ROOT", "GIAB_SAMPLE_ID"):
+            for name in ("GIAB_TRIO_BENCHMARK_ROOT", "GIAB_SAMPLE_ID", "GIAB_REFERENCE_CALLER"):
                 os.environ.pop(name, None)
             for args in self._dashboard_invocations(self._run({})):
                 self.assertEqual(
@@ -161,6 +163,7 @@ class TrioDashboardLauncherTest(unittest.TestCase):
                     {
                         "GIAB_TRIO_BENCHMARK_ROOT": "baselines/old caller/trio_benchmark",
                         "GIAB_SAMPLE_ID": "SAMPLE_A",
+                        "GIAB_REFERENCE_CALLER": "caller_one",
                         "GIAB_REPEATABILITY_ROOT": "not this page's",
                         "SSR_DASHBOARD_ROOT": "nor this",
                     }
@@ -172,6 +175,7 @@ class TrioDashboardLauncherTest(unittest.TestCase):
                 self._environment(args),
                 [
                     "GIAB_DASHBOARD_HOST=127.0.0.1",
+                    "GIAB_REFERENCE_CALLER=caller_one",
                     "GIAB_SAMPLE_ID=SAMPLE_A",
                     "GIAB_TRIO_BENCHMARK_ROOT=baselines/old caller/trio_benchmark",
                 ],

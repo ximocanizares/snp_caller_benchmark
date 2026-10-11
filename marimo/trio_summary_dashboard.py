@@ -1130,7 +1130,15 @@ def _(input_state, load_runtime_rows, report_callers):
         except _PipelineError as _error:
             runtime_layout_problem = str(_error)
         else:
-            for _sample_id in _accuracy_state.get("sample_ids") or ():
+            if not _layout.has_full_coverage:
+                runtime_layout_problem = (
+                    "The results layout declares no full-coverage arm, and this panel "
+                    "reads that arm's runs only. Each coverage's resources are on the "
+                    "per-sample page, from `run_resources.tsv`."
+                )
+            for _sample_id in (
+                (_accuracy_state.get("sample_ids") or ()) if _layout.has_full_coverage else ()
+            ):
                 _paths = _RunPaths(
                     sample_id=_sample_id,
                     coverage=_layout.full_coverage,
@@ -1138,20 +1146,29 @@ def _(input_state, load_runtime_rows, report_callers):
                     layout=_layout,
                     results_root=_results_root(),
                 )
-                runtime_rows.extend(
-                    load_runtime_rows(
-                        {
-                            caller: _paths.run_metadata(caller)
-                            for caller in (
-                                "freebayes",
-                                "gatk",
-                                "deepvariant",
-                                "pop_var_caller",
-                                "pop_var_caller_no_dust_no_baq",
-                            )
-                        }
+                try:
+                    runtime_rows.extend(
+                        load_runtime_rows(
+                            {
+                                caller: _paths.run_metadata(caller)
+                                for caller in (
+                                    "freebayes",
+                                    "gatk",
+                                    "deepvariant",
+                                    "pop_var_caller",
+                                    "pop_var_caller_no_dust_no_baq",
+                                )
+                            }
+                        )
                     )
-                )
+                except _PipelineError as _runtime_error:
+                    # One unreadable record costs the panel its sample, not the page.
+                    runtime_layout_problem = "; ".join(
+                        filter(
+                            None,
+                            (runtime_layout_problem, f"[{_runtime_error.code}] {_runtime_error}"),
+                        )
+                    )
     runtime_rows = [
         row for row in runtime_rows if row["caller"] in report_callers
     ]
@@ -1164,6 +1181,10 @@ def _(folded_table, mo, runtime_layout_problem, runtime_rows):
     # why the runs could not be located, stay in view, outside any fold.
     if runtime_rows:
         _runtime_view = folded_table("Runtime and memory across the trio", runtime_rows)
+        if runtime_layout_problem is not None:
+            _runtime_view = mo.vstack(
+                [mo.callout(mo.md(runtime_layout_problem), kind="warn"), _runtime_view]
+            )
     elif runtime_layout_problem is not None:
         _runtime_view = mo.vstack(
             [

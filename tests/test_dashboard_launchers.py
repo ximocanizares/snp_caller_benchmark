@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
@@ -115,6 +116,7 @@ PAGE_VARIABLE_PREFIXES = (
     "GIAB_REPEATABILITY_ROOT",
     "GIAB_TRIO_BENCHMARK_ROOT",
     "GIAB_SAMPLE_ID",
+    "GIAB_REFERENCE_CALLER",
 )
 
 
@@ -143,6 +145,7 @@ class DashboardLaunchersTest(unittest.TestCase):
                 if not name.startswith(PAGE_VARIABLE_PREFIXES)
             }
             env.pop("SNP_PIPELINE_WORKSPACE_ROOT", None)
+            env.pop("SNP_PIPELINE_DASHBOARD_CONFIG", None)
             env.pop(launcher.port_variable, None)
             env.update(environment)
             env["PODMAN_ARGS_LOG"] = str(log)
@@ -319,6 +322,291 @@ class DashboardLaunchersTest(unittest.TestCase):
                 "IBS_DASHBOARD_ROOT=baselines/old caller/ibs_population_benchmark",
             ],
         )
+
+
+# Every launcher of a page, the trio one (two pages) included.
+TRIO = "run_trio_dashboards.sh"
+ALL_LAUNCHER_SCRIPTS = (TRIO, *(launcher.script for launcher in LAUNCHERS))
+# The launchers' own settings, which a test sets itself or not at all.
+LAUNCHER_SETTINGS = (
+    "SNP_PIPELINE_CONFIG",
+    "SNP_PIPELINE_DASHBOARD_CONFIG",
+    "SNP_PIPELINE_HOST_PYTHON",
+)
+
+
+class DashboardDataMountsTest(unittest.TestCase):
+    """A page reads results the machine configuration may put on a data disk --
+    a results root reached through a link from the study, say -- which a
+    container that mounts only the study and the toolkit sees as a dangling
+    link. So each launcher also mounts what its page reads, and only that:
+    the real path of each directory, read-only at that same path, listed by
+    `project_config --page-mounts` -- not the data roots around them, which may
+    hold another project's files."""
+
+    def _run_script(
+        self,
+        script: str,
+        study: Path,
+        environment: dict[str, str],
+        *,
+        cwd: Path | None = None,
+    ) -> tuple[subprocess.CompletedProcess, list[list[str]]]:
+        """Every podman invocation, `rm` included, so a test can tell that
+        nothing was replaced."""
+        with TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            stub = bin_dir / "podman"
+            stub.write_text(STUB_PODMAN, encoding="utf-8")
+            stub.chmod(0o755)
+            log = Path(tmp) / "podman.args"
+            log.touch()
+            env = {
+                name: value
+                for name, value in os.environ.items()
+                if not name.startswith(PAGE_VARIABLE_PREFIXES)
+                and name not in LAUNCHER_SETTINGS
+            }
+            env.update(
+                {
+                    "SNP_PIPELINE_WORKSPACE_ROOT": str(study),
+                    "SNP_PIPELINE_HOST_PYTHON": sys.executable,
+                    "PODMAN_ARGS_LOG": str(log),
+                    "PATH": f"{bin_dir}{os.pathsep}{env.get('PATH', '')}",
+                    "GIAB_DASHBOARD_HOST": "127.0.0.1",
+                    **environment,
+                }
+            )
+            completed = subprocess.run(
+                [shutil.which("bash") or "bash", str(SCRIPTS / script)],
+                env=env,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            invocations: list[list[str]] = []
+            current: list[str] = []
+            for line in log.read_text(encoding="utf-8").splitlines():
+                if line == "END-OF-INVOCATION":
+                    invocations.append(current)
+                    current = []
+                else:
+                    current.append(line)
+            return completed, invocations
+
+    @staticmethod
+    def _runs(invocations: list[list[str]]) -> list[list[str]]:
+        return [args for args in invocations if args[:1] == ["run"]]
+
+    @staticmethod
+    def _study(root: Path, results: str = "results") -> tuple[Path, Path]:
+        """A study whose results/ and source/ link into a "disk" beside it,
+        which also holds a directory no page may see."""
+        study = root / "study"
+        disk = root / "disk"
+        for directory in (
+            study / "config",
+            study / "data",
+            disk / "runs" / "second",
+            disk / "inputs",
+            disk / "other_project",
+        ):
+            directory.mkdir(parents=True)
+        (study / "results").symlink_to(disk / "runs")
+        (study / "source").symlink_to(disk / "inputs")
+        (study / "config" / "machine.local.yaml").write_text(
+            "machine:\n  id: dashboards\n"
+            f"roots:\n  source: source\n  data: data\n  results: {results}\n",
+            encoding="utf-8",
+        )
+        return study, disk
+
+    def _base(self, study: Path) -> list[str]:
+        return [f"{study}:/workspace", f"{PROJECT_ROOT}:/{PROJECT_ROOT.name}"]
+
+    def test_every_launcher_mounts_the_real_path_of_what_its_page_reads(self) -> None:
+        for script in ALL_LAUNCHER_SCRIPTS:
+            with self.subTest(script), TemporaryDirectory() as tmp:
+                study, disk = self._study(Path(tmp).resolve())
+                completed, invocations = self._run_script(script, study, {})
+
+                self.assertEqual(completed.returncode, 0, msg=completed.stderr)
+                runs = self._runs(invocations)
+                self.assertTrue(runs)
+                # The results root, or for the contig page the inputs its
+                # manifests name; never the disk, nor its other directory.
+                read = disk / ("inputs" if script == "run_contig_dashboard.sh" else "runs")
+                for args in runs:
+                    self.assertEqual(
+                        DashboardLaunchersTest._mounts(args),
+                        [*self._base(study), f"{read}:{read}:ro"],
+                    )
+                    # The study's own configuration, the pages' default.
+                    self.assertNotIn(
+                        "SNP_PIPELINE_CONFIG",
+                        " ".join(DashboardLaunchersTest._environment(args)),
+                    )
+                self.assertIn(f"Data: 1 read-only mount(s) ({read})", completed.stdout)
+
+    def test_a_results_root_inside_the_study_mounts_nothing_more(self) -> None:
+        with TemporaryDirectory() as tmp:
+            study, _disk = self._study(Path(tmp).resolve(), results="data/results")
+            (study / "data" / "results").mkdir()
+            completed, invocations = self._run_script(TRIO, study, {})
+
+            self.assertEqual(completed.returncode, 0, msg=completed.stderr)
+            for args in self._runs(invocations):
+                self.assertEqual(DashboardLaunchersTest._mounts(args), self._base(study))
+            self.assertIn("Data: no data mounts: what the page reads is in", completed.stdout)
+
+    def test_a_study_without_a_machine_configuration_mounts_no_data(self) -> None:
+        with TemporaryDirectory() as tmp:
+            study = Path(tmp).resolve()
+            completed, invocations = self._run_script(
+                TRIO, study, {"SNP_PIPELINE_HOST_PYTHON": str(study / "no_python")}
+            )
+
+            self.assertEqual(completed.returncode, 0, msg=completed.stderr)
+            runs = self._runs(invocations)
+            self.assertEqual(len(runs), 2)
+            for args in runs:
+                self.assertEqual(DashboardLaunchersTest._mounts(args), self._base(study))
+            self.assertIn(
+                f"Data: no data mounts ({study}/config/machine.local.yaml does not exist)",
+                completed.stdout,
+            )
+
+    def test_a_second_configuration_is_read_by_the_launcher_and_the_pages(self) -> None:
+        with TemporaryDirectory() as tmp:
+            study, disk = self._study(Path(tmp).resolve())
+            second = study / "config" / "machine.second.local.yaml"
+            second.write_text(
+                "machine:\n  id: second\nroots:\n  results: results/second\n",
+                encoding="utf-8",
+            )
+            # Named relative to the study, or by an absolute path inside it.
+            for named in ("config/machine.second.local.yaml", str(second)):
+                with self.subTest(named):
+                    completed, invocations = self._run_script(
+                        TRIO, study, {"SNP_PIPELINE_DASHBOARD_CONFIG": named}
+                    )
+
+                    self.assertEqual(completed.returncode, 0, msg=completed.stderr)
+                    runs = self._runs(invocations)
+                    self.assertEqual(len(runs), 2)
+                    read = disk / "runs" / "second"
+                    for args in runs:
+                        self.assertEqual(
+                            DashboardLaunchersTest._mounts(args),
+                            [*self._base(study), f"{read}:{read}:ro"],
+                        )
+                        self.assertIn(
+                            "SNP_PIPELINE_CONFIG=/workspace/config/machine.second.local.yaml",
+                            DashboardLaunchersTest._environment(args),
+                        )
+                    self.assertIn("config/machine.second.local.yaml", completed.stdout)
+
+    def test_a_configuration_the_containers_cannot_see_is_refused(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            study, _disk = self._study(root)
+            outside = root / "machine.yaml"
+            outside.write_text("machine:\n  id: outside\n", encoding="utf-8")
+            for named in (str(outside), "../machine.yaml"):
+                with self.subTest(named):
+                    completed, invocations = self._run_script(
+                        TRIO, study, {"SNP_PIPELINE_DASHBOARD_CONFIG": named}
+                    )
+
+                    self.assertNotEqual(completed.returncode, 0)
+                    self.assertEqual(invocations, [])
+                    self.assertIn("SNP_PIPELINE_DASHBOARD_CONFIG", completed.stderr)
+
+    def test_a_page_root_outside_the_results_root_is_mounted_too(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            study, disk = self._study(root)
+            baseline = root / "baseline"
+            (baseline / "tables").mkdir(parents=True)
+            (study / "baseline").symlink_to(baseline)
+            completed, invocations = self._run_script(
+                TRIO, study, {"GIAB_TRIO_BENCHMARK_ROOT": "baseline"}
+            )
+
+            self.assertEqual(completed.returncode, 0, msg=completed.stderr)
+            for args in self._runs(invocations):
+                self.assertEqual(
+                    DashboardLaunchersTest._mounts(args),
+                    [
+                        *self._base(study),
+                        f"{baseline}:{baseline}:ro",
+                        f"{disk / 'runs'}:{disk / 'runs'}:ro",
+                    ],
+                )
+
+    def test_a_relative_interpreter_is_found_from_where_the_launcher_ran(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            study, disk = self._study(root)
+            launched_from = root / "elsewhere"
+            launched_from.mkdir()
+            completed, invocations = self._run_script(
+                TRIO,
+                study,
+                {"SNP_PIPELINE_HOST_PYTHON": os.path.relpath(sys.executable, launched_from)},
+                cwd=launched_from,
+            )
+
+            self.assertEqual(completed.returncode, 0, msg=completed.stderr)
+            for args in self._runs(invocations):
+                self.assertIn(
+                    f"{disk / 'runs'}:{disk / 'runs'}:ro",
+                    DashboardLaunchersTest._mounts(args),
+                )
+
+    def test_a_refused_mount_stops_the_launcher_before_any_container_is_replaced(
+        self,
+    ) -> None:
+        # podman --volume cannot be handed a path with a colon in it.
+        with TemporaryDirectory() as tmp:
+            study, disk = self._study(Path(tmp).resolve())
+            (study / "results").unlink()
+            (disk / "a:b").mkdir()
+            (study / "results").symlink_to(disk / "a:b")
+            completed, invocations = self._run_script(TRIO, study, {})
+
+            self.assertNotEqual(completed.returncode, 0)
+            self.assertEqual(invocations, [])
+            self.assertIn("PAGE_MOUNT_REFUSED", completed.stderr)
+            self.assertIn("Nothing was started", completed.stderr)
+
+    def test_a_results_root_not_yet_written_is_named_not_fatal(self) -> None:
+        with TemporaryDirectory() as tmp:
+            study, _disk = self._study(Path(tmp).resolve(), results="results/not_yet")
+            completed, invocations = self._run_script(TRIO, study, {})
+
+            self.assertEqual(completed.returncode, 0, msg=completed.stderr)
+            runs = self._runs(invocations)
+            self.assertEqual(len(runs), 2)
+            for args in runs:
+                self.assertEqual(DashboardLaunchersTest._mounts(args), self._base(study))
+            self.assertIn(
+                f"not mounted, absent: {study}/results/not_yet", completed.stdout
+            )
+            self.assertIn("roots.results", completed.stderr)
+
+    def test_a_configuration_without_an_interpreter_to_read_it_is_named(self) -> None:
+        with TemporaryDirectory() as tmp:
+            study, _disk = self._study(Path(tmp).resolve())
+            completed, invocations = self._run_script(
+                TRIO, study, {"SNP_PIPELINE_HOST_PYTHON": ""}
+            )
+
+            self.assertNotEqual(completed.returncode, 0)
+            self.assertEqual(invocations, [])
+            self.assertIn(f"{study}/.venv/bin/python", completed.stderr)
 
 
 if __name__ == "__main__":

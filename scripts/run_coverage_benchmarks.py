@@ -18,6 +18,11 @@ as the dataset ``quality/`` of those files, hard-linked, in place
 of ``quality.tsv`` (`benchmark.quality_parquet`); the dashboard tables are
 the same bytes either way.
 
+Every sitting -- with ``--skip-accuracy`` too -- rewrites ``run_resources.tsv``:
+what each selected run cost, from the record in its run directory
+(`benchmark.run_resources`), a row that says so where there is none. A table
+that cannot be written is a warning, not a failed sitting.
+
 A run config that names a ``stratification_set`` has every hap.py run given
 ``--stratification`` with each sample's strata, and the per-stratum rows of
 hap.py's extended.csv written to a table of their own,
@@ -77,6 +82,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import snp_pipeline.single_threaded  # noqa: E402, F401, I001
 
 from snp_pipeline.benchmark.accuracy_by_stratum import (
+    STRATUM_INDEX_KEY,
     AccuracyByStratumRecord,
     load_accuracy_by_stratum_tsv,
     write_accuracy_by_stratum_tsv,
@@ -258,6 +264,12 @@ from snp_pipeline.benchmark.quality_tables import (
 from snp_pipeline.benchmark.run_paths import (
     RESULTS_LAYOUT_KEY,
     ResultsLayout,
+)
+from snp_pipeline.benchmark.run_resources import (
+    RUN_RESOURCES_TABLE_NAME,
+    RunResourceTarget,
+    collect_run_resources,
+    write_run_resources_tsv,
 )
 from snp_pipeline.benchmark.vcf_regions import vcf_index_path
 from snp_pipeline.coverage import coverage_label
@@ -558,7 +570,10 @@ def claim_query_cache_directory(plan: CoverageBenchmarkPlan) -> None:
     first run config to use the directory records itself beside the caches;
     another is refused before any work. (The downsampled arm's caches are
     filed by coverage and seed under the results root, and are not claimed.)
+    A run config without a full-coverage arm has no such directory to claim.
     """
+    if plan.layout.query_cache_directory is None:
+        return
     directory = plan.results_root / plan.layout.query_cache_directory
     marker = directory / QUERY_CACHE_OWNER_NAME
     mine = cache_key(plan.config.path)
@@ -1422,6 +1437,109 @@ def build_accuracy_table(
     )
 
 
+def build_run_resources_table(
+    *,
+    plan: CoverageBenchmarkPlan,
+    samples: tuple[str, ...],
+    callers: tuple[str, ...],
+    coverages: tuple[float, ...],
+    seeds: tuple[int, ...],
+    output_path: Path,
+) -> None:
+    """``run_resources.tsv``: what each selected run cost, as its run
+    directory records it (`benchmark.run_resources`).
+
+    One row per job, in the accuracy table's order; a run whose record is
+    missing or incomplete is a row that says so, never a refusal. The
+    sidecar names the records read and the layout the runs were found
+    through.
+    """
+    rows = []
+    inputs = []
+    for job in selected_jobs(
+        plan=plan, samples=samples, callers=callers, coverages=coverages, seeds=seeds
+    ):
+        run_dir = plan.run_paths(job.sample_id, job.coverage, job.seed).caller_run_dir(job.caller)
+        row = collect_run_resources(
+            RunResourceTarget(
+                run_id=plan.run_id(job.sample_id, job.caller, job.coverage, job.seed),
+                caller=job.caller,
+                sample_id=job.sample_id,
+                coverage=job.coverage,
+                replicate=plan.replicate(job.coverage, job.seed),
+                seed=job.seed,
+                run_dir=run_dir,
+            )
+        )
+        # Where the run is, as the results layout files it, not this machine's path.
+        try:
+            row["run_dir"] = run_dir.relative_to(plan.results_root).as_posix()
+        except ValueError:
+            pass
+        if row["source"] != "none":
+            inputs.append(run_dir / str(row["source"]))
+        rows.append(row)
+    write_run_resources_tsv(rows, output_path)
+    write_dependency_manifest(
+        manifest_path=dependency_manifest_path(output_path),
+        artifact_type="run_resources_table",
+        inputs=inputs,
+        outputs=(output_path,),
+        parameters={
+            "callers": list(callers),
+            "coverages": list(coverages),
+            "samples": list(samples),
+            "seeds": list(seeds),
+        },
+        command=["collect_run_resources", cache_key(output_path)],
+        results_layout=plan.layout,
+        run_config=plan.config.path,
+    )
+
+
+def refresh_run_resources_table(
+    *,
+    plan: CoverageBenchmarkPlan,
+    samples: tuple[str, ...],
+    callers: tuple[str, ...],
+    coverages: tuple[float, ...],
+    seeds: tuple[int, ...],
+    output_path: Path,
+) -> bool:
+    """Rebuild ``run_resources.tsv``, or warn and remove it.
+
+    A record that cannot be read is a row that says so
+    (`collect_run_resources`); what is left -- a table or sidecar that
+    cannot be written, an input that cannot be fingerprinted -- is printed as
+    a WARNING and leaves no table behind, since one from an earlier sitting
+    would describe other runs. The sitting goes on either way. True when the
+    table was written.
+    """
+    try:
+        build_run_resources_table(
+            plan=plan,
+            samples=samples,
+            callers=callers,
+            coverages=coverages,
+            seeds=seeds,
+            output_path=output_path,
+        )
+    except (OSError, PipelineError) as error:
+        code = getattr(error, "code", type(error).__name__)
+        print(
+            f"WARNING [{code}] {output_path.name} was not written: {error}",
+            file=sys.stderr,
+            flush=True,
+        )
+        for path in (output_path, dependency_manifest_path(output_path)):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return False
+    return True
+
+
 def accuracy_by_stratum_fragment_parameters(
     plan: CoverageBenchmarkPlan, job: BenchmarkJob
 ) -> dict[str, object]:
@@ -1570,6 +1688,11 @@ def build_accuracy_by_stratum_table(
             command=["aggregate_accuracy_by_stratum_fragments", cache_key(output_path)],
             results_layout=plan.layout,
             run_config=plan.config.path,
+            # What the pages group and order the strata by: each one's path in
+            # the index (its first directory is its family), its selector's
+            # group label, in the pins' order. Not compared by freshness, and
+            # not in the table, whose bytes stay what they were.
+            extra={STRATUM_INDEX_KEY: plan.stratification.stratum_index()},
         )
     except BaseException:
         remove_accuracy_by_stratum_table(output_path, reason="its rebuild did not complete")
@@ -3700,6 +3823,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         seeds=seeds,
     )
     write_matrix(entries, matrix_output)
+    # What the selected runs cost, from their own records -- a few small
+    # files, read on every sitting, --skip-accuracy or not. A table that
+    # cannot be written is a warning, never the end of a sitting.
+    refresh_run_resources_table(
+        plan=plan,
+        samples=samples,
+        callers=callers,
+        coverages=coverages,
+        seeds=seeds,
+        output_path=tables_dir / RUN_RESOURCES_TABLE_NAME,
+    )
     if not args.skip_accuracy:
         build_accuracy_table(
             plan=plan,

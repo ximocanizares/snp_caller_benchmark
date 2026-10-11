@@ -31,13 +31,21 @@ if [[ "$workspace_root" != "$project_root" ]]; then
   mount_args+=(--volume "${project_root}:${toolkit_mount}")
   notebook_root="$toolkit_mount"
 fi
+# And what the page reads outside them, read-only at its real path: the
+# machine configuration's results root, which may link into a data disk, and
+# SSR_DASHBOARD_ROOT's directory when it is set -- not the disk around them
+# (scripts/dashboard_data_mounts.sh; SNP_PIPELINE_DASHBOARD_CONFIG names
+# another configuration in the study, which the pages then read too).
+# shellcheck source=dashboard_data_mounts.sh
+source "${project_root}/scripts/dashboard_data_mounts.sh"
+add_dashboard_page_mounts roots.results SSR_DASHBOARD_ROOT
 
 # The page reads the build's directory from SSR_DASHBOARD_ROOT when it is set
 # (relative to the workspace), else from the machine configuration's
 # <roots.results>/ssr_benchmark, and its genotype-table bound from
 # SSR_DASHBOARD_MAX_GENOTYPE_ROWS. The container sees none of this shell's
 # environment, so every SSR_DASHBOARD_* variable that is set is passed on.
-env_args=(-e "GIAB_DASHBOARD_HOST=${dashboard_host}")
+env_args=(-e "GIAB_DASHBOARD_HOST=${dashboard_host}" ${dashboard_env_args[@]+"${dashboard_env_args[@]}"})
 while IFS= read -r name; do
   env_args+=(-e "${name}=${!name}")
 done < <(compgen -e | grep -E '^SSR_DASHBOARD_' || true)
@@ -58,4 +66,5 @@ podman run -d \
     --no-token
 
 echo "Mounted at /workspace: ${workspace_root}"
+echo "Data: ${dashboard_data_mounts_note}"
 echo "SSR dashboard: http://${dashboard_host}:${port}"

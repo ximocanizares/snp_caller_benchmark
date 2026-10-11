@@ -3015,6 +3015,18 @@ def test_a_stratified_run_writes_the_stratum_table_and_leaves_accuracy_as_it_was
     }
     assert sidecar["run_config"]["path"] == "coverage_benchmark.yaml"
     assert recorded_results_layout(tables / "accuracy_by_stratum.tsv") == plan.layout
+    # What the pages group and order the strata by: each one's index path and
+    # selector label, in the pins' order -- in the sidecar, not the table.
+    assert sidecar["stratum_index"] == [
+        {"stratum_id": "first_half", "path": "Halves/first_half.bed", "group": None},
+        {"stratum_id": "second_half", "path": "Halves/second_half.bed", "group": None},
+        {"stratum_id": "no_variants", "path": "PerSample/no_variants.bed", "group": None},
+        {"stratum_id": "outside_conf", "path": "PerSample/outside_conf.bed", "group": None},
+    ]
+    from snp_pipeline.benchmark.accuracy_by_stratum import load_stratum_index_record
+
+    assert load_stratum_index_record(tables / "accuracy_by_stratum.tsv") == sidecar["stratum_index"]
+    assert load_stratum_index_record(tmp_path / "absent.tsv") is None
 
     # The accuracy table is the one a run without the set writes, byte for byte.
     plain_tables = tmp_path / "plain_tables"

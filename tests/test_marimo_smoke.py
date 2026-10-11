@@ -1998,6 +1998,10 @@ def test_the_trio_page_keeps_its_empty_state_notes_in_view(tmp_path: Path) -> No
             "No false-negative SNP list for this selection.",
             "No QUAL sweep data.",
             "No GQ sweep data.",
+            # The per-stratum and run resources panels say which table is
+            # missing and what writes it.
+            "writes it when the run config names a stratification set",
+            "on every sitting of the run config",
         ),
     )
 
@@ -3052,3 +3056,287 @@ def test_the_trio_dashboard_says_when_its_table_records_no_layout(tmp_path: Path
             "run_coverage_benchmarks.py --config",
         ),
     )
+
+
+# -- per-stratum accuracy and run resources on the trio page ----------------------------
+
+STRATUM_CALLERS = ("freebayes", "gatk", "pop_var_caller")
+
+
+def _write_stratum_and_resource_tables(
+    results_root: Path, *, samples: tuple[str, ...] = ("sampleA",)
+) -> None:
+    """``accuracy_by_stratum.tsv`` (with its sidecar's stratum index) and
+    ``run_resources.tsv``: three callers the page reports, two coverages of
+    two replicates, SNP and INDEL, strata of every size -- one with false
+    positives only -- and one stratum of each sample's own; runs of two
+    hosts and one unrecorded, one measured by hand, one without a wall time."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from snp_pipeline.benchmark.accuracy import AccuracyRecord  # noqa: PLC0415
+    from snp_pipeline.benchmark.accuracy_by_stratum import (  # noqa: PLC0415
+        AccuracyByStratumRecord,
+        write_accuracy_by_stratum_tsv,
+    )
+    from snp_pipeline.benchmark.run_resources import (  # noqa: PLC0415
+        RunResourceTarget,
+        collect_run_resources,
+        write_run_resources_tsv,
+    )
+
+    tables = results_root / "trio_benchmark" / "tables"
+    records = []
+    for sample in samples:
+        strata = {
+            "repeat_short": 900,
+            "repeat_long": 2000,
+            "gc_high": 8,
+            "fp_only": 0,
+            f"own_{sample}": 50,
+        }
+        for stratum, truth in strata.items():
+            for index, caller in enumerate(STRATUM_CALLERS):
+                for coverage in (5.0, 10.0):
+                    for replicate in (1, 2):
+                        for variant_type, share in (("SNP", 1.0), ("INDEL", 0.5)):
+                            total = int(truth * share)
+                            found = int(total * (0.7 + 0.1 * index) * (coverage / 10.0) ** 0.1)
+                            records.append(
+                                AccuracyByStratumRecord(
+                                    accuracy=AccuracyRecord(
+                                        run_id=f"coverage_{sample.lower()}_{coverage:g}x_seed{41 + replicate}",
+                                        caller=caller,
+                                        sample_id=sample,
+                                        family_role="none",
+                                        variant_type=variant_type,
+                                        region_stratum="TOY_CONFIDENT",
+                                        filter_mode="PASS",
+                                        coverage=coverage,
+                                        replicate=replicate,
+                                        truth_tp=found,
+                                        query_tp=found,
+                                        fp=index + replicate,
+                                        fn=total - found,
+                                        genotype_concordance=0.98 if found else None,
+                                    ),
+                                    stratum_id=stratum,
+                                    stratum_bases=10_000 + truth,
+                                    stratum_confident_bases=9_000 + truth,
+                                )
+                            )
+    table = tables / "accuracy_by_stratum.tsv"
+    write_accuracy_by_stratum_tsv(records, table)
+    Path(f"{table}.metadata.json").write_text(
+        json.dumps(
+            {
+                "artifact_type": "accuracy_by_stratum_table",
+                "stratum_index": [
+                    {"stratum_id": "repeat_long", "path": "Repeats/long.bed", "group": "long"},
+                    {"stratum_id": "repeat_short", "path": "Repeats/short.bed", "group": None},
+                    {"stratum_id": "gc_high", "path": "GC/high.bed", "group": None},
+                    {"stratum_id": "fp_only", "path": "Other/fp_only.bed", "group": None},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rows = []
+    runs = results_root / "runs_for_resources"
+    for sample in samples:
+        for index, caller in enumerate(STRATUM_CALLERS):
+            for coverage in (5.0, 10.0):
+                for replicate in (1, 2):
+                    run_dir = runs / sample / caller / f"{coverage:g}" / str(replicate)
+                    run_dir.mkdir(parents=True)
+                    record = {
+                        "duration_seconds": 600.0 * (index + 1) * coverage + replicate,
+                        "max_rss_mb": 512.0 * (index + 1),
+                        "mean_cpu_percent": 100.0 + 50 * index,
+                        "declared_threads": 4,
+                    }
+                    if caller != "freebayes":
+                        record["host"] = {"hostname": f"host-{index}"}
+                    if caller == "pop_var_caller":
+                        record["caller_stages"] = [
+                            {"stage": "generate-psps", "seconds": 300.0 * coverage, "exit_code": 0},
+                            {"stage": "call-from-psps", "seconds": 120.0, "exit_code": 0},
+                        ]
+                    if caller == "gatk" and coverage == 10.0 and replicate == 2:
+                        del record["duration_seconds"]
+                    if caller == "gatk" and coverage == 5.0 and replicate == 1:
+                        (run_dir / "run_resources.json").write_text(
+                            json.dumps({"duration_seconds": 3000, "threads": 4, "host": "host-1"}),
+                            encoding="utf-8",
+                        )
+                    else:
+                        (run_dir / "run_metadata.json").write_text(
+                            json.dumps(record), encoding="utf-8"
+                        )
+                    rows.append(
+                        collect_run_resources(
+                            RunResourceTarget(
+                                run_id=f"coverage_{sample.lower()}_{coverage:g}x_seed{41 + replicate}",
+                                caller=caller,
+                                sample_id=sample,
+                                coverage=coverage,
+                                replicate=replicate,
+                                seed=41 + replicate,
+                                run_dir=run_dir,
+                            )
+                        )
+                    )
+    write_run_resources_tsv(rows, tables / "run_resources.tsv")
+
+
+STRATUM_AND_RESOURCE_TABLES = (
+    "Stratum ranking",
+    "Stratum counts",
+    "Reference deficit by coverage",
+    "Stratum counts by coverage",
+    "Run resources by coverage",
+    "Cost relative to pop_var_caller",
+    "Caller stages by coverage",
+    "Run resources per run",
+)
+
+
+def _stratum_page(tmp_path: Path, *, samples=("sampleA",), env=None, label="strata") -> str:
+    results_root = tmp_path / "results"
+    _write_run_artifacts(
+        results_root,
+        run_id=f"coverage_{samples[0].lower()}_10x_seed42",
+        coverage=10.0,
+        seed=42,
+        sample_id=samples[0],
+    )
+    _write_stratum_and_resource_tables(results_root, samples=samples)
+    return _export_notebook(
+        Path(__file__).resolve().parents[1] / "marimo" / "trio_dashboard.py",
+        results_root,
+        tmp_path,
+        extra_env={"GIAB_SAMPLE_ID": samples[0], **(env or {})},
+        label=label,
+    )
+
+
+def test_the_trio_page_draws_strata_and_run_resources_from_their_tables(
+    tmp_path: Path,
+) -> None:
+    page = _stratum_page(tmp_path, env={"GIAB_REFERENCE_CALLER": "pop_var_caller"})
+
+    assert failed_cells(page) == []
+    # Every table of the two sections is folded, after the figure it belongs to.
+    assert_every_table_is_folded(
+        page,
+        after_figure=("Caller runtime and memory", *STRATUM_AND_RESOURCE_TABLES),
+        in_place=("Raw accuracy counts",),
+    )
+    folds = dict(
+        fold for cell in session_cells(page) for fold in _folded_tables(_cell_html(cell))
+    )
+    # Five strata, both types side by side: the counts carry three callers of each.
+    assert folds["Stratum ranking"] == 5
+    assert folds["Stratum counts"] == 5 * 3 * 2
+    # The reference against the best other caller: every stratum at both coverages.
+    assert folds["Reference deficit by coverage"] == 5 * 2
+    visible = text_in_view(page)
+    assert "5 strata match" in visible
+    assert "ranked by SNP" in visible
+    assert "against pop_var_caller" in visible
+    # The lowest coverage is the one shown first.
+    counts = _rendered_table_with(_rendered_tables(page), {"stratum_id", "truth_tp", "variant_type"})
+    assert {row["coverage"] for row in counts} == {5.0}
+    ranking = _rendered_table_with(_rendered_tables(page), {"stratum_id", "snp_worst_value"})
+    # SNP + INDEL: one table carrying both types; a stratum with false
+    # positives only has F1 0 for every caller, the worst, never a blank.
+    assert {"indel_worst_value", "snp_delta_vs_best_other"} <= set(ranking[0])
+    assert ranking[0]["stratum_id"] == "fp_only"
+    assert ranking[0]["snp_worst_value"] == 0.0
+    assert {row["stratum_id"] for row in ranking} == {
+        "repeat_short",
+        "repeat_long",
+        "gc_high",
+        "fp_only",
+        "own_sampleA",
+    }
+    # Run resources: every caveat in one box, above the figure, and the run
+    # without a wall time named.
+    assert "Before comparing these costs" in visible
+    assert "more than one host" in visible
+    assert "unknown (4 runs)" in visible
+    assert "measured two ways" in visible
+    assert "Runs without a recorded wall time, left out of the means: gatk 10x" in visible
+    resources = _rendered_table_with(_rendered_tables(page), {"wall_hours_mean", "n_runs"})
+    assert len(resources) == 3 * 2
+    assert {"threads", "sources"} <= set(resources[0])
+    ratios = _rendered_table_with(_rendered_tables(page), {"cpu_hours_ratio"})
+    assert len(ratios) == 2 * 2
+
+
+def test_the_trio_page_offers_a_pooled_trio_where_the_table_has_several_samples(
+    tmp_path: Path,
+) -> None:
+    page = _stratum_page(
+        tmp_path, samples=("sampleA", "sampleB", "sampleC"), env={"GIAB_SAMPLE_ID": ""}
+    )
+
+    assert failed_cells(page) == []
+    assert "trio (pooled counts)" in html_module.unescape(page)
+    # Without a reference caller the deficit figure says how to get one.
+    assert "Pick a reference caller above" in text_in_view(page)
+
+
+def test_the_trio_page_says_which_stratum_and_resource_tables_it_could_not_read(
+    tmp_path: Path,
+) -> None:
+    results_root = tmp_path / "results"
+    _write_run_artifacts(
+        results_root, run_id="coverage_samplea_10x_seed42", coverage=10.0, seed=42,
+        sample_id="sampleA",
+    )
+    tables = results_root / "trio_benchmark" / "tables"
+    (tables / "accuracy_by_stratum.tsv").write_text("not\ta table\n", encoding="utf-8")
+    (tables / "run_resources.tsv").write_text("schema_version\trun_id\n", encoding="utf-8")
+
+    page = _export_notebook(
+        Path(__file__).resolve().parents[1] / "marimo" / "trio_dashboard.py",
+        results_root,
+        tmp_path,
+        extra_env={"GIAB_SAMPLE_ID": "sampleA"},
+        label="unreadable",
+    )
+
+    assert failed_cells(page) == []
+    visible = text_in_view(page)
+    assert "accuracy_by_stratum.tsv could not be read" in visible
+    assert "run_resources.tsv could not be read" in visible
+    assert "run_coverage_benchmarks.py" in visible
+
+
+def test_the_trio_page_names_a_run_record_it_cannot_read(tmp_path: Path) -> None:
+    """The panel of the selected run reads its records itself: one that is
+    not JSON is named, in view, and costs that panel only."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from snp_pipeline.benchmark.run_paths import RunPaths  # noqa: PLC0415
+
+    results_root = tmp_path / "results"
+    _write_run_artifacts(
+        results_root, run_id="coverage_samplea_10x_seed42", coverage=10.0, seed=42,
+        sample_id="sampleA",
+    )
+    paths = RunPaths(
+        sample_id="sampleA", coverage=10.0, seed=42, layout=TRIO_PAGE_LAYOUT,
+        results_root=results_root,
+    )
+    paths.run_metadata("gatk").write_text("{", encoding="utf-8")
+
+    page = _export_notebook(
+        Path(__file__).resolve().parents[1] / "marimo" / "trio_dashboard.py",
+        results_root,
+        tmp_path,
+        extra_env={"GIAB_SAMPLE_ID": "sampleA"},
+        label="unreadable_record",
+    )
+
+    assert failed_cells(page) == []
+    assert "RUN_METADATA_UNREADABLE" in text_in_view(page)

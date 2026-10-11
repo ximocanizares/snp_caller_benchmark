@@ -183,6 +183,79 @@ def _overlap(left: str, right: str) -> bool:
 
 
 @dataclass(frozen=True)
+class PageMounts:
+    """What a read-only page's container mounts beyond the workspace and the
+    toolkit, and the directories it reads that this machine does not have."""
+
+    mounts: list[ContainerMount]
+    absent: list[tuple[str, Path]]
+
+
+def page_mounts(
+    reads: Sequence[tuple[str, Path]],
+    *,
+    base: Path,
+    visible: Sequence[Path] = (),
+    reserved: Sequence[str] = (),
+) -> PageMounts:
+    """The read-only mounts a page needs to see the directories it reads.
+
+    ``reads`` names each directory with the key that says where it came from
+    (``roots.results``, a variable); a relative one resolves against ``base``,
+    the workspace. A directory may sit on a data disk, reached through a link
+    from the workspace, which the container cannot follow unless its target is
+    mounted. So each is mounted read-only at its real path, where the link
+    resolves inside the container too -- that directory, not the data root
+    around it, which may hold what the page has no business reading.
+
+    Nothing is mounted twice: a directory inside one of ``visible`` (the
+    workspace and the toolkit, already mounted) or inside another one listed
+    is left out, real paths compared. One that does not exist is not mounted
+    and is returned in ``absent``: the page says what is missing, rather than
+    the launcher refusing to start. A mount that would cover or lie inside a
+    reserved container path (RESERVED_CONTAINER_PATHS and ``reserved``), or
+    that podman --volume cannot be handed, is refused (PAGE_MOUNT_REFUSED).
+    """
+    shown = [Path(os.path.realpath(base / path)) for path in visible]
+    found: list[tuple[str, Path]] = []
+    absent: list[tuple[str, Path]] = []
+    for key, path in reads:
+        where = Path(os.path.normpath(base / path))
+        if not where.exists():
+            absent.append((key, where))
+            continue
+        real = Path(os.path.realpath(where))
+        if not any(real == other or other in real.parents for other in shown):
+            found.append((key, real))
+
+    mounts: list[ContainerMount] = []
+    # Outer directories first, so one inside another is the one left out.
+    for key, real in sorted(found, key=lambda item: (len(item[1].parts), str(item[1]))):
+        if any(real == mount.host or mount.host in real.parents for mount in mounts):
+            continue
+        for character, what in _UNPASSABLE.items():
+            if character in str(real):
+                raise InputValidationError(
+                    f"{key} is {real}, which contains {what}; podman --volume cannot "
+                    "be handed it.",
+                    code="PAGE_MOUNT_REFUSED",
+                    context={"key": key, "path": str(real)},
+                )
+        for path in (*RESERVED_CONTAINER_PATHS, *reserved):
+            if _overlap(str(real), path):
+                raise InputValidationError(
+                    f"{key} is {real}, which would be mounted at its own path and "
+                    f"covers or lies inside {path}, a path the container needs for "
+                    "itself. Move the directory, or read it from inside the workspace.",
+                    code="PAGE_MOUNT_REFUSED",
+                    context={"key": key, "path": str(real), "reserved": path},
+                )
+        mounts.append(ContainerMount(key, real, str(real), "ro"))
+    mounts.sort(key=lambda mount: str(mount.host))
+    return PageMounts(mounts=mounts, absent=absent)
+
+
+@dataclass(frozen=True)
 class ExecutionTotals:
     """The optional `execution` section: the budget managed caller runs share.
 
@@ -277,6 +350,7 @@ class MachineConfig:
         base: Path | None = None,
         *,
         reserved: Sequence[str] = (),
+        data_only: bool = False,
     ) -> list[ContainerMount]:
         """What the development container mounts besides the workspace.
 
@@ -289,6 +363,11 @@ class MachineConfig:
         ``reserved`` adds container paths no data root may cover, beyond
         RESERVED_CONTAINER_PATHS; the helper passes the toolkit's mount, which
         is named after wherever the toolkit is checked out.
+
+        ``data_only`` lists the data roots alone, each read-only: what a reader
+        of the data needs. The writable outputs inside them are still checked
+        but not listed, and the pop_var_caller checkout is neither listed nor
+        required, so a machine without it can still list its data.
         """
         where = base if base is not None else Path.cwd()
 
@@ -323,12 +402,15 @@ class MachineConfig:
                         "outputs are carved out of a read-only data root; declare "
                         "them inside it.",
                     )
-                mounts.append(
-                    ContainerMount(output_key, output, str(output), "rw", within=f"{key}.root")
-                )
+                if not data_only:
+                    mounts.append(
+                        ContainerMount(
+                            output_key, output, str(output), "rw", within=f"{key}.root"
+                        )
+                    )
             if not root.is_dir():
                 missing.append((f"{key}.root", root))
-        if self.pop_var_caller_repo is not None:
+        if self.pop_var_caller_repo is not None and not data_only:
             pop_var_caller_repo = absolute(self.pop_var_caller_repo)
             mounts.append(
                 ContainerMount(
@@ -1000,9 +1082,66 @@ def main(argv: list[str] | None = None) -> int:
         action="append",
         default=[],
         metavar="CONTAINER_PATH",
-        help="with --container-mounts: a further container path no data root may cover",
+        help=(
+            "with --container-mounts or --page-mounts: a further container path no "
+            "mount may cover"
+        ),
+    )
+    parser.add_argument(
+        "--data-only",
+        action="store_true",
+        help=(
+            "with --container-mounts: only the data roots, every one read-only; not "
+            "the writable outputs inside them, nor the pop_var_caller checkout, which "
+            "is then not required either"
+        ),
+    )
+    parser.add_argument(
+        "--page-mounts",
+        action="store_true",
+        help=(
+            "print what a read-only page's container mounts to see the directories it "
+            "reads (the dashboard launchers): each one's real path, read-only at that "
+            "path, as host path, container path and ro separated by tabs; one that does "
+            "not exist as its path, '-' and 'absent', with a note on stderr"
+        ),
+    )
+    parser.add_argument(
+        "--page-root",
+        action="append",
+        default=[],
+        choices=("source", "data", "results"),
+        help="with --page-mounts: a configured root the page reads (repeatable; default results)",
+    )
+    parser.add_argument(
+        "--also",
+        action="append",
+        default=[],
+        type=Path,
+        metavar="PATH",
+        help=(
+            "with --page-mounts: a further directory the page reads, relative to the "
+            "working directory (the workspace)"
+        ),
+    )
+    parser.add_argument(
+        "--visible",
+        action="append",
+        default=[],
+        type=Path,
+        metavar="DIR",
+        help=(
+            "with --page-mounts: a host directory the container already mounts (the "
+            "workspace, the toolkit); nothing inside it is mounted again"
+        ),
     )
     args = parser.parse_args(argv)
+    if args.data_only and not args.container_mounts:
+        parser.error("--data-only is an option of --container-mounts")
+    if args.page_mounts and args.container_mounts:
+        parser.error("--page-mounts and --container-mounts are two different listings")
+    if not args.page_mounts and (args.page_root or args.also or args.visible):
+        parser.error("--page-root, --also and --visible are options of --page-mounts")
 
     if args.container_mounts:
         import sys
@@ -1010,12 +1149,47 @@ def main(argv: list[str] | None = None) -> int:
         # Read by scripts/container.sh: plain lines on stdout, and an error that
         # names the key on stderr rather than a traceback.
         try:
-            mounts = load_machine_config(args.config).container_mounts(reserved=args.reserve)
+            mounts = load_machine_config(args.config).container_mounts(
+                reserved=args.reserve, data_only=args.data_only
+            )
         except InputValidationError as exc:
             print(f"ERROR [{exc.code}] {exc}", file=sys.stderr)
             return exc.exit_code
         for mount in mounts:
             print(f"{mount.host}\t{mount.destination}\t{mount.mode}")
+        return 0
+
+    if args.page_mounts:
+        import sys
+
+        # Read by scripts/dashboard_data_mounts.sh, the same way.
+        try:
+            config = load_machine_config(args.config)
+            configured = {
+                "source": config.source_root,
+                "data": config.data_root,
+                "results": config.results_root,
+            }
+            reads = [
+                (f"roots.{name}", configured[name])
+                for name in dict.fromkeys(args.page_root or ["results"])
+            ]
+            reads += [(f"--also {path}", path) for path in args.also]
+            found = page_mounts(
+                reads, base=Path.cwd(), visible=args.visible, reserved=args.reserve
+            )
+        except InputValidationError as exc:
+            print(f"ERROR [{exc.code}] {exc}", file=sys.stderr)
+            return exc.exit_code
+        for key, path in found.absent:
+            print(
+                f"NOTE {key} is {path}, which does not exist on this machine; not mounted.",
+                file=sys.stderr,
+            )
+        for mount in found.mounts:
+            print(f"{mount.host}\t{mount.destination}\t{mount.mode}")
+        for _key, path in found.absent:
+            print(f"{path}\t-\tabsent")
         return 0
 
     try:

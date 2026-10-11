@@ -11,6 +11,7 @@ schema version: no existing table changes when a run is stratified.
 from __future__ import annotations
 
 import csv
+import json
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +26,12 @@ from snp_pipeline.benchmark.accuracy import (
 from snp_pipeline.errors import ComparisonError
 
 ACCURACY_BY_STRATUM_SCHEMA_VERSION = "accuracy-by-stratum-v1"
+# The sidecar key under which the table's writer records every stratum of the
+# set, in its pinned order: ``{"stratum_id", "path", "group"}`` -- the path in
+# the stratification index, the selector's group label or null
+# (`stratification_set.VerifiedStratificationSet.stratum_index`). The pages
+# group strata by it; a table written before it has none, and they fall back.
+STRATUM_INDEX_KEY = "stratum_index"
 
 
 @dataclass(frozen=True)
@@ -139,3 +146,18 @@ def load_accuracy_by_stratum_tsv(input_path: Path) -> list[AccuracyByStratumReco
         source=f"The accuracy-by-stratum table {input_path}",
     )
     return records
+
+
+def load_stratum_index_record(table_path: Path) -> list[dict[str, object]] | None:
+    """The ``stratum_index`` the table's sidecar records, or None when the
+    sidecar is absent, unreadable or older than the record: a page then
+    groups strata by their ids."""
+    sidecar = Path(f"{table_path}.metadata.json")
+    try:
+        payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    record = payload.get(STRATUM_INDEX_KEY) if isinstance(payload, dict) else None
+    if not isinstance(record, list):
+        return None
+    return [entry for entry in record if isinstance(entry, dict)]

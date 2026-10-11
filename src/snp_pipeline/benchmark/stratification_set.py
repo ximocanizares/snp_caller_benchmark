@@ -14,7 +14,9 @@ Three files answer three questions.
   and under ``samples`` each sample's own. A selector names a ``directory`` of
   the index's paths (every stratum whose file lies under it), an exact ``id``,
   an ``id_glob`` (``fnmatch``, case-sensitive), or a ``directory`` with an
-  ``id_glob``. Each must select at least one stratum, and no stratum may be
+  ``id_glob``; any of them may add a ``group`` label, a sub-family the pages
+  list its strata under, which selects nothing and is not pinned. Each must
+  select at least one stratum, and no stratum may be
   selected twice for one sample, nor be one whose id hap.py uses itself or
   cannot carry intact. A v2 set may add ``sampling``: the strata region
   sampling partitions its frame by (`benchmark.region_sampling`), each with a
@@ -48,7 +50,7 @@ import posixpath
 import re
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 import yaml
@@ -69,6 +71,9 @@ SET_KEYS = ("schema_version", "name", "source", "common", "samples", "pins")
 SET_V2_OPTIONAL_KEYS = ("sampling",)
 SAMPLING_KEYS = ("priority",)
 SELECTOR_KEYS = ("directory", "id", "id_glob")
+# A selector may also label what it selects, for the pages to group strata by:
+# optional, and no part of the selection or its pins.
+SELECTOR_LABEL_KEY = "group"
 PINS_COLUMNS = ("stratum_id", "path", "bytes", "sha256", "samples")
 PINS_HEADER_KEYS = ("schema_version", "set", "source", "index_sha256")
 # Subset names hap.py uses itself in extended.csv and the Regions INFO of its
@@ -215,6 +220,9 @@ class Selector:
     directory: str | None = None
     stratum_id: str | None = None
     id_glob: str | None = None
+    # The selector's ``group`` label: a sub-family the pages list its strata
+    # under. It selects nothing.
+    group: str | None = None
 
     def matches(self, entry: IndexEntry) -> bool:
         if self.stratum_id is not None:
@@ -285,13 +293,19 @@ def _selector(value: object, *, where: str, path: Path) -> Selector:
     )
     if not isinstance(value, dict) or not value:
         raise invalid(f"must be {shapes}, not {value!r}.")
-    unknown = sorted(set(map(str, value)) - set(SELECTOR_KEYS))
+    unknown = sorted(set(map(str, value)) - {*SELECTOR_KEYS, SELECTOR_LABEL_KEY})
     if unknown:
-        raise invalid(f"has unknown key(s) {', '.join(unknown)}; it takes {shapes}.")
+        raise invalid(
+            f"has unknown key(s) {', '.join(unknown)}; it takes {shapes}, and an optional "
+            f"`{SELECTOR_LABEL_KEY}` label."
+        )
     for key, text in value.items():
         if not isinstance(text, str) or not text.strip():
             raise invalid(f"{key} must be a non-empty string, not {text!r}.")
-    if "id" in value and len(value) > 1:
+    selecting = {key for key in value if key in SELECTOR_KEYS}
+    if not selecting:
+        raise invalid(f"has only a `{SELECTOR_LABEL_KEY}` label; it must be {shapes}.")
+    if "id" in selecting and len(selecting) > 1:
         raise invalid(f"combines `id` with another key; it must be {shapes}.")
     directory = value.get("directory")
     if directory is not None:
@@ -302,8 +316,13 @@ def _selector(value: object, *, where: str, path: Path) -> Selector:
                 "paths, inside its directory."
             )
         directory = normalized
+    label = value.get(SELECTOR_LABEL_KEY)
     return Selector(
-        where=where, directory=directory, stratum_id=value.get("id"), id_glob=value.get("id_glob")
+        where=where,
+        directory=directory,
+        stratum_id=value.get("id"),
+        id_glob=value.get("id_glob"),
+        group=label.strip() if label is not None else None,
     )
 
 
@@ -502,6 +521,8 @@ class StratificationSelection:
     index: StratificationIndex
     common_ids: tuple[str, ...]
     by_sample: Mapping[str, tuple[Stratum, ...]]
+    # Each stratum's selector ``group`` label, where its selector gave one.
+    groups: Mapping[str, str] = field(default_factory=dict)
 
     def stratum_ids(self, sample_id: str) -> tuple[str, ...]:
         return tuple(stratum.stratum_id for stratum in self.by_sample[sample_id])
@@ -557,9 +578,19 @@ def resolve_selection(
 ) -> StratificationSelection:
     """Each sample's strata: the common ones and its own, in index order."""
     common = _select(stratification_set.common, index, stratification_set.path)
+    # A stratum's label is its common selector's, else the first sample's
+    # selector (in the set's order) that labels it.
+    groups = {
+        stratum_id: selector.group
+        for stratum_id, selector in common.items()
+        if selector.group is not None
+    }
     by_sample: dict[str, tuple[Stratum, ...]] = {}
     for sample_id, selectors in stratification_set.samples.items():
         own = _select(selectors, index, stratification_set.path)
+        for stratum_id, selector in own.items():
+            if selector.group is not None:
+                groups.setdefault(stratum_id, selector.group)
         for stratum_id, selector in own.items():
             if stratum_id in common:
                 raise _duplicate(
@@ -596,6 +627,7 @@ def resolve_selection(
         index=index,
         common_ids=tuple(e.stratum_id for e in index.entries if e.stratum_id in common),
         by_sample=by_sample,
+        groups=groups,
     )
 
 
@@ -862,6 +894,8 @@ class VerifiedStratificationSet:
     schema_version: str = STRATIFICATION_SET_SCHEMA_VERSION
     # The sampling strata, by priority (a v2 set's; none for v1).
     sampling: tuple[SamplingStratum, ...] = ()
+    # Each stratum's selector ``group`` label, where its selector gave one.
+    groups: Mapping[str, str] = field(default_factory=dict)
 
     def strata(self, sample_id: str) -> tuple[Stratum, ...]:
         return self.by_sample[sample_id]
@@ -897,6 +931,16 @@ class VerifiedStratificationSet:
 
     def as_record(self) -> dict[str, str]:
         return {"name": self.name, "source": self.source, "pins_sha256": self.pins_sha256}
+
+    def stratum_index(self) -> list[dict[str, str | None]]:
+        """Every pinned stratum, in the pins' order: its id, its path in the
+        index -- whose first directory is its family on the pages -- and its
+        selector's ``group`` label (None without one). What a per-stratum
+        table's sidecar records for the pages to group and order strata by."""
+        return [
+            {"stratum_id": stratum_id, "path": pin.path, "group": self.groups.get(stratum_id)}
+            for stratum_id, pin in self.pinned.items()
+        ]
 
 
 def _selection_changes(pinned: Pins, current: Pins) -> list[str]:
@@ -1056,6 +1100,7 @@ def load_verified_stratification_set(
         pinned={pin.stratum_id: pin for pin in pinned.strata},
         schema_version=stratification_set.schema_version,
         sampling=stratification_set.sampling,
+        groups=dict(selection.groups),
     )
 
 

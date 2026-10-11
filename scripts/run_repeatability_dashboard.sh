@@ -29,12 +29,20 @@ if [[ "$workspace_root" != "$project_root" ]]; then
   mount_args+=(--volume "${project_root}:${toolkit_mount}")
   notebook_root="$toolkit_mount"
 fi
+# And what the page reads outside them, read-only at its real path: the
+# machine configuration's results root, which may link into a data disk, and
+# GIAB_REPEATABILITY_ROOT's directory when it is set -- not the disk around them
+# (scripts/dashboard_data_mounts.sh; SNP_PIPELINE_DASHBOARD_CONFIG names
+# another configuration in the study, which the pages then read too).
+# shellcheck source=dashboard_data_mounts.sh
+source "${project_root}/scripts/dashboard_data_mounts.sh"
+add_dashboard_page_mounts roots.results GIAB_REPEATABILITY_ROOT
 
 # The page reads its experiments from GIAB_REPEATABILITY_ROOT when it is set
 # (relative to the workspace), else from the machine configuration's
 # <roots.results>/repeatability. The container sees none of this shell's
 # environment, so the variable is passed on when it is set.
-env_args=(-e "GIAB_DASHBOARD_HOST=${dashboard_host}")
+env_args=(-e "GIAB_DASHBOARD_HOST=${dashboard_host}" ${dashboard_env_args[@]+"${dashboard_env_args[@]}"})
 while IFS= read -r name; do
   env_args+=(-e "${name}=${!name}")
 done < <(compgen -e | grep -E '^GIAB_REPEATABILITY_ROOT$' || true)
@@ -55,4 +63,5 @@ podman run -d \
     --no-token
 
 echo "Mounted at /workspace: ${workspace_root}"
+echo "Data: ${dashboard_data_mounts_note}"
 echo "Repeatability dashboard: http://${dashboard_host}:${port}"
