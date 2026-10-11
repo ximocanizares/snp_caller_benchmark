@@ -72,6 +72,10 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+# Before any module that loads numpy: one thread for BLAS and OpenMP here too,
+# as in the workers (`thread_limits`).
+import snp_pipeline.single_threaded  # noqa: E402, F401, I001
+
 from snp_pipeline.benchmark.accuracy_by_stratum import (
     AccuracyByStratumRecord,
     load_accuracy_by_stratum_tsv,

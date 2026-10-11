@@ -1160,7 +1160,10 @@ version (its streams) or the draw's design (n, N, and each part's π, n_h and
 N_h, as the draw set records them), or with `--force-accuracy`; one task per
 run and draw, up to `--quality-jobs` at once, each worker spawned with one
 thread for BLAS and OpenMP (`OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, … set
-to 1: a multi-threaded BLAS took eleven cores a worker for no gain). A cell
+to 1: a multi-threaded BLAS took eleven cores a worker for no gain). The
+runner's own process, which runs the estimates under `--quality-jobs 1`, and
+the interval check set the same limits before numpy loads
+(`snp_pipeline.thread_limits`); a value already in the environment is kept. A cell
 file whose π is not its stratum's in the draw set, or that holds more tiles
 or booster cells than the design draws, is refused
 (`ACCURACY_ESTIMATES_DESIGN_MISMATCH`). The table's sidecar records, beside
@@ -1270,7 +1273,7 @@ the census value (`ci_coverage`), with its binomial standard error
 (`ci_coverage_se`):
 
 ```bash
-OPENBLAS_NUM_THREADS=1 uv run python -m snp_pipeline.benchmark.detail_interval_check \
+uv run python -m snp_pipeline.benchmark.detail_interval_check \
   --draw-set config/region_draws/<draw set>.yaml \
   --detail-dir <tables>/detail/<draw set> \
   --caller <caller> --run-id <run id> \

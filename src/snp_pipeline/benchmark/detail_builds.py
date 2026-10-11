@@ -47,6 +47,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from snp_pipeline import thread_limits
 from snp_pipeline.benchmark.dependency_manifest import (
     RUN_CONFIG_KEY,
     cache_key,
@@ -94,19 +95,11 @@ DETAIL_CACHE_VERSION = 2
 DRAW_DATASET_PARTITIONING = ("region_draw", "caller", "sample_id")
 DRAW_DATASET_RUN_FIELDS = ("run_id", "coverage", "seed")
 _REBUILD = "Rebuild the detail tables with run_coverage_benchmarks.py."
-# What a worker process starts with, so that a numerical library's thread
-# pools (OpenMP, OpenBLAS, MKL, BLIS, Accelerate, numexpr) are one thread:
-# N workers then use N cores, not N times every core. They are read when the
-# library loads, before any worker code runs, so they are set in the
-# environment the workers are spawned with (`single_threaded_workers`).
-SINGLE_THREAD_ENVIRONMENT = {
-    "OMP_NUM_THREADS": "1",
-    "OPENBLAS_NUM_THREADS": "1",
-    "MKL_NUM_THREADS": "1",
-    "BLIS_NUM_THREADS": "1",
-    "VECLIB_MAXIMUM_THREADS": "1",
-    "NUMEXPR_NUM_THREADS": "1",
-}
+# What a worker process starts with (`thread_limits`): N workers then use N
+# cores, not N times every core. The libraries read these when they load,
+# before any worker code runs, so they are set in the environment the workers
+# are spawned with (`single_threaded_workers`).
+SINGLE_THREAD_ENVIRONMENT = thread_limits.SINGLE_THREAD_ENVIRONMENT
 
 
 def _say(message: str) -> None:

@@ -44,6 +44,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+# Before numpy loads: one thread for BLAS and OpenMP (`thread_limits`).
+import snp_pipeline.single_threaded  # noqa: F401, I001
+
 import numpy as np
 
 from snp_pipeline.benchmark.accuracy_detail import CELL_COUNT_COLUMNS
