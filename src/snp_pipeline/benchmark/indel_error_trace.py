@@ -24,11 +24,13 @@ from __future__ import annotations
 
 import gzip
 import statistics
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from snp_pipeline.errors import InputValidationError
 from snp_pipeline.pop_reference_tables import altered_span
+from snp_pipeline.region_io import ContigIntervals
 from snp_pipeline.ssr_genotypes import (
     DELETION,
     INSERTION,
@@ -550,10 +552,15 @@ class HappyError:
         return (self.side, self.chrom, self.pos, self.line.ref, ",".join(self.line.alts))
 
 
-def parse_happy_vcf(text: str, *, source: str) -> list[HappyLine]:
-    lines = []
+def numbered_happy_lines(
+    lines: Iterable[str], *, source: str
+) -> Iterator[tuple[int, HappyLine]]:
+    """hap.py's VCF records, a line at a time: each with its line number, its
+    sample columns and shape checked as the lines come (``HAPPY_VCF_INVALID``).
+    ``lines`` are the text's lines as ``str.splitlines`` cuts them
+    (`gzip_text_lines`)."""
     samples_seen = False
-    for line_number, line in enumerate(text.splitlines(), start=1):
+    for line_number, line in enumerate(lines, start=1):
         if not line or line.startswith("##"):
             continue
         fields = line.split("\t")
@@ -573,33 +580,118 @@ def parse_happy_vcf(text: str, *, source: str) -> list[HappyLine]:
                 path=source,
                 line=line_number,
             )
-        chrom, pos, _id, ref, alt, _qual, filters, info, keys, truth, query = fields
-        names = keys.split(":")
-        regions: tuple[str, ...] = ()
-        for item in info.split(";"):
-            key, _separator, value = item.partition("=")
-            if key == "Regions":
-                regions = tuple(value.split(","))
-        lines.append(
-            HappyLine(
-                chrom=chrom,
-                pos=int(pos),
-                ref=ref,
-                alts=() if alt == "." else tuple(alt.split(",")),
-                query_filter=filters,
-                regions=regions,
-                truth=dict(zip(names, truth.split(":"), strict=False)),
-                query=dict(zip(names, query.split(":"), strict=False)),
-            )
-        )
+        yield line_number, _happy_line(fields)
     if not samples_seen:
         raise _invalid(f"{source} has no #CHROM line.", "HAPPY_VCF_INVALID", path=source)
-    return lines
 
 
-def read_gzip_text(path) -> str:
-    with gzip.open(path, "rt", encoding="utf-8") as handle:
-        return handle.read()
+def _happy_line(fields: list[str]) -> HappyLine:
+    chrom, pos, _id, ref, alt, _qual, filters, info, keys, truth, query = fields
+    names = keys.split(":")
+    regions: tuple[str, ...] = ()
+    for item in info.split(";"):
+        key, _separator, value = item.partition("=")
+        if key == "Regions":
+            regions = tuple(value.split(","))
+    return HappyLine(
+        chrom=chrom,
+        pos=int(pos),
+        ref=ref,
+        alts=() if alt == "." else tuple(alt.split(",")),
+        query_filter=filters,
+        regions=regions,
+        truth=dict(zip(names, truth.split(":"), strict=False)),
+        query=dict(zip(names, query.split(":"), strict=False)),
+    )
+
+
+def gzip_text_lines(path) -> Iterator[str]:
+    """A gzip file's text cut as ``str.splitlines`` cuts the whole text, read a
+    line at a time: the file's own line ends are kept apart (``newline=""``)
+    and each line is cut as ``splitlines`` would cut it."""
+    with gzip.open(path, "rt", encoding="utf-8", newline="") as handle:
+        for physical in handle:
+            yield from physical.splitlines()
+
+
+@dataclass(frozen=True)
+class HappyErrors:
+    """One read of hap.py's VCF: its INDEL errors (`happy_indel_errors`), and
+    the line number of each error's line, so a second read can hand back the
+    same `HappyLine` objects."""
+
+    errors: list[HappyError]
+    line_numbers: dict[int, HappyLine]
+
+
+def read_happy_errors(path: Path, *, source: str | None = None) -> HappyErrors:
+    """`happy_indel_errors` of hap.py's VCF, read a line at a time: only the
+    error lines are kept, not the whole VCF (about 2 KB a record parsed)."""
+    source = str(path) if source is None else source
+    numbers: dict[int, HappyLine] = {}
+    errors: list[HappyError] = []
+    for number, line in numbered_happy_lines(gzip_text_lines(path), source=source):
+        found = happy_indel_errors((line,))
+        if found:
+            numbers[number] = line
+            errors.extend(found)
+    return HappyErrors(errors=errors, line_numbers=numbers)
+
+
+def truth_variants_over(
+    path: Path,
+    spans: Iterable[tuple[str, int, int]],
+    *,
+    errors: HappyErrors,
+    source: str | None = None,
+) -> list[HappyLine]:
+    """The truth variants of hap.py's VCF (every record with a truth allele,
+    SNPs included, whatever hap.py decided) that reach any of ``spans`` --
+    ``(chrom, start, end)``, 1-based and both ends included, as the caller
+    writes its loci: a record at POS whose REF ends at or after ``start - 1``
+    and that starts at or before ``end``. That is what every reader of a
+    sample's truth variants keeps of them for a locus (`truth_haplotypes`,
+    `_tract_boundary_at`), so over the loci of the re-run they read the same
+    lines in the same order.
+
+    An error's line is the object the error holds (``errors``), which
+    `truth_haplotypes` tells apart by identity; it is handed back only when
+    the line read again is the one the first read held (its chrom, POS and
+    REF), and refused otherwise (``TRACE_HAPPY_VCF_CHANGED``): the VCF changed
+    between the two reads. Read a line at a time; the lines outside are not
+    parsed. The spans are searched as one interval index
+    (`region_io.ContigIntervals`)."""
+    source = str(path) if source is None else source
+    # A record reaches a span when its 0-based [POS - 1, POS - 1 + len(REF) + 1)
+    # meets the span's [start - 1, end): the one base of slack on the REF's
+    # right is the "ends at or after start - 1" of the predicates above.
+    index = ContigIntervals.from_spans((chrom, start - 1, end) for chrom, start, end in spans)
+
+    kept: list[HappyLine] = []
+    for number, text in enumerate(gzip_text_lines(path), start=1):
+        if not text or text.startswith("#"):
+            continue
+        fields = text.split("\t")
+        if len(fields) != 11:
+            continue
+        pos = int(fields[1])
+        if not index.overlaps(fields[0], pos - 1, pos + len(fields[3])):
+            continue
+        line = errors.line_numbers.get(number)
+        if line is None:
+            line = _happy_line(fields)
+        elif (line.chrom, line.pos, line.ref) != (fields[0], pos, fields[3]):
+            raise _invalid(
+                f"{source}:{number} is {fields[0]}:{pos} {fields[3]}, but the first read of "
+                f"it found an INDEL error there at {line.chrom}:{line.pos} {line.ref}: the VCF "
+                "changed between the trace's two reads of it.",
+                "TRACE_HAPPY_VCF_CHANGED",
+                path=source,
+                line=number,
+            )
+        if line.alleles(HAPPY_TRUTH):
+            kept.append(line)
+    return kept
 
 
 def happy_indel_errors(lines: Iterable[HappyLine]) -> list[HappyError]:
@@ -630,11 +722,6 @@ def truth_indels(lines: Iterable[HappyLine]) -> list[HappyLine]:
         for line in lines
         if line.truth.get("BVT") == "INDEL" and line.alleles(HAPPY_TRUTH)
     ]
-
-
-def truth_variants(lines: Iterable[HappyLine]) -> list[HappyLine]:
-    """Every truth variant hap.py saw, SNPs included, whatever it decided."""
-    return [line for line in lines if line.alleles(HAPPY_TRUTH)]
 
 
 def check_error_counts(

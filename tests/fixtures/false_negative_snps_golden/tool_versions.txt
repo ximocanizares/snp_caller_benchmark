@@ -1,0 +1,4 @@
+bcftools: bcftools 1.21
+bcftools: Using htslib 1.21
+bgzip: bgzip (htslib) 1.22.1
+tabix: tabix (htslib) 1.22.1

@@ -237,6 +237,8 @@ class StubRunner:
         self.inspect_version = inspect_version
         self.report = report
         self.removed: list[str] = []
+        self.streamed: list[str] = []
+        self.rerun_vcfs: set[str] = set()
 
     def make_directory(self) -> str:
         return "/tmp/pop-var-caller-indel-trace.test"
@@ -245,7 +247,13 @@ class StubRunner:
         self.files[path] = text
 
     def read_text(self, path: str) -> str:
+        # The re-run's VCF is the run's every call: the trace streams it.
+        assert path not in self.rerun_vcfs, f"{path} was read whole, not streamed"
         return self.files[path]
+
+    def read_lines(self, path: str):
+        self.streamed.append(path)
+        return iter(self.files[path].splitlines())
 
     def remove_directory(self, path: str) -> None:
         self.removed.append(path)
@@ -256,6 +264,7 @@ class StubRunner:
         if argv[1] == "call-from-psps":
             assert argv[-3] == "--explain-loci" and argv[-2] in self.files
             self.files[argv[argv.index("--output") + 1]] = self.vcf
+            self.rerun_vcfs.add(argv[argv.index("--output") + 1])
             self.files[argv[-1]] = fx.explain_text(_explain_rows(), version=self.explain_version)
             return self.report
         if argv[1] == "inspect-psp":
@@ -396,6 +405,9 @@ def test_a_run_is_traced_from_its_own_psps_and_arguments(tmp_path: Path) -> None
     assert inspect[inspect.index("--psp") + 1] == f"{psp_dir}/{SAMPLE}.psp"
     assert runner.files[call[-2]].startswith("chr1\t")
     assert runner.removed == ["/tmp/pop-var-caller-indel-trace.test"]
+    # The re-run's VCF is read once, a line at a time (the stub refuses a
+    # whole read of it).
+    assert runner.streamed == [call[call.index("--output") + 1]]
 
     assert result.cell == "coverage_100x.seed7"
     causes = {(row["decision"], row["pos"]): row["cause"] for row in result.tables["errors"]}

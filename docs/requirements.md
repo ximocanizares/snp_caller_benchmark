@@ -47,7 +47,8 @@ bundle.
   tabix, which must be on its `PATH`.
 - **Container** (`podman exec snp-pipeline-dev ...`): the callers themselves,
   alignment subsampling and extraction (samtools), and the table builders that
-  call bcftools, as the reference study runs them.
+  call bcftools or tabix (the Mendelian builder reads each sample's VCF a
+  contig at a time through tabix), as the reference study runs them.
 
 ## Where the datasets come from
 

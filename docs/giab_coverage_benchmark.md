@@ -1380,7 +1380,11 @@ way.
 ## False negatives, run manifest, runtime
 
 The SNPs of the truth each caller missed, for small calibration datasets
-(the per-sample dashboard reads `<results>/trio_benchmark/tables/false_negative_snps.tsv`):
+(the per-sample dashboard reads
+`<results>/trio_benchmark/tables/false_negative_snps.tsv` whole, so at genome
+scale the table is a download, not a page: the per-cell Parquet and the
+per-draw listings are plan 4.6's, and the page's limits are the dashboard
+audit's):
 
 ```bash
 podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build_false_negative_snps.py
@@ -1391,7 +1395,47 @@ but the query calls are read from the PASS-only query caches either way, so
 `ALL` lists the same misses as `PASS`. The builder finds the runs under
 the machine configuration's results root (`--config` names another
 configuration, `--results-root` another root), and without `--accuracy` or
-`--output` reads and writes `<results>/trio_benchmark/tables/`.
+`--output` reads and writes `<results>/trio_benchmark/tables/`. A run's BCF
+that is missing is refused (`FALSE_NEGATIVE_BCF_MISSING`), and so, before any
+is read, is one without its index, `.csi` or `.tbi`
+(`FALSE_NEGATIVE_BCF_INDEX_MISSING`; the analysis caches carry their `.csi`).
+
+It holds no run whole (plan P3.5). The rows are made a block of runs at a
+time -- the runs of one sample, coverage, replicate, caller and filter mode
+-- each block's contigs by name, every analysis BCF read a contig at a time
+through its index (`bcftools view -r`, up to 1,000 contigs a call, so an
+assembly of many scaffolds is a few calls, not one per scaffold). Memory per
+process -- the builder's, and each of the `--jobs N` workers' -- is one
+contig of a truth, one run's SNPs on it and the block's rows on it: the
+largest contig's, whatever the number of runs.
+
+Each block is kept as a fragment, `<table stem>_parts/block-<digest>.tsv`,
+with a dependency manifest beside it (its BCFs and their indexes by path,
+size and modification time, its runs' labels, bcftools' version). A later
+build makes again only the blocks whose manifest no longer matches -- a run
+added, removed or re-called -- counting only their truths, and rewrites the
+table (the header and every fragment, in block order; `<table>.metadata.json`
+records them) only when a fragment changed; fragments of blocks no longer
+listed are removed. The fragments take about as much disk as the table.
+Workers write their blocks' fragments beside them and rename them in place,
+so at most one partial fragment per worker exists at a time; the table
+replaces the old one only once complete, and a failed build leaves the old
+table and the fragments it finished. A lock beside the table
+(`FALSE_NEGATIVE_OUTPUT_BUSY`) keeps two builds apart; under it, what a
+killed build left is removed. Before writing, the space is checked
+(`FALSE_NEGATIVE_SPACE`): for the stale fragments an upper bound of 200
+bytes for every truth SNP of each of their runs, then the table's size.
+
+Measured on synthetic whole-genome BCFs (three runs of 4.4M-record callers
+against a 4.4M-record truth, 2.1M rows, a 235 MB table): 120 s and 0.25 GB
+with one process, 48 s with `--jobs 3` (0.25 GB per worker); then 47 s when
+one run's BCF changed (its block alone made again), and under a second when
+nothing did. Reading every BCF whole took 8.6 GB for four such BCFs and grows
+by ~2 GB per BCF. A row is ~110 bytes, one per missed truth SNP of each run,
+so at 228 whole-genome runs the table is a few GB at 30x and up to tens of
+GB at low coverage, its fragments as much again: budget it from the first
+real runs. Its bytes are those of the builder that held every BCF
+(`tests/test_false_negative_snps_golden.py`).
 
 A consolidated manifest of every managed run bundle -- status, inputs,
 outputs, provenance, resource summary -- linking the canonical tables, and

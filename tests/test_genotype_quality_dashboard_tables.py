@@ -20,7 +20,8 @@ from pathlib import Path
 
 import pytest
 
-from snp_pipeline.benchmark.mendelian import load_vcf_qualities, parse_diploid_gt
+from mendelian_whole_callset import load_vcf_qualities
+from snp_pipeline.benchmark.mendelian import parse_diploid_gt
 from snp_pipeline.benchmark.quality import (
     DP_HISTOGRAM_CAP,
     GQ_HISTOGRAM_CAP,

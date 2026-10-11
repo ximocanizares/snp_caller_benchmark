@@ -8,6 +8,7 @@ from __future__ import annotations
 import pytest
 
 import indel_trace_fixtures as fx
+import indel_trace_whole_text as whole_text
 from snp_pipeline.benchmark import indel_error_trace as trace
 from snp_pipeline.errors import InputValidationError
 from snp_pipeline.ssr_genotypes import EventPlacer
@@ -17,7 +18,7 @@ SAMPLE = "HG002"
 
 def _classify(happy_lines, explain_rows, psp_rows, *, mean_depth=fx.MEAN_DEPTH):
     placer = EventPlacer(fx.reference())
-    lines = trace.parse_happy_vcf(fx.happy_vcf(happy_lines), source="happy")
+    lines = whole_text.parse_happy_vcf(fx.happy_vcf(happy_lines), source="happy")
     evidence = trace.SampleEvidence(
         sample_id=SAMPLE,
         explain_rows=trace.parse_explain_loci(
@@ -25,7 +26,7 @@ def _classify(happy_lines, explain_rows, psp_rows, *, mean_depth=fx.MEAN_DEPTH):
         ).rows,
         psp=trace.parse_inspect_psp(fx.inspect_text(psp_rows), source="psp"),
         mean_depth=mean_depth,
-        truth_variants=tuple(trace.truth_variants(lines)),
+        truth_variants=tuple(whole_text.truth_variants(lines)),
     )
     return trace.classify_sample(
         trace.happy_indel_errors(lines), evidence, strata=fx.strata(), placer=placer
@@ -94,7 +95,7 @@ def test_the_explain_loci_version_is_the_files() -> None:
 
 def test_errors_are_the_indel_fn_and_fp_in_confident_regions_genotype_errors_included() -> None:
     het_as_hom = fx.deletion(21, 2)
-    lines = trace.parse_happy_vcf(
+    lines = whole_text.parse_happy_vcf(
         fx.happy_vcf(
             [
                 fx.happy_line(het_as_hom, truth_gt="1/1", query_gt="0/1", query_bd="FP", bk="am"),
@@ -108,11 +109,11 @@ def test_errors_are_the_indel_fn_and_fp_in_confident_regions_genotype_errors_inc
     errors = trace.happy_indel_errors(lines)
     assert [(e.decision, e.pos, e.bk) for e in errors] == [("FN", 21, "am"), ("FP", 21, "am")]
     assert [line.pos for line in trace.truth_indels(lines)] == [21, 40, 70]
-    assert [line.pos for line in trace.truth_variants(lines)] == [21, 40, 60, 70]
+    assert [line.pos for line in whole_text.truth_variants(lines)] == [21, 40, 60, 70]
 
 
 def test_errors_that_are_not_the_ones_the_summary_counts_are_refused() -> None:
-    lines = trace.parse_happy_vcf(fx.happy_vcf([fx.happy_line(fx.deletion(21, 2))]), source="h")
+    lines = whole_text.parse_happy_vcf(fx.happy_vcf([fx.happy_line(fx.deletion(21, 2))]), source="h")
     errors = trace.happy_indel_errors(lines)
     trace.check_error_counts(errors, fn=1, fp=0, source="h")
     with pytest.raises(InputValidationError) as caught:

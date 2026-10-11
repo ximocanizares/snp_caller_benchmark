@@ -47,6 +47,10 @@ assert _BUILDER_SPEC.loader is not None
 builder = importlib.util.module_from_spec(_BUILDER_SPEC)
 _BUILDER_SPEC.loader.exec_module(builder)
 
+# The rows of the runs the accuracy table names, every BCF read whole: what
+# the discovery tests below read a run's rows with.
+import false_negative_whole_bcf as whole_bcf  # noqa: E402
+
 
 def test_false_negative_snps_lists_truth_snps_missing_from_query() -> None:
     records = false_negative_snps(
@@ -210,9 +214,9 @@ def test_build_false_negative_snps_uses_accuracy_runs(
             return [NormalizedVariant("chr1", 10, "A", "C", 40)]
         raise AssertionError(path)
 
-    monkeypatch.setattr(builder, "load_normalized_bcf", fake_load_normalized_bcf)
+    monkeypatch.setattr(whole_bcf, "load_normalized_bcf", fake_load_normalized_bcf)
 
-    records = builder.build_false_negative_snp_records(
+    records = whole_bcf.build_false_negative_snp_records(
         accuracy_path=accuracy_path,
         results_root=tmp_path / "results",
         filter_mode="PASS",
@@ -286,9 +290,9 @@ def test_build_false_negative_snps_reads_a_full_coverage_run_where_it_was_writte
             return [NormalizedVariant("chr1", 10, "A", "C", 40)]
         raise AssertionError(path)
 
-    monkeypatch.setattr(builder, "load_normalized_bcf", fake_load_normalized_bcf)
+    monkeypatch.setattr(whole_bcf, "load_normalized_bcf", fake_load_normalized_bcf)
 
-    records = builder.build_false_negative_snp_records(
+    records = whole_bcf.build_false_negative_snp_records(
         accuracy_path=accuracy_path,
         results_root=tmp_path / "results",
         filter_mode="PASS",
@@ -355,9 +359,9 @@ def test_another_layout_moves_the_full_coverage_query_cache_it_reads(
             return []
         raise AssertionError(path)
 
-    monkeypatch.setattr(builder, "load_normalized_bcf", fake_load_normalized_bcf)
+    monkeypatch.setattr(whole_bcf, "load_normalized_bcf", fake_load_normalized_bcf)
 
-    records = builder.build_false_negative_snp_records(
+    records = whole_bcf.build_false_negative_snp_records(
         accuracy_path=accuracy_path,
         results_root=tmp_path / "results",
         filter_mode="PASS",
@@ -372,7 +376,7 @@ def test_an_accuracy_table_that_records_no_layout_is_refused(tmp_path: Path) -> 
     _full_coverage_accuracy(accuracy_path, coverage=300.0, run_id="coverage_hg002_300x_seed42")
 
     with pytest.raises(InputValidationError) as raised:
-        builder.build_false_negative_snp_records(
+        whole_bcf.build_false_negative_snp_records(
             accuracy_path=accuracy_path,
             results_root=tmp_path / "results",
             filter_mode="PASS",
@@ -435,9 +439,9 @@ def test_a_directory_named_run_is_read_through_its_own_truth_cache(
             return [NormalizedVariant("chr1", 10, "A", "C", 40)]
         raise AssertionError(path)
 
-    monkeypatch.setattr(builder, "load_normalized_bcf", fake_load_normalized_bcf)
+    monkeypatch.setattr(whole_bcf, "load_normalized_bcf", fake_load_normalized_bcf)
 
-    records = builder.build_false_negative_snp_records(
+    records = whole_bcf.build_false_negative_snp_records(
         accuracy_path=accuracy_path,
         results_root=tmp_path / "results",
         filter_mode="PASS",
@@ -445,6 +449,29 @@ def test_a_directory_named_run_is_read_through_its_own_truth_cache(
     )
 
     assert [(record.run_id, record.pos) for record in records] == [("cohort_run", 20)]
+
+
+def _write_bcf(path: Path, variants: list[tuple[str, int, str, str, int]]) -> None:
+    """A normalized analysis BCF of ``variants`` (all called), with its index."""
+    import subprocess
+
+    from conftest import required_tool
+
+    required_tool("bcftools")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = (
+        "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000>\n"
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n"
+        + "".join(
+            f"{chrom}\t{pos}\t.\t{ref}\t{alt}\t{qual}\tPASS\t.\tGT\t0/1\n"
+            for chrom, pos, ref, alt, qual in variants
+        )
+    )
+    subprocess.run(
+        ["bcftools", "view", "-Ob", "-o", str(path), "-"], input=text, text=True, check=True
+    )
+    subprocess.run(["bcftools", "index", "-f", str(path)], check=True)
 
 
 def _configured_results_tree(tmp_path: Path, monkeypatch) -> Path:
@@ -459,22 +486,9 @@ def _configured_results_tree(tmp_path: Path, monkeypatch) -> Path:
     query_bcf = (
         results / "analysis_cache" / "selected_100_query" / "HG002" / "freebayes.analysis_norm.bcf"
     )
-    for path in (truth_bcf, query_bcf):
-        path.parent.mkdir(parents=True)
-        path.write_text("bcf\n", encoding="utf-8")
-
-    def fake_load_normalized_bcf(path: Path, *, bcftools: str):
-        # By the path under the results root, wherever that root is.
-        if path.parts[-3:] == truth_bcf.parts[-3:]:
-            return [
-                NormalizedVariant("chr1", 10, "A", "C", 60),
-                NormalizedVariant("chr1", 20, "G", "T", 50),
-            ]
-        if path.parts[-4:] == query_bcf.parts[-4:]:
-            return [NormalizedVariant("chr1", 10, "A", "C", 40)]
-        raise AssertionError(path)
-
-    monkeypatch.setattr(builder, "load_normalized_bcf", fake_load_normalized_bcf)
+    # Real BCFs, indexed: the command line reads them a contig at a time.
+    _write_bcf(truth_bcf, [("chr1", 10, "A", "C", 60), ("chr1", 20, "G", "T", 50)])
+    _write_bcf(query_bcf, [("chr1", 10, "A", "C", 40)])
     machine = tmp_path / "machine.yaml"
     machine.write_text(
         "machine:\n  id: fn\n"

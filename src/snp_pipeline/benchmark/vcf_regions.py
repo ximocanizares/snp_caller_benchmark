@@ -1,18 +1,19 @@
 from __future__ import annotations
 
 import argparse
-import bisect
 import csv
 import gzip
 import re
 from collections import defaultdict
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import ClassVar, Iterable, Iterator, TextIO
+from typing import ClassVar, Generic, Iterable, Iterator, TextIO, TypeVar
 
 from snp_pipeline.benchmark.stratifications import BedInterval, load_bed, merge_intervals
 from snp_pipeline.command_stream import stream_command_lines
-from snp_pipeline.errors import ComparisonError, InputValidationError
+from snp_pipeline.errors import ComparisonError, InputValidationError, PipelineError
+from snp_pipeline.region_io import merge_spans, spans_overlap
 
 
 VCF_POSITION_SCHEMA_VERSION = "vcf-position-in-bed-v1"
@@ -89,24 +90,224 @@ def vcf_contig_lines(vcf_path: Path, contig: str, *, tabix: str = "tabix") -> It
     each contig asked for -- a reader of a multi-contig VCF should have it
     indexed. The lines are the file's own, so a parser sees the text it would
     reading the whole file; any line of another contig is dropped either way.
+    A reader of many contigs of one VCF takes `vcf_contig_reader`, which reads
+    them in a few tabix calls rather than one per contig.
     """
-    prefix = f"{contig}\t"
     if vcf_index_path(vcf_path) is None:
-        with _open_vcf_text(vcf_path) as handle:
-            yield from (line for line in handle if line.startswith(prefix))
+        yield from _scanned_contig_lines(vcf_path, (contig,))
         return
-    lines = stream_command_lines(
-        [tabix, str(vcf_path), htslib_region(contig)],
+    prefix = f"{contig}\t"
+    yield from (
+        line for line in _tabix_lines(vcf_path, (contig,), tabix=tabix) if line.startswith(prefix)
+    )
+
+
+def _scanned_contig_lines(vcf_path: Path, batch: Sequence[str]) -> Iterator[str]:
+    (contig,) = batch
+    prefix = f"{contig}\t"
+    with _open_vcf_text(vcf_path) as handle:
+        yield from (line for line in handle if line.startswith(prefix))
+
+
+def _tabix_lines(vcf_path: Path, batch: Sequence[str], *, tabix: str) -> Iterator[str]:
+    """tabix's lines of the contigs of ``batch``, in its order (tabix answers its
+    regions in the order they are given; a contig the index lacks gives none)."""
+    contigs = list(batch)
+    return stream_command_lines(
+        [tabix, str(vcf_path), *(htslib_region(contig) for contig in contigs)],
         error=ComparisonError,
         start_failure=("Unable to start tabix", "TABIX_UNAVAILABLE"),
         exit_failure=(
-            lambda code: f"tabix failed with exit code {code} reading {contig} of {vcf_path}.",
+            lambda code: (
+                f"tabix failed with exit code {code} reading "
+                f"{_named_contigs(contigs)} of {vcf_path}."
+            ),
             "TABIX_FAILED",
         ),
-        context={"vcf": str(vcf_path), "contig": contig},
+        context={"vcf": str(vcf_path), "contig": contigs[0] if len(contigs) == 1 else contigs},
         error_marker="[E::",
     )
-    yield from (line for line in lines if line.startswith(prefix))
+
+
+def _named_contigs(contigs: Sequence[str]) -> str:
+    if len(contigs) == 1:
+        return contigs[0]
+    return f"{len(contigs)} contigs ({contigs[0]} .. {contigs[-1]})"
+
+
+# -- many contigs of one file, in a few calls -----------------------------------------
+
+# The most contigs one tabix or bcftools call reads, and the most characters
+# their names take: an assembly of 10^5 scaffolds is read in about a hundred
+# calls rather than 10^5. A single argument may hold at most 128 KiB on Linux
+# (bcftools takes its regions as one), and the whole command line about 2 MB.
+CONTIG_BATCH_SIZE = 1000
+CONTIG_BATCH_CHARACTERS = 60_000
+
+Item = TypeVar("Item")
+
+
+def contig_batches(
+    contigs: Sequence[str],
+    *,
+    size: int = CONTIG_BATCH_SIZE,
+    characters: int = CONTIG_BATCH_CHARACTERS,
+    batchable: Callable[[str], bool] = lambda contig: True,
+) -> list[tuple[str, ...]]:
+    """``contigs``, in their order, cut into consecutive batches of at most
+    ``size`` contigs and ``characters`` characters of names; a contig that is
+    not ``batchable`` is a batch of its own."""
+    batches: list[tuple[str, ...]] = []
+    current: list[str] = []
+    length = 0
+    for contig in contigs:
+        if not batchable(contig):
+            if current:
+                batches.append(tuple(current))
+                current, length = [], 0
+            batches.append((contig,))
+            continue
+        if current and (len(current) >= size or length + len(contig) + 3 > characters):
+            batches.append(tuple(current))
+            current, length = [], 0
+        current.append(contig)
+        length += len(contig) + 3
+    if current:
+        batches.append(tuple(current))
+    return batches
+
+
+class ContigReader(Generic[Item]):
+    """A file's items -- lines, variants -- a contig at a time, the contigs
+    asked for in the order given (some may be skipped), read in batches.
+
+    ``open_batch(batch)`` streams the items of a batch of consecutive contigs
+    (`contig_batches`), a contig's items together and the contigs in the
+    batch's order -- what tabix and ``bcftools view -r`` do with a list of
+    whole contigs. A batch is opened only when one of its contigs is asked
+    for, and is read lazily: what is held is the contig asked for and the one
+    item read past it. An item of a contig not asked for is dropped (a contig
+    of the batch that was skipped, or one the call should not have answered);
+    an item of a contig that comes back after a later one is refused
+    (``error`` with ``code``), rather than dropped. Close the reader, or use
+    it as a context manager, to stop the call it has open.
+    """
+
+    def __init__(
+        self,
+        contigs: Sequence[str],
+        open_batch: Callable[[Sequence[str]], Iterator[Item]],
+        contig_of: Callable[[Item], str],
+        *,
+        source: str,
+        error: type[PipelineError] = ComparisonError,
+        code: str = "CONTIG_ORDER_UNEXPECTED",
+        size: int = CONTIG_BATCH_SIZE,
+        batchable: Callable[[str], bool] = lambda contig: True,
+    ) -> None:
+        ordered = tuple(dict.fromkeys(contigs))
+        self._rank = {contig: index for index, contig in enumerate(ordered)}
+        self._batches = contig_batches(ordered, size=size, batchable=batchable)
+        self._batch_of = {
+            contig: index for index, batch in enumerate(self._batches) for contig in batch
+        }
+        self._open_batch = open_batch
+        self._contig_of = contig_of
+        self._source = source
+        self._error = error
+        self._code = code
+        self._batch = -1
+        self._stream: Iterator[Item] | None = None
+        self._pending: Item | None = None
+        self._asked = -1
+        self._seen = -1
+        self.calls = 0
+
+    def __enter__(self) -> ContigReader[Item]:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        stream, self._stream, self._pending = self._stream, None, None
+        if stream is not None and hasattr(stream, "close"):
+            stream.close()  # type: ignore[union-attr]
+
+    def read(self, contig: str) -> list[Item]:
+        """The items of ``contig``, in the file's order."""
+        rank = self._rank.get(contig)
+        if rank is None or rank <= self._asked:
+            raise ValueError(
+                f"{contig!r} was not asked for in the reader's order "
+                f"(it reads {len(self._rank)} contigs of {self._source} in a fixed order)"
+            )
+        self._asked = rank
+        batch = self._batch_of[contig]
+        if batch != self._batch:
+            self.close()
+            self._batch = batch
+            self._seen = -1
+            self._stream = iter(self._open_batch(self._batches[batch]))
+            self.calls += 1
+        items: list[Item] = []
+        while True:
+            item = self._next()
+            if item is None:
+                return items
+            item_rank = self._rank.get(self._contig_of(item))
+            if item_rank is None or self._batch_of.get(self._contig_of(item)) != batch:
+                self._pending = None
+                continue
+            if item_rank < self._seen:
+                raise self._error(
+                    f"{self._source} gave {self._contig_of(item)!r} back after a later "
+                    "contig; its records were read by contig, in the order asked for.",
+                    code=self._code,
+                    context={"source": self._source, "contig": self._contig_of(item)},
+                )
+            self._seen = item_rank
+            if item_rank < rank:
+                self._pending = None
+                continue
+            if item_rank > rank:
+                return items
+            items.append(item)
+            self._pending = None
+
+    def _next(self) -> Item | None:
+        if self._pending is None and self._stream is not None:
+            self._pending = next(self._stream, None)
+        return self._pending
+
+
+def _line_contig(line: str) -> str:
+    return line.split("\t", 1)[0]
+
+
+def vcf_contig_reader(
+    vcf_path: Path, contigs: Sequence[str], *, tabix: str = "tabix"
+) -> ContigReader[str]:
+    """`vcf_contig_lines` of many contigs of one VCF, asked for in the order of
+    ``contigs``: through tabix in batches of contigs when the VCF has an index
+    (one call reads up to `CONTIG_BATCH_SIZE` of them), else by scanning the
+    file once per contig asked for."""
+    if vcf_index_path(vcf_path) is None:
+        return ContigReader(
+            contigs,
+            lambda batch: _scanned_contig_lines(vcf_path, batch),
+            _line_contig,
+            source=str(vcf_path),
+            code="TABIX_ORDER_UNEXPECTED",
+            size=1,
+        )
+    return ContigReader(
+        contigs,
+        lambda batch: _tabix_lines(vcf_path, batch, tabix=tabix),
+        _line_contig,
+        source=str(vcf_path),
+        code="TABIX_ORDER_UNEXPECTED",
+    )
 
 
 def _chrom_aliases(chrom: str) -> set[str]:
@@ -262,33 +463,25 @@ class IntervalIndex:
     a multi-chromosome interval list yields false positives -- every caller's
     regions are applied to every record regardless of where the record sits.
     extract_positions_for_bed feeds one chromosome at a time and is safe, but
-    a whole-genome VCF routed through --vcf-map is not: its chr2 and chrX
-    records are tested against chr1's regions. mendelian.filter_calls_to_regions
-    keys its intervals by chromosome; this module is the odd one out, and
-    making it match would change which variants the extractor returns.
+    a whole-genome VCF routed through --vcf-map is not: its other contigs'
+    records are tested against the first contig's regions.
+    `region_io.ContigIntervals` keys its intervals by contig; this class is the
+    odd one out, and making it match would change which variants the
+    extractor returns.
     """
 
     __slots__ = ("_starts", "_ends")
 
     def __init__(self, intervals: Iterable[BedInterval]) -> None:
-        starts: list[int] = []
-        ends: list[int] = []
-        for start, end in sorted((interval.start, interval.end) for interval in intervals):
-            if ends and start <= ends[-1]:
-                ends[-1] = max(ends[-1], end)
-            else:
-                starts.append(start)
-                ends.append(end)
-        self._starts = starts
-        self._ends = ends
+        # The merge and the search are `region_io`'s, which every interval
+        # index of the toolkit shares (`region_io.ContigIntervals` per contig).
+        self._starts, self._ends = merge_spans(
+            (interval.start, interval.end) for interval in intervals
+        )
 
     def overlaps(self, start: int, end: int) -> bool:
         """Return true when the half-open span [start, end) meets any interval."""
-        # bisect_right, not bisect_left: over half-open intervals an overlap
-        # needs start < interval_end strictly, so an interval ending exactly at
-        # start must be skipped, and bisect_left would select it.
-        index = bisect.bisect_right(self._ends, start)
-        return index < len(self._starts) and self._starts[index] < end
+        return spans_overlap(self._starts, self._ends, start, end)
 
 
 def index_by_chromosome(intervals: Iterable[BedInterval]) -> dict[str, IntervalIndex]:

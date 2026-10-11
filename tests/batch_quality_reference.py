@@ -24,7 +24,8 @@ from snp_pipeline.benchmark.genotype_quality import (
     genotype_quality_histogram_rows,
     genotype_quality_summary_rows,
 )
-from snp_pipeline.benchmark.mendelian import VariantQuality, load_vcf_qualities
+from mendelian_whole_callset import load_vcf_qualities
+from snp_pipeline.benchmark.mendelian import VariantQuality
 from snp_pipeline.benchmark.quality import QualityRecord
 from snp_pipeline.benchmark.quality_tables import (
     CALLER_OVERLAP_SCHEMA_VERSION,

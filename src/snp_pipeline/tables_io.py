@@ -7,9 +7,12 @@ the scratch a killed writer left removed.
   a kill -- leaves the previous file as it was.
 - `RowSpool` collects a table's rows a block at a time, in any order, and
   publishes them sorted by block.
+- `StagedOutputs` writes a set of files beside their targets and publishes
+  them together, only once every one is written.
 - `require_free_space` refuses a write that would not fit where it goes.
 - `sweep_stale_scratch` removes what a killed writer left behind, by the
-  exact prefixes its scratch is named with and nothing else.
+  exact prefixes its scratch is named with and nothing else;
+  `sweep_scratch_of` by the targets it was written for, never a sibling's.
 
 And per-row tables as Parquet, for the tables that grow with the callset:
 
@@ -86,6 +89,102 @@ def atomic_output(target: Path, mode: str = "wb", **open_kwargs) -> Iterator[IO]
     with atomic_path(target) as partial:
         with partial.open(mode, **open_kwargs) as handle:
             yield handle
+
+
+class StagedOutputs:
+    """A set of files, each written beside its target (`stage`) and published
+    together (`publish`): renamed over their targets, in the order staged,
+    only once all of them are written. Leaving the block with an error, or
+    `discard`, removes every staged file and leaves the targets as they were.
+
+    A staged file is named as `atomic_path` names one (``.<target>.<tail>``),
+    so `sweep_scratch_of` finds what a killed writer left, and is given, when
+    published, the mode a plain write would have given it. What a crash
+    between two renames leaves is part old, part new: a writer that must say
+    which records a completion file after publishing (`mendelian_build`'s
+    dependency manifest).
+    """
+
+    def __init__(self) -> None:
+        self._staged: dict[Path, Path] = {}
+
+    def __enter__(self) -> StagedOutputs:
+        return self
+
+    def __exit__(self, kind: object, *_rest: object) -> None:
+        if kind is not None:
+            self.discard()
+
+    def stage(self, target: Path) -> Path:
+        """An empty file beside ``target``, to write it into."""
+        if target in self._staged:
+            raise ValueError(f"{target} is staged twice")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, name = tempfile.mkstemp(prefix=scratch_prefix(target), dir=target.parent)
+        os.close(descriptor)
+        self._staged[target] = Path(name)
+        return self._staged[target]
+
+    @property
+    def targets(self) -> list[Path]:
+        return list(self._staged)
+
+    def staged_bytes(self) -> int:
+        return sum(path.stat().st_size for path in self._staged.values() if path.exists())
+
+    def publish(self) -> list[Path]:
+        """Rename every staged file over its target; return the targets."""
+        umask = os.umask(0)
+        os.umask(umask)
+        for partial in self._staged.values():
+            os.chmod(partial, 0o666 & ~umask)
+        published = []
+        for target, partial in list(self._staged.items()):
+            os.replace(partial, target)
+            published.append(target)
+            del self._staged[target]
+        return published
+
+    def discard(self) -> None:
+        for partial in self._staged.values():
+            partial.unlink(missing_ok=True)
+        self._staged.clear()
+
+
+def is_scratch_of(name: str, target: Path) -> bool:
+    """Whether an entry named ``name`` beside ``target`` is scratch written for
+    it: ``.<target name>.`` and then a name with no dot -- what `atomic_path`,
+    `StagedOutputs` and the writers here name their files and directories --
+    so the scratch of a sibling ``<target name>.gz`` (``.<target name>.gz.<tail>``)
+    is never taken for ``target``'s."""
+    prefix = scratch_prefix(target)
+    return name.startswith(prefix) and len(name) > len(prefix) and "." not in name[len(prefix):]
+
+
+def sweep_scratch_of(targets: Iterable[Path], *, keep: Iterable[Path] = ()) -> list[Path]:
+    """Remove what a killed writer of ``targets`` left beside them
+    (`is_scratch_of`), files and directories alike, except ``keep`` (a lock
+    file named like scratch, say); return what was removed. Run it under the
+    lock the writers take, where no live writer owns any of it."""
+    kept = {Path(path) for path in keep}
+    by_directory: dict[Path, list[Path]] = {}
+    for target in targets:
+        by_directory.setdefault(Path(target).parent, []).append(Path(target))
+    removed = []
+    for directory, directory_targets in by_directory.items():
+        if not directory.is_dir():
+            continue
+        for entry in directory.iterdir():
+            if entry in kept or not any(
+                is_scratch_of(entry.name, target) for target in directory_targets
+            ):
+                continue
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink(missing_ok=True)
+            removed.append(entry)
+    return sorted(removed)
 
 
 def sweep_stale_scratch(directory: Path, prefixes: Iterable[str]) -> list[Path]:
@@ -178,13 +277,17 @@ class RowSpool:
     def write(self, output_path: Path) -> None:
         """The table: `write_dict_tsv`'s header, then every block by key,
         replacing ``output_path`` only once all of it is written."""
+        with atomic_output(output_path, "wb") as handle:
+            self.write_into(handle)
+
+    def write_into(self, handle: IO[bytes]) -> None:
+        """The table, as `write` writes it, into an open binary handle."""
         header = io.StringIO(newline="")
         csv.DictWriter(header, fieldnames=self.fieldnames, delimiter="\t").writeheader()
-        with atomic_output(output_path, "wb") as handle:
-            handle.write(header.getvalue().encode("utf-8"))
-            for _key, path in sorted(self.blocks, key=itemgetter(0)):
-                with path.open("rb") as block:
-                    shutil.copyfileobj(block, handle)
+        handle.write(header.getvalue().encode("utf-8"))
+        for _key, path in sorted(self.blocks, key=itemgetter(0)):
+            with path.open("rb") as block:
+                shutil.copyfileobj(block, handle)
 
 
 def write_dict_rows(

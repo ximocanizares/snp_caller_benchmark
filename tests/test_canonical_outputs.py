@@ -23,8 +23,8 @@ from snp_pipeline.benchmark.mendelian import (
     write_genotype_patterns_tsv,
     write_mendelian_gq_tsv,
     write_mendelian_tsv,
-    write_violating_sites_tsv,
 )
+from mendelian_whole_callset import write_violating_sites_tsv
 from snp_pipeline.benchmark.quality import (
     QUALITY_SCHEMA_VERSION,
     NormalizedVariant,

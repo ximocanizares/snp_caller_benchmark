@@ -371,7 +371,7 @@ def _build_two_caller_results(tmp_path: Path) -> Path:
         _run_main_two_filter_modes,
     )
 
-    from snp_pipeline.benchmark.mendelian import main  # noqa: PLC0415
+    from snp_pipeline.benchmark.mendelian_build import main  # noqa: PLC0415
 
     results_root = tmp_path / "render_results"
     tables_root = results_root / "trio_benchmark" / "tables"
@@ -534,7 +534,7 @@ def test_the_mendelian_dashboard_draws_another_trio_under_its_own_names(
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from test_mendelian_analysis import _build_trio_fixture  # noqa: PLC0415
 
-    from snp_pipeline.benchmark.mendelian import main  # noqa: PLC0415
+    from snp_pipeline.benchmark.mendelian_build import main  # noqa: PLC0415
 
     results_root = tmp_path / "render_results"
     tables_root = results_root / "trio_benchmark" / "tables"

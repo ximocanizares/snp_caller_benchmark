@@ -76,6 +76,28 @@ For each sample it (steps 2 and 3 only for a sample with INDEL errors):
 Nothing is written until every sample has been read, re-run and checked. The
 caller's temporary files go to the container's `/tmp` and are removed.
 
+No VCF is held whole (plan P3.5): hap.py's VCF is read a line at a time, once
+for its errors -- keeping only their lines -- and once more, after the re-run,
+for the truth variants over the loci the re-run built, which is every truth
+variant the classification reads; the run's raw VCF and the re-run's (read
+from the container a line at a time, `cat` through the engine) are compared
+record by record as they come. What is held is the errors, the loci and the
+truth variants over them: on a synthetic 5M-line hap.py VCF, 41 MB where
+reading it whole took 8.9 GB. The tables are byte for byte those of the trace
+that read each VCF whole (`tests/test_indel_trace_golden.py`, with a stub
+for the container).
+
+- The second read of hap.py's VCF hands back an error's own line (the
+  classification tells lines apart by identity) only when the line it reads
+  at that line number is the one the first read held -- the same chrom, POS
+  and REF. A VCF rewritten between the two reads is refused
+  (`TRACE_HAPPY_VCF_CHANGED`) rather than explained with another record.
+- A VCF whose `#CHROM` line comes after its records is refused
+  (`TRACE_VCF_INVALID`).
+- The re-run's VCF read through the engine fails with `TRACE_CALLER_FAILED`
+  and the end of `cat`'s standard error in its message, as every other
+  container step does; a read that stops early stops `cat`.
+
 ## Outputs
 
 Under `results/diagnostics/pop_var_caller_indel_errors/<cell>/` (the cell is

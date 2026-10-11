@@ -29,6 +29,7 @@ and are removed afterwards.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import re
@@ -36,7 +37,7 @@ import shlex
 import struct
 import subprocess
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -51,6 +52,7 @@ from snp_pipeline.benchmark.run_paths import (
     RunPaths,
     recorded_results_layout,
 )
+from snp_pipeline.command_stream import stream_command_lines
 from snp_pipeline.dev_container import (
     checkout_state,
     inspect_development_container,
@@ -350,15 +352,32 @@ class VcfComparison:
         return {"records": self.records, "compared": VCF_COMPARISON_RULE}
 
 
-def _vcf_records(text: str) -> tuple[list[str], list[str]]:
+def _vcf_records(lines: Iterable[str], *, source: str) -> tuple[list[str], Iterator[str]]:
+    """A VCF's samples, and its records as a stream: the header is read up to
+    the first record. ``lines`` are cut as ``str.splitlines`` cuts a text."""
+    remaining = iter(lines)
     samples: list[str] = []
-    records = []
-    for line in text.splitlines():
+    for line in remaining:
         if line.startswith("#CHROM"):
             samples = line.split("\t")[9:]
         elif line and not line.startswith("#"):
-            records.append(line)
-    return samples, records
+            return samples, _records_after(line, remaining, source=source)
+    return samples, iter(())
+
+
+def _records_after(first: str, remaining: Iterator[str], *, source: str) -> Iterator[str]:
+    yield first
+    for line in remaining:
+        if line.startswith("#CHROM"):
+            # A whole-text reader took the last #CHROM's samples for every
+            # record; a stream has compared records by the first by then.
+            raise _invalid(
+                f"{source} has a #CHROM line after its records.",
+                "TRACE_VCF_INVALID",
+                path=source,
+            )
+        if line and not line.startswith("#"):
+            yield line
 
 
 def htslib_number(text: str) -> str:
@@ -410,15 +429,29 @@ def compare_vcfs(original: str, rerun: str, *, source: str) -> VcfComparison:
     same numbers differently (``AF=1`` for ``AF=1.000000``), and that is not
     another call; any other difference is.
     """
-    original_samples, original_records = _vcf_records(original)
-    rerun_samples, rerun_records = _vcf_records(rerun)
+    return compare_vcf_lines(original.splitlines(), rerun.splitlines(), source=source)
+
+
+def compare_vcf_lines(
+    original: Iterable[str], rerun: Iterable[str], *, source: str
+) -> VcfComparison:
+    """`compare_vcfs` of two VCFs given a line at a time, as ``str.splitlines``
+    cuts their texts: the records are compared as they come, so neither VCF
+    is held (a run's raw VCF and its re-run's are the run's every call)."""
+    original_samples, original_records = _vcf_records(original, source=source)
+    rerun_samples, rerun_records = _vcf_records(rerun, source="the re-run VCF")
     if original_samples != rerun_samples:
         raise _invalid(
             f"The re-run VCF carries samples {rerun_samples}, {source} {original_samples}.",
             "TRACE_RERUN_DIFFERS",
             path=source,
         )
-    for index, (left, right) in enumerate(zip(original_records, rerun_records, strict=False)):
+    compared = 0
+    for left in original_records:
+        right = next(rerun_records, None)
+        if right is None:
+            original_count = compared + 1 + sum(1 for _ in original_records)
+            raise _record_count_differs(source, rerun=compared, original=original_count)
         expected = record_fields(left, original_samples)
         found = record_fields(right, rerun_samples)
         differing = {
@@ -432,22 +465,27 @@ def compare_vcfs(original: str, rerun: str, *, source: str) -> VcfComparison:
                 for name, (run, again) in differing.items()
             )
             raise _invalid(
-                f"The re-run VCF differs from {source} at record {index + 1} "
+                f"The re-run VCF differs from {source} at record {compared + 1} "
                 f"({expected['CHROM']}:{expected['POS']}): {shown}. The explanation would be "
                 "of another run than the one hap.py scored.",
                 "TRACE_RERUN_DIFFERS",
                 path=source,
-                record=index + 1,
+                record=compared + 1,
                 fields=sorted(differing),
             )
-    if len(original_records) != len(rerun_records):
-        raise _invalid(
-            f"The re-run VCF has {len(rerun_records)} records, {source} "
-            f"{len(original_records)}.",
-            "TRACE_RERUN_DIFFERS",
-            path=source,
-        )
-    return VcfComparison(records=len(original_records))
+        compared += 1
+    extra = sum(1 for _ in rerun_records)
+    if extra:
+        raise _record_count_differs(source, rerun=compared + extra, original=compared)
+    return VcfComparison(records=compared)
+
+
+def _record_count_differs(source: str, *, rerun: int, original: int) -> InputValidationError:
+    return _invalid(
+        f"The re-run VCF has {rerun} records, {source} {original}.",
+        "TRACE_RERUN_DIFFERS",
+        path=source,
+    )
 
 
 # -- the caller --------------------------------------------------------------------------------
@@ -463,6 +501,10 @@ class CallerRunner(Protocol):
     def write_text(self, path: str, text: str) -> None: ...
 
     def read_text(self, path: str) -> str: ...
+
+    def read_lines(self, path: str) -> Iterator[str]:
+        """A file's text a line at a time, cut as ``str.splitlines`` cuts it."""
+        ...
 
     def remove_directory(self, path: str) -> None: ...
 
@@ -504,6 +546,35 @@ class PodmanRunner:
 
     def read_text(self, path: str) -> str:
         return self._exec(["cat", path], what=f"read {path}")
+
+    def read_lines(self, path: str) -> Iterator[str]:
+        """``cat`` of a file in the container, a line at a time (as
+        `read_text`'s text cut by ``str.splitlines``). A ``cat`` that fails is
+        ``TRACE_CALLER_FAILED`` with the end of its standard error, as
+        `read_text`'s failure has; a reader that stops early stops it."""
+        command = [self.engine, "exec", "--workdir", self.workdir, self.container, "cat", path]
+        lines = stream_command_lines(
+            command,
+            error=CallerExecutionError,
+            start_failure=(f"Unable to read {path}", "TRACE_CALLER_FAILED"),
+            exit_failure=(
+                lambda code: f"Unable to read {path}: the container's cat exited {code}.",
+                "TRACE_CALLER_FAILED",
+            ),
+        )
+        with contextlib.closing(lines):
+            try:
+                for line in lines:
+                    yield from line.splitlines()
+            except CallerExecutionError as error:
+                detail = str(error.context.get("stderr", "")).strip()
+                if not detail:
+                    raise
+                raise CallerExecutionError(
+                    f"{error} {detail[-STDERR_KEPT_CHARACTERS:]}",
+                    code=error.code,
+                    context=error.context,
+                ) from error
 
     def remove_directory(self, path: str) -> None:
         if not path.startswith(CONTAINER_TEMP_PREFIX):
@@ -770,8 +841,9 @@ def trace_run(
                 Path(f"{paths.happy_prefix(CALLER)}.vcf.gz"), "hap.py VCF"
             )
             ledger.record(happy_vcf, f"{sample}.happy_vcf")
-            lines = trace.parse_happy_vcf(trace.read_gzip_text(happy_vcf), source=str(happy_vcf))
-            errors = trace.happy_indel_errors(lines)
+            # A line at a time: only the errors' lines are kept (plan P3.5).
+            happy = trace.read_happy_errors(happy_vcf)
+            errors = happy.errors
             trace.check_error_counts(errors, fn=record.fn, fp=record.fp, source=str(happy_vcf))
             summary_path = _require_file(paths.happy_summary(CALLER), "hap.py summary")
             ledger.record(summary_path, f"{sample}.happy_summary")
@@ -842,8 +914,8 @@ def trace_run(
             report(f"{sample}: re-running call-from-psps over {len(windows)} windows")
             rerun_stdout = runner.run(argv, what=f"re-run {sample}'s calls")
             check_report_agrees(stdout_text, rerun_stdout, sample, source=str(stdout_path))
-            comparison = compare_vcfs(
-                trace.read_gzip_text(raw_vcf), runner.read_text(output), source=str(raw_vcf)
+            comparison = compare_vcf_lines(
+                trace.gzip_text_lines(raw_vcf), runner.read_lines(output), source=str(raw_vcf)
             )
             inspect_argv = [
                 caller.binary, "inspect-psp", "--psp", psp, "--regions", bed, "--output", inspect,
@@ -866,7 +938,18 @@ def trace_run(
                 explain_rows=explained.rows,
                 psp=inspected,
                 mean_depth=mean_depth,
-                truth_variants=tuple(trace.truth_variants(lines)),
+                # The truth's variants over the loci the re-run built: all its
+                # classification reads of them (`truth_variants_over`).
+                truth_variants=tuple(
+                    trace.truth_variants_over(
+                        happy_vcf,
+                        (
+                            (locus.chrom, locus.start, locus.end)
+                            for locus in trace.explain_loci(explained.rows)
+                        ),
+                        errors=happy,
+                    )
+                ),
             )
             sites = trace.classify_sample(errors, evidence, strata=loci.strata, placer=placer)
             by_sample[sample] = sites

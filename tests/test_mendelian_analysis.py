@@ -5,6 +5,11 @@ from shlex import quote as shlex_quote
 
 import pytest
 
+from mendelian_whole_callset import (
+    filter_calls_to_regions,
+    load_sites_from_vcfs,
+    load_vcf_qualities,
+)
 from snp_pipeline.benchmark.mendelian import (
     MendelianRecord,
     VariantQuality,
@@ -13,15 +18,12 @@ from snp_pipeline.benchmark.mendelian import (
     build_sites_from_calls,
     estimate_gq_from_gl,
     estimate_gq_from_pl,
-    filter_calls_to_regions,
     filter_sites_by_quality,
     is_mendelian_compatible,
+    iter_vcf_qualities,
     load_genotype_patterns_tsv,
     load_mendelian_gq_tsv,
     load_mendelian_tsv,
-    load_sites_from_vcfs,
-    load_vcf_qualities,
-    main,
     parse_diploid_gt,
     parse_gq,
     parse_site_row,
@@ -35,7 +37,18 @@ from snp_pipeline.benchmark.mendelian import (
     write_mendelian_gq_tsv,
     write_mendelian_tsv,
 )
+from snp_pipeline.benchmark.mendelian_build import main
 from snp_pipeline.errors import ComparisonError
+
+
+def _filter_by_the_bed(records, regions_bed: Path):
+    """The builder's region filter: its index of the BED (`read_region_intervals`,
+    `region_io.ContigIntervals`) and its REF-span test (`in_regions`)."""
+    from snp_pipeline.benchmark.mendelian import read_region_intervals
+    from snp_pipeline.benchmark.mendelian_stream import in_regions
+
+    regions = read_region_intervals(regions_bed)
+    return [record for record in records if in_regions(regions, record.chrom, record.pos, record.ref)]
 
 
 @pytest.mark.parametrize(
@@ -65,7 +78,7 @@ def test_estimate_gq_from_likelihoods_uses_second_best_gap_and_caps() -> None:
     assert estimate_gq_from_pl("5391,0,4656") == 99
 
 
-def test_load_vcf_qualities_estimates_missing_gq_from_gl(tmp_path: Path) -> None:
+def test_vcf_qualities_estimate_missing_gq_from_gl(tmp_path: Path) -> None:
     vcf = tmp_path / "freebayes.vcf"
     vcf.write_text(
         "\n".join(
@@ -80,7 +93,11 @@ def test_load_vcf_qualities_estimates_missing_gq_from_gl(tmp_path: Path) -> None
         encoding="utf-8",
     )
 
-    records = load_vcf_qualities(vcf, sample_id="HG002")
+    records = list(
+        iter_vcf_qualities(
+            vcf.read_text(encoding="utf-8").splitlines(), sample_id="HG002", vcf_path=vcf
+        )
+    )
 
     assert records[0].gq == 20
     assert records[0].gq_source == "estimated_from_GL"
@@ -95,41 +112,30 @@ def test_mendelian_compatibility_ignores_phase() -> None:
     assert not is_mendelian_compatible((1, 1), (0, 1), (0, 0))
 
 
-def test_load_sites_from_vcfs_merges_missing_genotypes_as_reference(
+def test_the_trio_is_merged_with_missing_genotypes_as_reference(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    import snp_pipeline.benchmark.mendelian_stream as stream_module
+
     commands = []
-
-    class Result:
-        stdout = ""
-
-    def fake_run_command(command, **kwargs):
-        commands.append(command)
-        result = Result()
-        if command[:2] == ["bcftools", "query"]:
-            result.stdout = "chr1\t10\tA\tC\tPASS\t0/1\t0/0\t0/0\n"
-        return result
-
+    monkeypatch.setattr(stream_module, "ensure_index", lambda *args, **kwargs: None)
     monkeypatch.setattr(
-        "snp_pipeline.benchmark.mendelian._ensure_index",
-        lambda *args, **kwargs: None,
+        stream_module, "run_tool", lambda command, **kwargs: commands.append(list(command))
     )
-    monkeypatch.setattr("snp_pipeline.benchmark.mendelian._run_command", fake_run_command)
 
-    sites = load_sites_from_vcfs(
-        child_vcf=tmp_path / "child.vcf.gz",
-        father_vcf=tmp_path / "father.vcf.gz",
-        mother_vcf=tmp_path / "mother.vcf.gz",
+    stream_module.merge_trio(
+        [tmp_path / f"{role}.vcf.gz" for role in ("child", "father", "mother")],
         regions_bed=tmp_path / "regions.bed",
-        filter_mode="ALL",
+        output=tmp_path / "trio.bcf",
+        bcftools="bcftools",
     )
 
-    merge_command = next(
-        command for command in commands if command[:2] == ["bcftools", "merge"]
-    )
+    (merge_command,) = commands
+    assert merge_command[:2] == ["bcftools", "merge"]
     assert "-0" in merge_command
-    assert sites[0].is_testable
+    # A member the merge fills as 0/0 is a called genotype: the site is testable.
+    assert parse_site_row("ctg1\t10\tA\tC\tPASS\t0/1\t0/0\t0/0").is_testable
 
 
 def test_parse_site_row_classifies_violation_and_missing_gt() -> None:
@@ -391,7 +397,7 @@ def test_build_sites_from_calls_uses_exact_alleles_and_combines_filters() -> Non
     )
 
 
-def test_filter_calls_to_regions_uses_ref_span_overlap(tmp_path: Path) -> None:
+def test_the_bed_filter_uses_ref_span_overlap(tmp_path: Path) -> None:
     bed = tmp_path / "regions.bed"
     bed.write_text("chr1\t10\t20\n", encoding="utf-8")
     records = [
@@ -399,7 +405,7 @@ def test_filter_calls_to_regions_uses_ref_span_overlap(tmp_path: Path) -> None:
         VariantQuality("HG002", "chr1", 21, "A", "C", "PASS", "SNP", 20, "0/1"),
     ]
 
-    assert filter_calls_to_regions(records, bed) == [records[0]]
+    assert _filter_by_the_bed(records, bed) == [records[0]]
 
 
 def test_select_vcf_matching_regions_bed_uses_effective_config(tmp_path: Path) -> None:
@@ -522,52 +528,41 @@ def test_mendelian_gq_and_genotype_pattern_tsv_round_trip(tmp_path: Path) -> Non
 
 
 def test_main_writes_pass_violations_when_all_filter_is_not_requested(
-    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    pass_site = parse_site_row("chr1\t10\tA\tC\tPASS\t1/1\t0/1\t0/0")
-    captured_sites = []
-
-    monkeypatch.setattr(
-        "snp_pipeline.benchmark.mendelian.build_mendelian_records",
-        lambda **kwargs: ([], {"PASS": [pass_site]}),
-    )
-    monkeypatch.setattr(
-        "snp_pipeline.benchmark.mendelian.write_mendelian_tsv",
-        lambda records, output: None,
-    )
-    monkeypatch.setattr(
-        "snp_pipeline.benchmark.mendelian.write_violating_sites_tsv",
-        lambda sites, output: captured_sites.extend(sites),
+    """With the PASS view alone, the violations listed are the PASS view's."""
+    regions = tmp_path / "regions.bed"
+    regions.write_text("chr1\t0\t1000\n", encoding="ascii")
+    for sample_id, name in (("HG002", "child"), ("HG003", "father"), ("HG004", "mother")):
+        _write_single_sample_vcf(tmp_path / f"{name}.vcf.gz", "", sample_id)
+    stub = _write_trio_bcftools_stub(
+        tmp_path,
+        caller_rows=(
+            "chr1\t10\tA\tC\tPASS\t1/1\t0/1\t0/0\n"
+            "chr1\t20\tA\tG\tLowQual\t1/1\t0/0\t0/0\n"
+        ),
+        truth_rows="",
     )
 
     exit_code = main(
         [
-            "--child-vcf",
-            "child.vcf.gz",
-            "--father-vcf",
-            "father.vcf.gz",
-            "--mother-vcf",
-            "mother.vcf.gz",
-            "--regions-bed",
-            "regions.bed",
-            "--output",
-            str(tmp_path / "mendelian.tsv"),
-            "--violations-output",
-            str(tmp_path / "violations.tsv"),
-            "--caller",
-            "freebayes",
-            "--run-id",
-            "run",
-            "--coverage",
-            "30",
-            "--filter-mode",
-            "PASS",
+            "--child-vcf", str(tmp_path / "child.vcf.gz"),
+            "--father-vcf", str(tmp_path / "father.vcf.gz"),
+            "--mother-vcf", str(tmp_path / "mother.vcf.gz"),
+            "--regions-bed", str(regions),
+            "--output", str(tmp_path / "mendelian.tsv"),
+            "--violations-output", str(tmp_path / "violations.tsv"),
+            "--caller", "freebayes",
+            "--run-id", "run",
+            "--coverage", "30",
+            "--filter-mode", "PASS",
+            "--bcftools", str(stub),
         ]
     )
 
     assert exit_code == 0
-    assert captured_sites == [pass_site]
+    rows = (tmp_path / "violations.tsv").read_text(encoding="utf-8").splitlines()[1:]
+    assert [row.split("\t")[:2] for row in rows] == [["chr1", "10"]]
 
 
 def _write_single_sample_vcf(path: Path, rows: str, sample_id: str) -> None:
@@ -590,11 +585,8 @@ def test_variant_quality_parquet_round_trip(tmp_path: Path) -> None:
     pipeline is only an improvement if the table carries the same records, GQ
     provenance and missing values included.
     """
-    from snp_pipeline.benchmark.mendelian import (
-        VariantQuality,
-        load_variant_quality_parquet,
-        write_variant_quality_parquet,
-    )
+    from mendelian_whole_callset import write_variant_quality_parquet
+    from snp_pipeline.benchmark.mendelian import VariantQuality, load_variant_quality_parquet
 
     records = [
         VariantQuality(
@@ -902,7 +894,7 @@ def _write_bcftools_stub(tmp_path: Path, site_rows: str) -> Path:
     """A bcftools whose `query` returns the merged trio rows.
 
     `--bcftools true` looks like it stubs the tool, but true writes nothing, so
-    load_sites_from_vcfs returns zero sites and anything built on them is
+    the builder reads zero merged sites and anything built on them is
     silently empty. A test written that way passes on a degenerate result and
     proves nothing about the code it names.
     """
@@ -1042,13 +1034,29 @@ def test_a_call_without_a_quality_record_is_not_masked_away(tmp_path: Path) -> N
     assert filter_sites_by_quality(annotated, min_qual=95.0) == []
 
 
-def test_both_outputs_read_the_vcfs_once_between_them(tmp_path: Path) -> None:
-    """The region filter dominates this read and costs hours on a real BED.
-
-    Paying it twice for the same three files, once per requested output, was
-    measured at roughly double the trio's whole cost.
-    """
-    import snp_pipeline.benchmark.mendelian as mendelian_module
+@pytest.mark.parametrize(
+    ("outputs", "reads_per_sample"),
+    [
+        (("--qual-sweep-output", "qual_sweep.tsv"), 1),
+        (("--variant-quality-output", "variant_quality.parquet"), 1),
+        (
+            (
+                "--qual-sweep-output", "qual_sweep.tsv",
+                "--gq-qual-sweep-output", "gq_sweep.tsv",
+                "--variant-quality-output", "variant_quality.parquet",
+            ),
+            2,
+        ),
+    ],
+)
+def test_each_vcf_is_read_once_per_contig_for_the_qual_outputs_and_once_for_the_parquet(
+    tmp_path: Path, outputs: tuple[str, ...], reads_per_sample: int
+) -> None:
+    """Every output built on QUAL -- the grid, the sweeps, the de novo review --
+    comes from one read of each sample's VCF, a contig at a time; the
+    per-variant Parquet, which lists the records in another order (sample,
+    then contig by name), from one more. Never one read per output."""
+    import snp_pipeline.benchmark.mendelian_stream as stream_module
 
     regions = tmp_path / "regions.bed"
     regions.write_text("chr1\t0\t1000\n", encoding="ascii")
@@ -1057,14 +1065,15 @@ def test_both_outputs_read_the_vcfs_once_between_them(tmp_path: Path) -> None:
         _write_single_sample_vcf(tmp_path / f"{name}.vcf.gz", vcf_rows, sample_id)
     stub = _write_bcftools_stub(tmp_path, "chr1\t10\tA\tC\tPASS\t0/1\t0/1\t0/0\t30\t30\t30\n")
 
-    reads: list[str] = []
-    original = mendelian_module.load_vcf_qualities
+    reads: list[tuple[str, str | None]] = []
+    original = stream_module.contig_qualities
 
-    def counting_load(vcf_path, *, sample_id):
-        reads.append(sample_id)
-        return original(vcf_path, sample_id=sample_id)
+    def counting_read(lines, *, sample_id, **kwargs):
+        lines = list(lines)
+        reads.append((sample_id, lines[0].split("\t", 1)[0] if lines else None))
+        return original(lines, sample_id=sample_id, **kwargs)
 
-    mendelian_module.load_vcf_qualities = counting_load
+    stream_module.contig_qualities = counting_read
     try:
         exit_code = main(
             [
@@ -1073,8 +1082,10 @@ def test_both_outputs_read_the_vcfs_once_between_them(tmp_path: Path) -> None:
                 "--mother-vcf", str(tmp_path / "mother.vcf.gz"),
                 "--regions-bed", str(regions),
                 "--output", str(tmp_path / "mendelian.tsv"),
-                "--qual-sweep-output", str(tmp_path / "qual_sweep.tsv"),
-                "--variant-quality-output", str(tmp_path / "variant_quality.parquet"),
+                *(
+                    str(tmp_path / argument) if index % 2 else argument
+                    for index, argument in enumerate(outputs)
+                ),
                 "--filter-mode", "ALL",
                 "--caller", "freebayes",
                 "--run-id", "run1",
@@ -1083,10 +1094,12 @@ def test_both_outputs_read_the_vcfs_once_between_them(tmp_path: Path) -> None:
             ]
         )
     finally:
-        mendelian_module.load_vcf_qualities = original
+        stream_module.contig_qualities = original
 
     assert exit_code == 0
-    assert sorted(reads) == ["HG002", "HG003", "HG004"]
+    assert sorted(reads) == sorted(
+        [(sample, "chr1") for sample in ("HG002", "HG003", "HG004")] * reads_per_sample
+    )
 
 
 def test_a_sweep_over_sites_with_no_quality_fails_instead_of_writing_zeros(
@@ -1139,7 +1152,7 @@ def _naive_filter_calls_to_regions(records, regions_bed: Path):
     return selected
 
 
-def test_filter_calls_to_regions_handles_overlapping_and_adjacent_intervals(
+def test_the_bed_filter_handles_overlapping_and_adjacent_intervals(
     tmp_path: Path,
 ) -> None:
     """A BED is not required to be sorted, disjoint, or on one chromosome."""
@@ -1168,12 +1181,12 @@ def test_filter_calls_to_regions_handles_overlapping_and_adjacent_intervals(
         call("chr3", 150),  # a chromosome the BED does not mention
     ]
 
-    assert filter_calls_to_regions(records, bed) == _naive_filter_calls_to_regions(
+    assert _filter_by_the_bed(records, bed) == _naive_filter_calls_to_regions(
         records, bed
     )
 
 
-def test_filter_calls_to_regions_matches_the_naive_scan_it_replaced(
+def test_the_bed_filter_matches_the_naive_scan_it_replaced(
     tmp_path: Path,
 ) -> None:
     """A bisect over merged intervals must answer exactly what the scan did.
@@ -1209,12 +1222,12 @@ def test_filter_calls_to_regions_matches_the_naive_scan_it_replaced(
         for _ in range(3000)
     ]
 
-    assert filter_calls_to_regions(records, bed) == _naive_filter_calls_to_regions(
+    assert _filter_by_the_bed(records, bed) == _naive_filter_calls_to_regions(
         records, bed
     )
 
 
-def test_filter_calls_to_regions_rejects_a_bed_row_spanning_no_base(
+def test_the_bed_filter_rejects_a_bed_row_spanning_no_base(
     tmp_path: Path,
 ) -> None:
     """A zero-length or inverted row is rejected, not quietly skipped.
@@ -1230,13 +1243,13 @@ def test_filter_calls_to_regions_rejects_a_bed_row_spanning_no_base(
     zero_length = tmp_path / "zero_length.bed"
     zero_length.write_text("chr1\t0\t100\nchr1\t10\t10\n", encoding="utf-8")
     with pytest.raises(ComparisonError) as raised:
-        filter_calls_to_regions([record], zero_length)
+        _filter_by_the_bed([record], zero_length)
     assert "zero_length.bed:2" in str(raised.value)
 
     inverted = tmp_path / "inverted.bed"
     inverted.write_text("chr1\t20\t10\n", encoding="utf-8")
     with pytest.raises(ComparisonError):
-        filter_calls_to_regions([record], inverted)
+        _filter_by_the_bed([record], inverted)
 def test_variant_quality_parquet_keeps_types_and_nulls_apart_from_zero(
     tmp_path: Path,
 ) -> None:
@@ -1249,10 +1262,8 @@ def test_variant_quality_parquet_keeps_types_and_nulls_apart_from_zero(
     """
     import pyarrow.parquet as pq
 
-    from snp_pipeline.benchmark.mendelian import (
-        VariantQuality,
-        write_variant_quality_parquet,
-    )
+    from mendelian_whole_callset import write_variant_quality_parquet
+    from snp_pipeline.benchmark.mendelian import VariantQuality
 
     records = [
         VariantQuality(
@@ -2224,29 +2235,28 @@ def test_arguments_nothing_reads_are_refused(
     assert raised.value.code == expected_code
 
 
-def test_the_truth_trio_is_merged_once_when_the_pass_view_cannot_differ(
+def test_each_trio_is_merged_once_for_both_filter_modes(
     tmp_path: Path,
 ) -> None:
-    """A PASS view of an all-PASS callset is that callset, and GIAB truth is all PASS.
+    """The region-restricted merge is the expensive part of this command, and
+    the PASS view is a selection of its rows (`passes_pass_view`, what ``bcftools
+    view -f PASS,.`` keeps), so each trio is merged once, whatever the filter
+    modes. The old builder merged the caller's trio once per mode, and the
+    truth's twice unless every truth record passed."""
+    import snp_pipeline.benchmark.mendelian_stream as stream_module
 
-    The region-restricted merge is the expensive part of this command, so doing
-    it a second time to compute a result already in hand is the kind of waste
-    that costs hours on a whole-genome BED.
-    """
-    import snp_pipeline.benchmark.mendelian as mendelian_module
-
-    fixture = _build_trio_fixture(tmp_path)
+    fixture = _build_filter_varied_fixture(tmp_path)
     truth_vcfs = fixture["truth_vcfs"]
     caller_vcfs = fixture["caller_vcfs"]
 
-    merges: list[tuple[str, str]] = []
-    original = mendelian_module.load_sites_from_vcfs
+    merges: list[str] = []
+    original = stream_module.merge_trio
 
-    def counting_load(*, child_vcf, filter_mode, **kwargs):
-        merges.append((child_vcf.name, filter_mode))
-        return original(child_vcf=child_vcf, filter_mode=filter_mode, **kwargs)
+    def counting_merge(vcfs, **kwargs):
+        merges.append(vcfs[0].name)
+        return original(vcfs, **kwargs)
 
-    mendelian_module.load_sites_from_vcfs = counting_load
+    stream_module.merge_trio = counting_merge
     try:
         assert (
             main(
@@ -2271,15 +2281,15 @@ def test_the_truth_trio_is_merged_once_when_the_pass_view_cannot_differ(
             == 0
         )
     finally:
-        mendelian_module.load_sites_from_vcfs = original
+        stream_module.merge_trio = original
 
-    truth_merges = [mode for name, mode in merges if name.startswith("truth_")]
-    assert truth_merges == ["ALL"]
-    # The caller's own trio still gets both, because its PASS view can differ.
-    assert sorted(mode for name, mode in merges if not name.startswith("truth_")) == [
-        "ALL",
-        "PASS",
-    ]
+    assert sorted(merges) == ["child.vcf.gz", "truth_child.vcf.gz"]
+    # And the two modes still differ: the fixture's PASS view drops rows.
+    summary = {
+        (record.filter_mode, record.variant_type): record.total_sites
+        for record in load_mendelian_tsv(tmp_path / "mendelian.tsv")
+    }
+    assert summary[("PASS", "ALL")] < summary[("ALL", "ALL")]
 
 
 def test_reversed_heterozygous_genotypes_stay_separate_patterns() -> None:
@@ -2458,10 +2468,10 @@ def test_a_trio_whose_records_carry_no_qual_is_summarized_not_refused() -> None:
     threshold, which is the right answer rather than a degenerate one, and it
     has to match what filtering at zero produces.
     """
+    from mendelian_whole_callset import build_denovo_review_rows
     from snp_pipeline.benchmark.mendelian import (
         VariantQuality,
         annotate_sites_with_quality,
-        build_denovo_review_rows,
         build_mendelian_qual_sweep_tables,
     )
 
@@ -2661,19 +2671,19 @@ def test_an_argument_is_refused_before_any_merge_runs(
     written before the outputs these arguments belong to are even considered.
     Refusing afterwards refuses too late to be worth anything.
     """
-    import snp_pipeline.benchmark.mendelian as mendelian_module
+    import snp_pipeline.benchmark.mendelian_stream as stream_module
 
     fixture = _build_trio_fixture(tmp_path)
     caller_vcfs = fixture["caller_vcfs"]
 
     merges: list[str] = []
-    original = mendelian_module.load_sites_from_vcfs
+    original = stream_module.merge_trio
 
-    def counting_load(**kwargs):
-        merges.append(kwargs["filter_mode"])
-        return original(**kwargs)
+    def counting_merge(vcfs, **kwargs):
+        merges.append(vcfs[0].name)
+        return original(vcfs, **kwargs)
 
-    mendelian_module.load_sites_from_vcfs = counting_load
+    stream_module.merge_trio = counting_merge
     try:
         with pytest.raises(ComparisonError) as raised:
             main(
@@ -2692,7 +2702,7 @@ def test_an_argument_is_refused_before_any_merge_runs(
                 ]
             )
     finally:
-        mendelian_module.load_sites_from_vcfs = original
+        stream_module.merge_trio = original
 
     assert raised.value.code == expected_code
     assert merges == []
@@ -3314,7 +3324,6 @@ def test_the_filter_varied_fixture_is_not_degenerate(tmp_path: Path) -> None:
     different callset from the ALL view. If either stops being true, the tests
     below go on passing while testing nothing they were written for.
     """
-    from snp_pipeline.benchmark.mendelian import load_sites_from_vcfs
 
     fixture = _build_filter_varied_fixture(tmp_path)
     caller_vcfs = fixture["caller_vcfs"]
@@ -3435,7 +3444,6 @@ def test_the_filter_varied_rows_match_the_reference_in_both_modes(
     tmp_path: Path,
 ) -> None:
     """The threshold-for-threshold comparison again, with the FILTER rule live."""
-    from snp_pipeline.benchmark.mendelian import load_sites_from_vcfs
     from snp_pipeline.reporting.mendelian_tables import (
         gq_rows_at,
         load_mendelian_table_set,
