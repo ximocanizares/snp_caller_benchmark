@@ -84,6 +84,7 @@ from snp_pipeline.project_config import (
     same_file,
     verify_region_files,
 )
+from snp_pipeline.repeat_catalog import require_catalog
 from snp_pipeline.toolkit_scripts import caller_wrapper
 
 # The manifest params every caller starts from (the common caller interface's).
@@ -103,7 +104,8 @@ DEFAULT_CALLER_SETTINGS: dict[str, dict[str, Any]] = {
         "params": {**DEFAULT_PARAMS, "model_type": "WGS", "emit_gvcf": True},
         "caller_args": ["--num_shards={threads}"],
     },
-    "pop_var_caller": {"params": DEFAULT_PARAMS, "caller_args": []},
+    # pvc's compiled-in defaults: a fit costs about 40-60 h a whole genome.
+    "pop_var_caller": {"params": {**DEFAULT_PARAMS, "parameters": "defaults"}, "caller_args": []},
 }
 # Replaced, in a caller argument, by the threads the caller's manifest declares:
 # its caller_settings resources, or this runner's --threads.
@@ -209,6 +211,13 @@ def build_manifest(
             "reference_build": reference_build(machine, dataset),
             "reference_fasta": str(reference.fasta),
             "reference_fasta_fai": str(reference.fai),
+            # pop_var_caller segments against the reference's repeat catalog,
+            # which it is always handed by name; no other caller reads one.
+            **(
+                {"repeat_catalog": str(reference.catalog)}
+                if caller in caller_interface.REPEAT_CATALOG_CALLERS
+                else {}
+            ),
             # The common caller manifest retains its historical reads_bam field
             # names, but the caller interface accepts BAM or CRAM alignments.
             "reads_bam": str(reads_alignment),
@@ -232,7 +241,13 @@ def build_manifest(
             # manifest is unchanged.
             **({} if execution_lock else {"execution_lock": False}),
         },
-        "params": dict(settings["params"]),
+        # pop_var_caller's params name their parameter source even where the
+        # run config leaves it to the default (defaults), so every record says it.
+        "params": (
+            caller_interface.with_pop_var_caller_parameters(dict(settings["params"]))
+            if caller == "pop_var_caller"
+            else dict(settings["params"])
+        ),
         "caller_args": [
             argument.replace(THREADS_PLACEHOLDER, str(threads))
             for argument in settings["caller_args"]
@@ -419,6 +434,16 @@ def resolve_selection(
         calling_beds={sample_id: plan.calling_bed(sample_id) for sample_id in selected_samples},
         calling_regions=config.calling_regions,
         confident_beds={sample_id: plan.confident_bed(sample_id) for sample_id in selected_samples},
+    )
+
+
+def require_repeat_catalogs(selection: Selection, machine: MachineConfig) -> None:
+    """A selection that runs pop_var_caller needs its reference's catalog built."""
+    if not caller_interface.REPEAT_CATALOG_CALLERS & set(selection.callers):
+        return
+    reference = machine.reference(machine.dataset(selection.dataset).reference)
+    require_catalog(
+        reference.catalog, reference_name=reference.name
     )
 
 
@@ -729,6 +754,7 @@ def main(argv: list[str] | None = None) -> int:
             seeds=args.seed,
         )
         check_pinned_calling_regions(selection, machine)
+        require_repeat_catalogs(selection, machine)
         refuse_alignments_drawn_elsewhere(
             selection,
             machine,

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import subprocess
@@ -10,8 +11,10 @@ import yaml
 
 from snp_pipeline.caller_interface import (
     build_caller_command,
+    caller_input_files,
     ensure_output_bundle,
     validate_manifest,
+    with_pop_var_caller_parameters,
     write_exit_status,
 )
 from snp_pipeline.errors import (
@@ -28,6 +31,8 @@ from snp_pipeline.run_caller import (
     collect_caller_provenance,
     collect_input_provenance,
     collect_output_metadata,
+    pop_var_caller_parameter_source,
+    read_pop_var_caller_stage_timings,
     index_raw_vcf_if_present,
     main,
     normalize_raw_vcf,
@@ -37,6 +42,18 @@ from snp_pipeline.run_caller import (
     validate_input_files,
     validate_output_bundle,
     write_effective_config,
+)
+
+
+# What pvc --help lists, as far as the toolkit asks.
+PVC_SUBCOMMANDS = (
+    "type-regions",
+    "repeat-catalog",
+    "call-from-alignments",
+    "generate-psps",
+    "estimate-parameters",
+    "call-from-psps",
+    "inspect-psp",
 )
 
 
@@ -106,6 +123,7 @@ class CallerInterfaceTests(unittest.TestCase):
             "truth_vcf": "truth VCF fixture\n",
             "truth_vcf_tbi": "truth VCF index fixture\n",
             "confident_bed": "chr1\t0\t1\n",
+            "repeat_catalog": "catalog fixture\n",
         }
         for field, relative_path in manifest["inputs"].items():
             if field == "reference_build" or relative_path is None:
@@ -355,8 +373,8 @@ class CallerInterfaceTests(unittest.TestCase):
             (output_dir / "raw.vcf.gz.tbi").write_bytes(b"index")
             (output_dir / "normalized.vcf.gz").write_bytes(b"normalized")
             (output_dir / "normalized.vcf.gz.tbi").write_bytes(b"index")
-            intermediate_dir = output_dir / "intermediate"
-            intermediate_dir.mkdir()
+            intermediate_dir = output_dir / "intermediate" / "psp"
+            intermediate_dir.mkdir(parents=True)
             (intermediate_dir / "NA12878.psp").write_bytes(b"psp-data")
 
             outputs = collect_output_metadata(
@@ -367,9 +385,9 @@ class CallerInterfaceTests(unittest.TestCase):
             self.assertEqual(outputs["raw.vcf.gz"]["size_bytes"], 3)
             self.assertEqual(outputs["normalized.vcf.gz"]["size_bytes"], 10)
             self.assertEqual(
-                outputs["intermediate/NA12878.psp"],
+                outputs["intermediate/psp/NA12878.psp"],
                 {
-                    "path": "intermediate/NA12878.psp",
+                    "path": "intermediate/psp/NA12878.psp",
                     "size_bytes": 8,
                 },
             )
@@ -380,8 +398,8 @@ class CallerInterfaceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             output_dir = Path(temp_dir)
             (output_dir / "raw.vcf.gz").write_bytes(b"vcf")
-            intermediate_dir = output_dir / "intermediate"
-            intermediate_dir.mkdir()
+            intermediate_dir = output_dir / "intermediate" / "psp"
+            intermediate_dir.mkdir(parents=True)
             (intermediate_dir / "NA12878.psp").write_bytes(b"psp")
 
             outputs = collect_output_metadata(
@@ -397,7 +415,7 @@ class CallerInterfaceTests(unittest.TestCase):
                     "source": "calculated",
                 },
             )
-            self.assertNotIn("checksum", outputs["intermediate/NA12878.psp"])
+            self.assertNotIn("checksum", outputs["intermediate/psp/NA12878.psp"])
 
     def test_build_configuration_provenance_records_cli_origins(self) -> None:
         provenance = build_configuration_provenance(
@@ -601,9 +619,14 @@ class CallerInterfaceTests(unittest.TestCase):
         self.assertIn("--regions", command)
         self.assertIn("/input/config/intervals/sl4ch00.bed", command)
 
-    def test_build_command_for_pop_var_caller_runs_pileup_then_var_calling(self) -> None:
+    def _pop_var_caller_manifest(self) -> dict:
         manifest = self._base_manifest("pop_var_caller")
+        manifest["inputs"]["repeat_catalog"] = "data/catalogs/ref.fa.repeats.parquet"
         manifest["caller_args"] = []
+        return manifest
+
+    def test_build_command_for_pop_var_caller_walks_fits_and_calls(self) -> None:
+        manifest = self._pop_var_caller_manifest()
         output_dir = Path("results/run/pop_var_caller/NA12878")
 
         command = build_caller_command(manifest, output_dir)
@@ -615,42 +638,252 @@ class CallerInterfaceTests(unittest.TestCase):
                 "run-pipeline",
                 "--reference",
                 "/workspace/source/reference/ref.fa",
+                # The declared index, which need not sit beside the FASTA.
+                "--fai",
+                "/workspace/source/reference/ref.fa.fai",
+                # Always named, never left to pvc's default beside the FASTA.
+                "--catalog",
+                "/workspace/data/catalogs/ref.fa.repeats.parquet",
                 "--alignment",
                 "/workspace/source/bam/sample.bam",
-                # pileup writes one sample's evidence to one file, named after
-                # the sample; var-calling reads it back.
-                "--psp",
-                "/workspace/results/run/pop_var_caller/NA12878/intermediate/NA12878.psp",
+                # The psp, the fitted parameters and the stage timings.
+                "--work-dir",
+                "/workspace/results/run/pop_var_caller/NA12878/intermediate",
                 "--output-vcf",
                 "/workspace/results/run/pop_var_caller/NA12878/raw.vcf.gz",
                 "--threads",
                 "8",
+                # With no params.parameters, the run calls with pvc's defaults:
+                # a fit of one whole-genome sample takes about 40-60 h.
+                "--defaults",
             ],
         )
 
-    def test_pop_var_caller_needs_no_repeat_catalog_or_parameters(self) -> None:
-        """The current caller takes neither: its SNP and INDEL path reads only the FASTA."""
-        manifest = self._base_manifest("pop_var_caller")
-        manifest["caller_args"] = []
-        manifest["inputs"].pop("repeat_catalog", None)
+    def test_pop_var_caller_requires_a_repeat_catalog(self) -> None:
+        manifest = self._pop_var_caller_manifest()
+        del manifest["inputs"]["repeat_catalog"]
 
-        command = build_caller_command(manifest, Path("results/run/pop_var_caller/NA12878"))
+        with self.assertRaises(InputValidationError) as raised:
+            validate_manifest(manifest)
 
-        for retired in ("--catalog", "--parameters", "--defaults", "--psp-dir"):
-            self.assertNotIn(retired, command)
+        self.assertEqual(raised.exception.code, "POP_VAR_CALLER_CATALOG_MISSING")
+        self.assertIn("snp_pipeline.repeat_catalog --reference", str(raised.exception))
 
-    def test_build_command_for_pop_var_caller_restricts_both_stages_to_the_regions(self) -> None:
-        manifest = self._base_manifest("pop_var_caller")
-        manifest["caller_args"] = ["--pileup-arg", "--no-baq", "--min-qual", "0"]
+    def test_the_repeat_catalog_is_a_repository_relative_path(self) -> None:
+        manifest = self._pop_var_caller_manifest()
+        manifest["inputs"]["repeat_catalog"] = "/abs/ref.repeats.parquet"
+
+        with self.assertRaises(InputValidationError) as raised:
+            validate_manifest(manifest)
+
+        self.assertEqual(raised.exception.code, "MANIFEST_PATH_UNSAFE")
+
+    def test_the_models_numbers_come_from_a_fit_defaults_or_a_file(self) -> None:
+        output_dir = Path("results/run/pop_var_caller/NA12878")
+        for value, expected in (
+            ("fit", ["--fit"]),
+            ("defaults", ["--defaults"]),
+            ("data/fits/cohort.toml", ["--parameters", "/workspace/data/fits/cohort.toml"]),
+        ):
+            with self.subTest(value=value):
+                manifest = self._pop_var_caller_manifest()
+                manifest["params"]["parameters"] = value
+
+                command = build_caller_command(manifest, output_dir)
+
+                modes = [arg for arg in command if arg in ("--fit", "--defaults", "--parameters")]
+                self.assertEqual(modes, expected[:1])
+                at = command.index(expected[0])
+                self.assertEqual(command[at : at + len(expected)], expected)
+
+    def test_a_parameters_source_that_is_not_fit_defaults_or_a_safe_path_is_refused(self) -> None:
+        for value in ("", "/abs/fit.toml", "../fit.toml", 3, True):
+            with self.subTest(value=value):
+                manifest = self._pop_var_caller_manifest()
+                manifest["params"]["parameters"] = value
+
+                with self.assertRaises(InputValidationError) as raised:
+                    validate_manifest(manifest)
+
+                self.assertIn(
+                    raised.exception.code,
+                    {"POP_VAR_CALLER_PARAMETERS_INVALID", "MANIFEST_PATH_UNSAFE"},
+                )
+
+    def test_a_parameters_file_is_an_input_of_the_run(self) -> None:
+        manifest = self._pop_var_caller_manifest()
+        manifest["params"]["parameters"] = "data/fits/cohort.toml"
+
+        self.assertEqual(
+            caller_input_files(manifest), {"parameters_file": "data/fits/cohort.toml"}
+        )
+        manifest["params"]["parameters"] = "fit"
+        self.assertEqual(caller_input_files(manifest), {})
+        self.assertEqual(caller_input_files(self._base_manifest()), {})
+
+    def test_the_psp_is_kept_unless_the_manifest_says_otherwise(self) -> None:
+        output_dir = Path("results/run/pop_var_caller/NA12878")
+        manifest = self._pop_var_caller_manifest()
+        self.assertNotIn("--discard-psp", build_caller_command(manifest, output_dir))
+
+        manifest["params"]["keep_psp"] = False
+        self.assertIn("--discard-psp", build_caller_command(manifest, output_dir))
+
+        manifest["params"]["keep_psp"] = "no"
+        with self.assertRaises(InputValidationError) as raised:
+            validate_manifest(manifest)
+        self.assertEqual(raised.exception.code, "POP_VAR_CALLER_KEEP_PSP_INVALID")
+
+    def test_a_binary_pin_must_be_a_sha256(self) -> None:
+        manifest = self._pop_var_caller_manifest()
+        manifest["params"]["binary_sha256"] = "f" * 64
+        validate_manifest(manifest)
+
+        manifest["params"]["binary_sha256"] = "F" * 64
+        with self.assertRaises(InputValidationError) as raised:
+            validate_manifest(manifest)
+        self.assertEqual(raised.exception.code, "POP_VAR_CALLER_BINARY_PIN_INVALID")
+
+    def test_pop_var_caller_walks_the_intervals_contigs_and_restricts_to_the_intervals(
+        self,
+    ) -> None:
+        """The wrapper walks the contigs the BED names whole and keeps the
+        records starting inside it; the command only names the BED."""
+        manifest = self._pop_var_caller_manifest()
+        manifest["params"]["parameters"] = "fit"
+        manifest["caller_args"] = [
+            "--walk-arg", "--max-reads-per-position", "--walk-arg", "500",
+            "--fit-arg", "--skip-contamination",
+            "--min-site-quality", "0",
+        ]
         manifest["inputs"]["intervals_bed"] = "config/intervals/regions.bed"
 
         command = build_caller_command(manifest, Path("results/run/pop_var_caller/NA12878"))
 
         regions = command.index("--regions")
         self.assertEqual(command[regions + 1], "/workspace/config/intervals/regions.bed")
-        # caller_args are the wrapper's: --pileup-arg feeds pileup, the rest
-        # var-calling.
-        self.assertEqual(command[-4:], ["--pileup-arg", "--no-baq", "--min-qual", "0"])
+        # caller_args are the wrapper's, after its own options.
+        self.assertEqual(command[-len(manifest["caller_args"]) :], manifest["caller_args"])
+
+    def test_caller_args_may_not_restate_what_the_manifest_decides(self) -> None:
+        for argument in (
+            "--threads", "--regions", "--catalog", "--fit", "--defaults", "--parameters",
+            "--work-dir", "--output-vcf", "--discard-psp", "--reference", "--alignment",
+        ):
+            with self.subTest(argument=argument):
+                manifest = self._pop_var_caller_manifest()
+                manifest["caller_args"] = [argument, "x"]
+
+                with self.assertRaises(InputValidationError) as raised:
+                    validate_manifest(manifest)
+
+                self.assertEqual(raised.exception.code, "POP_VAR_CALLER_CALLER_ARG_RESERVED")
+
+    def test_a_pass_through_must_be_two_items_and_may_not_restate_its_stage(self) -> None:
+        """The wrapper reads --walk-arg/--fit-arg as two words: a joined or
+        dangling one is refused, and so is a value that restates what the
+        wrapper hands that stage."""
+        cases = {
+            ("--walk-arg=--max-reads-per-position", "500"): "POP_VAR_CALLER_CALLER_ARG_INVALID",
+            ("--fit-arg=--skip-contamination",): "POP_VAR_CALLER_CALLER_ARG_INVALID",
+            ("--min-site-quality", "0", "--walk-arg"): "POP_VAR_CALLER_CALLER_ARG_INVALID",
+            ("--fit-arg",): "POP_VAR_CALLER_CALLER_ARG_INVALID",
+            ("--walk-arg", "--regions", "--walk-arg", "x"): "POP_VAR_CALLER_CALLER_ARG_RESERVED",
+            ("--walk-arg", "--output-dir=x"): "POP_VAR_CALLER_CALLER_ARG_RESERVED",
+            ("--walk-arg", "--alignment"): "POP_VAR_CALLER_CALLER_ARG_RESERVED",
+            ("--fit-arg", "--psp"): "POP_VAR_CALLER_CALLER_ARG_RESERVED",
+            ("--fit-arg", "--output=x.toml"): "POP_VAR_CALLER_CALLER_ARG_RESERVED",
+            ("--output", "x.vcf.gz"): "POP_VAR_CALLER_CALLER_ARG_RESERVED",
+            ("--output=x.vcf.gz",): "POP_VAR_CALLER_CALLER_ARG_RESERVED",
+            ("--fai", "x.fai"): "POP_VAR_CALLER_CALLER_ARG_RESERVED",
+        }
+        for arguments, code in cases.items():
+            with self.subTest(arguments=arguments):
+                manifest = self._pop_var_caller_manifest()
+                manifest["params"]["parameters"] = "fit"
+                manifest["caller_args"] = list(arguments)
+
+                with self.assertRaises(InputValidationError) as raised:
+                    validate_manifest(manifest)
+
+                self.assertEqual(raised.exception.code, code)
+
+    def test_fit_arguments_without_a_fit_are_refused(self) -> None:
+        manifest = self._pop_var_caller_manifest()
+        manifest["caller_args"] = ["--fit-arg", "--skip-contamination"]
+
+        with self.assertRaises(InputValidationError) as raised:
+            validate_manifest(manifest)
+
+        self.assertEqual(raised.exception.code, "POP_VAR_CALLER_FIT_ARGS_WITHOUT_FIT")
+
+    def test_a_walk_and_a_call_cut_alike_or_the_run_is_refused_before_the_walk(self) -> None:
+        manifest = self._pop_var_caller_manifest()
+        manifest["caller_args"] = [
+            "--walk-arg", "--min-copies", "--walk-arg", "9,6,6,6,5,4",
+            "--min-copies", "9,6,6,6,5,4",
+        ]
+        validate_manifest(manifest)
+
+        manifest["caller_args"] = ["--walk-arg", "--min-copies", "--walk-arg", "9,6,6,6,5,4"]
+        with self.assertRaises(InputValidationError) as raised:
+            validate_manifest(manifest)
+        self.assertEqual(raised.exception.code, "POP_VAR_CALLER_REPEAT_CRITERIA_MISMATCH")
+
+        manifest["caller_args"] = ["--max-str-len=90"]
+        with self.assertRaises(InputValidationError) as raised:
+            validate_manifest(manifest)
+        self.assertEqual(raised.exception.code, "POP_VAR_CALLER_REPEAT_CRITERIA_MISMATCH")
+
+    def test_a_fit_may_not_run_more_strata_at_once_than_the_run_has_threads(self) -> None:
+        manifest = self._pop_var_caller_manifest()
+        manifest["params"]["parameters"] = "fit"
+        manifest["caller_args"] = ["--fit-arg", "--str-param-estimates-at-once", "--fit-arg", "8"]
+        validate_manifest(manifest)
+
+        manifest["caller_args"][-1] = "9"
+        with self.assertRaises(InputValidationError) as raised:
+            validate_manifest(manifest)
+        self.assertEqual(raised.exception.code, "POP_VAR_CALLER_FIT_CONCURRENCY_INVALID")
+
+    def test_an_unknown_params_key_is_refused(self) -> None:
+        """A misspelt parameters must not leave the run on its defaults."""
+        manifest = self._pop_var_caller_manifest()
+        manifest["params"]["parameter"] = "fit"
+
+        with self.assertRaises(InputValidationError) as raised:
+            validate_manifest(manifest)
+
+        self.assertEqual(raised.exception.code, "POP_VAR_CALLER_PARAMS_UNKNOWN")
+        self.assertEqual(raised.exception.context["unknown"], ["parameter"])
+        # The common interface's keys every manifest writer fills are not unknown.
+        manifest = self._pop_var_caller_manifest()
+        manifest["params"].update(
+            {"model_type": None, "emit_gvcf": False, "min_base_quality": None,
+             "min_mapping_quality": None}
+        )
+        validate_manifest(manifest)
+
+    def test_a_manifest_writer_states_the_parameter_source(self) -> None:
+        self.assertEqual(
+            with_pop_var_caller_parameters({"keep_psp": True}),
+            {"keep_psp": True, "parameters": "defaults"},
+        )
+        self.assertEqual(
+            with_pop_var_caller_parameters({"parameters": "fit"}), {"parameters": "fit"}
+        )
+
+    def test_caller_args_of_the_retired_command_line_are_refused(self) -> None:
+        for argument in ("--pileup-arg", "--pileup-over-contigs", "--psp", "--psp-dir"):
+            with self.subTest(argument=argument):
+                manifest = self._pop_var_caller_manifest()
+                manifest["caller_args"] = [argument, "x"]
+
+                with self.assertRaises(InputValidationError) as raised:
+                    validate_manifest(manifest)
+
+                self.assertEqual(raised.exception.code, "POP_VAR_CALLER_CALLER_ARG_RETIRED")
+                self.assertIn("--walk-arg", str(raised.exception))
 
     def test_ensure_output_bundle_creates_required_artifacts(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1440,23 +1673,174 @@ class CallerInterfaceTests(unittest.TestCase):
             "CONTAINER_IMAGE_PROVENANCE_UNAVAILABLE",
         )
 
-    def test_collect_pop_var_caller_provenance_accepts_host_git_revision(
-        self,
-    ) -> None:
-        revision = "a" * 40
-        with patch.dict(
-            os.environ,
-            {
-                "SNP_PIPELINE_CALLER_VERSION": revision,
-                "SNP_PIPELINE_CONTAINER_IMAGE": "image:tag",
-                "SNP_PIPELINE_CONTAINER_IMAGE_ID": "sha256:id",
-                "SNP_PIPELINE_CONTAINER_IMAGE_DIGEST": "sha256:digest",
-            },
-        ):
-            provenance = collect_caller_provenance("pop_var_caller")
+    def _stub_pvc(self, root: Path, *, subcommands: tuple[str, ...] = PVC_SUBCOMMANDS) -> Path:
+        """A checkout whose target/release/pvc answers --help and --version as pvc does."""
+        checkout = root / "pop_var_caller"
+        binary = checkout / "target" / "release" / "pvc"
+        binary.parent.mkdir(parents=True)
+        commands = "".join(f"  {name}  does {name}\\n" for name in subcommands)
+        binary.write_text(
+            "#!/usr/bin/env bash\n"
+            'case "$1" in\n'
+            f'  --help) printf "Usage: pvc <COMMAND>\\n\\nCommands:\\n{commands}\\n" ;;\n'
+            '  --version) echo "pvc 0.1.0" ;;\n'
+            "esac\n",
+            encoding="utf-8",
+        )
+        binary.chmod(0o755)
+        return checkout
 
-        self.assertEqual(provenance["caller_version"], revision)
-        self.assertEqual(provenance["container_image_id"], "sha256:id")
+    def _pop_var_caller_environment(self, checkout: Path) -> dict[str, str]:
+        return {
+            "SNP_PIPELINE_CALLER_VERSION": "a" * 40,
+            "SNP_PIPELINE_CALLER_TREE_DIRTY": "true",
+            "SNP_PIPELINE_POP_VAR_CALLER_REPO_DIR": str(checkout),
+            "SNP_PIPELINE_CONTAINER_IMAGE": "image:tag",
+            "SNP_PIPELINE_CONTAINER_IMAGE_ID": "sha256:id",
+            "SNP_PIPELINE_CONTAINER_IMAGE_DIGEST": "sha256:digest",
+        }
+
+    def test_collect_pop_var_caller_provenance_names_the_commit_and_the_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            checkout = self._stub_pvc(Path(temp_dir))
+            binary = checkout / "target" / "release" / "pvc"
+            with patch.dict(os.environ, self._pop_var_caller_environment(checkout)):
+                provenance = collect_caller_provenance("pop_var_caller")
+
+            self.assertEqual(provenance["caller_version"], "a" * 40)
+            self.assertIs(provenance["caller_tree_dirty"], True)
+            self.assertEqual(provenance["caller_binary"], str(binary))
+            self.assertEqual(
+                provenance["caller_binary_sha256"],
+                hashlib.sha256(binary.read_bytes()).hexdigest(),
+            )
+            self.assertEqual(provenance["caller_binary_version"], "pvc 0.1.0")
+            self.assertEqual(provenance["container_image_id"], "sha256:id")
+
+    def test_a_pvc_without_the_current_subcommands_is_refused_naming_the_build(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            checkout = self._stub_pvc(Path(temp_dir), subcommands=("pileup", "var-calling"))
+            with patch.dict(os.environ, self._pop_var_caller_environment(checkout)):
+                with self.assertRaises(InputValidationError) as raised:
+                    collect_caller_provenance("pop_var_caller")
+
+        self.assertEqual(raised.exception.code, "POP_VAR_CALLER_CLI_OUTDATED")
+        self.assertIn("generate-psps", str(raised.exception))
+        self.assertIn("cargo build --release", str(raised.exception))
+
+    def test_a_checkout_without_pvc_is_refused_naming_the_build(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            checkout = Path(temp_dir) / "pop_var_caller"
+            checkout.mkdir()
+            with patch.dict(os.environ, self._pop_var_caller_environment(checkout)):
+                with self.assertRaises(InputValidationError) as raised:
+                    collect_caller_provenance("pop_var_caller")
+
+        self.assertEqual(raised.exception.code, "POP_VAR_CALLER_BINARY_MISSING")
+        self.assertIn("cargo build --release", str(raised.exception))
+
+    def _run_pop_var_caller_main(self, *, manifest: dict, provenance: dict, popen) -> tuple[int, dict]:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = Path(temp_dir)
+            output_dir = temp_path / "results"
+            manifest_path = temp_path / "manifest.yaml"
+            manifest_path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+            with (
+                patch("snp_pipeline.run_caller.validate_input_files", return_value=[]),
+                patch("snp_pipeline.run_caller.collect_input_provenance", return_value={}),
+                patch(
+                    "snp_pipeline.run_caller.collect_caller_provenance", return_value=provenance
+                ),
+                patch(
+                    "snp_pipeline.run_caller.build_caller_command",
+                    return_value=["caller-command"],
+                ),
+                patch("snp_pipeline.run_caller.subprocess.Popen", side_effect=popen) as started,
+                patch(
+                    "snp_pipeline.run_caller._read_process_tree_usage",
+                    return_value=(0, {}),
+                ),
+            ):
+                exit_code = main(
+                    [
+                        "--caller",
+                        "pop_var_caller",
+                        "--manifest",
+                        str(manifest_path),
+                        "--output-dir",
+                        str(output_dir),
+                    ]
+                )
+            payload = json.loads((output_dir / "exit_status.json").read_text())
+            payload["popen_calls"] = started.call_count
+            metadata = output_dir / "run_metadata.json"
+            payload["run_metadata"] = json.loads(metadata.read_text()) if metadata.is_file() else None
+            return exit_code, payload
+
+    def test_main_refuses_a_pvc_other_than_the_pinned_one_before_running(self) -> None:
+        manifest = self._pop_var_caller_manifest()
+        manifest["params"]["binary_sha256"] = "b" * 64
+
+        exit_code, payload = self._run_pop_var_caller_main(
+            manifest=manifest,
+            provenance={
+                "caller_version": "test",
+                "caller_binary": "/opt/pop_var_caller/target/release/pvc",
+                "caller_binary_sha256": "a" * 64,
+                "container_image": "test-image",
+            },
+            popen=AssertionError("pvc ran"),
+        )
+
+        self.assertNotEqual(exit_code, 0)
+        self.assertEqual(payload["error_code"], "POP_VAR_CALLER_BINARY_NOT_PINNED")
+        self.assertEqual(payload["popen_calls"], 0)
+
+    def test_main_refuses_a_run_whose_pvc_was_rebuilt_while_it_ran(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            binary = self._stub_pvc(Path(temp_dir)) / "target" / "release" / "pvc"
+            process = unittest.mock.Mock()
+            process.pid = 123
+            process.returncode = 0
+            process.poll.return_value = 0
+
+            def rebuild_then_run(*_args, **_kwargs):
+                binary.write_text("#!/usr/bin/env bash\necho rebuilt\n", encoding="utf-8")
+                return process
+
+            exit_code, payload = self._run_pop_var_caller_main(
+                manifest=self._pop_var_caller_manifest(),
+                provenance={
+                    "caller_version": "test",
+                    "caller_binary": str(binary),
+                    "caller_binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+                    "container_image": "test-image",
+                },
+                popen=rebuild_then_run,
+            )
+
+        self.assertNotEqual(exit_code, 0)
+        self.assertEqual(payload["error_code"], "POP_VAR_CALLER_BINARY_CHANGED_DURING_RUN")
+
+    def test_input_provenance_names_the_catalog_and_parameters_file_by_sha256(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            manifest = self._pop_var_caller_manifest()
+            manifest["params"]["parameters"] = "data/fits/cohort.toml"
+            self._write_input_fixtures(project_root, manifest)
+            fit = project_root / "data" / "fits" / "cohort.toml"
+            fit.parent.mkdir(parents=True)
+            fit.write_text("fitted\n", encoding="utf-8")
+
+            provenance = collect_input_provenance(manifest, project_root=project_root)
+
+        catalog = provenance["repeat_catalog"]
+        self.assertEqual(catalog["path"], "data/catalogs/ref.fa.repeats.parquet")
+        self.assertEqual(catalog["sha256"], hashlib.sha256(b"catalog fixture\n").hexdigest())
+        self.assertEqual(provenance["parameters_file"]["path"], "data/fits/cohort.toml")
+        self.assertEqual(
+            provenance["parameters_file"]["sha256"], hashlib.sha256(b"fitted\n").hexdigest()
+        )
 
     def test_validate_input_files_reports_missing_and_empty_inputs(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -2080,6 +2464,155 @@ class CallerInterfaceTests(unittest.TestCase):
                 )
 
             self.assertNotIn("DEEPVARIANT_CPUS", popen.call_args.kwargs["env"])
+
+
+    # -- pop_var_caller: what a managed run records ---------------------------------
+
+    def test_a_missing_parameters_file_is_refused_before_anything_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            manifest = self._pop_var_caller_manifest()
+            manifest["params"]["parameters"] = "data/fits/cohort.toml"
+            self._write_input_fixtures(project_root, manifest)
+
+            with patch("snp_pipeline.run_caller.subprocess.run") as subprocess_run:
+                with self.assertRaisesRegex(ValueError, "parameters_file"):
+                    validate_input_files(manifest, project_root=project_root)
+
+            subprocess_run.assert_not_called()
+
+    def test_the_stage_timings_are_read_as_the_wrapper_wrote_them(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_dir = Path(temp_dir)
+            self.assertIsNone(read_pop_var_caller_stage_timings(output_dir))
+
+            timings = output_dir / "intermediate" / "stage_timings.tsv"
+            timings.parent.mkdir()
+            timings.write_text("stage\tseconds\texit_code\n", encoding="utf-8")
+            self.assertEqual(read_pop_var_caller_stage_timings(output_dir), [])
+
+            # The last row is a stage killed while it recorded itself.
+            timings.write_text(
+                "stage\tseconds\texit_code\n"
+                "generate-psps\t12.500\t0\n"
+                "call-from-psps\t3.250\t2\n"
+                "restrict-to-regions\t0.1",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                read_pop_var_caller_stage_timings(output_dir),
+                [
+                    {"stage": "generate-psps", "seconds": 12.5, "exit_code": 0},
+                    {"stage": "call-from-psps", "seconds": 3.25, "exit_code": 2},
+                ],
+            )
+
+    def test_the_parameter_source_is_recorded_with_the_file_s_sha256(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            output_dir = root / "results" / "run"
+            manifest = self._pop_var_caller_manifest()
+
+            self.assertEqual(
+                pop_var_caller_parameter_source(manifest, output_dir=output_dir, project_root=root),
+                {"source": "defaults"},
+            )
+
+            manifest["params"]["parameters"] = "fit"
+            fitted = output_dir / "intermediate" / "parameters.toml"
+            self.assertEqual(
+                pop_var_caller_parameter_source(manifest, output_dir=output_dir, project_root=root),
+                {"source": "fit", "path": str(fitted), "sha256": None},
+            )
+            fitted.parent.mkdir(parents=True)
+            fitted.write_text("fitted\n", encoding="utf-8")
+            self.assertEqual(
+                pop_var_caller_parameter_source(
+                    manifest, output_dir=output_dir, project_root=root
+                )["sha256"],
+                hashlib.sha256(b"fitted\n").hexdigest(),
+            )
+
+            manifest["params"]["parameters"] = "data/fits/cohort.toml"
+            (root / "data" / "fits").mkdir(parents=True)
+            (root / "data" / "fits" / "cohort.toml").write_text("file\n", encoding="utf-8")
+            self.assertEqual(
+                pop_var_caller_parameter_source(manifest, output_dir=output_dir, project_root=root),
+                {
+                    "source": "file",
+                    "path": "data/fits/cohort.toml",
+                    "sha256": hashlib.sha256(b"file\n").hexdigest(),
+                },
+            )
+
+    def test_the_output_metadata_lists_the_parameters_a_run_wrote(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_dir = Path(temp_dir)
+            intermediate = output_dir / "intermediate"
+            (intermediate / "psp").mkdir(parents=True)
+            for name in ("parameters.toml", "call.parameters.toml", "psp/S1.psp"):
+                (intermediate / name).write_text(f"{name}\n", encoding="utf-8")
+
+            outputs = collect_output_metadata(output_dir, calculate_checksums=False)
+
+            self.assertTrue(
+                {
+                    "intermediate/parameters.toml",
+                    "intermediate/call.parameters.toml",
+                    "intermediate/psp/S1.psp",
+                }
+                <= set(outputs)
+            )
+
+    def test_a_run_started_without_the_launcher_records_its_tree_as_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            checkout = self._stub_pvc(Path(temp_dir))
+            environment = self._pop_var_caller_environment(checkout)
+            del environment["SNP_PIPELINE_CALLER_TREE_DIRTY"]
+            with patch.dict(os.environ, environment):
+                os.environ.pop("SNP_PIPELINE_CALLER_TREE_DIRTY", None)
+                provenance = collect_caller_provenance("pop_var_caller")
+
+        self.assertIn("caller_tree_dirty", provenance)
+        self.assertIsNone(provenance["caller_tree_dirty"])
+
+    def test_a_run_records_the_source_of_its_parameters(self) -> None:
+        process = unittest.mock.Mock()
+        process.pid = 123
+        process.returncode = 1
+        process.poll.return_value = 1
+        for parameters, expected in (
+            (None, {"source": "defaults"}),
+            ("fit", {"source": "fit", "sha256": None}),
+        ):
+            with self.subTest(parameters=parameters):
+                manifest = self._pop_var_caller_manifest()
+                if parameters is not None:
+                    manifest["params"]["parameters"] = parameters
+
+                _, payload = self._run_pop_var_caller_main(
+                    manifest=manifest,
+                    provenance={"caller_version": "test", "container_image": "test-image"},
+                    popen=lambda *_args, **_kwargs: process,
+                )
+
+                recorded = payload["run_metadata"]["caller_parameters"]
+                self.assertEqual({key: recorded[key] for key in expected}, expected)
+
+    def test_a_run_with_defaults_does_not_need_estimate_parameters(self) -> None:
+        manifest = self._pop_var_caller_manifest()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            checkout = self._stub_pvc(
+                Path(temp_dir), subcommands=("generate-psps", "call-from-psps")
+            )
+            with patch.dict(os.environ, self._pop_var_caller_environment(checkout)):
+                collect_caller_provenance("pop_var_caller", manifest=manifest)
+                manifest["params"]["parameters"] = "fit"
+                with self.assertRaises(InputValidationError) as raised:
+                    collect_caller_provenance("pop_var_caller", manifest=manifest)
+
+        self.assertEqual(raised.exception.code, "POP_VAR_CALLER_CLI_OUTDATED")
+        self.assertEqual(raised.exception.context["missing"], ["estimate-parameters"])
 
 
 if __name__ == "__main__":

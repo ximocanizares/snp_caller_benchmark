@@ -28,7 +28,7 @@ $EDITOR config/manifests/manifest.local.yaml   # caller, inputs, run identifiers
 
 Run it on the host, from the study root, with the development container up
 ([container.md](container.md)): `run_caller.sh` measures the container's image
-and the pop_var_caller checkout it mounts, then runs
+and the commit and dirtiness of the pop_var_caller checkout it mounts, then runs
 `python -m snp_pipeline.run_caller` inside it. `--caller` is `freebayes`,
 `gatk` or `pop_var_caller`; `--caller-arg` (repeatable) adds a
 caller-specific argument. DeepVariant is the exception: it is started with
@@ -46,7 +46,7 @@ What each caller needs beyond the example's inputs:
 | --- | --- |
 | freebayes, gatk | none; `inputs.intervals_bed` restricts the regions |
 | deepvariant | `params.model_type` (e.g. `WGS`); the example's `null` is refused (`CALLER_PARAMETER_MISSING`) |
-| pop_var_caller | none; `inputs.intervals_bed` restricts both of its stages. `caller_args` go to `var-calling`, except `--pileup-arg <arg>`, which passes one argument to `pileup` |
+| pop_var_caller | `inputs.repeat_catalog` ([the repeat catalog](#the-repeat-catalog)); optional `params.parameters` (`defaults`, the default, `fit`, or a parameters file; [why defaults](#pop_var_caller)), `params.keep_psp` (default true) and `params.binary_sha256`; any other key but the common ones is refused (`POP_VAR_CALLER_PARAMS_UNKNOWN`). With `inputs.intervals_bed` it walks the contigs the BED names whole and keeps the records starting inside it. `caller_args`: `--walk-arg <arg>` to `generate-psps`, `--fit-arg <arg>` to `estimate-parameters`, the rest to `call-from-psps` ([below](#pop_var_caller)) |
 
 The output directory receives the bundle: `raw.vcf.gz`, `normalized.vcf.gz`,
 `run_metadata.json`, `effective_config.yaml`, `command.sh`, `stdout.log`,
@@ -190,50 +190,143 @@ container is capped at `DEEPVARIANT_MEMORY_GB` (default 8) and `DEEPVARIANT_CPUS
 
 ### pop_var_caller
 
-Built and run from the pop_var_caller checkout the container mounts at
-`/opt/pop_var_caller`; its host location is `container.pop_var_caller_repo` in
-the machine configuration, with no default. The first run compiles it in release
-mode, and a source change in the checkout is picked up by the next run. The
-commit recorded as each run's `caller_version` is the checkout's.
+The binary is `pvc`, built in the pop_var_caller checkout the container mounts
+at `/opt/pop_var_caller` (`target/release/pvc`); its host location is
+`container.pop_var_caller_repo` in the machine configuration, with no default.
+The toolkit follows the checkout's current branch and runs the binary as it
+is: nothing rebuilds it. Build it yourself after changing the checkout, on its
+current branch, inside the container (which has the toolchain):
 
 ```bash
+podman exec snp-pipeline-dev bash -lc 'cd /opt/pop_var_caller && cargo build --release'
 ../snp_caller_benchmark/scripts/run_pop_var_caller.sh --help
 ```
 
-The toolkit follows the checkout's current branch and its command line, whose
-calling pipeline has two stages: `pileup` walks one sample's reads into a
-`.psp`, and `var-calling` calls `.psp` files into a VCF. A managed run is the
-wrapper's `run-pipeline` mode, which runs both over the same regions:
+Before a run, the toolkit asks `pvc --help` and refuses a binary without the
+subcommands that workflow runs (`pop_var_caller_cli.REQUIRED_SUBCOMMANDS`): a
+run, `generate-psps` and `call-from-psps`, and `estimate-parameters` only when
+it fits; the HipSTR loci build, `type-regions`; the catalog build,
+`repeat-catalog`; adopting a catalog, `type-regions`. The refusal is
+`POP_VAR_CALLER_CLI_OUTDATED`, or `POP_VAR_CALLER_BINARY_MISSING` when nothing
+is built. The retired `pop_var_caller` and `pop_var_caller_exp` binaries are
+not run. `tests/test_pvc_command_lines.py` checks every command line the
+toolkit builds against the subcommands' `--help`, captured in
+`tests/fixtures/pvc_help/` (and, with `SNP_PIPELINE_TEST_PVC` naming a binary,
+against that binary).
+
+**Where the model's numbers come from: `defaults` unless configured.** A run
+calls with pvc's compiled-in defaults (`call-from-psps --defaults`) unless its
+manifest or run config says `fit` or names a parameters file. A fit is not the
+default because of what it costs: `estimate-parameters` on one whole-genome
+sample takes about 40-60 h (measured 2026-10-11: stratum 12 of 189 after
+2 h 22 min). Defaults are not the same claim as a fit: pvc's defaults assume no
+base-quality calibration, no contamination and no inbreeding, and its genotypes
+are what the stored reads alone say under those assumptions. So every run
+records which source it called with -- `run_metadata.json` `caller_parameters`
+(`{"source": "defaults"}`, `{"source": "fit", "path", "sha256"}` or
+`{"source": "file", "path", "sha256"}`), a population run manifest the same
+-- and the manifests the coverage and repeatability runners write state
+`params.parameters` explicitly, so arms called with different sources are never
+mixed silently.
+
+**Provenance.** A run records `caller_version`, the commit of the checkout
+(as before), `caller_tree_dirty`, whether its tracked files differ from it,
+and the binary that ran: `caller_binary`, `caller_binary_sha256` and
+`caller_binary_version` (`pvc --version`). The commit says what the binary was
+most likely built from; the sha256 is what ran, and is what population stages
+are reused by. The binary is measured again when the run ends, and a run whose
+binary was rebuilt meanwhile fails (`POP_VAR_CALLER_BINARY_CHANGED_DURING_RUN`).
+A manifest may pin it, `params.binary_sha256` (a population config,
+`callers.pop_var_caller.binary_sha256`): another build is refused before
+anything runs (`POP_VAR_CALLER_BINARY_NOT_PINNED`).
+
+**A managed run** is the wrapper's `run-pipeline` mode, three stages over one
+sample, inside the container:
 
 ```bash
 ../snp_caller_benchmark/scripts/run_pop_var_caller.sh run-pipeline \
-  --reference /workspace/<ref.fa> --alignment /workspace/<sample.cram> \
-  --psp /workspace/<dir>/intermediate/<sample>.psp \
-  --output-vcf /workspace/<dir>/raw.vcf.gz --threads 8 --regions /workspace/<regions.bed>
+  --reference /workspace/<ref.fa> --catalog /workspace/<ref.fa.repeats.parquet> \
+  --alignment /workspace/<sample.cram> --work-dir /workspace/<dir>/intermediate \
+  --output-vcf /workspace/<dir>/raw.vcf.gz --threads 8 --defaults \
+  --regions /workspace/<regions.bed> [--fai /workspace/<ref.fa.fai>]
 ```
 
-`--pileup-arg <arg>` passes one argument to `pileup`; any other argument goes to
-`var-calling`. `--pileup-over-contigs` has `pileup` walk whole each contig `--regions`
-names (the BED it writes beside the psp, `<sample>.pileup_regions.bed`), and
-restricts only `var-calling` to the regions: `pileup` is several times slower
-over a fragmented BED, such as a GIAB confident BED, than over the same bases in
-one interval. Calls near an interval's edge may then differ from a run that
-restricts both stages, since `pileup` no longer clips reads there. The options of the retired walk/fit/call pipeline (`--catalog`,
-`--parameters`, `--defaults`, `--psp-dir`) are refused. Anything that is not a
-wrapper mode goes to `pop_var_caller` unchanged (raw mode, run in the
-checkout's directory, so give it `/workspace/...` paths).
+1. `generate-psps` walks the sample's reads into `<work-dir>/psp/<SM>.psp`
+   (named after the alignment's `@RG SM`). It has no threads.
+2. With `--fit` only, `estimate-parameters` fits the model's numbers from that
+   psp into `<work-dir>/parameters.toml`; contamination is fitted with them
+   unless `--fit-arg --skip-contamination`. It has no `--threads`: its pool is
+   sized by `RAYON_NUM_THREADS` (set to `--threads`), except the strata it fits
+   at once, a pool of exactly `--str-param-estimates-at-once` threads, which
+   the wrapper passes as `--threads` unless a `--fit-arg` sets it (never above
+   `--threads`; pvc says no value changes a fitted number). `--defaults` calls
+   with the binary's compiled defaults, and `--parameters <file>` with a file;
+   exactly one of the three is required. In a manifest, `params.parameters` is
+   `defaults` (the default), `fit`, or a parameters file's study-relative path,
+   which is then recorded, by its sha256, as the run's `parameters_file` input
+   and refused up front when missing.
+3. `call-from-psps` calls the psp with `--threads` into
+   `<work-dir>/call.vcf.gz`, and writes the parameters it called with beside it
+   (`<work-dir>/call.parameters.toml`); that VCF becomes `--output-vcf`, moved,
+   or restricted to `--regions` (below).
 
-`pileup` requires an alignment whose header says `@HD SO:coordinate` and
-carries an `M5` on every `@SQ`, and the reference's `.fai` must list the same
-contigs in the same order. Without `--pileup-arg`/`caller_args` the caller runs
-with its own defaults (BAQ and the DUST filter on, `--min-qual 30`).
+**Regions.** `call-from-psps` has no `--regions`: it calls over the ground
+the psps record, which is what `generate-psps` walked. So with `--regions`
+(a manifest's `inputs.intervals_bed`) the walk covers whole the contigs the
+BED names (`<work-dir>/walk_regions.bed`, in the reference's order, from the
+index `--fai` names, by default `<reference>.fai`; a manifest passes its
+`reference_fasta_fai`): the psp and the call then do not depend on the BED, and
+one psp serves any later region set over those contigs. (Walking a fragmented
+BED, such as a benchmark's confident BED, was measured several times slower
+than whole contigs with the retired pileup; that has not been measured for
+pvc's walk.) The call's VCF is then restricted with
+`bcftools view -T <bed> --targets-overlap pos`: a record is kept when its POS
+lies inside the BED, as freebayes `--targets`, GATK `-L` and DeepVariant
+`--regions` keep the records starting there. `-R` (index-based, overlap) would
+also keep a deletion starting before an interval and reaching into it. The
+unrestricted VCF is deleted once restricted; the psp is kept
+(`params.keep_psp: false`, or `--discard-psp`, deletes it after the call) and
+can be called again over its whole ground. A study that calls whole contigs
+(a `calling_regions` of whole chromosomes) restricts nothing.
 
-The INDEL error trace (`call-from-psps --explain-loci`, `inspect-psp`) uses
-subcommands the current branch does not have. It asks the binary's `--help`
-first and refuses (`TRACE_CALLER_CLI_UNSUPPORTED`) before running anything.
-The HipSTR loci build runs `type-regions` of the caller's experimental second
-binary, `pop_var_caller_exp`, and checks that binary's `--help` the same way
-(`HIPSTR_LOCI_CALLER_CLI_UNSUPPORTED`; [ssr_hipstr.md](ssr_hipstr.md)).
+**Arguments.** `--walk-arg <arg>` passes one argument to `generate-psps`,
+`--fit-arg <arg>` one to `estimate-parameters` (only with `--fit`); any other
+argument goes to `call-from-psps` (e.g. `--min-site-quality 0`,
+`--paralog-fdr 0`). The options that decide what a repeat is (`--min-copies`,
+`--min-period`, `--max-period`, `--max-str-len`, `--min-purity`) must reach both
+the walk and the call alike, or pvc refuses the call. A manifest's
+`caller_args` may not restate what the manifest decides (the paths,
+`--threads`, `--regions`, the parameters source, nor through a `--walk-arg` or
+`--fit-arg` what the wrapper hands that stage: `POP_VAR_CALLER_CALLER_ARG_RESERVED`);
+`--walk-arg`/`--fit-arg` take their argument as the next item, so
+`--walk-arg=<arg>` or a trailing one is refused (`POP_VAR_CALLER_CALLER_ARG_INVALID`);
+`--fit-arg` without `fit` is refused (`POP_VAR_CALLER_FIT_ARGS_WITHOUT_FIT`), as is
+a walk and a call that disagree about the repeat criteria, pvc's defaults
+filling what is unset (`POP_VAR_CALLER_REPEAT_CRITERIA_MISMATCH`, before the
+walk: pvc refuses it only at the call), and a fit wider than the run's threads
+(`POP_VAR_CALLER_FIT_CONCURRENCY_INVALID`). The previous command line's
+`--pileup-arg`, `--pileup-over-contigs`, `--psp` and `--psp-dir` are refused
+(`POP_VAR_CALLER_CALLER_ARG_RETIRED`); the psp is `<SM>.psp`, after the
+alignment's `@RG SM`.
+
+**What it leaves.** `intermediate/psp/<sample>.psp`, `intermediate/parameters.toml`
+(with `--fit`), `intermediate/call.parameters.toml`, `intermediate/walk_regions.bed` and
+`intermediate/stage_timings.tsv`, each stage's wall time and exit code, which
+`run_metadata.json` copies as `caller_stages` (a stage stopped before the
+binary ran -- none built -- still has its row). A psp is large: 13.8 GB for a
+10x whole chr1-22 sample (2026-10-11 preview). Before the walk, the wrapper
+removes what a killed walk left, `<SM>.psp.<pid>.partial` (exact names only),
+and before the call `call.vcf.gz.tmp` and `call.vcf.gz.paralog-spill.tmp`,
+which pvc would refuse.
+
+Anything that is not a wrapper mode goes to `pvc` unchanged (raw mode, from
+`/workspace`, so give it `/workspace/...` paths), e.g. `run_pop_var_caller.sh
+inspect-psp --psp ... --regions ...`.
+
+The INDEL error trace is parked: pvc has `call-from-psps --explain-loci` and
+`inspect-psp`, but the trace re-runs a managed run's call in an earlier layout,
+and refuses (`TRACE_PARKED`) until it is adapted. The HipSTR loci build runs
+`pvc type-regions` ([ssr_hipstr.md](ssr_hipstr.md)).
 
 ### GLnexus
 
@@ -246,15 +339,67 @@ Used by the population DeepVariant + GLnexus runner, inside the container:
 
 ## The repeat catalog
 
-No caller needs one. The current pop_var_caller calls SNPs and INDELs from
-the reference alone, and has no `repeat-catalog` subcommand. Its SSR pipeline
-builds its own catalog with `ssr-catalog`, which the toolkit does not run.
+pvc segments every walk, fit and call against a catalog of the reference's
+tandem repeats, built once by `pvc repeat-catalog`. Its subcommands default to
+`<reference>.repeats.parquet` beside the FASTA; the toolkit always names the
+catalog explicitly (`--catalog`), and pvc refuses psps walked under another.
 
-`references.<name>.repeat_catalog` stays an optional key of the machine
-configuration, so a configuration that declares one still loads, and
-`project_config --check` still requires a declared one to exist. No stage reads
-it. The HipSTR loci build, which used to, now runs `pop_var_caller_exp
-type-regions`, which scans the reference itself ([ssr_hipstr.md](ssr_hipstr.md)).
+The catalog is `references.<name>.repeat_catalog` in the machine
+configuration; when none is declared, `<fasta>.repeats.parquet` beside the
+FASTA. A study's sources are read-only, so declare one under the data root,
+named `<fasta name>.repeats.parquet`, and build it from the study root, with the
+development container up:
+
+```bash
+uv run python -m snp_pipeline.repeat_catalog --reference <name> [--threads N]
+```
+
+It runs `pvc repeat-catalog --reference <fasta> --output <catalog> --threads N`
+in the container (one thread built GRCh38's in 327 s, 224 MB; each thread
+holds a whole contig in memory) and writes beside the catalog -- never under
+the machine's `roots.source`, which it refuses (`REPEAT_CATALOG_UNDER_SOURCE`):
+
+- `<catalog>.build.json`, the build record (written whole, by rename): the
+  catalog's sha256 and size, the reference, the command and the pvc that built
+  it (commit, dirtiness, binary sha256 and version), `origin: built`. An
+  existing catalog with a matching record for the same reference FASTA is
+  reused (another FASTA: `REPEAT_CATALOG_REFERENCE_MISMATCH`); one without, or
+  whose bytes no longer match it, is refused (`REPEAT_CATALOG_UNRECORDED`)
+  unless `--force` rebuilds it -- every psp walked under the old one is then
+  refused by pvc. `--force` also replaces a record that cannot be read
+  (`REPEAT_CATALOG_RECORD_INVALID` without it).
+- the reference view, `<catalog without .repeats.parquet>` and its `.fai`:
+  links to the FASTA and its index. `pvc type-regions` has no `--catalog`; it
+  reads the catalog beside the reference it is given, so the HipSTR loci build
+  gives it the view. A link inside the workspace is relative, one to a data
+  disk the container mounts at the same path is its real path.
+
+**Adopting a catalog built elsewhere.** `--adopt` records an existing
+catalog without rebuilding or touching it:
+
+```bash
+uv run python -m snp_pipeline.repeat_catalog --reference <name> --adopt
+```
+
+It compares the catalog's header (its Parquet footer: contig names, order,
+lengths, per-contig MD5 and reference MD5) with the FASTA's own, read whole
+(a few minutes on a human genome), then runs `pvc type-regions` over one base
+through the reference view, which opens the catalog only if this pvc build
+wrote it and its contig table matches the `.fai`. (type-regions reads the
+`.fai` alone, so it checks no digest itself: a catalog of other bases with the
+same contigs passes it, which is why the toolkit compares the digests.) A
+mismatch is `REPEAT_CATALOG_ADOPT_REFUSED`, a file without pvc's header
+`REPEAT_CATALOG_HEADER_UNREADABLE`. It then writes the reference view and the
+record, `origin: adopted`, with `caller: null` (who built it is not known) and
+`verification` (what was compared, the header, and the pvc that checked it).
+An adopted catalog is reused like a built one.
+
+`project_config --check` lists each reference's catalog and whether it is
+built, but does not require it, as it does not require the vcfeval SDF: the
+toolkit builds both. Every pop_var_caller run refuses a missing one
+(`POP_VAR_CALLER_CATALOG_MISSING`), and the coverage runner before it writes a
+manifest. A run records the catalog among its inputs with its sha256
+(`inputs.repeat_catalog`; a population run, `repeat_catalog`).
 
 ## Checking contig compatibility
 

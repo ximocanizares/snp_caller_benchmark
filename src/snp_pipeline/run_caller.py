@@ -19,9 +19,13 @@ from pathlib import Path
 import yaml
 
 from snp_pipeline.caller_interface import (
+    POP_VAR_CALLER_PARAMETERS_DEFAULTS,
+    POP_VAR_CALLER_PARAMETERS_FIT,
     SUPPORTED_CALLERS,
     build_caller_command,
+    caller_input_files,
     ensure_output_bundle,
+    pop_var_caller_parameters,
     validate_manifest,
     write_exit_status,
 )
@@ -43,6 +47,14 @@ from snp_pipeline.errors import (
     OutputValidationError,
     PipelineError,
 )
+from snp_pipeline.pop_var_caller_cli import (
+    binary_in_checkout,
+    measure_binary,
+    require_pinned_binary,
+    require_unchanged_binary,
+    run_workflow,
+    sha256_of,
+)
 from snp_pipeline.resources import host_description
 from snp_pipeline.toolkit_scripts import caller_wrapper, recorded_command
 
@@ -59,6 +71,12 @@ DEFAULT_POP_VAR_CALLER_REPO_DIR = "/opt/pop_var_caller"
 # The callers whose version their own wrapper reports.
 WRAPPER_VERSION_CALLERS = ("freebayes", "gatk")
 MD5_PATTERN = re.compile(r"^[0-9a-fA-F]{32}$")
+# Inputs recorded by their sha256 as well as their size and mtime.
+SHA256_NAMED_INPUTS = frozenset({"repeat_catalog", "parameters_file"})
+# Where run_pop_var_caller.sh run-pipeline records each stage's wall time, and
+# where a fit writes the parameters the call scores with.
+POP_VAR_CALLER_STAGE_TIMINGS = Path("intermediate") / "stage_timings.tsv"
+POP_VAR_CALLER_FITTED_PARAMETERS = Path("intermediate") / "parameters.toml"
 
 
 def _utc_now_iso() -> str:
@@ -132,9 +150,15 @@ def collect_input_provenance(
     project_root: Path,
     alignment_read_groups: list[dict[str, str]] | None = None,
 ) -> dict[str, dict]:
-    """Collect cheap input identity data without hashing large files."""
+    """Collect cheap input identity data without hashing large files.
+
+    The few small inputs that decide a pop_var_caller run's calls whatever their
+    size and mtime -- its repeat catalog (a few hundred MB) and a parameters
+    file -- are also named by their sha256.
+    """
     provenance: dict[str, dict] = {}
-    for field, relative_path in manifest["inputs"].items():
+    declared = {**manifest["inputs"], **caller_input_files(manifest)}
+    for field, relative_path in declared.items():
         if field == "reference_build" or not relative_path:
             continue
         path = project_root / relative_path
@@ -166,6 +190,8 @@ def collect_input_provenance(
             record["checksum"] = checksum
         if field == "reads_bam" and alignment_read_groups is not None:
             record["read_groups"] = alignment_read_groups
+        if field in SHA256_NAMED_INPUTS:
+            record["sha256"] = sha256_of(path)
         provenance[field] = record
     return provenance
 
@@ -196,7 +222,9 @@ def collect_output_metadata(
             "raw.g.vcf.gz.tbi",
         )
     ]
-    paths.extend(sorted((output_dir / "intermediate").glob("*.psp")))
+    paths.extend(sorted((output_dir / "intermediate" / "psp").glob("*.psp")))
+    paths.append(output_dir / "intermediate" / "parameters.toml")
+    paths.append(output_dir / "intermediate" / "call.parameters.toml")
     for path in paths:
         if not path.is_file():
             continue
@@ -277,8 +305,12 @@ def _development_container_provenance() -> dict[str, str]:
     return _inspect_container_image(DEVELOPMENT_CONTAINER_IMAGE)
 
 
-def collect_caller_provenance(caller: str) -> dict[str, str]:
-    """Return mandatory caller version and immutable container identity."""
+def collect_caller_provenance(caller: str, *, manifest: dict | None = None) -> dict[str, str]:
+    """Return mandatory caller version and immutable container identity.
+
+    For pop_var_caller, ``manifest`` says whether the run fits its parameters,
+    and so whether the binary must have estimate-parameters.
+    """
     if caller == "deepvariant":
         return {
             "caller_version": "1.10.0",
@@ -286,17 +318,126 @@ def collect_caller_provenance(caller: str) -> dict[str, str]:
         }
 
     if caller == "pop_var_caller":
-        caller_version = os.environ.get("SNP_PIPELINE_CALLER_VERSION", "").strip()
-        if caller_version:
-            return {
-                "caller_version": caller_version,
-                **_development_container_provenance(),
-            }
+        fits = (
+            manifest is not None
+            and pop_var_caller_parameters(manifest.get("params") or {})
+            == POP_VAR_CALLER_PARAMETERS_FIT
+        )
+        return {
+            **_pop_var_caller_provenance(workflow=run_workflow(fits=fits)),
+            **_development_container_provenance(),
+        }
 
     return {
         "caller_version": read_caller_version(caller),
         **_development_container_provenance(),
     }
+
+
+def _pop_var_caller_provenance(*, workflow: str) -> dict[str, object]:
+    """The checkout's commit and dirtiness, and the pvc binary built in it.
+
+    run_caller.sh reads the commit and the dirtiness where git can, on the
+    host, and hands them in; the binary is measured here, where it runs: it
+    must exist and have the subcommands ``workflow`` runs, and is named by its
+    sha256. Started without run_caller.sh, nothing hands in the dirtiness, and
+    ``caller_tree_dirty`` is recorded as unknown (null) rather than left out.
+    """
+    checkout = os.environ.get("SNP_PIPELINE_POP_VAR_CALLER_REPO_DIR", DEFAULT_POP_VAR_CALLER_REPO_DIR)
+    commit = os.environ.get("SNP_PIPELINE_CALLER_VERSION", "").strip()
+    provenance: dict[str, object] = {
+        "caller_version": commit or read_caller_version("pop_var_caller"),
+    }
+    dirty = os.environ.get("SNP_PIPELINE_CALLER_TREE_DIRTY", "").strip()
+    provenance["caller_tree_dirty"] = dirty == "true" if dirty in ("true", "false") else None
+    binary = binary_in_checkout(checkout)
+
+    def run_here(command: list[str]) -> str:
+        try:
+            return subprocess.run(
+                command, check=True, capture_output=True, text=True, timeout=60
+            ).stdout
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            raise InputValidationError(
+                f"Unable to run {' '.join(command)}: {exc}",
+                code="CALLER_VERSION_UNAVAILABLE",
+                context={"caller": "pop_var_caller", "command": command},
+            ) from exc
+
+    measured = measure_binary(
+        host_path=binary,
+        container_path=str(binary),
+        run=run_here,
+        workflow=workflow,
+        checkout=checkout,
+    )
+    return {**provenance, **measured.to_metadata()}
+
+
+def require_pinned_pop_var_caller(manifest: dict, caller_provenance: Mapping[str, object]) -> None:
+    """A manifest that pins pvc by its sha256 runs that binary or nothing."""
+    if manifest["run"]["caller"] != "pop_var_caller":
+        return
+    require_pinned_binary(
+        str(caller_provenance.get("caller_binary_sha256")),
+        pinned=(manifest.get("params") or {}).get("binary_sha256"),
+        binary=str(caller_provenance.get("caller_binary")),
+        field="params.binary_sha256",
+    )
+
+
+def require_unchanged_pop_var_caller(caller_provenance: Mapping[str, object]) -> None:
+    """The pvc binary must still be the one measured before the run started."""
+    binary = caller_provenance.get("caller_binary")
+    expected = caller_provenance.get("caller_binary_sha256")
+    if binary and expected:
+        require_unchanged_binary(Path(str(binary)), expected=str(expected))
+
+
+def pop_var_caller_parameter_source(
+    manifest: dict, *, output_dir: Path, project_root: Path
+) -> dict[str, object]:
+    """Which numbers a pop_var_caller run called with, as its record states them.
+
+    ``defaults`` (pvc's compiled-in numbers: no base-quality calibration, no
+    contamination, no inbreeding), ``fit`` (estimate-parameters on the run's own
+    psp; the file it wrote, by its sha256, once it exists) or ``file`` (the
+    parameters file the manifest names, by its sha256). A reader joins arms on
+    this, so runs called with different sources are never mixed silently.
+    """
+    source = pop_var_caller_parameters(manifest.get("params") or {})
+    if source == POP_VAR_CALLER_PARAMETERS_DEFAULTS:
+        return {"source": POP_VAR_CALLER_PARAMETERS_DEFAULTS}
+    if source == POP_VAR_CALLER_PARAMETERS_FIT:
+        fitted = output_dir / POP_VAR_CALLER_FITTED_PARAMETERS
+        return {
+            "source": POP_VAR_CALLER_PARAMETERS_FIT,
+            "path": str(fitted),
+            "sha256": sha256_of(fitted) if fitted.is_file() else None,
+        }
+    path = project_root / source
+    return {
+        "source": "file",
+        "path": source,
+        "sha256": sha256_of(path) if path.is_file() else None,
+    }
+
+
+def read_pop_var_caller_stage_timings(output_dir: Path) -> list[dict[str, object]] | None:
+    """Each run-pipeline stage's wall time and exit code, as the wrapper recorded them."""
+    path = output_dir / POP_VAR_CALLER_STAGE_TIMINGS
+    if not path.is_file():
+        return None
+    rows = []
+    lines = path.read_text(encoding="utf-8").splitlines()
+    for line in lines[1:]:
+        try:
+            stage, seconds, exit_code = line.split("\t")
+            rows.append({"stage": stage, "seconds": float(seconds), "exit_code": int(exit_code)})
+        except ValueError:
+            # A stage killed while recording itself: its line says nothing sure.
+            continue
+    return rows
 
 
 def read_caller_version(caller: str, *, cwd: Path | None = None) -> str:
@@ -753,12 +894,14 @@ def validate_input_files(
             "reads_bam_bai",
         )
     }
-    for key in ("intervals_bed", "truth_vcf", "truth_vcf_tbi", "confident_bed"):
+    for key in ("intervals_bed", "truth_vcf", "truth_vcf_tbi", "confident_bed", "repeat_catalog"):
         if inputs.get(key):
             input_paths[key] = project_root / inputs[key]
 
     for field, path in input_paths.items():
         _validate_readable_non_empty_file(path, field=f"inputs.{field}")
+    for field, relative_path in caller_input_files(manifest).items():
+        _validate_readable_non_empty_file(project_root / relative_path, field=field)
 
     reference_contigs = _validate_fasta_index(input_paths["reference_fasta_fai"])
     bed_contigs = _load_bed_contigs(
@@ -1488,7 +1631,8 @@ def _main(
             project_root=Path.cwd(),
             alignment_read_groups=alignment_read_groups,
         )
-        caller_provenance = collect_caller_provenance(args.caller)
+        caller_provenance = collect_caller_provenance(args.caller, manifest=manifest)
+        require_pinned_pop_var_caller(manifest, caller_provenance)
         # What runs names the toolkit's wrapper where this side keeps it; what
         # is recorded and fingerprinted names it `./scripts/run_<caller>.sh`,
         # as every earlier run recorded it.
@@ -1637,6 +1781,12 @@ def _main(
 
     end_time_utc = _utc_now_iso()
     duration_seconds = round(time.monotonic() - start_monotonic, 3)
+    binary_changed: PipelineError | None = None
+    if args.caller == "pop_var_caller":
+        try:
+            require_unchanged_pop_var_caller(caller_provenance)
+        except PipelineError as exc:
+            binary_changed = exc
 
     rss_values = [
         float(sample["rss_mb"])
@@ -1695,10 +1845,20 @@ def _main(
         "max_process_count": max_process_count,
         "resource_samples_count": len(usage_samples),
     }
+    if args.caller == "pop_var_caller":
+        # Where the model's numbers came from: defaults, a fit or a file.
+        run_metadata["caller_parameters"] = pop_var_caller_parameter_source(
+            manifest, output_dir=output_dir, project_root=Path.cwd()
+        )
+        # Each stage's own wall time: walk, fit, call and the restriction.
+        run_metadata["caller_stages"] = read_pop_var_caller_stage_timings(output_dir)
     (output_dir / "run_metadata.json").write_text(
         json.dumps(run_metadata, indent=2) + "\n",
         encoding="utf-8",
     )
+    if binary_changed is not None:
+        _write_error_status(output_dir, binary_changed)
+        return binary_changed.exit_code
 
     try:
         index_raw_vcf_if_present(output_dir, proc.returncode)

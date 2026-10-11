@@ -117,6 +117,8 @@ def _manifest(sample: str, caller: str, run_id: str, **overrides: object) -> str
         if key in INPUTS and value is None:
             del inputs[key]
     params = {"model_type": overrides.get("model_type", "WGS" if caller == "deepvariant" else None)}
+    if "parameters" in overrides:
+        params["parameters"] = overrides["parameters"]
     lines = [
         "run:",
         f"  run_id: {run_id}",
@@ -424,6 +426,12 @@ def test_a_selection_that_names_nothing_in_the_plan_is_refused(
         ("gatk", {"truth_vcf": "truth/absent.vcf.gz"}, "truth_vcf does not exist"),
         ("freebayes", {"reference_fasta_fai": None}, "names no reference_fasta_fai"),
         ("deepvariant", {"model_type": None}, "names no params.model_type"),
+        ("pop_var_caller", {"repeat_catalog": None}, "names no repeat_catalog"),
+        (
+            "pop_var_caller",
+            {"parameters": "fits/absent.toml"},
+            "params.parameters does not exist: fits/absent.toml",
+        ),
     ],
 )
 def test_a_manifest_that_does_not_hold_up_stops_the_sweep_before_any_run(
@@ -440,11 +448,12 @@ def test_a_manifest_that_does_not_hold_up_stops_the_sweep_before_any_run(
     assert study.calls() == []
 
 
-def test_a_pop_var_caller_manifest_needs_no_repeat_catalog(
+def test_a_pop_var_caller_manifest_may_name_a_parameters_file_that_exists(
     study: Study, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The current pop_var_caller reads only the reference: no catalog is asked for."""
-    study.add("pop_var_caller", "S1", repeat_catalog=None)
+    (study.root / "fits").mkdir()
+    (study.root / "fits" / "cohort.toml").write_text("x\n", encoding="utf-8")
+    study.add("pop_var_caller", "S1", parameters="fits/cohort.toml")
 
     assert caller_sweep.main(study.args("--print-commands")) == 0, capsys.readouterr().err
 

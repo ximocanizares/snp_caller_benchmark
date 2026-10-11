@@ -80,11 +80,18 @@ references:
     # without it. `--check` prints each reference's build.
     build: "GRCh38"
     # fai defaults to <fasta>.fai; declare it only if it lives elsewhere.
-    # Optional, and read by no stage: a tandem-repeat catalog of THIS fasta
-    # (repeat_catalog). Still accepted, so an older configuration loads, and
-    # `--check` still requires a declared one to exist; no caller, and not the
-    # HipSTR loci build, reads it (docs/callers.md#the-repeat-catalog). The loci
-    # build needs the fasta's .fai beside it instead.
+    # The tandem-repeat catalog of THIS fasta that pop_var_caller (pvc)
+    # segments against, and the HipSTR loci build types from. Optional: without
+    # it, <fasta>.repeats.parquet beside the fasta, pvc's own default -- but a
+    # study's sources are read-only, so declare one under the data root, named
+    # <fasta name>.repeats.parquet. Build it, from the study root:
+    #   uv run python -m snp_pipeline.repeat_catalog --reference <name>
+    # (or, for one built elsewhere, add --adopt to verify and record it), which
+    # also writes its build record and the reference view type-regions reads
+    # (docs/callers.md#the-repeat-catalog). Never under ${source}, which is
+    # refused. Like the vcfeval SDF, --check does not require it to exist; a
+    # pop_var_caller run does.
+    repeat_catalog: "${data}/repeat_catalogs/<fasta file name>.repeats.parquet"
     # The RTG SDF hap.py's vcfeval engine reads this reference as. The coverage
     # benchmark (run_coverage_benchmarks.py) builds it here on its first hap.py
     # run, so --check does not require it to exist; declare it only for a

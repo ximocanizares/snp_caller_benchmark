@@ -1,0 +1,80 @@
+Walk each sample's alignment files once and store what they showed as a psp, one file per sample, calling nothing.
+
+A psp holds one sample's evidence: what its reads showed at every position of the ground you asked for — the alleles, their support, which reads carried them — in the form the caller reads. This is psp mode's first stage, and a sample walked here can join any later cohort without being read again: adding a sample re-walks that sample only, and a failed sample is one sample to re-run.
+
+Samples are walked one at a time, in the order given. There is no thread knob: each sample's walk is independent, so a cohort is spread by running this command once per sample rather than by threading one invocation.
+
+Each psp is named for the sample its reads declare, inside --output-dir. A sample is one file: the census a parameters fit reads is sealed into that psp's tail, from the same single pass over the reads, so there is nothing to keep beside it and nothing to lose. A psp already in --output-dir is refused before anything is walked; --force replaces it.
+
+Usage: pvc generate-psps [OPTIONS] --reference <REFERENCE> --alignment <ALIGNMENTS>... --output-dir <OUTPUT_DIR>
+
+Options:
+      --reference <REFERENCE>
+          Reference FASTA — the one every alignment file was made against. A `.fai` is built beside it if there is none
+
+      --catalog <CATALOG>
+          The tandem-repeat catalog, which says where the repeat tracts are. Build it first with `pvc repeat-catalog --reference <reference>`; it is not optional.
+          
+          Defaults to `<reference>.repeats.parquet`, which is where that command writes it. A catalog built on another reference is refused: its coordinates would put every tract in the wrong place, genome-wide, with nothing to notice.
+
+      --alignment <ALIGNMENTS>...
+          One alignment file per sample (BAM or CRAM, indexed). Repeat the flag.
+          
+          A sample is named by its files' `@RG SM` tag, and **files sharing one `SM` are one sample and are walked together into one psp**. Naming several samples here is allowed and writes one psp each, **one after another, in the order the samples were first seen** — so a run stopped part-way leaves the samples it finished on disk, and only the one it was on has to be walked again. Running this command once per sample is still the way to spread a cohort over cores or machines, and it makes that guarantee per process.
+
+      --output-dir <OUTPUT_DIR>
+          The directory the psp files are written into, one `<sample>.psp` per sample. Created if it does not exist
+
+      --regions <REGIONS>
+          BED of the stretch of genome to walk. Without it, every base of every contig.
+          
+          **This is recorded in every psp written**, and a later calling run compares it across the cohort: samples analysed over different ground are not comparable, so a cohort whose files disagree about it is refused rather than called over the ground they happen to share (spec §6.2). Walking a cohort in several invocations therefore means giving every one of them the same `--regions`.
+
+      --force
+          Overwrite psps that are already in `--output-dir`.
+          
+          Without it a run refuses as soon as it finds one, before walking anything: a psp is hours of decoding, and silently replacing one because a command was re-typed is not a thing a person can undo. **The refusal comes before the first sample is walked**, so a cohort is never left half-replaced.
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Advanced:
+      --build-index-if-missing
+          Build a `.bai`/`.crai` beside any alignment file that has none
+
+      --max-reads-per-position <MAX_READS_PER_POSITION>
+          The most reads of one read group used at one position. Where a read group has more, the walk keeps this many, chosen by a hash of the read name so the same reads are kept at neighbouring positions, and counts the rest as discarded. The same cap applies at every position, including where reads carry an insertion or deletion.
+          
+          It bounds the work and memory a pile-up of reads costs — a collapsed repeat can put thousands of reads on a position in a sample sequenced at 3× — and at 1,000 it leaves every honestly covered position alone at the depths the caller is for.
+          
+          [default: 1000]
+
+What counts as a repeat:
+      --min-copies <MIN_COPIES>
+          The fewest motif copies a tract needs before this run treats it as a repeat: six comma-separated numbers, one per period 1 to 6. Any other count is refused.
+          
+          The default is the copy count at which each period starts to stutter, measured over a tomato archive on 2026-08-10. Below its floor, a tract is ordinary sequence and the SNP/indel path handles it.
+          
+          [default: 8,6,6,6,5,4]
+
+      --min-period <MIN_PERIOD>
+          The shortest repeat unit this run treats as a repeat. 1 puts homopolymers on the repeat path
+          
+          [default: 1]
+
+      --max-period <MAX_PERIOD>
+          The longest repeat unit this run treats as a repeat. Six is the longest the catalog holds, and the longest a motif can be
+          
+          [default: 6]
+
+      --max-str-len <MAX_STR_LEN>
+          A tract longer than this many bases is a satellite: no generator speaks for it, so no observation of it reaches the psp.
+          
+          A round number at the read-length limit rather than a measured one — with 150 bp reads a read spans a tract plus an anchor each side only up to about 90 bp, so past 100 the repeat path has nothing to offer.
+          
+          [default: 100]
+
+      --min-purity <MIN_PURITY>
+          How much of a tract must match a perfect tiling of its motif, from 0 to 1. Below this the tract is ordinary sequence
+          
+          [default: 0.8]

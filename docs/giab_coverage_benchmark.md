@@ -205,7 +205,15 @@ uv run python ../snp_caller_benchmark/scripts/run_coverage_robustness_callers.py
   otherwise. A run config without the block
   gets the runner's defaults: freebayes with `--min-alternate-count=2`,
   deepvariant with `model_type: WGS`, `emit_gvcf: true` and
-  `--num_shards={threads}`, gatk and pop_var_caller with none. A caller the
+  `--num_shards={threads}`, gatk and pop_var_caller with none (pop_var_caller
+  then calls with pvc's compiled-in defaults, which every manifest states as
+  `params.parameters: defaults`; `fit` -- about 40-60 h a whole-genome run --
+  or a parameters file must be configured, [callers.md](callers.md#pop_var_caller)).
+  Each run's `run_metadata.json` records the source it called with
+  (`caller_parameters`); the coverage tables do not carry it yet.
+  pop_var_caller's manifests name the reference's repeat catalog, and the
+  runner refuses a matrix with pop_var_caller before writing anything when the
+  catalog is not built (`POP_VAR_CALLER_CATALOG_MISSING`). A caller the
   common caller interface does not run is refused
   (`COVERAGE_ROBUSTNESS_CALLER_UNSUPPORTED`; leave it out with `--caller`),
   and one it runs that has no default needs `caller_settings`

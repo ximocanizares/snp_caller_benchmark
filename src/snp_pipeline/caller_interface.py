@@ -6,12 +6,80 @@ from pathlib import Path
 from typing import Any
 
 from snp_pipeline.errors import InputValidationError, PipelineError
+from snp_pipeline.pop_var_caller_cli import (
+    fit_concurrency_args,
+    option_name,
+    require_matching_repeat_criteria,
+    validate_binary_pin,
+)
 from snp_pipeline.resources import is_memory_gb, is_thread_count
 from snp_pipeline.toolkit_scripts import caller_wrapper
 
 
 SUPPORTED_CALLERS = {"freebayes", "gatk", "deepvariant", "pop_var_caller"}
 MD5_PATTERN = re.compile(r"^[0-9a-fA-F]{32}$")
+
+# The callers whose manifests name the reference's tandem-repeat catalog
+# (inputs.repeat_catalog): pvc segments every walk and call against it.
+REPEAT_CATALOG_CALLERS = frozenset({"pop_var_caller"})
+
+# pop_var_caller's params: where the model's numbers come from -- the binary's
+# compiled defaults (the default), a fit on the run's own psp, or a parameters
+# file (a repository-relative path) -- whether the psp is kept once called, and
+# an optional pin of the pvc binary by its sha256.
+#
+# defaults is the default because a fit costs what a run of the caller does many
+# times over: estimate-parameters on one whole-genome sample takes about 40-60 h.
+# It is not the same claim as a fit: pvc's defaults assume no base-quality
+# calibration, no contamination and no inbreeding. Every run records which
+# source it called with (run_metadata.json caller_parameters), so arms called
+# with different sources are never mixed silently.
+POP_VAR_CALLER_PARAMETERS_FIT = "fit"
+POP_VAR_CALLER_PARAMETERS_DEFAULTS = "defaults"
+POP_VAR_CALLER_DEFAULT_PARAMETERS = POP_VAR_CALLER_PARAMETERS_DEFAULTS
+# The params a pop_var_caller manifest may hold: its own, and the common caller
+# interface's, which every manifest writer fills and pop_var_caller ignores. Any
+# other key is refused: a misspelt `parameters` would otherwise call with the
+# defaults without a word.
+POP_VAR_CALLER_PARAMS_KEYS = frozenset({"parameters", "keep_psp", "binary_sha256"})
+COMMON_PARAMS_KEYS = frozenset(
+    {"model_type", "emit_gvcf", "min_base_quality", "min_mapping_quality"}
+)
+# The wrapper's own options, which the manifest decides: a caller_arg may not
+# restate one. --psp is call-from-psps', which the wrapper hands it.
+_POP_VAR_CALLER_RESERVED_ARGS = frozenset(
+    {
+        "--reference",
+        "--fai",
+        "--catalog",
+        "--alignment",
+        "--work-dir",
+        "--output-vcf",
+        "--threads",
+        "--regions",
+        "--fit",
+        "--defaults",
+        "--parameters",
+        "--discard-psp",
+        "--output",
+    }
+)
+# What the wrapper hands each pass-through stage itself: a --walk-arg or
+# --fit-arg may not restate it.
+_POP_VAR_CALLER_STAGE_RESERVED_ARGS = {
+    "--walk-arg": frozenset(
+        {"--reference", "--catalog", "--alignment", "--output-dir", "--regions", "--force"}
+    ),
+    "--fit-arg": frozenset({"--reference", "--catalog", "--psp", "--output", "--force"}),
+}
+# The previous command line's wrapper options, and what replaced them.
+_PSP_PATH = "nothing: the psp is <output_dir>/intermediate/psp/<the alignment's @RG SM>.psp"
+_POP_VAR_CALLER_RETIRED_ARGS = {
+    "--pileup-arg": "--walk-arg <arg>",
+    "--pileup-over-contigs": "nothing: the walk always covers the intervals' contigs whole",
+    "--psp": _PSP_PATH,
+    "--psp-dir": _PSP_PATH,
+}
 
 
 def validate_manifest(manifest: dict[str, Any]) -> None:
@@ -59,6 +127,7 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
         "truth_vcf",
         "truth_vcf_tbi",
         "confident_bed",
+        "repeat_catalog",
     )
     for key in optional_input_keys:
         value = inputs.get(key)
@@ -223,6 +292,179 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
             context={"field": "caller_args"},
         )
 
+    if caller == "pop_var_caller":
+        _validate_pop_var_caller(manifest)
+
+
+def _validate_pop_var_caller(manifest: dict[str, Any]) -> None:
+    """pop_var_caller's catalog, params and caller_args."""
+    if not manifest["inputs"].get("repeat_catalog"):
+        raise InputValidationError(
+            "pop_var_caller requires inputs.repeat_catalog: pvc segments every walk and call "
+            "against the reference's tandem-repeat catalog. Name the machine configuration's "
+            "references.<name>.repeat_catalog (else <fasta>.repeats.parquet), built from the "
+            "study root with: uv run python -m snp_pipeline.repeat_catalog --reference "
+            "<name>",
+            code="POP_VAR_CALLER_CATALOG_MISSING",
+            context={"caller": "pop_var_caller", "field": "inputs.repeat_catalog"},
+        )
+    params = manifest.get("params", {})
+    unknown = sorted(set(params) - POP_VAR_CALLER_PARAMS_KEYS - COMMON_PARAMS_KEYS)
+    if unknown:
+        raise InputValidationError(
+            f"params {', '.join(unknown)} mean nothing to pop_var_caller, which reads "
+            f"{', '.join(sorted(POP_VAR_CALLER_PARAMS_KEYS))} (and ignores the common "
+            f"{', '.join(sorted(COMMON_PARAMS_KEYS))}). A misspelt key would leave the run on "
+            "its defaults without a word.",
+            code="POP_VAR_CALLER_PARAMS_UNKNOWN",
+            context={"unknown": unknown},
+        )
+    source = pop_var_caller_parameters(params)
+    keep_psp = params.get("keep_psp", True)
+    if type(keep_psp) is not bool:
+        raise InputValidationError(
+            "params.keep_psp must be true or false.",
+            code="POP_VAR_CALLER_KEEP_PSP_INVALID",
+            context={"field": "params.keep_psp", "value": keep_psp},
+        )
+    validate_binary_pin(
+        params.get("binary_sha256"),
+        field="params.binary_sha256",
+        code="POP_VAR_CALLER_BINARY_PIN_INVALID",
+    )
+    walk_args, fit_args, call_args = split_pop_var_caller_caller_args(
+        manifest.get("caller_args") or []
+    )
+    if fit_args and source != POP_VAR_CALLER_PARAMETERS_FIT:
+        raise InputValidationError(
+            f"caller_args --fit-arg passes arguments to estimate-parameters, and "
+            f"params.parameters is {source}, so nothing is fitted.",
+            code="POP_VAR_CALLER_FIT_ARGS_WITHOUT_FIT",
+            context={"parameters": source, "fit_args": fit_args},
+        )
+    require_matching_repeat_criteria(
+        walk_args,
+        call_args,
+        walk_field="caller_args --walk-arg",
+        call_field="the call's caller_args",
+        code="POP_VAR_CALLER_REPEAT_CRITERIA_MISMATCH",
+    )
+    if source == POP_VAR_CALLER_PARAMETERS_FIT:
+        fit_concurrency_args(
+            fit_args,
+            threads=manifest["resources"]["threads"],
+            field="caller_args --fit-arg",
+            code="POP_VAR_CALLER_FIT_CONCURRENCY_INVALID",
+        )
+
+
+def split_pop_var_caller_caller_args(
+    arguments: list[str],
+) -> tuple[list[str], list[str], list[str]]:
+    """A manifest's caller_args as the wrapper hands them out: walk, fit, call.
+
+    ``--walk-arg <arg>`` passes one argument to generate-psps, ``--fit-arg
+    <arg>`` one to estimate-parameters, anything else goes to call-from-psps.
+    The wrapper reads each as two words, so ``--walk-arg=<arg>`` and a
+    trailing ``--walk-arg`` with no argument are refused, as is any argument
+    restating what the manifest decides or what the wrapper hands the stage.
+    """
+    stages: dict[str, list[str]] = {"--walk-arg": [], "--fit-arg": []}
+    call: list[str] = []
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        option = option_name(argument)
+        if option in _POP_VAR_CALLER_RETIRED_ARGS:
+            raise InputValidationError(
+                f"caller_args {option} belongs to pop_var_caller's retired command line; "
+                f"its replacement is {_POP_VAR_CALLER_RETIRED_ARGS[option]}. Pass-through is "
+                "--walk-arg <arg> (generate-psps), --fit-arg <arg> (estimate-parameters), "
+                "anything else to call-from-psps.",
+                code="POP_VAR_CALLER_CALLER_ARG_RETIRED",
+                context={"argument": argument},
+            )
+        if option in _POP_VAR_CALLER_STAGE_RESERVED_ARGS:
+            if argument != option or index + 1 >= len(arguments):
+                raise InputValidationError(
+                    f"caller_args {argument!r}: {option} takes the one argument it passes as "
+                    f"the next item ({option}, <arg>), and "
+                    + (
+                        f"{argument!r} joins them with '='."
+                        if argument != option
+                        else "nothing follows it."
+                    ),
+                    code="POP_VAR_CALLER_CALLER_ARG_INVALID",
+                    context={"argument": argument, "index": index},
+                )
+            value = arguments[index + 1]
+            if option_name(value) in _POP_VAR_CALLER_STAGE_RESERVED_ARGS[option]:
+                _reserved_caller_arg(f"{option} {value}")
+            stages[option].append(value)
+            index += 2
+            continue
+        if option in _POP_VAR_CALLER_RESERVED_ARGS:
+            _reserved_caller_arg(argument)
+        call.append(argument)
+        index += 1
+    return stages["--walk-arg"], stages["--fit-arg"], call
+
+
+def _reserved_caller_arg(argument: str) -> None:
+    raise InputValidationError(
+        f"caller_args {argument} restates what the manifest decides for pop_var_caller: the "
+        "reference, catalog, alignment and output paths, resources.threads, "
+        "inputs.intervals_bed, params.parameters and params.keep_psp. Set it there.",
+        code="POP_VAR_CALLER_CALLER_ARG_RESERVED",
+        context={"argument": argument},
+    )
+
+
+def pop_var_caller_parameters(params: dict[str, Any]) -> str:
+    """Where a pop_var_caller run's model numbers come from: defaults, fit or a file path."""
+    value = params.get("parameters", POP_VAR_CALLER_DEFAULT_PARAMETERS)
+    if value is None:
+        value = POP_VAR_CALLER_DEFAULT_PARAMETERS
+    if isinstance(value, str) and value in (
+        POP_VAR_CALLER_PARAMETERS_FIT,
+        POP_VAR_CALLER_PARAMETERS_DEFAULTS,
+    ):
+        return value
+    if not isinstance(value, str) or not value.strip():
+        raise InputValidationError(
+            "params.parameters must be defaults (the binary's compiled defaults, the "
+            "default), fit (estimate-parameters on the run's own psp) or the "
+            f"repository-relative path of a parameters file, not {value!r}.",
+            code="POP_VAR_CALLER_PARAMETERS_INVALID",
+            context={"field": "params.parameters", "value": value},
+        )
+    _validate_repo_relative_path(value, field="params.parameters")
+    return value
+
+
+def with_pop_var_caller_parameters(params: dict[str, Any]) -> dict[str, Any]:
+    """``params`` with ``parameters`` stated: what a manifest writer hands a run.
+
+    A manifest names its parameter source even where the run config leaves it
+    to the default, so the manifest, its fingerprint and the run's record all
+    say which one the run called with.
+    """
+    return {**params, "parameters": pop_var_caller_parameters(params)}
+
+
+def caller_input_files(manifest: dict[str, Any]) -> dict[str, str]:
+    """Files a run reads that its manifest names outside ``inputs``, by field.
+
+    A pop_var_caller run called with a parameters file reads it: it is
+    validated, recorded and fingerprinted as an input (``parameters_file``).
+    """
+    if manifest.get("run", {}).get("caller") != "pop_var_caller":
+        return {}
+    source = pop_var_caller_parameters(manifest.get("params") or {})
+    if source in (POP_VAR_CALLER_PARAMETERS_FIT, POP_VAR_CALLER_PARAMETERS_DEFAULTS):
+        return {}
+    return {"parameters_file": source}
+
 
 def ensure_output_bundle(output_dir: Path) -> None:
     """Create required artifact placeholders for the common output bundle."""
@@ -372,33 +614,48 @@ def build_caller_command(manifest: dict[str, Any], output_dir: Path) -> list[str
         return [*command, *caller_args]
 
     if caller == "pop_var_caller":
-        # One sample, two stages: pileup walks its reads into a psp named after
-        # the sample, and var-calling calls that psp (run_pop_var_caller.sh
-        # run-pipeline). The caller needs nothing beyond the reference: no
-        # repeat catalog and no cohort fit.
-        sample_id = str(manifest["run"]["sample_id"])
-        psp = _workspace_path(str(output_dir / "intermediate" / f"{sample_id}.psp"))
+        # One sample, three stages (run_pop_var_caller.sh run-pipeline):
+        # generate-psps walks its reads into a psp, estimate-parameters fits the
+        # model from it only when params.parameters is fit, and call-from-psps
+        # calls it (with pvc's defaults unless a fit or a file says otherwise). With intervals_bed, the walk covers the
+        # contigs it names whole and the VCF keeps the records starting inside
+        # it. The psp, the fit and the stage timings stay under intermediate/.
         command = [
             str(caller_wrapper("pop_var_caller").path),
             "run-pipeline",
             "--reference",
             ref_path,
+            # The index the manifest declares, which need not sit beside the
+            # FASTA: the walk's BED is built from its contig lengths.
+            "--fai",
+            _workspace_path(inputs["reference_fasta_fai"]),
+            "--catalog",
+            _workspace_path(inputs["repeat_catalog"]),
             "--alignment",
             bam_path,
-            "--psp",
-            psp,
+            "--work-dir",
+            _workspace_path(str(output_dir / "intermediate")),
             "--output-vcf",
             _workspace_path(str(output_dir / "raw.vcf.gz")),
             "--threads",
             str(threads),
         ]
+        source = pop_var_caller_parameters(params)
+        if source == POP_VAR_CALLER_PARAMETERS_FIT:
+            command.append("--fit")
+        elif source == POP_VAR_CALLER_PARAMETERS_DEFAULTS:
+            command.append("--defaults")
+        else:
+            command.extend(["--parameters", _workspace_path(source)])
+        if params.get("keep_psp", True) is False:
+            command.append("--discard-psp")
 
         intervals_bed = inputs.get("intervals_bed")
         if isinstance(intervals_bed, str) and intervals_bed.strip():
             command.extend(["--regions", _workspace_path(intervals_bed)])
 
-        # caller_args are the wrapper's: `--pileup-arg <arg>` feeds pileup,
-        # anything else var-calling.
+        # caller_args are the wrapper's: --walk-arg <arg> feeds generate-psps,
+        # --fit-arg <arg> estimate-parameters, anything else call-from-psps.
         return [*command, *caller_args]
 
     raise InputValidationError(

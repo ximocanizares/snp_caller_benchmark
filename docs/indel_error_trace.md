@@ -4,17 +4,20 @@ Why pop_var_caller got an INDEL wrong, for every hap.py INDEL FN and PASS FP
 of one run: the builder re-runs the caller on the run's own inputs with its
 per-locus explanation switched on, and classifies each error site.
 
-**Parked.** The trace re-runs `call-from-psps --explain-loci` and reads the
-evidence with `inspect-psp`, and the caller's current branch has neither. It
-asks the binary's `--help` first and refuses (`TRACE_CALLER_CLI_UNSUPPORTED`)
-until it is adapted to the caller's current command line. It also reads the
-typed regions of the HipSTR loci build, which now come from
-`pop_var_caller_exp type-regions` (`hipstr-loci-v3`). Its cross-check of those
-regions against the caller's own walk reads report lines the current caller
-no longer prints, so unparking it needs that check adapted too. It also still
-passes the run's own `intervals_bed` as the loci regions (the v2 equality, not
-v3's containment) and still requires the run to have been handed a
-`repeat_catalog`, which no current caller run is.
+**Parked.** pvc has `call-from-psps --explain-loci` and `inspect-psp` again
+(2026-10-11, pop_var_caller main at a87ce7b6), but the trace re-runs a managed
+run's call as an earlier `run-pipeline` wrote it (`--psp-dir`, one psp
+directory called with `--parameters` or `--defaults`). A managed run of pvc now
+walks whole contigs into `intermediate/psp/`, calls with pvc's defaults unless
+configured to fit (`intermediate/parameters.toml`) or given a parameters file
+(`run_metadata.json` `caller_parameters` says which), and restricts its VCF to
+the intervals afterwards, so the trace refuses
+(`TRACE_PARKED`) before it asks anything of the container, until it is adapted
+to that layout. It also reads the typed regions of the HipSTR loci build, now
+from `pvc type-regions`, and its cross-check of those regions against the
+caller's own walk reads report lines to be checked against what generate-psps
+prints now. It also still passes the run's own `intervals_bed` as the loci
+regions (the v2 equality, not v3's containment).
 
 ## Inputs
 
@@ -29,10 +32,14 @@ v3's containment) and still requires the run to have been handed a
   for a run over a BED no SSR benchmark types.
 - The machine configuration (`--config`).
 - The development container, running, mounting the working directory (the
-  study root) at `/workspace`, and mounting the pop_var_caller checkout
-  at the commit the run recorded as its `caller_version`, with no uncommitted
-  changes and with `target/release/pop_var_caller` already built
-  (`TRACE_CALLER_NOT_BUILT` otherwise; any pop_var_caller run builds it).
+  study root) at `/workspace`, and the pop_var_caller checkout whose
+  `target/release/pvc` is the binary the run ran: the run is identified by
+  `caller_binary_sha256` in its `run_metadata.json`, which a re-run must
+  match, not by the checkout's commit and a clean tree (the binary is run as it
+  is, and a commit names no build). As parked, the trace still checks the
+  commit and a clean tree (`TRACE_CALLER_NOT_BUILT` when nothing is built;
+  `cargo build --release` in the checkout); adapting it replaces that check
+  with the binary's sha256.
 
 ## Run
 

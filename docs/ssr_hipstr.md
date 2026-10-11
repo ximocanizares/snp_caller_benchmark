@@ -8,68 +8,107 @@ SNP tables.
 
 ## Where the loci come from
 
-The loci are the `ssr_locus` rows of `type-regions`, a subcommand of
-pop_var_caller's **experimental** second binary, `pop_var_caller_exp`. A plain
-`cargo build --release` of the checkout builds it beside the main binary, and
-the development container has it at
-`/opt/pop_var_caller/target/release/pop_var_caller_exp`. The main binary no
-longer has `type-regions`. The build asks the configured binary's `--help` first
-and refuses (`HIPSTR_LOCI_CALLER_CLI_UNSUPPORTED`) when it does not list
-`type-regions`.
+The loci are the `ssr_locus` rows of `pvc type-regions`, a subcommand of
+pop_var_caller's binary, `pvc`. A `cargo build --release` of the checkout
+builds it, and the development container has it at
+`/opt/pop_var_caller/target/release/pvc`. The build asks the configured
+binary's `--help` first and refuses (`HIPSTR_LOCI_CALLER_CLI_UNSUPPORTED`) when
+it does not list `type-regions`: an older build, or a retired binary.
 
 `type-regions` types every base of the regions it is given as one of
 `ssr_locus` (one motif, period 1-6: homopolymers included), `ssr_bundle`,
-`satellite` or `generic`. Those kinds are the SSR benchmark's strata. It reads
-no repeat catalog: it scans the reference FASTA itself. Its `.fai` must already
-sit beside the FASTA. The tool would otherwise write one there, and source data
-is read-only, so the build refuses (`HIPSTR_LOCI_REFERENCE_INDEX_MISSING`).
+`satellite` or `generic`. Those kinds are the SSR benchmark's strata. It does
+not scan the reference: it reads the reference's **tandem-repeat catalog**,
+built once by `pvc repeat-catalog`, and types the regions from the repeats the
+catalog holds. Which repeats are found at all is the catalog's: its own scan
+parameters decided detection, and the three `scan_*` thresholds type-regions
+still takes and echoes in its header do not change it.
 
-Why the binary and every threshold are pinned: `pop_var_caller_exp` is the
-caller's experiment binary, kept apart so the production command line does not
-grow an experiment's knobs. Its defaults are those knobs, swept and changed
-every few weeks. So nothing is left to them.
+`type-regions` takes no `--catalog`. It reads `<reference>.repeats.parquet`
+beside the reference it is given. The build reads the catalog the machine
+configuration names: the reference's `repeat_catalog`, else
+`<fasta>.repeats.parquet` beside the FASTA. It hands `type-regions` that
+catalog's *reference view*:
+
+- the FASTA itself, when the catalog sits beside it;
+- otherwise `<catalog without .repeats.parquet>`, a link to the FASTA, with
+  its `.fai` linked beside it. The toolkit's catalog build makes both:
+  `uv run python -m snp_pipeline.repeat_catalog --reference <name>`, from
+  the study root, which also writes the catalog's build record.
+
+A missing catalog is refused (`POP_VAR_CALLER_CATALOG_MISSING`), and so is a
+catalog kept away from the FASTA without its view
+(`REPEAT_CATALOG_REFERENCE_VIEW_INVALID`). The reference's `.fai` must already
+exist: the tool would otherwise write one, and source data is read-only, so
+the build refuses (`HIPSTR_LOCI_REFERENCE_INDEX_MISSING`). With the catalog
+beside the FASTA, `type-regions` reads `<fasta>.fai` and nothing else, so an
+index declared elsewhere is refused
+(`HIPSTR_LOCI_REFERENCE_INDEX_NOT_BESIDE_FASTA`); a view links the declared
+index wherever it is. The reference's own digests and the reference check are
+read from the FASTA itself, the same bytes as through the view.
+
+Why the binary, the catalog and every threshold are pinned: `type-regions`'
+defaults are an experiment's knobs and move, and the catalog decides which
+repeats there are to type. So nothing is left to either.
 
 **Pinned** in the run config, with no default:
 
 - the binary, by `loci.pop_var_caller.binary_sha256`;
+- the repeat catalog, by `loci.repeat_catalog_sha256` (its build record,
+  `<catalog>.build.json`, states it);
 - all ten `type-regions` thresholds, each typed when the config is read
   (integers as integers, `min_purity` a number in [0, 1], `min_copies` six
-  comma-separated integers with no spaces);
-- `loci.window_bp`.
+  comma-separated integers with no spaces). The three `scan_*` ones are pinned
+  and compared like the others, so the header is checked whole, though the
+  catalog's pin is what fixes detection. `flank_bp` must be 15
+  (`TYPE_REGIONS_FLANK_FIXED`): type-regions reads every tract from the
+  catalog with the catalog's fixed 15 bp flank floor (pvc
+  `src/repeat_catalog/criteria.rs`, `CATALOG_MIN_FLANK_BP`) whatever
+  `--flank-bp` says; `--flank-bp` moves only the bundle radius (how close two
+  tracts must be to be typed as one `ssr_bundle`), so another value would be
+  recorded as a flank floor that was not applied. The loci manifest says so
+  (`type_regions.flank_bp`).
 
 **Refused**, with nothing published:
 
 - a binary whose sha256 is not the pinned one, before anything is typed
   (`TYPE_REGIONS_BINARY_NOT_PINNED`);
-- a binary that changed while the build ran: it is hashed again after each
-  sample is typed, before that sample's loci are published
-  (`TYPE_REGIONS_BINARY_CHANGED_DURING_BUILD`);
+- a catalog whose sha256 is not the pinned one, before anything is typed
+  (`TYPE_REGIONS_CATALOG_NOT_PINNED`);
+- a binary or a catalog that changed while the build ran: each is hashed
+  again after each sample is typed, before that sample's loci are published
+  (`TYPE_REGIONS_BINARY_CHANGED_DURING_BUILD`,
+  `TYPE_REGIONS_CATALOG_CHANGED_DURING_BUILD`);
 - a file whose header states a threshold other than the run config's,
   compared as numbers: the purity as the f32 the tool holds, the copy floors
   one by one (`TYPED_REGIONS_THRESHOLD_MISMATCH`);
 - a header that states a knob the build does not pin. A new knob comes with
-  its own default (`TYPED_REGIONS_HEADER_KEY_UNKNOWN`);
-- a header whose `window_bp` is not the one passed: an echo check, not an
-  output comparison (`TYPED_REGIONS_WINDOW_BP_MISMATCH`). The tool documents
-  the window as a memory knob that does not change the output;
+  its own default (`TYPED_REGIONS_HEADER_KEY_UNKNOWN`). A `window_bp`, which
+  only the retired experimental binary wrote, is one;
 - a header whose `## tool:` does not end in ` type-regions`
-  (`TYPED_REGIONS_TOOL_MISMATCH`). The binary's file name is not checked: a
-  versioned copy names itself, and the sha256 pin is what identifies it.
+  (`TYPED_REGIONS_TOOL_MISMATCH`). The binary's file name is not checked: the
+  sha256 pin is what identifies it.
 
-**Recorded** in the loci manifest (`hipstr-loci-v3`):
+**Recorded** in the loci manifest (`hipstr-loci-v4`):
 
 - the binary's path in the container and on the host, its sha256 measured
   both ways and the pinned one;
 - its `--version`, and the commit and dirtiness of the checkout it was built
   from;
+- the repeat catalog (`provenance.repeat_catalog`): its path, size, sha256
+  and pin, a summary of its build record (the binary that built it, and
+  whether the record describes this file), and the reference view
+  `type-regions` was handed;
 - the loci regions' source (`loci_regions`) and the BED's path and sha256;
-- every threshold, the window, the header with its tool, and the tool's
-  `counts:` summary with every key it prints;
+- every threshold, the header with its tool, and the tool's `counts:` summary
+  with every key it prints;
 - the reference's sha256, its whole-sequence MD5 and per-contig MD5s. The
-  tool's file names no reference digest by design.
+  tool's file names no reference digest and no catalog by design.
 
-`hipstr-loci-v2` manifests, built before over a repeat catalog, are still read
-by HipSTR's runs and by the SSR benchmark.
+Loci manifests built before are still read by HipSTR's runs and by the SSR
+benchmark: `hipstr-loci-v3` (the retired experimental binary, which scanned the
+FASTA itself in windows and recorded its `window_bp`) and `hipstr-loci-v2` (the
+main binary's catalog-based build of its time).
 
 ## Order of the steps
 
@@ -87,16 +126,17 @@ Two run configs, each copied from the toolkit's example into the study's
 `config/`:
 
 - [`config/hipstr_ssr_genotyping.example.yaml`](../config/hipstr_ssr_genotyping.example.yaml)
-  (`hipstr-ssr-genotyping-config-v3`): `results_layout` (the coverage run
+  (`hipstr-ssr-genotyping-config-v4`): `results_layout` (the coverage run
   config, relative to this file), the dataset and samples, `loci_regions`
   (the regions the loci are typed over: see below), the full-coverage cell and
   its `alignment_field`, the optional downsampled cells and their
   `alignment_template`, the loci build (`loci.directory`, the container and
-  the `pop_var_caller_exp` binary that run `type-regions`, `loci.window_bp`
-  and every `type-regions` threshold), HipSTR's image pinned by digest and
-  every parameter that can change a genotype, and `outputs.matrix_directory`.
-  A `-v2` config still loads for HipSTR runs over loci built under it; the
-  loci build refuses it (`HIPSTR_LOCI_CONFIG_OUTDATED`).
+  the `pvc` binary that run `type-regions`, `loci.repeat_catalog_sha256` and
+  every `type-regions` threshold), HipSTR's image pinned by digest and every
+  parameter that can change a genotype, and `outputs.matrix_directory`. A
+  `-v3` or `-v2` config still loads for HipSTR runs over loci built under it;
+  the loci build refuses it (`HIPSTR_LOCI_CONFIG_OUTDATED`), naming the keys
+  to change: `-v3` had `loci.window_bp` and no catalog pin.
 - [`config/ssr_benchmark.example.yaml`](../config/ssr_benchmark.example.yaml)
   (`ssr-benchmark-config-v3`): `results_layout`, the dataset and samples,
   `loci_regions`, the truth (`vcf_field`, `confident_bed_field`, a `label`),
@@ -119,18 +159,20 @@ either. Unlike `calling_regions`, `loci_regions` is never left out.
 Both run configs must name the same loci regions; the loci manifest pins the
 BED's sha256.
 
-From the machine configuration: the dataset's reference (`fasta`, with its
-`.fai` beside it), each sample's fields named above (for example
+From the machine configuration: the dataset's reference (`fasta`, its `.fai`,
+and its `repeat_catalog`, else the catalog beside the FASTA), each sample's fields named above (for example
 `confident_bed`, `source_alignment`, `truth_vcf`, `noinconsistent_bed`), the
 intervals `loci_regions` may name, and the `coverage_alignment` template; the
 data root the loci go under and the results root the runs go under; and
 `container.pop_var_caller_repo`, the pop_var_caller checkout the development
-container mounts. A reference's optional `repeat_catalog` is not read.
+container mounts.
 
 ## Build the loci
 
-From the study root, on the host, with the development container up (it runs
-`pop_var_caller_exp type-regions` there):
+Build the reference's repeat catalog first, once (it is reused while its build
+record matches it), and pin its sha256 in the run config. Then, from the study
+root, on the host, with the development container up (it runs
+`pvc type-regions` there):
 
 ```bash
 uv run python ../snp_caller_benchmark/scripts/build_hipstr_loci.py \

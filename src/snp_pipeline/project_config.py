@@ -68,10 +68,30 @@ class Reference:
     build: str | None = None
 
     def inputs(self) -> list[tuple[str, Path]]:
-        found = [(f"references.{self.name}.fasta", self.fasta)]
-        if self.repeat_catalog is not None:
-            found.append((f"references.{self.name}.repeat_catalog", self.repeat_catalog))
-        return found
+        # Not the repeat catalog: like the vcfeval SDF, the toolkit builds it
+        # (snp_pipeline.repeat_catalog), so a machine that has not built it yet
+        # is not missing an input; a pop_var_caller run refuses without it.
+        return [(f"references.{self.name}.fasta", self.fasta)]
+
+    @property
+    def catalog(self) -> Path:
+        """The repeat catalog pop_var_caller reads: the declared one, else
+        ``<fasta>.repeats.parquet`` beside the FASTA, where pvc looks by default."""
+        return (
+            self.repeat_catalog
+            if self.repeat_catalog is not None
+            else sibling_repeat_catalog(self.fasta)
+        )
+
+
+# pvc's name for a reference's tandem-repeat catalog, beside the FASTA:
+# <fasta>.repeats.parquet, where every pvc subcommand looks when not told.
+REPEAT_CATALOG_SUFFIX = ".repeats.parquet"
+
+
+def sibling_repeat_catalog(fasta: Path) -> Path:
+    """Where pvc looks for a reference's catalog when it is not told: beside the FASTA."""
+    return Path(f"{fasta}{REPEAT_CATALOG_SUFFIX}")
 
 
 @dataclass(frozen=True)
@@ -1019,6 +1039,12 @@ def _report(path: Path | None, *, check: bool) -> int:
         for name in sorted(config.references)
     )
     print(f"builds:     {builds or '(none)'}")
+    catalogs = ", ".join(
+        f"{name}={config.references[name].catalog}"
+        + ("" if config.references[name].catalog.is_file() else " (not built)")
+        for name in sorted(config.references)
+    )
+    print(f"repeat catalogs: {catalogs or '(none)'}")
     print(f"datasets:   {', '.join(sorted(config.datasets)) or '(none)'}")
     print(f"intervals:  {', '.join(sorted(config.intervals)) or '(none)'}")
     print(

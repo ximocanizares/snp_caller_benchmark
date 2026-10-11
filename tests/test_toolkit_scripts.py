@@ -446,7 +446,12 @@ def test_every_population_stage_runs_the_toolkits_wrapper_from_a_study_without_s
     _run(caller, config, tmp_path / "results" / "callers" / caller)
 
     assert executed, "no stage ran; this test is watching nothing"
-    wrappers = {_wrapper_of(stage["command"]) for stage in executed}
+    programs = {_wrapper_of(stage["command"]) for stage in executed}
+    # pop_var_caller restricts its cohort VCF to the regions with the host's
+    # bcftools, as a managed run's wrapper does; every other stage is a wrapper.
+    host_tools = {"bcftools"} if caller == "pop_var_caller" else set()
+    assert programs & {"bcftools"} == host_tools
+    wrappers = programs - host_tools
     expected = {str(TOOLKIT / "scripts" / name) for name in POPULATION_WRAPPERS[caller]}
     assert wrappers == expected
     assert all(Path(path).is_file() and os.access(path, os.X_OK) for path in wrappers)

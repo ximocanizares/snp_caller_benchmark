@@ -1,0 +1,19 @@
+Top-level CLI for the `pvc` binary
+
+Usage: pvc <COMMAND>
+
+Commands:
+  type-regions            Run step 3's walk over a reference and write the typed-region partition to a file (contig, span, kind, and STR detail per region)
+  repeat-catalog          Scan a reference for tandem repeats once and write the catalog beside it, so that every later run reads the file instead of re-scanning the genome (doc/devel/ng/spec/repeat_catalog.md)
+  call-from-alignments    Call a cohort of alignment files and write a VCF, in one process
+  generate-psps           Walk each sample's alignment files once and store what they showed as a psp, one file per sample, calling nothing
+  regenerate-census       Rebuild each psp's census from the records it already holds, without re-reading a single alignment file
+  estimate-parameters     Fit a cohort's parameters from its psps and write them as a parameters file
+  call-from-psps          Call a cohort of stored psps and write a VCF — psp mode's second stage
+  estimate-contamination  Estimate, for each sample in a panel of alignments, what share of its reads came from another individual, and write the answers as JSON
+  inspect-psp             Dump what one psp file stored over the regions of a BED, as a TSV with one row per locus and observation
+  help                    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version

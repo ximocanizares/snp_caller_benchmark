@@ -36,6 +36,13 @@ reference:
   # <fasta>.dict for a name not ending in .fa or .fasta).
   fasta: source/genomes/reference.fa
   fai: source/genomes/reference.fa.fai
+  # The tandem-repeat catalog pop_var_caller (pvc) segments against, named to
+  # every pvc stage. Optional: without it, <fasta>.repeats.parquet beside the
+  # FASTA, pvc's own default. A study's sources are read-only, so build it under
+  # the data root: pvc repeat-catalog --reference <fasta> --output <this>, or
+  # the toolkit's `python -m snp_pipeline.repeat_catalog` for a machine
+  # configuration's reference (docs/callers.md#the-repeat-catalog).
+  repeat_catalog: data/repeat_catalogs/reference.fa.repeats.parquet
 
 regions:
   # Required: the regions every caller calls in and every comparison counts in.
@@ -91,19 +98,30 @@ callers:
       jobs: 1
   pop_var_caller:
     label: pop_var_caller
-    # Required: whether estimate-contamination runs over the cohort's psps
-    # and its estimates are handed to var-calling. Without them var-calling
-    # takes every sample's contamination as 0.
-    estimate_contamination: false
-    # Per-stage passthrough arguments (default []): per-sample pileup, the
-    # cohort's contamination estimate, and the cohort call. The retired
-    # pipeline's psp_args/fit_args/call_args are refused.
-    pileup_args: []
-    contamination_args: []
-    var_calling_args: []
-    pileup_parallelism:
-      # Concurrent per-sample pileups (default enabled, 1 job; capped at the
-      # sample count).
+    # Where the model's numbers come from (default defaults): defaults calls
+    # with the binary's compiled-in numbers (no base-quality calibration, no
+    # contamination, no inbreeding: not the same claim as a fit); fit runs
+    # estimate-parameters over the whole cohort's psps (contamination included,
+    # unless fit_args names --skip-contamination), about 40-60 h for one
+    # whole-genome sample; any other value is a parameters file, relative to the
+    # study root. The run manifest records the source (caller_parameters).
+    parameters: defaults
+    # Per-stage passthrough arguments (default []): each sample's
+    # generate-psps, the cohort's estimate-parameters (only with parameters:
+    # fit), and the cohort's call-from-psps. None may restate what the run
+    # config decides (paths, regions, psps, parameters, threads). Repeat
+    # criteria (--min-copies, --min-period, --max-period, --max-str-len,
+    # --min-purity) must be the same in walk_args and call_args, or the run is
+    # refused before anything is walked.
+    walk_args: []
+    fit_args: []
+    call_args: []
+    # Optional: the sha256 the pvc binary must have; a run with another build
+    # is refused before anything runs.
+    # binary_sha256: <64 hex>
+    walk_parallelism:
+      # Concurrent per-sample walks, one generate-psps process each (pvc's walk
+      # has no threads); default enabled, 1 job; capped at the sample count.
       enabled: true
       jobs: 2
 

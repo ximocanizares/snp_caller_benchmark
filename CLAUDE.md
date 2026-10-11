@@ -198,8 +198,11 @@ Known environment drift, worth checking before a real run:
 
 - A fresh machine needs the dev container built
   (`SNP_PIPELINE_WORKSPACE_ROOT=<study> ./scripts/container.sh up`,
-  Python 3.13.12 + OpenJDK 21 + Rust). pop_var_caller's first run in it
-  compiles the mounted checkout in release mode.
+  Python 3.13.12 + OpenJDK 21 + Rust). pop_var_caller is run as the `pvc`
+  binary built in the mounted checkout (`cargo build --release` there, inside
+  the container); nothing builds it on the way, and a missing or outdated
+  build is refused. Its repeat catalog is built once per reference
+  (`python -m snp_pipeline.repeat_catalog --reference <name>`).
 - `tests/test_happy_integration.py` is skipped unless `HAPPY_BIN` points at a
   real hap.py install.
 

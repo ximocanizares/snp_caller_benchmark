@@ -187,8 +187,38 @@ def test_manifest_paths_come_from_the_machine_configuration(machine) -> None:
     assert inputs["reads_bam_bai"] == f"{inputs['reads_bam']}.bai"
     assert inputs["intervals_bed"] == f"{root}/HG003.bed"
     assert inputs["truth_vcf"] == f"{root}/HG003.truth.vcf.gz"
-    # No caller the matrix runs reads a repeat catalog; none is named.
+    # Only pop_var_caller reads a repeat catalog.
     assert "repeat_catalog" not in inputs
+
+
+def test_a_pop_var_caller_manifest_names_the_reference_s_repeat_catalog(machine) -> None:
+    manifest = RUNNER.build_manifest(
+        machine=machine,
+        dataset="giab_trio",
+        sample_id="HG003",
+        caller="pop_var_caller",
+        coverage=30,
+        seed=43,
+        force=False,
+        threads=2,
+        settings=RUNNER.DEFAULT_CALLER_SETTINGS["pop_var_caller"],
+        calling_bed=confident_bed(machine, "HG003"),
+    )
+
+    assert manifest["inputs"]["repeat_catalog"] == f"{machine.data_root}/ref.repeats.parquet"
+
+
+def test_a_pop_var_caller_matrix_without_its_catalog_is_refused_before_anything_is_written(
+    tmp_path: Path, machine, capsys
+) -> None:
+    (machine.data_root / "ref.repeats.parquet").unlink()
+    config = run_config(tmp_path, samples=["HG003"], callers=["pop_var_caller"])
+
+    assert run_main(config, machine) != 0
+    error = capsys.readouterr().err
+    assert "POP_VAR_CALLER_CATALOG_MISSING" in error
+    assert "snp_pipeline.repeat_catalog --reference grch38_giab" in error
+    assert not machine.results_root.exists() or not list(machine.results_root.rglob("*.yaml"))
 
 
 @pytest.mark.parametrize("caller", ["freebayes", "gatk", "deepvariant", "pop_var_caller"])
@@ -217,7 +247,7 @@ def test_a_cram_coverage_alignment_is_indexed_by_its_crai(
     inputs = manifest["inputs"]
     assert inputs["reads_bam"].endswith("HG003.30x.seed43.cram")
     assert inputs["reads_bam_bai"] == f"{inputs['reads_bam']}.crai"
-    assert "repeat_catalog" not in inputs
+    assert ("repeat_catalog" in inputs) == (caller == "pop_var_caller")
 
 
 def test_a_manifest_takes_the_caller_lock_unless_told_otherwise(machine) -> None:
@@ -377,7 +407,9 @@ def test_without_caller_settings_the_callers_run_as_they_always_have(
             {**DEFAULT_PARAMS, "model_type": "WGS", "emit_gvcf": True},
             ["--num_shards=6"],
         ),
-        "pop_var_caller": (DEFAULT_PARAMS, []),
+        # pop_var_caller's manifests state the source of its parameters,
+        # pvc's compiled-in defaults unless a run config says otherwise.
+        "pop_var_caller": ({**DEFAULT_PARAMS, "parameters": "defaults"}, []),
     }
     freebayes = manifests["coverage_5x.seed42/manifests/HG003/freebayes.yaml"]
     assert list(freebayes) == ["run", "inputs", "resources", "runtime", "params", "caller_args"]
@@ -1270,3 +1302,28 @@ def test_a_reference_without_a_build_is_refused_before_anything_is_written(
     assert "MACHINE_CONFIG_REFERENCE_BUILD_MISSING" in error
     assert "references.grch38_giab.build" in error
     assert written_manifests(machine) == {}
+
+
+def test_a_pop_var_caller_manifest_states_its_parameter_source(tmp_path: Path, machine) -> None:
+    """Left to the default, the manifest still says defaults; a run config's
+    fit is copied as written."""
+    for parameters, expected in ((None, "defaults"), ("fit", "fit")):
+        params = dict(DEFAULT_PARAMS)
+        if parameters is not None:
+            params["parameters"] = parameters
+        root = tmp_path / str(parameters)
+        root.mkdir()
+        config = run_config(
+            root,
+            samples=["HG003"],
+            callers=["pop_var_caller"],
+            downsampled={"coverages": [5], "seeds": [42]},
+            caller_settings={"pop_var_caller": {"params": params, "caller_args": []}},
+        )
+
+        assert run_main(config, machine, "--threads", "6", "--force") == 0
+
+        [manifest] = [
+            m for path, m in written_manifests(machine).items() if path.endswith("pop_var_caller.yaml")
+        ]
+        assert manifest["params"]["parameters"] == expected

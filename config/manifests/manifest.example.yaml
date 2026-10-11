@@ -13,6 +13,9 @@ inputs:
   truth_vcf: null
   truth_vcf_tbi: null
   confident_bed: null
+  # pop_var_caller only, and required there: the reference's tandem-repeat
+  # catalog (docs/callers.md#the-repeat-catalog).
+  # repeat_catalog: "data/repeat_catalogs/reference.fa.repeats.parquet"
 
 # Optional checksums supplied by the data provider or local operator.
 # These are recorded for provenance but are not recalculated during each run.
@@ -41,5 +44,11 @@ params:
   emit_gvcf: false
   min_base_quality: null
   min_mapping_quality: null
+  # pop_var_caller only (docs/callers.md#pop_var_caller), each optional:
+  # parameters: defaults     # defaults (the default), fit (~40-60 h a whole
+  #                          # genome), or a parameters file; recorded in
+  #                          # run_metadata.json caller_parameters
+  # keep_psp: true           # false deletes the psp once it is called
+  # binary_sha256: <64 hex>  # refuse any other pvc build
 
 caller_args: []

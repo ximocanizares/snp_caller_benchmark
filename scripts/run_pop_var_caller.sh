@@ -6,33 +6,39 @@ CONTAINER_NAME="${SNP_PIPELINE_CONTAINER_NAME:-snp-pipeline-dev}"
 # working directory: that is a study's root, which has no run_caller.sh.
 script_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 POP_VAR_CALLER_REPO_DIR="${SNP_PIPELINE_POP_VAR_CALLER_REPO_DIR:-/opt/pop_var_caller}"
+# The binary `cargo build --release` leaves in the checkout. It is run as it is:
+# nothing here builds it, so a run names what it ran by the binary's sha256.
+PVC_BINARY="${POP_VAR_CALLER_REPO_DIR}/target/release/pvc"
 
 print_usage() {
   echo "Usage (managed, with telemetry): $0 --manifest <manifest.yaml> --output-dir <dir> [--caller-arg <arg> ...]"
-  echo "Usage (pipeline): $0 run-pipeline --reference <ref.fa> --alignment <sample.cram|bam> --psp <sample.psp> --output-vcf <raw.vcf.gz> [--threads N] [--regions regions.bed] [--pileup-over-contigs] [--pileup-arg <arg> ...] [extra var-calling args...]"
-  echo "Usage (raw): $0 <pop_var_caller_args...>"
+  echo "Usage (pipeline): $0 run-pipeline --reference <ref.fa> [--fai <ref.fa.fai>] --catalog <ref.repeats.parquet> --alignment <sample.cram|bam> --work-dir <dir> --output-vcf <raw.vcf.gz> (--defaults|--fit|--parameters <file>) [--threads N] [--regions regions.bed] [--discard-psp] [--walk-arg <arg> ...] [--fit-arg <arg> ...] [extra call-from-psps args...]"
+  echo "Usage (raw): $0 <pvc args...>"
 }
 
-run_pop_var_caller() {
+run_pvc() {
   if [[ "${SNP_PIPELINE_IN_CONTAINER:-0}" != "1" ]] && command -v podman >/dev/null 2>&1; then
-    podman exec "${CONTAINER_NAME}" bash -lc '
+    local env_args=()
+    if [[ -n "${RAYON_NUM_THREADS:-}" ]]; then
+      env_args=(--env "RAYON_NUM_THREADS=${RAYON_NUM_THREADS}")
+    fi
+    podman exec ${env_args[@]+"${env_args[@]}"} --workdir /workspace "${CONTAINER_NAME}" bash -c '
       set -euo pipefail
-      if [[ ! -d "'"${POP_VAR_CALLER_REPO_DIR}"'" ]]; then
-        echo "Missing mounted directory: '"${POP_VAR_CALLER_REPO_DIR}"'" >&2
+      binary="$1"
+      shift
+      if [[ ! -x "$binary" ]]; then
+        echo "No pvc binary at ${binary}: pop_var_caller has not been built. Build it in the checkout, on its current branch: cd ${binary%/target/release/pvc} && cargo build --release" >&2
         exit 1
       fi
-
-      cd "'"${POP_VAR_CALLER_REPO_DIR}"'"
-      cargo run --release --bin pop_var_caller -- "$@"
-    ' _ "$@"
+      exec "$binary" "$@"
+    ' _ "${PVC_BINARY}" "$@"
   else
-    if [[ ! -d "${POP_VAR_CALLER_REPO_DIR}" ]]; then
-      echo "Missing mounted directory: ${POP_VAR_CALLER_REPO_DIR}" >&2
-      exit 1
+    if [[ ! -x "${PVC_BINARY}" ]]; then
+      echo "No pvc binary at ${PVC_BINARY}: pop_var_caller has not been built. Build it in the checkout, on its current branch: cd ${POP_VAR_CALLER_REPO_DIR} && cargo build --release" >&2
+      # return, not exit: a run-pipeline stage records its row before it stops.
+      return 1
     fi
-
-    cd "${POP_VAR_CALLER_REPO_DIR}"
-    cargo run --release --bin pop_var_caller -- "$@"
+    "${PVC_BINARY}" "$@"
   fi
 }
 
@@ -80,118 +86,234 @@ if [[ "$1" == "--manifest" ]]; then
   exec "${cmd[@]}"
 fi
 
-# One sample, end to end: pileup walks its reads once into a psp, and
-# var-calling calls that psp. Both stages are restricted to the same regions.
-# --pileup-arg <arg> passes one argument to pileup; any other unknown argument
-# goes to var-calling. --pileup-over-contigs walks whole the contigs --regions
-# names, and restricts only var-calling to the regions.
+# One sample, end to end, inside the development container (its paths are the
+# container's): generate-psps walks the sample's reads once into a psp,
+# estimate-parameters fits the model's numbers from that psp (--fit only; the
+# toolkit's default is --defaults, pvc's compiled-in numbers, because a fit of
+# one whole-genome sample takes about 40-60 h), and call-from-psps calls it.
+# call-from-psps has no --regions: it calls over the ground the psp records.
+# The walk covers whole the contigs --regions names, because neither the psp
+# nor the call depends on the BED then, and one psp serves any later region
+# set over those contigs; the VCF is then restricted to the records whose POS
+# lies inside --regions, as the other callers' intervals restrict theirs.
+# (Walking a fragmented BED was measured several times slower with the
+# retired pileup; that has not been measured for pvc's walk.)
+#
+# --walk-arg <arg> passes one argument to generate-psps, --fit-arg <arg> one to
+# estimate-parameters; any other unknown argument goes to call-from-psps.
+# Options that decide what a repeat is (--min-copies, --min-period,
+# --max-period, --max-str-len, --min-purity) must reach both generate-psps and
+# call-from-psps alike, or pvc refuses the call (a managed run is refused
+# before the walk: snp_pipeline.caller_interface).
 if [[ "$1" == "run-pipeline" ]]; then
   shift
 
   reference=""
+  fai=""
+  catalog=""
   alignment=""
-  psp=""
+  work_dir=""
   output_vcf=""
   threads=""
   regions=""
-  pileup_over_contigs=false
-  pileup_args=()
-  var_calling_args=()
+  parameters=""
+  fit=false
+  defaults=false
+  discard_psp=false
+  walk_args=()
+  fit_args=()
+  call_args=()
 
+  # An option that takes a value must be given one: set -u would otherwise
+  # stop on an unbound $2 with no word of which option lacked it.
+  need_value() {
+    if [[ $# -lt 2 ]]; then
+      echo "run-pipeline: $1 takes a value, and nothing follows it." >&2
+      exit 2
+    fi
+  }
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --reference)
-        reference="$2"
-        shift 2
+      --reference|--fai|--catalog|--alignment|--work-dir|--output-vcf|--threads|--regions|--parameters|--walk-arg|--fit-arg)
+        need_value "$@"
         ;;
-      --alignment)
-        alignment="$2"
-        shift 2
-        ;;
-      --psp)
-        psp="$2"
-        shift 2
-        ;;
-      --output-vcf)
-        output_vcf="$2"
-        shift 2
-        ;;
-      --threads)
-        threads="$2"
-        shift 2
-        ;;
-      --regions)
-        regions="$2"
-        shift 2
-        ;;
-      --pileup-arg)
-        pileup_args+=("$2")
-        shift 2
-        ;;
-      --pileup-over-contigs)
-        pileup_over_contigs=true
-        shift
-        ;;
-      --catalog|--parameters|--defaults|--psp-dir)
-        # The walk/fit/call pipeline's options: the current caller has no
-        # repeat catalog, no cohort fit and one psp file per sample.
-        echo "run-pipeline: $1 belongs to pop_var_caller's retired pipeline; the current one takes none of --catalog, --parameters, --defaults or --psp-dir." >&2
+    esac
+    case "$1" in
+      --reference) reference="$2"; shift 2 ;;
+      --fai) fai="$2"; shift 2 ;;
+      --catalog) catalog="$2"; shift 2 ;;
+      --alignment) alignment="$2"; shift 2 ;;
+      --work-dir) work_dir="$2"; shift 2 ;;
+      --output-vcf) output_vcf="$2"; shift 2 ;;
+      --threads) threads="$2"; shift 2 ;;
+      --regions) regions="$2"; shift 2 ;;
+      --parameters) parameters="$2"; shift 2 ;;
+      --fit) fit=true; shift ;;
+      --defaults) defaults=true; shift ;;
+      --discard-psp) discard_psp=true; shift ;;
+      --walk-arg) walk_args+=("$2"); shift 2 ;;
+      --fit-arg) fit_args+=("$2"); shift 2 ;;
+      --walk-arg=*|--fit-arg=*)
+        echo "run-pipeline: ${1%%=*} takes its argument as the next word (${1%%=*} <arg>), not after '='." >&2
         exit 2
         ;;
-      *)
-        var_calling_args+=("$1")
-        shift
+      --pileup-arg|--pileup-over-contigs|--psp|--psp-dir)
+        # The previous command line's options, refused rather than reinterpreted.
+        echo "run-pipeline: $1 belongs to pop_var_caller's retired command line. Walk arguments are --walk-arg <arg>; the walk always covers whole the contigs --regions names; the psp goes to <work-dir>/psp, named after the alignment's @RG SM (<SM>.psp)." >&2
+        exit 2
         ;;
+      *) call_args+=("$1"); shift ;;
     esac
   done
 
-  for required in reference alignment psp output_vcf; do
+  for required in reference catalog alignment work_dir output_vcf; do
     if [[ -z "${!required}" ]]; then
       echo "run-pipeline requires --${required//_/-}." >&2
       print_usage
       exit 2
     fi
   done
-
-  if [[ "$pileup_over_contigs" == true && -z "$regions" ]]; then
-    echo "run-pipeline: --pileup-over-contigs walks the contigs --regions names; give --regions." >&2
+  modes=0
+  [[ "$fit" == true ]] && modes=$((modes + 1))
+  [[ -n "$parameters" ]] && modes=$((modes + 1))
+  [[ "$defaults" == true ]] && modes=$((modes + 1))
+  if [[ "$modes" -ne 1 ]]; then
+    echo "run-pipeline requires exactly one of --fit, --parameters <file> and --defaults: where the model's numbers come from is never implied." >&2
     exit 2
   fi
-
-  mkdir -p "$(dirname "$psp")" "$(dirname "$output_vcf")"
-
-  threads_args=()
-  if [[ -n "$threads" ]]; then
-    threads_args+=("--threads" "$threads")
+  if [[ "$fit" != true && ${#fit_args[@]} -gt 0 ]]; then
+    echo "run-pipeline: --fit-arg passes arguments to estimate-parameters, which only --fit runs." >&2
+    exit 2
   fi
-  pileup_regions="$regions"
-  if [[ "$pileup_over_contigs" == true ]]; then
-    # pileup is several times slower over a fragmented BED than over the same
-    # bases as one interval, and var-calling restricts a psp to any BED: walk
-    # each contig the regions name whole, in the reference's order, and call
-    # the regions.
-    pileup_regions="${psp%.psp}.pileup_regions.bed"
+  if [[ -n "$threads" && ! "$threads" =~ ^[1-9][0-9]*$ ]]; then
+    echo "run-pipeline: --threads must be a whole number above zero, not ${threads}." >&2
+    exit 2
+  fi
+  fai="${fai:-${reference}.fai}"
+
+  # estimate-parameters has no --threads. Its pool, rayon's, is sized by
+  # RAYON_NUM_THREADS, except the strata it fits at once: a pool of exactly
+  # --str-param-estimates-at-once threads (no value changes a fitted number).
+  # A managed run's threads are the ones its caller slot reserved, so every
+  # stage is held to them: the fit is passed them unless its arguments set the
+  # option, and never more.
+  if [[ -n "$threads" ]]; then
+    export RAYON_NUM_THREADS="$threads"
+  fi
+  if [[ "$fit" == true ]]; then
+    at_once=""
+    for index in "${!fit_args[@]}"; do
+      case "${fit_args[$index]}" in
+        --str-param-estimates-at-once) at_once="${fit_args[$((index + 1))]:-}" ;;
+        --str-param-estimates-at-once=*) at_once="${fit_args[$index]#*=}" ;;
+      esac
+    done
+    if [[ -z "$at_once" && -n "$threads" ]]; then
+      fit_args+=("--str-param-estimates-at-once" "$threads")
+    elif [[ -n "$at_once" && -n "$threads" ]] \
+      && { [[ ! "$at_once" =~ ^[1-9][0-9]*$ ]] || (( at_once > threads )); }; then
+      echo "run-pipeline: --str-param-estimates-at-once ${at_once} must be a whole number from 1 to the run's ${threads} threads: estimate-parameters runs that many threads whatever RAYON_NUM_THREADS says." >&2
+      exit 2
+    fi
+  fi
+  psp_dir="${work_dir}/psp"
+  timings="${work_dir}/stage_timings.tsv"
+  mkdir -p "$psp_dir" "$(dirname "$output_vcf")"
+  printf 'stage\tseconds\texit_code\n' > "$timings"
+
+  # Runs one stage, timed, and records it; a failing stage ends the run with its code.
+  stage() {
+    local name="$1"
+    shift
+    local started="$EPOCHREALTIME" status=0
+    printf '=== %s run-pipeline stage %s\n' "$(date -u +%FT%TZ)" "$name" >&2
+    "$@" || status=$?
+    awk -v name="$name" -v start="$started" -v end="$EPOCHREALTIME" -v status="$status" \
+      'BEGIN { printf "%s\t%.3f\t%s\n", name, end - start, status }' >> "$timings"
+    if [[ "$status" -ne 0 ]]; then
+      echo "run-pipeline: stage ${name} failed (exit ${status})." >&2
+      exit "$status"
+    fi
+  }
+
+  walk_regions_args=()
+  # The call writes into the work directory, and pvc writes the parameters it
+  # called with beside its VCF (call.parameters.toml); the run's VCF is then
+  # this one moved, or restricted to --regions.
+  call_output="${work_dir}/call.vcf.gz"
+  if [[ -n "$regions" ]]; then
+    walk_regions="${work_dir}/walk_regions.bed"
+    # The contigs the regions name, whole, in the reference's order, from the
+    # index the run declares (--fai), which need not sit beside the FASTA.
     awk 'BEGIN { FS = OFS = "\t" }
          NR == FNR { if ($1 !~ /^(#|track|browser)/ && NF >= 3) wanted[$1] = 1; next }
-         ($1 in wanted) { print $1, 0, $2 }' "$regions" "${reference}.fai" > "$pileup_regions"
+         ($1 in wanted) { print $1, 0, $2 }' "$regions" "$fai" > "$walk_regions"
+    if [[ ! -s "$walk_regions" ]]; then
+      echo "run-pipeline: no contig of ${regions} is in ${fai}." >&2
+      exit 2
+    fi
+    walk_regions_args=("--regions" "$walk_regions")
   fi
-  pileup_regions_args=()
-  var_calling_regions_args=()
+  # A walk killed part-way leaves its psp under a name of its own,
+  # <SM>.psp.<pid>.partial (10-14 GB on a whole genome), which no later walk
+  # replaces. Only those exact names are removed.
+  find "$psp_dir" -maxdepth 1 -type f -regextype posix-extended \
+    -regex '.*/[^/]+\.psp\.[0-9]+\.partial' -delete
+
+  walk_cmd=("generate-psps" "--reference" "$reference" "--catalog" "$catalog"
+            "--alignment" "$alignment" "--output-dir" "$psp_dir"
+            ${walk_regions_args[@]+"${walk_regions_args[@]}"} "--force"
+            ${walk_args[@]+"${walk_args[@]}"})
+  stage generate-psps run_pvc "${walk_cmd[@]}"
+
+  if [[ "$fit" == true ]]; then
+    parameters="${work_dir}/parameters.toml"
+    fit_cmd=("estimate-parameters" "--reference" "$reference" "--catalog" "$catalog"
+             "--psp" "$psp_dir" "--output" "$parameters" "--force"
+             ${fit_args[@]+"${fit_args[@]}"})
+    stage estimate-parameters run_pvc "${fit_cmd[@]}"
+  fi
+
+  model_args=("--defaults")
+  if [[ -n "$parameters" ]]; then
+    model_args=("--parameters" "$parameters")
+  fi
+  threads_args=()
+  if [[ -n "$threads" ]]; then
+    threads_args=("--threads" "$threads")
+  fi
+  # A killed call leaves <output>.tmp and <output>.paralog-spill.tmp, and pvc
+  # refuses a spill path that exists.
+  rm -f "$call_output" "${call_output}.tmp" "${call_output}.paralog-spill.tmp"
+  call_cmd=("call-from-psps" "--reference" "$reference" "--catalog" "$catalog"
+            "--psp" "$psp_dir" "--output" "$call_output" "${model_args[@]}"
+            ${threads_args[@]+"${threads_args[@]}"} ${call_args[@]+"${call_args[@]}"})
+  stage call-from-psps run_pvc "${call_cmd[@]}"
+
   if [[ -n "$regions" ]]; then
-    pileup_regions_args+=("--regions" "$pileup_regions")
-    var_calling_regions_args+=("--regions" "$regions")
+    # -T, not -R: a streaming pass that keeps a record when its POS lies inside
+    # a region (--targets-overlap pos), as freebayes --targets, GATK -L and
+    # DeepVariant --regions keep the records that start there. -R would also
+    # keep a deletion that starts before a region and reaches into it, and
+    # needs an index. The unrestricted VCF is not kept: the psp is, and the
+    # whole ground can be called again from it.
+    # The regions' intervals alone, in a file named .bed: bcftools reads a
+    # targets file as 0-based BED only by that suffix, and header lines are not
+    # intervals.
+    restrict_regions="${work_dir}/restrict_regions.bed"
+    awk 'BEGIN { FS = OFS = "\t" } $1 !~ /^(#|track|browser)/ && NF >= 3 { print $1, $2, $3 }' \
+      "$regions" > "$restrict_regions"
+    stage restrict-to-regions bcftools view --no-version --targets-file "$restrict_regions" \
+      --targets-overlap pos --output-type z --output "$output_vcf" "$call_output"
+    rm -f "$call_output" "$restrict_regions"
+  else
+    mv -f "$call_output" "$output_vcf"
   fi
 
-  pileup_cmd=("pileup" "--reference" "$reference" "--output" "$psp"
-              ${threads_args[@]+"${threads_args[@]}"} ${pileup_regions_args[@]+"${pileup_regions_args[@]}"}
-              ${pileup_args[@]+"${pileup_args[@]}"} "$alignment")
-  var_calling_cmd=("var-calling" "--reference" "$reference" "--output" "$output_vcf"
-                   ${threads_args[@]+"${threads_args[@]}"} ${var_calling_regions_args[@]+"${var_calling_regions_args[@]}"}
-                   ${var_calling_args[@]+"${var_calling_args[@]}"} "$psp")
-
-  run_pop_var_caller "${pileup_cmd[@]}"
-  run_pop_var_caller "${var_calling_cmd[@]}"
+  if [[ "$discard_psp" == true ]]; then
+    rm -f "$psp_dir"/*.psp
+  fi
   exit 0
 fi
 
-run_pop_var_caller "$@"
+run_pvc "$@"

@@ -1,0 +1,58 @@
+Scan a reference for tandem repeats once and write the catalog beside it, so that every later run reads the file instead of re-scanning the genome (doc/devel/ng/spec/repeat_catalog.md)
+
+Usage: pvc repeat-catalog [OPTIONS] --reference <REFERENCE>
+
+Options:
+      --reference <REFERENCE>
+          Reference FASTA. Read from byte zero — the digests and the scan come from the same pass
+
+      --output <OUTPUT>
+          Where to write the catalog. Defaults to `<reference>.repeats.parquet`
+
+      --threads <THREADS>
+          How many contigs to scan at once. The file is byte-identical at every value.
+          
+          **It buys speed with memory, and a whole contig is the unit.** Each thread holds the contig it is scanning, so the peak is set by the largest contigs in flight rather than by the genome: six threads on GRCh38 in a 16 GB container is killed by the kernel, while the default of one builds the same catalog in 103 seconds. Raise it on a machine with room, and expect the first few chromosomes to be the expensive ones.
+          
+          [default: 1]
+
+      --force
+          Overwrite an existing catalog.
+          
+          Without it an existing file is left alone: a run reading a catalog while another rebuilds it in place fails with no error message, so replacing one is said out loud.
+
+      --min-period <MIN_PERIOD>
+          Smallest motif length scanned, in bases
+          
+          [default: 1]
+
+      --max-period <MAX_PERIOD>
+          Largest motif length scanned, in bases
+          
+          [default: 6]
+
+      --min-copies <MIN_COPIES>
+          The fewest motif copies a tract needs to be written down, one per period 1..=6.
+          
+          Measured on the span the scanner reports, as classification's own pre-screen measures it. Below every floor a caller routes on, so a caller can move its floor by filtering this file rather than re-scanning the genome.
+          
+          [default: 5,5,4,4,4,3]
+
+      --min-flank-bp <MIN_FLANK_BP>
+          Sequence required on each side of a tract, to the contig's own end, in bases. A tract with less than this beside it cannot be anchored by a read
+          
+          [default: 15]
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Scoring:
+      --match-reward <MATCH_REWARD>
+          Score added when two bases one period apart agree
+          
+          [default: 2]
+
+      --mismatch-penalty <MISMATCH_PENALTY>
+          Score subtracted when they disagree
+          
+          [default: 7]

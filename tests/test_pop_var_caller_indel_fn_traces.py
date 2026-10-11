@@ -724,8 +724,26 @@ class _HelpRunner:
         return self.text
 
 
+def test_the_trace_is_parked_until_it_re_runs_what_a_pvc_run_ran() -> None:
+    """Nothing is asked of the container: the refusal says why and what unparks it."""
+    runner = _HelpRunner("")
+    read: list[list[str]] = []
+
+    def recording_reader(command, *, what: str, timeout=None) -> str:  # noqa: ARG001
+        read.append(list(command))
+        raise AssertionError(f"the parked trace asked the container: {command}")
+
+    with pytest.raises(InputValidationError) as raised:
+        jt.prepare_caller(runner=runner, workspace=Path("."), reader=recording_reader)
+
+    assert raised.value.code == "TRACE_PARKED"
+    assert "--explain-loci" in str(raised.value)
+    assert runner.calls == []
+    assert read == []
+
+
 def test_a_caller_without_call_from_psps_and_inspect_psp_is_refused() -> None:
-    """The caller's current branch has neither: the trace is parked, and says so."""
+    """An older build has neither, and the refusal says what to build."""
     runner = _HelpRunner(
         "Usage: pop_var_caller <COMMAND>\n\nCommands:\n"
         "  pileup         Stage 1\n  psp-to-pileup  Stream a .psp\n  var-calling    Call\n"

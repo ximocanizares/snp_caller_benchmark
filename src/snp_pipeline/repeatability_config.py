@@ -5,7 +5,7 @@ Two files answer two questions, as for the coverage benchmark. The run config
 -- says what is run: the dataset, its samples, the callers, the one coverage
 and seed every replicate shares, and the params and arguments each caller is
 handed. It names no path to data. The machine configuration says where things
-are: the dataset's reference (no caller is handed a repeat catalog), each
+are: the dataset's reference (and, for pop_var_caller, its repeat catalog), each
 sample's ``confident_bed`` and ``truth_vcf``, and the dataset's
 ``coverage_alignment`` template.
 
@@ -357,6 +357,10 @@ def build_caller_manifest(
         "reference_fasta": str(reference.fasta),
         "reference_fasta_fai": str(reference.fai),
     }
+    if caller in caller_interface.REPEAT_CATALOG_CALLERS:
+        # pop_var_caller is always handed its catalog by name (the declared
+        # one, else <fasta>.repeats.parquet); the run refuses one not built.
+        inputs["repeat_catalog"] = str(reference.catalog)
     inputs.update(
         {
             # The common caller manifest keeps its historical reads_bam field
@@ -382,6 +386,12 @@ def build_caller_manifest(
             "calculate_output_checksums": True,
             "existing_output_policy": "replace" if force else "reuse",
         },
-        "params": config.caller_params(caller),
+        # pop_var_caller's params name their parameter source even where the
+        # run config leaves it to the default (defaults), so every record says it.
+        "params": (
+            caller_interface.with_pop_var_caller_parameters(config.caller_params(caller))
+            if caller == "pop_var_caller"
+            else config.caller_params(caller)
+        ),
         "caller_args": list(config.caller_args(caller)),
     }

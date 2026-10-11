@@ -65,6 +65,7 @@ def _study(tmp_path: Path, raw: dict | None = None) -> Path:
     # GATK's sequence dictionary, beside the FASTA (reference.dict for reference.fa).
     _touch((study / raw["reference"]["fasta"]).with_suffix(".dict"))
     _touch(study / raw["regions"]["bed"], BED)
+    _touch(study / raw["reference"]["repeat_catalog"])
     with EXAMPLE_SAMPLES.open(encoding="utf-8", newline="") as handle:
         for row in csv.DictReader(handle, delimiter="\t"):
             for column in ("bam", "bam_index", "truth_vcf", "truth_vcf_index"):
@@ -77,8 +78,8 @@ def test_the_example_config_and_sample_table_load(tmp_path: Path) -> None:
 
     assert config.project_root == tmp_path / "study"
     assert config.benchmark_id == _raw()["benchmark"]["id"]
-    # pop_var_caller reads only the reference: the example names no catalog.
-    assert config.repeat_catalog is None
+    # pop_var_caller's repeat catalog, under the data root: sources are read-only.
+    assert config.repeat_catalog == config.project_root / _raw()["reference"]["repeat_catalog"]
     assert len(config.samples) >= 2
     assert all(sample.population for sample in config.samples)
     assert config.outputs_root == Path(_raw()["outputs"]["root"])
@@ -108,11 +109,13 @@ def test_the_example_names_no_retired_caller_key() -> None:
 
     assert "pop_var_caller_high_fidelity" not in callers
     assert "pop_var_caller_low_fidelity" not in callers
-    assert not {"psp_args", "fit_args", "call_args"} & set(callers["pop_var_caller"])
-    assert {"pileup_args", "contamination_args", "var_calling_args"} <= set(
+    assert not {
+        "psp_args", "pileup_args", "contamination_args", "var_calling_args",
+        "estimate_contamination", "pileup_parallelism",
+    } & set(callers["pop_var_caller"])
+    assert {"walk_args", "fit_args", "call_args", "parameters", "walk_parallelism"} <= set(
         callers["pop_var_caller"]
     )
-    assert type(callers["pop_var_caller"]["estimate_contamination"]) is bool
 
 
 @pytest.mark.parametrize("caller", ["freebayes", "gatk", "deepvariant_glnexus", "pop_var_caller"])

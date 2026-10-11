@@ -17,11 +17,11 @@ comes from, where it runs, and how it is pinned.
 | GATK | image, from the GATK GitHub release | container | 4.6.2.0 (`GATK_VERSION`), no checksum |
 | GLnexus | image, `glnexus_cli` from the GLnexus GitHub release | container | 1.4.1 (`GLNEXUS_VERSION`), no checksum |
 | OpenJDK | image apt | container | 21 (for GATK) |
-| Rust toolchain | image, rustup | container | the pop_var_caller checkout's `rust-toolchain.toml` (1.98.0), installed on first use |
+| Rust toolchain | image, rustup | container | the pop_var_caller checkout's `rust-toolchain.toml`, installed by the first `cargo build --release` |
 | hap.py and RTG vcfeval | `docker.io/jmcdani20/hap.py:v0.3.12` | host podman | tag only |
 | DeepVariant | `docker.io/google/deepvariant:1.10.0` | host podman | tag; pull it first: `podman pull docker.io/google/deepvariant:1.10.0` |
 | HipSTR | `quay.io/biocontainers/hipstr:0.7--hcf09f9e_1` | host podman | digest, in the HipSTR run config ([ssr_hipstr.md](ssr_hipstr.md)) |
-| pop_var_caller | a checkout of `github.com/JoseBlanca/pop_var_caller`, declared as `container.pop_var_caller_repo` | container, `cargo run --release` | the checkout's commit, recorded by every run; needs an x86-64-v3 CPU |
+| pop_var_caller | a checkout of `github.com/JoseBlanca/pop_var_caller`, declared as `container.pop_var_caller_repo`, with `pvc` built in it (`cargo build --release`, in the container) | container, `target/release/pvc` as built | the binary's sha256 and `--version`, and the checkout's commit and dirtiness, recorded by every run; needs an x86-64-v3 CPU |
 | wget | host | host | `download_ftp_files.sh` and `download_1000_genomes_ibs` (the image has none) |
 | md5sum | host | host | `download_ftp_files.sh` |
 

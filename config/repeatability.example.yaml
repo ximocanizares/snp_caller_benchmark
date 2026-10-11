@@ -96,4 +96,9 @@ caller_settings:
       emit_gvcf: false
       min_base_quality: null
       min_mapping_quality: null
+      # Where pvc's numbers come from: defaults (its compiled-in ones, the
+      # default when left out), fit (estimate-parameters on each run's own psp,
+      # about 40-60 h a whole genome) or a parameters file. Every manifest and
+      # run_metadata.json states it (docs/callers.md#pop_var_caller).
+      parameters: defaults
     caller_args: []

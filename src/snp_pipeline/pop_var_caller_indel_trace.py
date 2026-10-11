@@ -24,6 +24,16 @@ The caller runs in the development container, through ``podman exec``, from
 the checkout it mounts at /opt/pop_var_caller; that checkout must be at
 the commit the run recorded. Its temporary files go to the container's /tmp
 and are removed afterwards.
+
+**Parked.** The trace was written against an earlier form of the managed run
+(``run-pipeline --psp-dir``, one call-from-psps over a psp directory). pvc has
+``call-from-psps --explain-loci`` and ``inspect-psp`` again, but a managed run
+now walks whole contigs into ``intermediate/psp/``, calls with pvc's defaults
+unless it is configured to fit (into ``intermediate/parameters.toml``) or names
+a parameters file, and restricts its VCF to the intervals afterwards, so
+re-running "the run's own call" means something new. Until the trace is
+adapted to that (``TRACE_ADAPTED_TO_PVC``), `prepare_caller` refuses before
+anything is asked of the container (``TRACE_PARKED``).
 """
 
 from __future__ import annotations
@@ -61,7 +71,7 @@ from snp_pipeline.dev_container import (
 )
 from snp_pipeline.errors import CallerExecutionError, InputValidationError, PipelineError
 from snp_pipeline.hipstr_loci import toolkit_revision
-from snp_pipeline.pop_var_caller_cli import require_subcommands
+from snp_pipeline.pop_var_caller_cli import CONTAINER_PVC_BINARY, require_subcommands
 from snp_pipeline.project_config import POP_VAR_CALLER_REPO_CONTAINER_PATH, load_machine_config
 from snp_pipeline.ssr_benchmark import (
     FastaReference,
@@ -75,7 +85,10 @@ from snp_pipeline.ssr_genotypes import EventPlacer, StratumIndex
 CALLER = "pop_var_caller"
 CONTAINER_NAME = "snp-pipeline-dev"
 CONTAINER_WORKSPACE = "/workspace"
-CONTAINER_BINARY = f"{POP_VAR_CALLER_REPO_CONTAINER_PATH}/target/release/pop_var_caller"
+CONTAINER_BINARY = CONTAINER_PVC_BINARY
+# Whether the trace re-runs what a managed run of the current command line ran.
+# It does not yet: see the module's docstring and the study's D2 draft.
+TRACE_ADAPTED_TO_PVC = False
 # The subcommands the trace re-runs a call and reads its evidence with.
 TRACE_SUBCOMMANDS = ("call-from-psps", "inspect-psp")
 CONTAINER_TEMP_PREFIX = "/tmp/pop-var-caller-indel-trace."
@@ -606,6 +619,17 @@ def prepare_caller(
     *, runner: PodmanRunner, workspace: Path, reader: Callable[..., str] | None = None
 ) -> CallerCheckout:
     """The running container mounts this workspace and a checkout; name its commit."""
+    if not TRACE_ADAPTED_TO_PVC:
+        raise _invalid(
+            "The INDEL error trace is parked: it re-runs the call of a managed "
+            "pop_var_caller run as an earlier run-pipeline wrote it (--psp-dir), and a "
+            "managed run of pvc now walks whole contigs into intermediate/psp/, calls "
+            "with pvc's defaults (or a parameters file, or a fit into "
+            "intermediate/parameters.toml) and restricts its VCF to the intervals "
+            "afterwards. pvc has call-from-psps --explain-loci and inspect-psp; adapting "
+            "the trace to the current run layout unparks it.",
+            "TRACE_PARKED",
+        )
     container = inspect_development_container(runner.engine, runner.container, run=reader)
     mounts = container.pop("mounts")
     require_workspace_mount(
@@ -626,7 +650,7 @@ def prepare_caller(
             container=runner.container,
         )
     state = checkout_state(Path(repository), run=reader)
-    binary = Path(repository) / "target" / "release" / "pop_var_caller"
+    binary = Path(repository) / "target" / "release" / "pvc"
     if not binary.is_file():
         raise _invalid(
             f"{binary} does not exist; build the release binary in the container first "

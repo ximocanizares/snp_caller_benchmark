@@ -58,6 +58,10 @@ if [[ -n "${STUB_GIT_FAILS:-}" ]]; then
   echo "fatal: not a git repository" >&2
   exit 128
 fi
+if [[ "$3" == status ]]; then
+  printf '%s' "${STUB_GIT_STATUS:-}"
+  exit 0
+fi
 echo "commit-of:$2"
 """
 
@@ -73,6 +77,11 @@ class Outcome:
 
     def caller_version(self) -> str:
         prefix = "exec-arg SNP_PIPELINE_CALLER_VERSION="
+        (value,) = [line[len(prefix) :] for line in self.log if line.startswith(prefix)]
+        return value
+
+    def handed_in(self, variable: str) -> str:
+        prefix = f"exec-arg {variable}="
         (value,) = [line[len(prefix) :] for line in self.log if line.startswith(prefix)]
         return value
 
@@ -152,7 +161,28 @@ def test_pop_var_caller_records_the_checkout_the_container_mounts(
 
     assert outcome.returncode == 0, outcome.stderr
     assert outcome.caller_version() == f"commit-of:{mounted}"
-    assert outcome.git_calls() == [f"git -C {mounted} rev-parse HEAD"]
+    assert outcome.git_calls() == [
+        f"git -C {mounted} rev-parse HEAD",
+        f"git -C {mounted} status --porcelain --untracked-files=no",
+    ]
+    assert outcome.handed_in("SNP_PIPELINE_CALLER_TREE_DIRTY") == "false"
+
+
+def test_pop_var_caller_records_whether_the_checkout_is_dirty(
+    tmp_path: Path, home: Path
+) -> None:
+    mounted = tmp_path / "pop_var_caller"
+    mounted.mkdir()
+
+    outcome = _run(
+        tmp_path,
+        home,
+        "pop_var_caller",
+        {"STUB_POP_VAR_CALLER_SOURCE": str(mounted), "STUB_GIT_STATUS": " M src/main.rs\n"},
+    )
+
+    assert outcome.returncode == 0, outcome.stderr
+    assert outcome.handed_in("SNP_PIPELINE_CALLER_TREE_DIRTY") == "true"
 
 
 def test_pop_var_caller_without_a_mounted_checkout_is_refused(

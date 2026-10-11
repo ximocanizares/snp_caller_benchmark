@@ -211,8 +211,8 @@ def _pop_var_caller_stage(tmp_path: Path, monkeypatch):
     )
     monkeypatch.setattr(pop_pop_var_caller, "_stage_input_paths", lambda **_: ())
     monkeypatch.setattr(pop_pop_var_caller, "_run_checked", lambda *a, **k: None)
-    # These are about cost and reuse; the checkout check is tested with a run.
-    monkeypatch.setattr(pop_pop_var_caller, "require_unchanged_checkout", lambda *a, **k: None)
+    # These are about cost and reuse; the binary check is tested with a run.
+    monkeypatch.setattr(pop_pop_var_caller, "require_unchanged_caller", lambda *a, **k: None)
     monkeypatch.setattr(
         pop_pop_var_caller,
         "run_command_with_resource_telemetry",

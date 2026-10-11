@@ -1,0 +1,3 @@
+type-regions: reference=ref.fa regions=<whole genome> output=typed_regions.whole.tsv
+counts: spans=2 ssr_loci=8 ssr_bundles=2 ssr_bundle_bp=99 generic=13 satellites=1 satellite_bp=120 repeat_bp_with_no_locus=222
+rejected_bp (does not partition repeat_bp_with_no_locus): copy_floor=0 purity=0 compound=0 no_clean_trim=0

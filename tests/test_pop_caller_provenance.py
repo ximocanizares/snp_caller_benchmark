@@ -20,6 +20,8 @@ from conftest import (
     FAKE_IMAGE,
     FAKE_IMAGE_DIGEST,
     FAKE_IMAGE_ID,
+    FAKE_PVC_VERSION,
+    OLD_CLI_HELP,
     POP_VAR_CALLER_CHECKOUT_MOUNT,
     FakePodman,
 )
@@ -29,8 +31,12 @@ from snp_pipeline.pop_caller_provenance import (
     CallerProvenance,
     measure_caller_provenance,
     provenance_metadata,
-    require_unchanged_checkout,
+    pvc_command,
+    require_unchanged_caller,
 )
+from snp_pipeline.pop_var_caller_cli import PvcBinary, sha256_of
+
+PVC = f"{POP_VAR_CALLER_CHECKOUT_MOUNT}/target/release/pvc"
 
 HANDED_IN_IMAGE = {
     "SNP_PIPELINE_CONTAINER_IMAGE": "localhost/snp-pipeline:handed-in",
@@ -39,7 +45,7 @@ HANDED_IN_IMAGE = {
 }
 
 
-def test_pop_var_caller_is_the_commit_of_the_checkout_the_container_mounts(
+def test_pop_var_caller_is_the_checkout_s_commit_and_the_pvc_built_in_it(
     tmp_path: Path, fake_podman: FakePodman
 ) -> None:
     provenance = measure_caller_provenance("pop_var_caller", workspace=tmp_path)
@@ -48,23 +54,72 @@ def test_pop_var_caller_is_the_commit_of_the_checkout_the_container_mounts(
         "caller_version": FAKE_COMMIT,
         "caller_tree_dirty": False,
         "caller_checkout": str(fake_podman.checkout),
+        "caller_binary": PVC,
+        "caller_binary_sha256": sha256_of(fake_podman.binary),
+        "caller_binary_version": FAKE_PVC_VERSION,
         "container_image": FAKE_IMAGE,
         "container_image_id": FAKE_IMAGE_ID,
         "container_image_digest": FAKE_IMAGE_DIGEST,
     }
     assert provenance.outputs_reusable is True
+    # Asked where the stages run it: in the container, from the workspace.
+    assert [
+        "podman", "exec", "--workdir", "/workspace", FAKE_CONTAINER, PVC, "--help",
+    ] in fake_podman.calls
 
 
-def test_a_dirty_checkout_is_recorded_and_makes_nothing_reusable(
+def test_a_dirty_checkout_is_recorded_and_its_binary_still_names_its_outputs(
     tmp_path: Path, fake_podman: FakePodman
 ) -> None:
+    """The stages run the binary as it is; its sha256 says what made an output,
+    however dirty the tree it was built from."""
     fake_podman.dirty = True
 
     provenance = measure_caller_provenance("pop_var_caller", workspace=tmp_path)
 
     assert provenance.caller_version == FAKE_COMMIT
     assert provenance.caller_tree_dirty is True
-    assert provenance.outputs_reusable is False
+    assert provenance.outputs_reusable is True
+
+
+def test_a_checkout_whose_pvc_is_not_built_is_refused_naming_the_build(
+    tmp_path: Path, fake_podman: FakePodman
+) -> None:
+    fake_podman.binary.unlink()
+
+    with pytest.raises(InputValidationError) as raised:
+        measure_caller_provenance("pop_var_caller", workspace=tmp_path)
+
+    assert raised.value.code == "POP_VAR_CALLER_BINARY_MISSING"
+    assert "cargo build --release" in str(raised.value)
+
+
+def test_a_pvc_of_an_older_command_line_is_refused_naming_the_build(
+    tmp_path: Path, fake_podman: FakePodman
+) -> None:
+    fake_podman.pvc_help = OLD_CLI_HELP
+
+    with pytest.raises(InputValidationError) as raised:
+        measure_caller_provenance("pop_var_caller", workspace=tmp_path)
+
+    assert raised.value.code == "POP_VAR_CALLER_CLI_OUTDATED"
+    assert "generate-psps" in str(raised.value)
+    assert "cargo build --release" in str(raised.value)
+
+
+def test_pvc_runs_in_the_container_from_the_workspace_or_where_it_is(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for variable in ("SNP_PIPELINE_IN_CONTAINER", "SNP_PIPELINE_CONTAINER_NAME",
+                     "SNP_PIPELINE_POP_VAR_CALLER_REPO_DIR"):
+        monkeypatch.delenv(variable, raising=False)
+
+    assert pvc_command(["repeat-catalog", "--threads", "1"]) == [
+        "podman", "exec", "--workdir", "/workspace", "snp-pipeline-dev",
+        PVC, "repeat-catalog", "--threads", "1",
+    ]
+    monkeypatch.setenv("SNP_PIPELINE_IN_CONTAINER", "1")
+    assert pvc_command(["--version"]) == [PVC, "--version"]
 
 
 def test_no_checkout_mounted_is_refused_with_its_remedy(
@@ -80,11 +135,11 @@ def test_no_checkout_mounted_is_refused_with_its_remedy(
     assert "scripts/container.sh" in str(raised.value)
 
 
-def test_the_pop_var_caller_mount_point_is_the_one_the_wrapper_runs_cargo_in(
+def test_the_pop_var_caller_mount_point_is_the_one_whose_pvc_the_wrapper_runs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
 ) -> None:
-    """run_pop_var_caller.sh cds into $SNP_PIPELINE_POP_VAR_CALLER_REPO_DIR, so that is
-    the mount whose source was built, as run_caller.sh reads it too."""
+    """run_pop_var_caller.sh runs $SNP_PIPELINE_POP_VAR_CALLER_REPO_DIR/target/release/pvc,
+    so that is the mount whose source is recorded, as run_caller.sh reads it too."""
     fake_podman.mounts["/opt/other_checkout"] = fake_podman.mounts.pop(
         POP_VAR_CALLER_CHECKOUT_MOUNT
     )
@@ -93,6 +148,8 @@ def test_the_pop_var_caller_mount_point_is_the_one_the_wrapper_runs_cargo_in(
     provenance = measure_caller_provenance("pop_var_caller", workspace=tmp_path)
 
     assert provenance.caller_checkout == str(fake_podman.checkout)
+    assert provenance.binary is not None
+    assert provenance.binary.path == "/opt/other_checkout/target/release/pvc"
 
 
 def test_snp_pipeline_pop_var_caller_repo_is_checked_against_the_mount_never_used(
@@ -223,19 +280,24 @@ def test_inside_the_container_the_handed_in_image_and_the_mounted_checkout_are_r
     monkeypatch.setenv("SNP_PIPELINE_IN_CONTAINER", "1")
     for variable, value in HANDED_IN_IMAGE.items():
         monkeypatch.setenv(variable, value)
-    # Inside the container the checkout is read where it is mounted.
-    fake_podman.checkout = Path(POP_VAR_CALLER_CHECKOUT_MOUNT)
+    # Inside the container the checkout is read, and its pvc run, where it is
+    # mounted: here, where the fixture keeps it.
+    monkeypatch.setenv("SNP_PIPELINE_POP_VAR_CALLER_REPO_DIR", str(fake_podman.checkout))
 
     provenance = measure_caller_provenance("pop_var_caller", workspace=tmp_path)
 
     assert provenance.to_metadata() == {
         "caller_version": FAKE_COMMIT,
         "caller_tree_dirty": False,
-        "caller_checkout": POP_VAR_CALLER_CHECKOUT_MOUNT,
+        "caller_checkout": str(fake_podman.checkout),
+        "caller_binary": str(fake_podman.binary),
+        "caller_binary_sha256": sha256_of(fake_podman.binary),
+        "caller_binary_version": FAKE_PVC_VERSION,
         "container_image": HANDED_IN_IMAGE["SNP_PIPELINE_CONTAINER_IMAGE"],
         "container_image_id": HANDED_IN_IMAGE["SNP_PIPELINE_CONTAINER_IMAGE_ID"],
         "container_image_digest": HANDED_IN_IMAGE["SNP_PIPELINE_CONTAINER_IMAGE_DIGEST"],
     }
+    assert [str(fake_podman.binary), "--help"] in fake_podman.calls
     assert not any(call[0] == "podman" for call in fake_podman.calls)
 
 
@@ -268,15 +330,21 @@ def test_the_fingerprint_follows_what_was_built_not_where_it_sits() -> None:
         container_image_digest=FAKE_IMAGE_DIGEST,
         caller_checkout="/somewhere/pop_var_caller",
         caller_tree_dirty=False,
+        binary=PvcBinary(path=PVC, host_path="/somewhere/pvc", sha256="a" * 64, version="pvc 0.1.0"),
     )
+    assert base.binary is not None
     moved = replace(base, caller_checkout="/elsewhere/pop_var_caller")
     retagged = replace(base, container_image="localhost/x:retagged")
-    another_commit = replace(base, caller_version="b" * 40)
+    # The binary is what ran: another commit or a dirty tree that built the
+    # same binary made the same outputs.
+    another_commit = replace(base, caller_version="b" * 40, caller_tree_dirty=True)
+    another_build = replace(base, binary=replace(base.binary, sha256="b" * 64))
     another_image = replace(base, container_image_id="9" * 64)
 
     assert moved.fingerprint_parameters() == base.fingerprint_parameters()
     assert retagged.fingerprint_parameters() == base.fingerprint_parameters()
-    assert another_commit.fingerprint_parameters() != base.fingerprint_parameters()
+    assert another_commit.fingerprint_parameters() == base.fingerprint_parameters()
+    assert another_build.fingerprint_parameters() != base.fingerprint_parameters()
     assert another_image.fingerprint_parameters() != base.fingerprint_parameters()
 
 
@@ -286,6 +354,9 @@ def test_a_dry_run_records_every_field_as_unmeasured() -> None:
         "caller_version": None,
         "caller_tree_dirty": None,
         "caller_checkout": None,
+        "caller_binary": None,
+        "caller_binary_sha256": None,
+        "caller_binary_version": None,
         "container_image": None,
         "container_image_id": None,
         "container_image_digest": None,
@@ -298,22 +369,19 @@ def test_a_dry_run_records_every_field_as_unmeasured() -> None:
     }
 
 
-def test_a_checkout_that_moved_since_it_was_measured_is_refused(
+def test_a_pvc_rebuilt_since_it_was_measured_is_refused(
     tmp_path: Path, fake_podman: FakePodman
 ) -> None:
     provenance = measure_caller_provenance("pop_var_caller", workspace=tmp_path)
 
-    require_unchanged_checkout(provenance)
-
-    fake_podman.dirty = True
-    with pytest.raises(PipelineError) as raised:
-        require_unchanged_checkout(provenance)
-    assert raised.value.code == "POP_VAR_CALLER_CHECKOUT_CHANGED_DURING_RUN"
-
-    fake_podman.dirty = False
+    require_unchanged_caller(provenance)
+    # A commit alone changes nothing the stages run.
     fake_podman.commit = "b" * 40
+    require_unchanged_caller(provenance)
+
+    fake_podman.rebuild()
     with pytest.raises(PipelineError) as raised:
-        require_unchanged_checkout(provenance)
-    assert raised.value.code == "POP_VAR_CALLER_CHECKOUT_CHANGED_DURING_RUN"
-    assert FAKE_COMMIT in str(raised.value)
-    assert "b" * 40 in str(raised.value)
+        require_unchanged_caller(provenance)
+    assert raised.value.code == "POP_VAR_CALLER_BINARY_CHANGED_DURING_RUN"
+    assert provenance.binary is not None
+    assert provenance.binary.sha256 in str(raised.value)

@@ -112,14 +112,55 @@ stage whose inputs and parameters are unchanged and reruns one whose are not;
 `--force` reruns everything. What follows the caller stages is not reused the
 same way: freebayes, GATK and DeepVariant + GLnexus concatenate the partitions
 and normalize again on every run that is not a dry run, while pop_var_caller
-reuses them when its last stage was reused. `--output-dir` overrides the run directory.
+reuses them when its last stage (the restriction) was reused. `--output-dir` overrides the run directory.
 
-pop_var_caller's stages follow the caller's current command line: `pileup`
-per sample, in parallel over `pileup_parallelism.jobs`; then, if
-`estimate_contamination` is true, `estimate-contamination` over the cohort's
-psps; then `var-calling` over all of them, restricted to the run config's BED
-like `pileup`. `estimate_contamination` must be stated. `pileup_args`,
-`contamination_args` and `var_calling_args` pass arguments to each stage.
+pop_var_caller's stages follow the caller's current command line (`pvc`,
+[callers.md](callers.md#pop_var_caller)): `generate-psps` per sample, one
+process each (the walk has no threads), in parallel over
+`walk_parallelism.jobs`, each walking the run config's BED itself, which every
+psp records as its ground. (A managed run walks whole contigs instead, so that
+its psp and call do not depend on the BED and one psp serves later region sets;
+a population run's alignments are cut to its regions, so walking whole contigs
+gains nothing. Walking a fragmented BED was measured several times slower with
+the retired pileup; that is unmeasured for pvc's walk.) Then, only with
+`parameters: fit`, one `estimate-parameters` over every psp, which fits the
+cohort's parameters, contamination included unless `fit_args` names
+`--skip-contamination` (`pvc estimate-contamination`, a side tool, is not run),
+with `RAYON_NUM_THREADS` and `--str-param-estimates-at-once` set to
+`runtime.threads_per_job` (unless `fit_args` sets the latter, never above it).
+Then one `call-from-psps` over every psp, with pvc's compiled-in defaults
+(`parameters: defaults`, the default: a fit of one whole-genome sample takes
+about 40-60 h, and defaults assume no base-quality calibration, no
+contamination and no inbreeding -- not the same claim as a fit), the fit, or a
+parameters file (`parameters: <path>`), and `runtime.threads_per_job` threads,
+into `intermediate/call.vcf.gz`. It calls over the psps' recorded ground: it
+takes no BED. Last, `restrict-to-regions` keeps the records whose POS lies
+inside the BED (`bcftools view -T <BED intervals> --targets-overlap pos`), as
+a managed run's VCF is restricted, into `raw.vcf.gz`. The run manifest records
+`parameters` as configured and `caller_parameters`, the source the call scored
+with (`defaults`, `fit` or `file`, a file by its sha256).
+
+`walk_args`, `fit_args` and `call_args` pass arguments to each stage; none may
+restate what the runner hands the stage itself -- the reference, catalog,
+alignments, BED, psps, output paths, parameters or threads
+(`IBS_POP_VAR_CALLER_ARG_RESERVED`) -- and `walk_args` and `call_args` must
+agree on the repeat criteria (`--min-copies`, `--min-period`, `--max-period`,
+`--max-str-len`, `--min-purity`, pvc's defaults filling what is unset;
+`IBS_POP_VAR_CALLER_REPEAT_CRITERIA_MISMATCH`), refused before anything is
+walked. Every stage names the repeat catalog, `reference.repeat_catalog` in the
+run config (else `<fasta>.repeats.parquet`), which must be built. A walk is
+reused while its alignment, the reference, the catalog, the BED, its arguments
+and the pvc binary (by its sha256) are unchanged: adding a sample walks that
+sample alone and runs the fit (if any), the call and the restriction again;
+changing the call's arguments or a parameters file runs the call and the
+restriction again; a psp rewritten runs again what reads it, not its walk.
+Before a walk the runner removes what a killed walk of that sample left,
+`<SM>.psp.<pid>.partial` (exact names only, 10-14 GB each on a whole genome),
+and before the call `call.vcf.gz.tmp` and `call.vcf.gz.paralog-spill.tmp`,
+which pvc would refuse. `callers.pop_var_caller.binary_sha256` optionally pins
+the binary. The earlier command line's `pileup_args`, `contamination_args`,
+`var_calling_args`, `estimate_contamination` and `pileup_parallelism` are
+refused, naming what replaced each.
 
 `--dry-run` plans without calling: it writes a placeholder for every output
 and a run manifest that says `dry_run`, which the dashboard skips. It takes

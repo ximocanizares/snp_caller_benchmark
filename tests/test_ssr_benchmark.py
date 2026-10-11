@@ -1125,7 +1125,8 @@ def v3_config_mapping(**overrides) -> dict:
 
 
 def write_v3_loci_manifest(study: Study, sample: str = SAMPLE) -> None:
-    """The loci as the build writes them now: a hipstr-loci-v3 manifest, no catalog."""
+    """Loci the retired experimental binary typed: a hipstr-loci-v3 manifest,
+    no catalog, and the window it ran with."""
     path = study.root / "data" / "hipstr_loci" / sample / f"{sample}.loci_manifest.json"
 
     def to_v3(payload: dict) -> None:
@@ -1133,17 +1134,53 @@ def write_v3_loci_manifest(study: Study, sample: str = SAMPLE) -> None:
         provenance = payload["provenance"]
         provenance.pop("repeat_catalog", None)
         provenance["pop_var_caller"].update(
-            binary_container_path="/opt/pop_var_caller/target/release/pop_var_caller_exp",
-            version="pop_var_caller_exp 0.1.0",
+            binary_container_path="/opt/pop_var_caller/target/release/exp_binary",
+            version="exp_binary 0.1.0",
         )
         payload["loci_regions"] = {"sample_field": LOCI_FIELD}
         payload["type_regions"] = {
-            "tool": "pop_var_caller_exp type-regions",
-            "header": {"tool": "pop_var_caller_exp type-regions"},
+            "tool": "exp_binary type-regions",
+            "header": {"tool": "exp_binary type-regions"},
             "window_bp": {"value": 100000},
         }
 
     edit_json(path, to_v3)
+
+
+V4_CATALOG = {
+    "path": "data/catalogs/ref.fa.repeats.parquet",
+    "size_bytes": 1234,
+    "sha256": "e" * 64,
+    "sha256_pinned": "e" * 64,
+    "build_record": None,
+    "reference_view": {
+        "path": "data/catalogs/ref.fa",
+        "is_the_fasta": False,
+        "fai": "data/catalogs/ref.fa.fai",
+    },
+}
+
+
+def write_v4_loci_manifest(study: Study, sample: str = SAMPLE) -> None:
+    """The loci as the build writes them now: a hipstr-loci-v4 manifest, typed
+    by pvc type-regions from the repeat catalog it records."""
+    path = study.root / "data" / "hipstr_loci" / sample / f"{sample}.loci_manifest.json"
+
+    def to_v4(payload: dict) -> None:
+        payload["schema_version"] = "hipstr-loci-v4"
+        provenance = payload["provenance"]
+        provenance["repeat_catalog"] = V4_CATALOG
+        provenance["pop_var_caller"].update(
+            binary_container_path="/opt/pop_var_caller/target/release/pvc",
+            version="pvc 0.1.0",
+        )
+        payload["loci_regions"] = {"sample_field": LOCI_FIELD}
+        payload["type_regions"] = {
+            "tool": "pvc type-regions",
+            "header": {"tool": "pvc type-regions"},
+        }
+
+    edit_json(path, to_v4)
 
 
 def record_calling_bed(run_metadata: Path, bed: Path, recorded_path: str | None = None) -> None:
@@ -1196,7 +1233,7 @@ def write_v3_study(
     calling.write_text(calling_bed, encoding="utf-8")
     happy_regions = happy_bed or source / "HG002.confident.bed"
     write_config(study.config_path, v3_config_mapping(**config_overrides))
-    write_v3_loci_manifest(study)
+    write_v4_loci_manifest(study)
     truth = [*TRUTH, OUTSIDE_FN] if outside_records else TRUTH
     for coverage, _caller, run_dir, prefix in caller_runs(study):
         record_calling_bed(run_dir / "run_metadata.json", calling)
@@ -1303,9 +1340,19 @@ def test_loci_inside_the_calling_and_the_confident_regions_build(tmp_path: Path)
     assert {entry["fp_bedfile_sha256"] for entry in happy} == {sha256(confident)}
     assert all("intervals_bed" not in entry for entry in happy)
     assert manifest["inputs"][str(calling_bed)]["role"] == "caller.intervals_bed"
-    assert manifest["loci"][SAMPLE]["loci_manifest"]["schema_version"] == "hipstr-loci-v3"
-    assert manifest["loci"][SAMPLE]["type_regions_tool"] == "pop_var_caller_exp type-regions"
-    assert "repeat_catalog" not in manifest["loci"][SAMPLE]
+    loci = manifest["loci"][SAMPLE]
+    assert loci["loci_manifest"]["schema_version"] == "hipstr-loci-v4"
+    assert loci["type_regions_tool"] == "pvc type-regions"
+    assert loci["pop_var_caller_binary"] == "/opt/pop_var_caller/target/release/pvc"
+    assert loci["pop_var_caller_version"] == "pvc 0.1.0"
+    assert loci["pop_var_caller_binary_sha256"] == "b" * 64
+    assert loci["repeat_catalog"] == {
+        "path": V4_CATALOG["path"],
+        "sha256": V4_CATALOG["sha256"],
+        "size_bytes": V4_CATALOG["size_bytes"],
+        "reference_view": V4_CATALOG["reference_view"]["path"],
+    }
+    assert "type_regions_window_bp" not in loci
 
 
 def test_a_v3_build_versions_its_strata_table_and_says_what_it_counted(tmp_path: Path) -> None:
@@ -1497,7 +1544,7 @@ def test_every_uncovered_interval_is_counted_and_named(tmp_path: Path) -> None:
         "chr1\t1100\t1200\nchr1\t1000\t1150\n", encoding="utf-8"
     )
     write_loci_manifest(study.loci_dir, study.root / "source" / "HG002.bed")
-    write_v3_loci_manifest(study)
+    write_v4_loci_manifest(study)
 
     with pytest.raises(InputValidationError) as error:
         build(study)
@@ -1802,8 +1849,8 @@ def test_each_sample_counts_inside_its_own_loci_regions(tmp_path: Path) -> None:
     )
 
 
-def test_loci_manifests_of_v2_and_v3_are_both_read(tmp_path: Path) -> None:
-    """Loci built before the experimental binary keep their v2 manifest."""
+def test_loci_manifests_of_v2_v3_and_v4_are_all_read(tmp_path: Path) -> None:
+    """Loci built before pvc keep their v2 or v3 manifest, each read as written."""
     from snp_pipeline.ssr_benchmark import InputLedger, read_sample_loci
 
     study = write_study(tmp_path)
@@ -1819,7 +1866,15 @@ def test_loci_manifests_of_v2_and_v3_are_both_read(tmp_path: Path) -> None:
     v3 = read_sample_loci(SAMPLE, ledger=InputLedger(), **arguments)
     assert [locus.locus_id for locus in v3.loci] == [locus.locus_id for locus in v2.loci]
     assert "repeat_catalog" not in v3.provenance
-    assert v3.provenance["type_regions_tool"] == "pop_var_caller_exp type-regions"
+    assert v3.provenance["type_regions_tool"] == "exp_binary type-regions"
+    assert v3.provenance["type_regions_window_bp"] == 100000
+
+    write_v4_loci_manifest(study)
+    v4 = read_sample_loci(SAMPLE, ledger=InputLedger(), **arguments)
+    assert [locus.locus_id for locus in v4.loci] == [locus.locus_id for locus in v2.loci]
+    assert v4.provenance["repeat_catalog"]["sha256"] == V4_CATALOG["sha256"]
+    assert v4.provenance["type_regions_tool"] == "pvc type-regions"
+    assert "type_regions_window_bp" not in v4.provenance
 
     edit_json(
         study.loci_dir / f"{SAMPLE}.loci_manifest.json",

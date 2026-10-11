@@ -230,7 +230,7 @@ def test_a_manifest_names_the_machines_inputs_at_the_configured_coverage(
     }
 
 
-def test_no_caller_is_handed_a_repeat_catalog(tmp_path: Path, machine) -> None:
+def test_only_pop_var_caller_is_handed_the_repeat_catalog(tmp_path: Path, machine) -> None:
     config = _config(tmp_path)
 
     built = {
@@ -240,17 +240,23 @@ def test_no_caller_is_handed_a_repeat_catalog(tmp_path: Path, machine) -> None:
         for caller in config.callers
     }
 
-    assert all("repeat_catalog" not in manifest["inputs"] for manifest in built.values())
+    assert {
+        caller for caller, manifest in built.items() if "repeat_catalog" in manifest["inputs"]
+    } == {"pop_var_caller"} & set(config.callers)
+    if "pop_var_caller" in built:
+        assert built["pop_var_caller"]["inputs"]["repeat_catalog"] == str(
+            machine.reference("grch38_giab").repeat_catalog
+        )
     assert built["freebayes"]["caller_args"] == ["--min-alternate-count=2"]
     assert built["deepvariant"]["params"]["model_type"] == "WGS"
     assert built["deepvariant"]["params"]["emit_gvcf"] is True
     assert all(m["runtime"]["existing_output_policy"] == "replace" for m in built.values())
 
 
-def test_pop_var_caller_runs_on_a_machine_that_declares_no_repeat_catalog(
+def test_without_a_declared_catalog_pop_var_caller_reads_the_one_beside_the_fasta(
     tmp_path: Path, machine
 ) -> None:
-    """The current pop_var_caller reads only the reference."""
+    """pvc's own default: <fasta>.repeats.parquet."""
     text = machine.path.read_text(encoding="utf-8").replace(
         "    repeat_catalog: ${data}/ref.repeats.parquet\n", ""
     )
@@ -267,7 +273,8 @@ def test_pop_var_caller_runs_on_a_machine_that_declares_no_repeat_catalog(
         replicate=1,
         force=False,
     )
-    assert "repeat_catalog" not in manifest["inputs"]
+    fasta = without.reference("grch38_giab").fasta
+    assert manifest["inputs"]["repeat_catalog"] == f"{fasta}.repeats.parquet"
 
 
 def test_a_cram_alignment_is_indexed_by_its_crai(tmp_path: Path, machine) -> None:
@@ -450,3 +457,20 @@ def test_a_seed_samtools_would_truncate_is_refused(tmp_path: Path) -> None:
 
     assert raised.value.code == "REPEATABILITY_CONFIG_INVALID"
     assert "seed" in str(raised.value)
+
+
+def test_a_pop_var_caller_replicate_states_its_parameter_source(tmp_path: Path, machine) -> None:
+    """Left to the default, a replicate's manifest says defaults: every
+    replicate of an arm is called with the same source, and says which."""
+    config = _config(tmp_path)
+    validate_against_machine(config, machine=machine)
+    manifest = build_caller_manifest(
+        config,
+        machine=machine,
+        sample_id="HG002",
+        caller="pop_var_caller",
+        replicate=1,
+        force=False,
+    )
+
+    assert manifest["params"]["parameters"] == "defaults"

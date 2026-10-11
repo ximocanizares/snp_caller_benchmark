@@ -4,8 +4,9 @@ A population runner runs on the host, from the study root, and hands every
 stage to a wrapper under scripts/ that execs it into the development container
 (DeepVariant alone is started with `podman run` of its own image). So the
 caller a run executes is whatever that container holds -- and, for
-pop_var_caller, whatever checkout it mounts at /opt/pop_var_caller,
-which `cargo run` rebuilds at every stage. The run records both, measured here
+pop_var_caller, the pvc binary built in the checkout it mounts at
+/opt/pop_var_caller, which every stage runs as it is. The run records both,
+the binary by its sha256 and version beside the checkout's commit, measured here
 through the same helpers a GIAB run uses: dev_container for the container and
 its mounts, run_caller for the wrappers' versions and DeepVariant's image. A
 run whose caller cannot be named is refused before anything is called; it is
@@ -22,14 +23,21 @@ from __future__ import annotations
 
 import os
 import re
-import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from snp_pipeline import dev_container, run_caller
-from snp_pipeline.errors import CallerExecutionError, InputValidationError
+from snp_pipeline.errors import InputValidationError
+from snp_pipeline.pop_var_caller_cli import (
+    PVC_BINARY_IN_CHECKOUT,
+    RUN_WORKFLOW,
+    PvcBinary,
+    binary_in_checkout,
+    measure_binary,
+    require_unchanged_binary,
+)
 from snp_pipeline.project_config import POP_VAR_CALLER_REPO_CONTAINER_PATH
 
 # What the wrappers read, with the defaults they fall back to.
@@ -52,14 +60,17 @@ GLNEXUS_VERSION_COMMAND = ("bash", "-c", "glnexus_cli --help 2>&1")
 _GLNEXUS_RELEASE = re.compile(r"glnexus_cli release (\S+)")
 _IMAGE_FIELDS = ("container_image", "container_image_id", "container_image_digest")
 _CHECKOUT_FIELDS = ("caller_tree_dirty", "caller_checkout")
+_BINARY_FIELDS = ("caller_binary", "caller_binary_sha256", "caller_binary_version")
 
 
 @dataclass(frozen=True)
 class CallerProvenance:
     """One tool's version and the image it ran in, as a run records them.
 
-    ``caller_checkout`` and ``caller_tree_dirty`` are set for pop_var_caller
-    alone, the one caller built from a checkout at run time.
+    ``caller_checkout``, ``caller_tree_dirty`` and ``binary`` are set for
+    pop_var_caller alone: ``caller_version`` is then the commit of the checkout
+    the container mounts, and ``binary`` the pvc built in it, which is what
+    every stage runs.
     """
 
     caller_version: str
@@ -68,6 +79,7 @@ class CallerProvenance:
     container_image_digest: str
     caller_checkout: str | None = None
     caller_tree_dirty: bool | None = None
+    binary: PvcBinary | None = None
 
     def to_metadata(self) -> dict[str, Any]:
         """The fields a manifest records, named as GIAB's run_metadata.json names them."""
@@ -75,6 +87,8 @@ class CallerProvenance:
         if self.caller_checkout is not None:
             metadata["caller_tree_dirty"] = self.caller_tree_dirty
             metadata["caller_checkout"] = self.caller_checkout
+        if self.binary is not None:
+            metadata.update(self.binary.to_metadata())
         metadata.update(
             {
                 "container_image": self.container_image,
@@ -87,9 +101,16 @@ class CallerProvenance:
     def fingerprint_parameters(self) -> dict[str, Any]:
         """What makes a stage's output another caller's: never where it sits.
 
-        A checkout moved or an image retagged builds the same thing; another
-        commit, another image or uncommitted changes do not.
+        For pop_var_caller that is the binary, by its sha256: the stages run it
+        as it is, so another commit that builds the same binary makes the same
+        outputs, and a rebuild from an edited tree does not. For the other
+        tools, their version; an image retagged builds the same thing.
         """
+        if self.binary is not None:
+            return {
+                "caller_binary_sha256": self.binary.sha256,
+                "container_image_id": self.container_image_id,
+            }
         parameters: dict[str, Any] = {
             "caller_version": self.caller_version,
             "container_image_id": self.container_image_id,
@@ -102,9 +123,12 @@ class CallerProvenance:
     def outputs_reusable(self) -> bool:
         """Whether an output this caller made can be matched to a later run.
 
-        Not from a dirty checkout: "dirty" names no source, so two runs of one
-        may have built different trees, and nothing on record tells them apart.
+        A binary named by its sha256 is matched by it, however dirty the tree
+        it was built from. Without one, not from a dirty checkout: "dirty"
+        names no source, and nothing on record tells two of them apart.
         """
+        if self.binary is not None:
+            return True
         return not self.caller_tree_dirty
 
 
@@ -118,7 +142,11 @@ def provenance_metadata(
     """
     if provenance is not None:
         return provenance.to_metadata()
-    fields = ("caller_version", *(_CHECKOUT_FIELDS if checkout else ()), *_IMAGE_FIELDS)
+    fields = (
+        "caller_version",
+        *(_CHECKOUT_FIELDS + _BINARY_FIELDS if checkout else ()),
+        *_IMAGE_FIELDS,
+    )
     return dict.fromkeys(fields)
 
 
@@ -140,12 +168,14 @@ def measure_caller_provenance(
     workspace: Path,
     environ: Mapping[str, str] | None = None,
     run: dev_container.Reader | None = None,
+    pvc_workflow: str = RUN_WORKFLOW,
 ) -> CallerProvenance:
     """Name the ``tool`` a population run's stages will execute, or refuse.
 
     ``workspace`` is the study root the stages run in, which the container must
     mount at /workspace. ``run`` replaces dev_container's reader for podman and
-    git, as it does there.
+    git, as it does there. ``pvc_workflow`` says which subcommands the pvc
+    binary must have (pop_var_caller_cli.REQUIRED_SUBCOMMANDS).
     """
     if tool not in TOOLS:
         raise ValueError(f"Unknown population caller tool {tool!r}; expected one of {TOOLS}.")
@@ -174,6 +204,9 @@ def measure_caller_provenance(
             caller_version=str(state["commit"]),
             caller_checkout=str(checkout),
             caller_tree_dirty=not state["tracked_files_clean"],
+            binary=_measure_pvc(
+                container, checkout=checkout, environ=environment, run=run, workflow=pvc_workflow
+            ),
             **image,
         )
     if tool == "glnexus":
@@ -183,57 +216,64 @@ def measure_caller_provenance(
     )
 
 
-def pop_var_caller_checkout_command(
-    script: str, *, environ: Mapping[str, str] | None = None
-) -> list[str]:
-    """``script`` run where run_pop_var_caller.sh runs cargo.
+def pvc_command(arguments: Sequence[str], *, environ: Mapping[str, str] | None = None) -> list[str]:
+    """``pvc <arguments>`` where the stages run it.
 
-    That is a login shell, which puts rustup and cargo on the PATH, in the
-    checkout the wrapper cds into ($SNP_PIPELINE_POP_VAR_CALLER_REPO_DIR, or the mount
-    point of container.pop_var_caller_repo), inside the development container the
-    wrappers exec into -- or where it is, when this already runs inside it.
+    Inside the development container the binary of the checkout it mounts
+    ($SNP_PIPELINE_POP_VAR_CALLER_REPO_DIR, or the mount point of
+    container.pop_var_caller_repo); from the host, the same, through podman
+    exec into the container the wrappers exec into, from /workspace.
     """
     environment = os.environ if environ is None else environ
-    checkout = environment.get(POP_VAR_CALLER_REPO_DIR_ENV) or POP_VAR_CALLER_REPO_CONTAINER_PATH
-    command = ["bash", "-lc", f"cd {shlex.quote(checkout)} && {script}"]
+    binary = _container_binary(environment)
+    command = [binary, *arguments]
     if environment.get(IN_CONTAINER_ENV) == "1":
         return command
     name = environment.get(CONTAINER_NAME_ENV) or DEFAULT_CONTAINER_NAME
-    return dev_container.in_container(command, container=name, workdir=checkout)
+    return dev_container.in_container(command, container=name, workdir=CONTAINER_WORKSPACE)
 
 
-def require_unchanged_checkout(
-    provenance: CallerProvenance, *, run: dev_container.Reader | None = None
-) -> None:
-    """Refuse a run whose checkout moved while its stages were built from it.
+def require_unchanged_caller(provenance: CallerProvenance) -> None:
+    """Refuse a run whose pvc binary was replaced while its stages ran it.
 
-    Every pop_var_caller stage runs `cargo run`, which rebuilds from the
-    checkout as it is at that moment. A commit made, or a tree dirtied, during
-    the run would have the later stages run another caller than the one the
-    manifest names.
+    The stages run the binary as it is, so a rebuild in the checkout during a
+    run has the later stages run another caller than the one recorded.
     """
-    if provenance.caller_checkout is None:
+    if provenance.binary is None:
         return
-    checkout = Path(provenance.caller_checkout)
-    state = dev_container.checkout_state(checkout, run=_version_reader(run, "pop_var_caller"))
-    commit = str(state["commit"])
-    dirty = not state["tracked_files_clean"]
-    if commit == provenance.caller_version and dirty == provenance.caller_tree_dirty:
-        return
-    raise CallerExecutionError(
-        f"The pop_var_caller checkout {checkout} was at {provenance.caller_version} "
-        f"(dirty: {str(provenance.caller_tree_dirty).lower()}) when the run started and is at "
-        f"{commit} (dirty: {str(dirty).lower()}) now. Its stages may have been built from "
-        "different trees, so the run names no one caller. Leave the checkout alone while a "
-        "run uses it, and run again.",
-        code="POP_VAR_CALLER_CHECKOUT_CHANGED_DURING_RUN",
-        context={
-            "checkout": str(checkout),
-            "commit_at_start": provenance.caller_version,
-            "commit_at_end": commit,
-            "dirty_at_start": provenance.caller_tree_dirty,
-            "dirty_at_end": dirty,
-        },
+    require_unchanged_binary(Path(provenance.binary.host_path), expected=provenance.binary.sha256)
+
+
+def _container_binary(environ: Mapping[str, str]) -> str:
+    checkout = environ.get(POP_VAR_CALLER_REPO_DIR_ENV) or POP_VAR_CALLER_REPO_CONTAINER_PATH
+    return f"{checkout.rstrip('/')}/{PVC_BINARY_IN_CHECKOUT}"
+
+
+def _measure_pvc(
+    container: _Container,
+    *,
+    checkout: Path,
+    environ: Mapping[str, str],
+    run: dev_container.Reader | None,
+    workflow: str,
+) -> PvcBinary:
+    """The pvc the stages will run: built, with the subcommands ``workflow`` runs, by its
+    sha256."""
+    read = _version_reader(run, "pop_var_caller")
+
+    def where_the_stages_run(command: Sequence[str]) -> str:
+        if container.name is not None:
+            command = dev_container.in_container(
+                command, container=container.name, workdir=CONTAINER_WORKSPACE
+            )
+        return read(command, what=f"ask pvc ({command[-1]})")
+
+    return measure_binary(
+        host_path=binary_in_checkout(checkout),
+        container_path=_container_binary(environ),
+        run=where_the_stages_run,
+        workflow=workflow,
+        checkout=checkout,
     )
 
 
@@ -296,12 +336,13 @@ def _development_container(
 
 
 def _pop_var_caller_checkout(container: _Container, *, environ: Mapping[str, str]) -> Path:
-    """The checkout `cargo run` builds pop_var_caller from, as the wrapper finds it.
+    """The checkout whose pvc the stages run, as the wrapper finds it.
 
-    run_pop_var_caller.sh cds into $SNP_PIPELINE_POP_VAR_CALLER_REPO_DIR, defaulting to
-    the mount point the machine configuration's container.pop_var_caller_repo is mounted
-    at; run_caller.sh reads the same mount. On the host its source is what
-    podman reports there; inside the container it is the mount itself.
+    run_pop_var_caller.sh runs <checkout>/target/release/pvc, the checkout being
+    $SNP_PIPELINE_POP_VAR_CALLER_REPO_DIR, by default the mount point the machine
+    configuration's container.pop_var_caller_repo is mounted at; run_caller.sh
+    reads the same mount. On the host its source is what podman reports there;
+    inside the container it is the mount itself.
     """
     container_path = environ.get(POP_VAR_CALLER_REPO_DIR_ENV) or POP_VAR_CALLER_REPO_CONTAINER_PATH
     if container.mounts is None:

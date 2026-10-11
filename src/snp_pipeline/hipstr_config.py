@@ -5,9 +5,9 @@ reference come from the machine's own configuration (`project_config`), by the
 dataset, field and template names declared here; the directories this stage
 writes are named relative to the machine's data and results roots. What the
 file does pin is what makes one experiment comparable to another: the pinned
-HipSTR image, every HipSTR option, the pop_var_caller_exp binary by its sha256,
-and every type-regions threshold the loci are built under (each typed here),
-with the window type-regions runs with. Nothing has a default: a missing value
+HipSTR image, every HipSTR option, the pvc binary by its sha256, the repeat
+catalog type-regions reads by its sha256, and every type-regions threshold the
+loci are built under (each typed here). Nothing has a default: a missing value
 is an error naming it.
 The one block that may be left out is ``downsampled``: a study without a
 downsampled arm -- a run of its own, called once at full coverage -- has none.
@@ -18,12 +18,19 @@ the study's coverage benchmark run config (relative to this file), whose
 ``full_coverage.coverage`` and ``seed`` below must be that layout's, so the
 HipSTR cell of the full-coverage arm lands beside the callers' runs of it.
 
-v3 names the loci regions as ``loci_regions`` (a dataset sample field or a
-machine interval, `hipstr_loci.LociRegions`) and states ``loci.window_bp``; the
-loci come from `pop_var_caller_exp type-regions`, which reads no catalog, so
-``loci.typed_regions_reference_directory`` is gone. A v2 config still loads,
-its ``regions_field`` read as the loci regions, so HipSTR runs over loci built
-under it keep reading it; only the loci build refuses it.
+v4 is what the loci build reads. The loci come from ``pvc type-regions``,
+which has no window (``loci.window_bp`` is gone) and reads the reference's
+repeat catalog, the one the machine configuration names
+(``repeat_catalog.catalog_path``): it decides which repeats are found, so
+``loci.repeat_catalog_sha256`` pins it, as ``loci.pop_var_caller.binary_sha256``
+pins the binary.
+
+Older configs still load, so the HipSTR runs over loci built under them keep
+reading them; only the loci build refuses them. A v3 config (the retired
+experimental binary, which scanned the FASTA itself and took a window) is
+read with its ``loci.window_bp`` checked as v3 checked it, and a v2 config
+(the main binary's catalog-based build of the time) with its
+``regions_field`` read as the loci regions.
 """
 
 from __future__ import annotations
@@ -45,18 +52,24 @@ from snp_pipeline.hipstr import DIGEST_PATTERN, validate_hipstr_params
 from snp_pipeline.hipstr_loci import (
     TYPE_REGIONS_THRESHOLD_FLAGS,
     validate_type_regions_thresholds,
-    validate_window_bp,
 )
 from snp_pipeline.project_config import RegionSource, parse_region_source
 
 # v2: names the study's results layout (results_layout) instead of assuming
 # one; v1 configs lack the key.
 # v3: loci_regions instead of regions_field, loci.window_bp, and no
-# loci.typed_regions_reference_directory (the loci come from
-# pop_var_caller_exp type-regions, which reads no catalog).
+# loci.typed_regions_reference_directory (the loci came from the retired
+# experimental binary's type-regions, which scanned the FASTA itself).
+# v4: pvc type-regions: no loci.window_bp (pvc has no window), and
+# loci.repeat_catalog_sha256, the catalog it reads beside the reference.
 V2_CONFIG_SCHEMA_VERSION = "hipstr-ssr-genotyping-config-v2"
-CONFIG_SCHEMA_VERSION = "hipstr-ssr-genotyping-config-v3"
-READABLE_CONFIG_SCHEMA_VERSIONS = (V2_CONFIG_SCHEMA_VERSION, CONFIG_SCHEMA_VERSION)
+V3_CONFIG_SCHEMA_VERSION = "hipstr-ssr-genotyping-config-v3"
+CONFIG_SCHEMA_VERSION = "hipstr-ssr-genotyping-config-v4"
+READABLE_CONFIG_SCHEMA_VERSIONS = (
+    V2_CONFIG_SCHEMA_VERSION,
+    V3_CONFIG_SCHEMA_VERSION,
+    CONFIG_SCHEMA_VERSION,
+)
 _COMMON_TOP_LEVEL_KEYS = (
     "schema_version",
     "study",
@@ -71,6 +84,7 @@ _COMMON_TOP_LEVEL_KEYS = (
 )
 TOP_LEVEL_KEYS_BY_VERSION = {
     V2_CONFIG_SCHEMA_VERSION: (*_COMMON_TOP_LEVEL_KEYS, "regions_field"),
+    V3_CONFIG_SCHEMA_VERSION: (*_COMMON_TOP_LEVEL_KEYS, "loci_regions"),
     CONFIG_SCHEMA_VERSION: (*_COMMON_TOP_LEVEL_KEYS, "loci_regions"),
 }
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
@@ -81,7 +95,13 @@ LOCI_KEYS_BY_VERSION = {
         "pop_var_caller",
         "type_regions",
     ),
-    CONFIG_SCHEMA_VERSION: ("directory", "pop_var_caller", "window_bp", "type_regions"),
+    V3_CONFIG_SCHEMA_VERSION: ("directory", "pop_var_caller", "window_bp", "type_regions"),
+    CONFIG_SCHEMA_VERSION: (
+        "directory",
+        "pop_var_caller",
+        "repeat_catalog_sha256",
+        "type_regions",
+    ),
 }
 
 
@@ -133,8 +153,7 @@ class PopVarCallerSettings:
     container_name: str
     container_workspace: str
     container_binary: str
-    # The sha256 the binary must have (v3); None for a v2 config, which cannot
-    # build loci.
+    # The sha256 the binary must have (v3, v4); None for a v2 config.
     binary_sha256: str | None
 
 
@@ -152,9 +171,9 @@ class HipstrStudyConfig:
     loci_directory: Path
     pop_var_caller: PopVarCallerSettings
     type_regions_thresholds: dict[str, object]
-    # type-regions' window (--window-bp); None for a v2 config, which cannot
-    # build loci.
-    window_bp: int | None
+    # The sha256 the repeat catalog type-regions reads must have (v4); None
+    # for a v2 or v3 config, neither of which can build loci.
+    repeat_catalog_sha256: str | None
     image: HipstrImage
     hipstr_params: dict[str, object]
     resources: dict[str, object]
@@ -168,12 +187,13 @@ class HipstrStudyConfig:
 
     @property
     def describes_loci_build(self) -> bool:
-        """Whether this config can build loci: it pins the experimental binary
-        and states the window. A v2 config describes the catalog-based build
-        of the main binary's type-regions, whatever else it states."""
+        """Whether this config can build loci: a v4 config, which pins the pvc
+        binary and the repeat catalog type-regions reads. A v3 config
+        describes the retired experimental binary's build, a v2 config the
+        main binary's of its time, whatever else they state."""
         return (
-            self.schema_version != V2_CONFIG_SCHEMA_VERSION
-            and self.window_bp is not None
+            self.schema_version == CONFIG_SCHEMA_VERSION
+            and self.repeat_catalog_sha256 is not None
             and self.pop_var_caller.binary_sha256 is not None
         )
 
@@ -206,6 +226,27 @@ def _relative_directory(mapping: object, key: str, *, path: Path, prefix: str) -
     if value.is_absolute() or ".." in value.parts:
         field = f"{prefix}.{key}"
         raise _fail(path, f"{field} must be relative to a machine root, without '..'.", field)
+    return value
+
+
+def _sha256_pin(value: object, *, path: Path, field: str, what: str) -> str:
+    """A pin: the 64-hex sha256 of a file, read lowercase."""
+    if not isinstance(value, str) or not SHA256_PATTERN.fullmatch(value.lower()):
+        raise _fail(
+            path, f"{field} must be the 64-hex sha256 of the {what}, not {value!r}.", field
+        )
+    return value.lower()
+
+
+def _v3_window_bp(value: object, *, path: Path) -> int:
+    """A v3 config's window: a positive integer, as v3 required it."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise _fail(
+            path,
+            f"loci.window_bp must be a positive integer, not {value!r} (a "
+            f"{V3_CONFIG_SCHEMA_VERSION} key; {CONFIG_SCHEMA_VERSION} has none).",
+            "loci.window_bp",
+        )
     return value
 
 
@@ -283,8 +324,8 @@ def load_hipstr_study_config(path: Path) -> HipstrStudyConfig:
     if schema_version not in READABLE_CONFIG_SCHEMA_VERSIONS:
         raise _fail(
             path,
-            f"schema_version must be {CONFIG_SCHEMA_VERSION} (or {V2_CONFIG_SCHEMA_VERSION}, "
-            "read for HipSTR runs over loci built before).",
+            f"schema_version must be {CONFIG_SCHEMA_VERSION} (or {V3_CONFIG_SCHEMA_VERSION} "
+            f"or {V2_CONFIG_SCHEMA_VERSION}, read for HipSTR runs over loci built before).",
             "schema_version",
         )
     top_level_keys = TOP_LEVEL_KEYS_BY_VERSION[schema_version]
@@ -334,31 +375,36 @@ def load_hipstr_study_config(path: Path) -> HipstrStudyConfig:
             f"{list(loci_keys)}.",
             "loci",
         )
+    repeat_catalog_sha256 = None
     if schema_version == V2_CONFIG_SCHEMA_VERSION:
         # Read and checked as v2 read it; nothing uses it any more.
         _relative_directory(loci, "typed_regions_reference_directory", path=path, prefix="loci")
-        window_bp = None
+    elif schema_version == V3_CONFIG_SCHEMA_VERSION:
+        # Read and checked as v3 read it; pvc has no window, so nothing passes it.
+        _v3_window_bp(_get(loci, "window_bp", path=path, prefix="loci"), path=path)
     else:
-        stated = _get(loci, "window_bp", path=path, prefix="loci")
-        try:
-            window_bp = validate_window_bp(stated)
-        except InputValidationError as exc:
-            raise _fail(path, f"loci.window_bp: {exc}", "loci.window_bp") from exc
+        repeat_catalog_sha256 = _sha256_pin(
+            _get(loci, "repeat_catalog_sha256", path=path, prefix="loci"),
+            path=path,
+            field="loci.repeat_catalog_sha256",
+            what=(
+                "repeat catalog type-regions reads (sha256sum of the machine configuration's "
+                "references.<name>.repeat_catalog, else <fasta>.repeats.parquet; its build "
+                "record <catalog>.build.json states it)"
+            ),
+        )
     pop_var_caller = _get(loci, "pop_var_caller", path=path, prefix="loci")
     binary_sha256 = None
     if schema_version != V2_CONFIG_SCHEMA_VERSION:
-        pinned = _get(
-            pop_var_caller, "binary_sha256", path=path, prefix="loci.pop_var_caller"
+        binary_sha256 = _sha256_pin(
+            _get(pop_var_caller, "binary_sha256", path=path, prefix="loci.pop_var_caller"),
+            path=path,
+            field="loci.pop_var_caller.binary_sha256",
+            what=(
+                "binary type-regions is run from (sha256sum <container_binary> inside the "
+                "container)"
+            ),
         )
-        if not isinstance(pinned, str) or not SHA256_PATTERN.fullmatch(pinned.lower()):
-            raise _fail(
-                path,
-                "loci.pop_var_caller.binary_sha256 must be the 64-hex sha256 of the "
-                f"binary type-regions is run from, not {pinned!r} "
-                "(sha256sum <container_binary> inside the container).",
-                "loci.pop_var_caller.binary_sha256",
-            )
-        binary_sha256 = pinned.lower()
     thresholds = _get(loci, "type_regions", path=path, prefix="loci")
     if not isinstance(thresholds, dict) or set(thresholds) != set(TYPE_REGIONS_THRESHOLD_FLAGS):
         present = sorted(thresholds) if isinstance(thresholds, dict) else []
@@ -371,6 +417,12 @@ def load_hipstr_study_config(path: Path) -> HipstrStudyConfig:
     try:
         thresholds = validate_type_regions_thresholds(thresholds)
     except InputValidationError as exc:
+        if exc.code == "TYPE_REGIONS_FLANK_FIXED":
+            raise InputValidationError(
+                f"{path}: loci.type_regions: {exc}",
+                code=exc.code,
+                context={**exc.context, "path": str(path), "field": "loci.type_regions.flank_bp"},
+            ) from exc
         raise _fail(path, f"loci.type_regions: {exc}", "loci.type_regions") from exc
 
     hipstr = _get(raw, "hipstr", path=path, prefix="")
@@ -426,7 +478,7 @@ def load_hipstr_study_config(path: Path) -> HipstrStudyConfig:
             binary_sha256=binary_sha256,
         ),
         type_regions_thresholds={key: thresholds[key] for key in TYPE_REGIONS_THRESHOLD_FLAGS},
-        window_bp=window_bp,
+        repeat_catalog_sha256=repeat_catalog_sha256,
         image=HipstrImage(
             repository=_text(image, "repository", path=path, prefix="hipstr.image"),
             tag=_text(image, "tag", path=path, prefix="hipstr.image"),

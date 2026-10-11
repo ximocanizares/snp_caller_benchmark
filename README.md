@@ -21,7 +21,7 @@ own project and imports this one.
 - **Canonical tables**, versioned and with machine-readable sidecars.
   Dashboards read those tables and nothing else.
 - **SSR genotyping with HipSTR** (`snp_pipeline.hipstr_loci`, `.hipstr`,
-  `.hipstr_matrix`) over the loci `pop_var_caller_exp type-regions` types, from
+  `.hipstr_matrix`) over the loci `pvc type-regions` types, from
   HipSTR's own image pinned by digest, for a locus-by-locus SSR comparison. HipSTR is
   not a SNP caller: it stays out of the caller interface and the SNP tables.
   `config/hipstr_ssr_genotyping.example.yaml` documents every setting.
@@ -160,8 +160,9 @@ rather than guesses; a missing configuration is an error that says what to do.
 
 The configuration has `roots` (`source`, `data`, `results`, which `${source}`,
 `${data}` and `${results}` expand to), `references` (each a `fasta`, optional
-`fai` and `vcfeval_sdf`, and an optional `repeat_catalog` that nothing reads but
-`--check` still requires to exist when declared), `intervals` (region files by
+`fai` and `vcfeval_sdf`, and an optional `repeat_catalog`, the tandem-repeat
+catalog pop_var_caller reads, which the toolkit builds
+([callers.md](docs/callers.md#the-repeat-catalog))), `intervals` (region files by
 name), `datasets` (per-sample files and path `templates`), an optional
 `container` section of what the development container mounts, an optional
 `execution` section, the budget of threads and memory managed caller runs

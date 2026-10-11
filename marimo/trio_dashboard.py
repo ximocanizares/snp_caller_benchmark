@@ -910,8 +910,12 @@ def _(CALLER_LABELS, mo):
     the maximum RSS observed at the telemetry interval recorded for each run.
     CPU percentages can exceed 100% when several cores are active.
 
-    For {CALLER_LABELS["pop_var_caller_no_dust_no_baq"]}, wall time includes pileup,
-    variant calling, and the Rust release compilation performed by its wrapper.
+    For pop_var_caller, wall time includes the walk (generate-psps), the fit
+    (estimate-parameters, unless the run called with defaults or a parameters
+    file) and the call (call-from-psps); each stage's own time is in its
+    run_metadata.json, under caller_stages. Runs made before 2026-10-11, such as
+    {CALLER_LABELS["pop_var_caller_no_dust_no_baq"]}, also include the Rust
+    release compilation their wrapper performed.
     """)
     return
 

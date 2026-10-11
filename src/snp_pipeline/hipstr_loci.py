@@ -5,23 +5,29 @@ they are asked about the same loci. So the loci are not taken from a HipSTR
 reference panel: they are the `ssr_locus` rows of `type-regions`, run over each
 sample's loci regions, and converted to HipSTR's region format.
 
-`type-regions` is a subcommand of pop_var_caller's experimental second binary,
-`pop_var_caller_exp` (the main binary no longer has it). It reads no repeat
-catalog: it scans the reference itself, so it is handed the FASTA, whose `.fai`
-must already sit beside it. Its defaults are swept and move every few weeks,
-so nothing is left to them:
+`type-regions` is a subcommand of pop_var_caller's binary, `pvc`. It scans
+nothing: it reads the reference's tandem-repeat catalog (built once by `pvc
+repeat-catalog`, see `snp_pipeline.repeat_catalog`) and types the regions from
+it. It takes no `--catalog`: it reads `<reference>.repeats.parquet` beside the
+reference it is given. So it is given the *reference view* of the catalog the
+machine configuration names -- the FASTA itself when the catalog sits beside
+it, otherwise the link to the FASTA (with its `.fai`) the catalog build leaves
+beside the catalog. Its thresholds' defaults move, and the catalog decides
+which repeats are found at all, so nothing is left to either:
 
-* **pinned:** the binary, by the sha256 the run config states -- refused
-  before anything is typed if the file differs, and refused before a sample's
-  loci are published if it changed while the build ran;
+* **pinned:** the binary and the catalog, by the sha256s the run config
+  states -- refused before anything is typed if a file differs, and refused
+  before a sample's loci are published if it changed while the build ran;
 * **refused:** a file whose header states a threshold other than the run
-  config's (compared as numbers), echoes another window than the one passed,
-  states a knob the build does not pin (a new knob comes with its own
-  default), or does not say it was written by `type-regions`;
+  config's (compared as numbers), states a knob the build does not pin (a new
+  knob comes with its own default; a `window_bp`, from the retired
+  experimental binary, is one), or does not say it was written by
+  `type-regions`;
 * **recorded:** the binary's paths and sha256 inside and outside the
-  container, its --version, the checkout's commit and dirtiness, the header,
-  the tool's own counts, and the reference's own digests -- its file names no
-  reference digest by design.
+  container, its --version, the checkout's commit and dirtiness, the catalog
+  (path, size, sha256, its build record) and the view type-regions read it
+  through, the header, the tool's own counts, and the reference's own digests
+  -- its file names no reference digest and no catalog by design.
 
 Two coordinate systems meet here, and the conversion lives in exactly one
 function (`hipstr_locus_from_typed_region`):
@@ -84,23 +90,42 @@ from snp_pipeline.dev_container import (
     require_workspace_mount,
 )
 from snp_pipeline.errors import CallerExecutionError, InputValidationError, PipelineError
-from snp_pipeline.pop_var_caller_cli import require_subcommands
+from snp_pipeline.pop_var_caller_cli import (
+    REQUIRED_SUBCOMMANDS,
+    TYPE_REGIONS_WORKFLOW,
+    require_subcommands,
+)
 from snp_pipeline.project_config import (
     POP_VAR_CALLER_REPO_CONTAINER_PATH,
     Reference,
     load_machine_config,
     same_file,
 )
+from snp_pipeline.repeat_catalog import (
+    catalog_identity,
+    catalog_path,
+    reference_view_path,
+    require_reference_view,
+)
 
 # v2: the straddles_bed_boundary exclusion, bed_coverage and reference_check.
-# v3: typed by `pop_var_caller_exp type-regions` from the FASTA alone: no
-# repeat_catalog provenance, the pinned binary sha256, the window it ran with,
-# the loci regions' source, and the reference's per-contig digests.
+# v3: typed by the retired experimental binary's type-regions from the FASTA
+# alone: no repeat_catalog provenance, the pinned binary sha256, the window it
+# ran with, the loci regions' source, and the reference's per-contig digests.
+# v4: typed by `pvc type-regions` from the repeat catalog: no window;
+# provenance.repeat_catalog (the catalog's path, size, sha256 and pin, its
+# build record, and the reference view type-regions was handed), and
+# type_regions.scan_thresholds, saying what the echoed scan_* knobs are.
 V2_LOCI_SCHEMA_VERSION = "hipstr-loci-v2"
-LOCI_SCHEMA_VERSION = "hipstr-loci-v3"
-# Every loci manifest a reader accepts: v2 manifests, built before v3, keep the
-# keys every reader reads.
-READABLE_LOCI_SCHEMA_VERSIONS = (V2_LOCI_SCHEMA_VERSION, LOCI_SCHEMA_VERSION)
+V3_LOCI_SCHEMA_VERSION = "hipstr-loci-v3"
+LOCI_SCHEMA_VERSION = "hipstr-loci-v4"
+# Every loci manifest a reader accepts: v2 and v3 manifests, built before v4,
+# keep the keys every reader reads.
+READABLE_LOCI_SCHEMA_VERSIONS = (
+    V2_LOCI_SCHEMA_VERSION,
+    V3_LOCI_SCHEMA_VERSION,
+    LOCI_SCHEMA_VERSION,
+)
 
 # The column header `type-regions` writes (src/cli/typed_regions.rs COLUMNS).
 TYPED_REGIONS_COLUMNS = (
@@ -173,10 +198,10 @@ HIPSTR_REGION_COLUMNS = ("chrom", "start", "end", "period", "num_copies", "name"
 HIPSTR_LOCUS_NAME_FORMAT = "{chrom}:{start}-{end}:{motif}"
 
 TYPE_REGIONS_SUBCOMMAND = "type-regions"
-# The `## tool:` header line type-regions writes is "<binary name> type-regions"
-# (src/cli/typed_regions.rs): `pop_var_caller_exp type-regions` today. Only the
-# subcommand is checked; the binary is identified by its pinned sha256, so a
-# versioned copy of it is the same binary.
+# The `## tool:` header line type-regions writes (src/cli/typed_regions.rs
+# write_header): `pvc type-regions` today. Only the subcommand is checked; the
+# binary is identified by its pinned sha256, so a versioned copy of it, which
+# might write its own name, is the same binary.
 TYPE_REGIONS_TOOL_HEADER_KEY = "tool"
 TYPE_REGIONS_TOOL_SUFFIX = f" {TYPE_REGIONS_SUBCOMMAND}"
 
@@ -195,6 +220,20 @@ TYPE_REGIONS_THRESHOLD_FLAGS = {
     "scan_mismatch_penalty": "--scan-mismatch-penalty",
     "scan_min_copies": "--scan-min-copies",
 }
+# pvc type-regions reads the repeat catalog, whose tracts all have at least
+# 15 bp of flank on each side (CATALOG_MIN_FLANK_BP, src/repeat_catalog/
+# criteria.rs): it asks the catalog with that floor whatever --flank-bp says.
+# --flank-bp sets only the bundle radius -- how close two tracts must be to be
+# typed as one ssr_bundle -- and type-regions echoes it in its header as
+# flank_bp. A loci manifest recording another value would read as a flank
+# floor that was not applied, so any other value is refused.
+TYPE_REGIONS_CATALOG_FLANK_BP = 15
+TYPE_REGIONS_FLANK_NOTE = (
+    "flank_bp is type-regions' --flank-bp, which sets only the bundle radius (tracts "
+    "closer than it are typed as one ssr_bundle); every tract's flank floor is the "
+    "catalog's own 15 bp (pvc src/repeat_catalog/criteria.rs CATALOG_MIN_FLANK_BP), "
+    "whatever --flank-bp says, so flank_bp is pinned at 15"
+)
 # How each threshold is typed and compared: integers as integers, the purity
 # as the f32 type-regions holds it, the copy floors as six integers.
 INTEGER_THRESHOLDS = (
@@ -212,21 +251,23 @@ COPY_FLOORS_THRESHOLD = "min_copies"
 # One floor per period 1..6, comma-separated with no spaces, as type-regions
 # parses it and writes it back.
 COPY_FLOORS_PATTERN = re.compile(r"^\d+(,\d+){5}$")
-# Not a threshold: the window core type-regions holds in memory. Documented
-# ("a memory knob only; it must not change the output") not to change the
-# file, so it is stated and passed, its echo in the header checked, and never
-# compared with the output.
-WINDOW_BP_KEY = "window_bp"
-WINDOW_BP_FLAG = "--window-bp"
-WINDOW_BP_CHECK = (
-    "echo checked: the header must state the window passed. Not compared with the "
-    "output: a memory knob, documented by type-regions not to change it"
+# The scanner's three knobs. pvc type-regions still takes them and echoes them
+# in its header, but reads the catalog instead of scanning: which tracts are
+# detected was decided by the catalog's own scan (pvc repeat-catalog's
+# --match-reward, --mismatch-penalty and --min-copies), so the catalog's pin
+# is what fixes detection. They are pinned and compared all the same, so the
+# header is checked whole.
+SCAN_THRESHOLDS_NOTE = (
+    "scan_match_reward, scan_mismatch_penalty and scan_min_copies are passed and "
+    "echoed in the header, but pvc type-regions reads the repeat catalog instead of "
+    "scanning: the catalog's own scan decided which tracts were detected, so "
+    "provenance.repeat_catalog (its sha256, pinned) is what fixes detection"
 )
 # Every `##` key a type-regions header may state: what it is, and every knob
-# the build pins. Any other is a knob the build does not pin, so it is refused.
+# the build pins. Any other is a knob the build does not pin, so it is refused
+# -- the retired experimental binary's window_bp among them.
 TYPED_REGIONS_HEADER_KEYS = frozenset(
-    {TYPE_REGIONS_TOOL_HEADER_KEY, "version", "reference", WINDOW_BP_KEY}
-    | set(TYPE_REGIONS_THRESHOLD_FLAGS)
+    {TYPE_REGIONS_TOOL_HEADER_KEY, "version", "reference"} | set(TYPE_REGIONS_THRESHOLD_FLAGS)
 )
 
 # type-regions stderr summary counters, keyed by the kind whose rows they count.
@@ -770,19 +811,18 @@ def validate_type_regions_thresholds(thresholds: Mapping[str, object]) -> dict[s
                 threshold=key,
             )
         validated[key] = value
-    return validated
-
-
-def validate_window_bp(window_bp: object) -> int:
-    """The window passed as --window-bp: a positive integer, never the default."""
-    if isinstance(window_bp, bool) or not isinstance(window_bp, int) or window_bp < 1:
+    if validated["flank_bp"] != TYPE_REGIONS_CATALOG_FLANK_BP:
         raise InputValidationError(
-            f"type-regions window_bp must be a positive integer, got {window_bp!r}. It is "
-            "stated rather than left to the binary's default, whose value moves.",
-            code="TYPE_REGIONS_WINDOW_BP_INVALID",
-            context={"window_bp": repr(window_bp)},
+            f"type-regions threshold flank_bp is {validated['flank_bp']}; it must be "
+            f"{TYPE_REGIONS_CATALOG_FLANK_BP}. pvc type-regions reads every tract from the repeat "
+            f"catalog with its fixed {TYPE_REGIONS_CATALOG_FLANK_BP} bp flank floor (src/"
+            "repeat_catalog/criteria.rs CATALOG_MIN_FLANK_BP); --flank-bp moves only the "
+            "bundle radius, so any other value would be recorded as a flank floor that was "
+            "not applied.",
+            code="TYPE_REGIONS_FLANK_FIXED",
+            context={"threshold": "flank_bp", "value": validated["flank_bp"]},
         )
-    return window_bp
+    return validated
 
 
 def _float32(value: float) -> float:
@@ -811,30 +851,28 @@ def _threshold_matches(key: str, requested: object, recorded: str | None) -> boo
 def build_type_regions_command(
     *,
     binary: str,
-    reference_fasta: Path,
+    reference: Path,
     regions_bed: Path,
     output: Path,
     thresholds: Mapping[str, object],
-    window_bp: int,
 ) -> list[str]:
-    """`<binary> type-regions` with the window and every threshold stated.
+    """`<binary> type-regions` with every threshold stated.
 
-    The FASTA is passed as it is: type-regions reads no catalog. It proves the
-    FASTA against its `.fai` on every run; --trust-reference-index, which
-    skips that, is never passed.
+    ``reference`` is the reference view: the path beside which the catalog
+    is, since type-regions takes no --catalog and reads
+    `<reference>.repeats.parquet`. It proves the FASTA against `<reference>.fai`
+    on every run; --trust-reference-index, which skips that, is never passed.
     """
     validated = validate_type_regions_thresholds(thresholds)
     command = [
         binary,
         TYPE_REGIONS_SUBCOMMAND,
         "--reference",
-        str(reference_fasta),
+        str(reference),
         "--regions",
         str(regions_bed),
         "--output",
         str(output),
-        WINDOW_BP_FLAG,
-        str(validate_window_bp(window_bp)),
     ]
     for key, flag in TYPE_REGIONS_THRESHOLD_FLAGS.items():
         command.extend([flag, str(validated[key])])
@@ -868,18 +906,6 @@ def verify_typed_regions_header_keys(table: TypedRegionsTable) -> None:
             "the loci; pin it in the toolkit and the run config before building.",
             code="TYPED_REGIONS_HEADER_KEY_UNKNOWN",
             context={"path": table.source, "unknown": unknown},
-        )
-
-
-def verify_typed_regions_window(table: TypedRegionsTable, *, window_bp: int) -> None:
-    """The header must echo the window passed: the command and the file agree."""
-    recorded = table.header.get(WINDOW_BP_KEY)
-    if recorded != str(window_bp):
-        raise InputValidationError(
-            f"{table.source} says it ran with window_bp {recorded!r}; the build passed "
-            f"{window_bp}. The file is not the output of the command that was run.",
-            code="TYPED_REGIONS_WINDOW_BP_MISMATCH",
-            context={"path": table.source, "recorded": recorded, "passed": window_bp},
         )
 
 
@@ -1156,7 +1182,7 @@ def build_loci_manifest(
     type_regions_command: Sequence[str],
     executed_command: Sequence[str],
     type_regions_summary: Mapping[str, object],
-    window_bp: int,
+    repeat_catalog: Mapping[str, object],
     loci_regions: Mapping[str, str],
     hipstr_max_str_len: int,
     files: Mapping[str, object],
@@ -1164,7 +1190,11 @@ def build_loci_manifest(
     bed_coverage: Mapping[str, object],
     reference_check: Mapping[str, object],
 ) -> dict[str, object]:
-    """What was typed, what was kept, what was not and why, and from what."""
+    """What was typed, what was kept, what was not and why, and from what.
+
+    ``repeat_catalog`` is the catalog type-regions read and the view it read
+    it through; it is recorded under ``provenance.repeat_catalog``.
+    """
     return {
         "schema_version": LOCI_SCHEMA_VERSION,
         "sample_id": sample_id,
@@ -1202,14 +1232,15 @@ def build_loci_manifest(
             "executed_command": list(executed_command),
             "tool": table.header.get(TYPE_REGIONS_TOOL_HEADER_KEY),
             "thresholds": dict(thresholds),
-            "window_bp": {"value": window_bp, "checked": WINDOW_BP_CHECK},
+            "scan_thresholds": SCAN_THRESHOLDS_NOTE,
+            "flank_bp": TYPE_REGIONS_FLANK_NOTE,
             "header": dict(table.header),
             "summary": dict(type_regions_summary),
         },
         "bed_coverage": dict(bed_coverage),
         "reference_check": dict(reference_check),
         "files": dict(files),
-        "provenance": dict(provenance),
+        "provenance": {**provenance, "repeat_catalog": dict(repeat_catalog)},
     }
 
 
@@ -1240,6 +1271,10 @@ class SampleLociPlan:
 class LociBuildPlan:
     reference_fasta: Path
     reference_fai: Path
+    # The catalog type-regions reads, and the reference it is handed so that
+    # it finds it: the FASTA itself, or the link to it beside the catalog.
+    repeat_catalog: Path
+    reference_view: Path
     samples: tuple[SampleLociPlan, ...]
 
 
@@ -1271,51 +1306,65 @@ def workspace_relative(path: Path, workspace: Path) -> Path:
         ) from None
 
 
-def require_reference_index(reference: Reference) -> Path:
-    """The `.fai` type-regions reads must already sit beside the FASTA.
+def require_reference_index(reference: Reference, *, view: Path) -> Path:
+    """The `.fai` type-regions reads must already exist, and be the declared one.
 
-    type-regions reads `<fasta>.fai`, and writes one when there is none. The
-    reference is read-only source data, so a missing index is refused here
-    rather than written there; and an index the machine declares elsewhere is
-    not the one type-regions would read.
+    type-regions reads `<reference it is given>.fai`, and writes one when
+    there is none. The reference is read-only source data, so a missing index
+    is refused here rather than written. Handed the FASTA itself (the catalog
+    sits beside it), it reads `<fasta>.fai`, so an index the machine declares
+    elsewhere is not the one it would read; handed the view beside a catalog
+    kept elsewhere, it reads the view's `.fai`, which the catalog build links
+    to the declared index (`repeat_catalog.require_reference_view` checks it).
     """
-    sibling = Path(f"{reference.fasta}.fai")
-    if not same_file(reference.fai, sibling):
+    if not Path(reference.fai).is_file():
         raise InputValidationError(
-            f"Reference {reference.name} declares its index at {reference.fai}, but "
-            f"type-regions reads {sibling}, beside the FASTA, and nothing else. Index the "
-            f"FASTA where it is (samtools faidx {reference.fasta}) and drop the fai key, "
-            "or point fasta at a copy beside that index.",
+            f"{reference.fasta} has no index {reference.fai}. type-regions would write "
+            "one, and source data is read-only: index it first "
+            f"(samtools faidx {reference.fasta}), as the study's input preparation does.",
+            code="HIPSTR_LOCI_REFERENCE_INDEX_MISSING",
+            context={"reference": reference.name, "fai": str(reference.fai)},
+        )
+    sibling = Path(f"{reference.fasta}.fai")
+    if Path(view) == Path(reference.fasta) and not same_file(reference.fai, sibling):
+        raise InputValidationError(
+            f"Reference {reference.name} declares its index at {reference.fai}, but its "
+            f"repeat catalog sits beside the FASTA, so type-regions is handed the FASTA "
+            f"and reads {sibling} and nothing else. Index the FASTA where it is (samtools "
+            f"faidx {reference.fasta}) and drop the fai key, or declare a repeat_catalog "
+            "away from the FASTA, whose reference view links the declared index.",
             code="HIPSTR_LOCI_REFERENCE_INDEX_NOT_BESIDE_FASTA",
             context={"reference": reference.name, "fai": str(reference.fai)},
         )
-    if not sibling.is_file():
-        raise InputValidationError(
-            f"{reference.fasta} has no index {sibling}. type-regions would write one "
-            "beside the FASTA, and source data is read-only: index it first "
-            f"(samtools faidx {reference.fasta}), as the study's input preparation does.",
-            code="HIPSTR_LOCI_REFERENCE_INDEX_MISSING",
-            context={"reference": reference.name, "fai": str(sibling)},
-        )
-    return sibling
+    return Path(reference.fai)
 
 
 def plan_loci_build(config, machine, *, workspace: Path) -> LociBuildPlan:
     """Every path of the build, from the machine's layout and the study's names."""
+    # Imported here, not at the top: hipstr_config imports this module.
+    from snp_pipeline.hipstr_config import CONFIG_SCHEMA_VERSION
+
     if not config.describes_loci_build:
         raise InputValidationError(
-            f"{config.path} is {config.schema_version}, which describes the catalog-based "
-            "build of the main binary's type-regions. The loci build needs a config that "
-            "names the loci regions (loci_regions), pins the experimental binary "
-            "(loci.pop_var_caller.binary_sha256) and states loci.window_bp, as "
-            "hipstr-ssr-genotyping-config-v3 does. Copy those keys from the toolkit's "
-            "config/hipstr_ssr_genotyping.example.yaml.",
+            f"{config.path} is {config.schema_version}, which describes an older build of "
+            "the loci (the retired experimental binary's type-regions, or before it the "
+            f"main binary's of its time). The loci build needs {CONFIG_SCHEMA_VERSION}: "
+            "schema_version, loci.pop_var_caller.container_binary naming pvc "
+            "(/opt/pop_var_caller/target/release/pvc) and its loci.pop_var_caller."
+            "binary_sha256, loci.repeat_catalog_sha256 pinning the reference's repeat "
+            "catalog, and no loci.window_bp (pvc has no window). Copy those keys from the "
+            "toolkit's config/hipstr_ssr_genotyping.example.yaml.",
             code="HIPSTR_LOCI_CONFIG_OUTDATED",
             context={"path": str(config.path), "schema_version": config.schema_version},
         )
     dataset = machine.dataset(config.dataset)
     reference = machine.reference(dataset.reference)
-    reference_fai = require_reference_index(reference)
+    catalog = catalog_path(reference.fasta, reference.repeat_catalog)
+    view = reference_view_path(catalog, reference.fasta)
+    reference_fai = require_reference_index(reference, view=view)
+    view = require_reference_view(
+        catalog, fasta=reference.fasta, fai=reference_fai, reference_name=reference.name
+    )
     samples: list[SampleLociPlan] = []
     for sample_id in config.samples:
         regions_bed = config.loci_regions.bed(machine, dataset=config.dataset, sample_id=sample_id)
@@ -1323,11 +1372,10 @@ def plan_loci_build(config, machine, *, workspace: Path) -> LociBuildPlan:
         staging = {key: staging_path(paths[key]) for key in STAGED_ARTIFACTS}
         command = build_type_regions_command(
             binary=config.pop_var_caller.container_binary,
-            reference_fasta=workspace_relative(reference.fasta, workspace),
+            reference=workspace_relative(view, workspace),
             regions_bed=workspace_relative(regions_bed, workspace),
             output=workspace_relative(staging["typed_regions_tsv"], workspace),
             thresholds=config.type_regions_thresholds,
-            window_bp=config.window_bp,
         )
         samples.append(
             SampleLociPlan(
@@ -1345,6 +1393,8 @@ def plan_loci_build(config, machine, *, workspace: Path) -> LociBuildPlan:
     return LociBuildPlan(
         reference_fasta=reference.fasta,
         reference_fai=reference_fai,
+        repeat_catalog=catalog,
+        reference_view=view,
         samples=tuple(samples),
     )
 
@@ -1519,9 +1569,9 @@ def require_pinned_binary(found: str, *, pinned: str, binary: str) -> None:
         raise InputValidationError(
             f"{binary} has sha256 {found}; the run config pins "
             f"loci.pop_var_caller.binary_sha256 {pinned}. It is another build of "
-            "pop_var_caller_exp, whose defaults and typing may differ. Pin this one in the "
-            "run config if it is meant (a new pin is a new experiment), or restore the "
-            "pinned build. Nothing was typed.",
+            "pvc, whose defaults and typing may differ. Pin this one in the run config if "
+            "it is meant (a new pin is a new experiment), or restore the pinned build. "
+            "Nothing was typed.",
             code="TYPE_REGIONS_BINARY_NOT_PINNED",
             context={"binary": binary, "sha256": found, "pinned": pinned},
         )
@@ -1538,6 +1588,59 @@ def require_unchanged_binary(host_binary: Path, *, pinned: str) -> None:
             code="TYPE_REGIONS_BINARY_CHANGED_DURING_BUILD",
             context={"binary": str(host_binary), "sha256": found, "pinned": pinned},
         )
+
+
+def require_pinned_catalog(found: str, *, pinned: str, catalog: Path) -> None:
+    """The catalog type-regions will read must be the one the run config pins."""
+    if found != pinned:
+        raise InputValidationError(
+            f"The repeat catalog {catalog} has sha256 {found}; the run config pins "
+            f"loci.repeat_catalog_sha256 {pinned}. type-regions reads the catalog, not the "
+            "FASTA, so another catalog finds other repeats and types other loci. Pin this "
+            "one in the run config if it is meant (a new pin is a new experiment), or "
+            "restore the pinned catalog. Nothing was typed.",
+            code="TYPE_REGIONS_CATALOG_NOT_PINNED",
+            context={"catalog": str(catalog), "sha256": found, "pinned": pinned},
+        )
+
+
+def require_unchanged_catalog(catalog: Path, *, pinned: str) -> None:
+    """The catalog must still be the pinned one once a sample has been typed."""
+    found = sha256_of(catalog) if Path(catalog).is_file() else "<missing>"
+    if found != pinned:
+        raise InputValidationError(
+            f"The repeat catalog {catalog} changed while the loci build ran (sha256 "
+            f"{found}, pinned {pinned}): it was rebuilt. This sample's loci were not "
+            "published; rerun the build once the catalog is the pinned one.",
+            code="TYPE_REGIONS_CATALOG_CHANGED_DURING_BUILD",
+            context={"catalog": str(catalog), "sha256": found, "pinned": pinned},
+        )
+
+
+def catalog_provenance(plan: LociBuildPlan, *, pinned: str) -> dict[str, object]:
+    """The catalog the loci are typed from, measured once, and checked against its pin.
+
+    Its identity (path, size, sha256, build record) and the reference view
+    type-regions is handed: the FASTA itself, or the link to it beside the
+    catalog, with the `.fai` beside the view that type-regions reads.
+    """
+    identity = catalog_identity(plan.repeat_catalog)
+    require_pinned_catalog(
+        str(identity["sha256"]), pinned=pinned, catalog=plan.repeat_catalog
+    )
+    return {
+        **identity,
+        "sha256_pinned": pinned,
+        "reference_view": {
+            "path": str(plan.reference_view),
+            "is_the_fasta": Path(plan.reference_view) == Path(plan.reference_fasta),
+            "fai": f"{plan.reference_view}.fai",
+        },
+        "read_by": (
+            "pvc type-regions, which takes no --catalog and reads "
+            "<--reference>.repeats.parquet: it was handed reference_view.path"
+        ),
+    }
 
 
 def _run(command: Sequence[str], *, what: str, timeout: float | None = 120) -> str:
@@ -1581,11 +1684,13 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(
         description=(
-            "Build each sample's HipSTR loci from the ssr_locus rows of "
-            "`pop_var_caller_exp type-regions` (the binary the run config's "
-            "loci.pop_var_caller.container_binary names) over its loci regions. Run from "
-            "the study root on the host; type-regions itself runs in the development "
-            "container."
+            "Build each sample's HipSTR loci from the ssr_locus rows of `pvc type-regions` "
+            "(the binary the run config's loci.pop_var_caller.container_binary names) over "
+            "its loci regions, typed from the reference's repeat catalog (the machine "
+            "configuration's references.<name>.repeat_catalog, else "
+            "<fasta>.repeats.parquet; build it with python -m snp_pipeline.repeat_catalog "
+            "build). Run from the study root on the host; type-regions itself runs in the "
+            "development container."
         )
     )
     parser.add_argument("--run-config", required=True, type=Path)
@@ -1695,7 +1800,7 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 what=f"ask {settings.container_binary} its subcommands",
             ),
-            (TYPE_REGIONS_SUBCOMMAND,),
+            REQUIRED_SUBCOMMANDS[TYPE_REGIONS_WORKFLOW],
             workflow=f"The HipSTR loci build ({settings.container_binary})",
             code="HIPSTR_LOCI_CALLER_CLI_UNSUPPORTED",
         )
@@ -1718,6 +1823,13 @@ def main(argv: list[str] | None = None) -> int:
             f"{settings.container_binary} ({version}, sha256 {binary_sha256}) from "
             f"{repository} at {pop_var_caller['commit']} "
             f"(clean={pop_var_caller['tracked_files_clean']})",
+            flush=True,
+        )
+        print(f"Hashing the repeat catalog {plan.repeat_catalog} ...", flush=True)
+        repeat_catalog = catalog_provenance(plan, pinned=config.repeat_catalog_sha256)
+        print(
+            f"{plan.repeat_catalog} (sha256 {repeat_catalog['sha256']}), read by "
+            f"type-regions through {plan.reference_view}",
             flush=True,
         )
 
@@ -1752,7 +1864,9 @@ def main(argv: list[str] | None = None) -> int:
             },
         }
 
-        reference = IndexedFasta(plan.reference_fasta)
+        # Through the view, as type-regions read it: its .fai is the declared
+        # index, which need not sit beside the FASTA.
+        reference = IndexedFasta(plan.reference_view)
         for sample in plan.samples:
             if sample.sample_id not in selected:
                 continue
@@ -1764,6 +1878,8 @@ def main(argv: list[str] | None = None) -> int:
                 force=args.force,
                 reference=reference,
                 host_binary=host_binary,
+                repeat_catalog=repeat_catalog,
+                repeat_catalog_path=plan.repeat_catalog,
                 provenance={
                     **shared_provenance,
                     "run_config": {
@@ -1787,13 +1903,15 @@ def _build_sample_loci(
     force: bool,
     reference: IndexedFasta,
     host_binary: Path,
+    repeat_catalog: Mapping[str, object],
+    repeat_catalog_path: Path,
     provenance: Mapping[str, object],
 ) -> None:
     """One sample's loci: staged, checked, and published only if every check passes.
 
-    The binary is hashed again after its run, before anything is published: a
-    rebuild of the checkout while the build ran would make these loci another
-    binary's.
+    The binary and the catalog are hashed again after the run, before anything
+    is published: a rebuild of either while the build ran would make these
+    loci another binary's, or another catalog's.
     """
     staging = sample.staging
     finals = {
@@ -1826,7 +1944,6 @@ def _build_sample_loci(
         table = parse_typed_regions(typed_text, source=str(sample.typed_regions_tsv))
         verify_typed_regions_tool(table)
         verify_typed_regions_header_keys(table)
-        verify_typed_regions_window(table, window_bp=config.window_bp)
         verify_typed_regions_thresholds(table, config.type_regions_thresholds)
         max_str_len = int(config.hipstr_params["max_str_len"])
         bed_text = sample.regions_bed.read_text(encoding="utf-8")
@@ -1846,7 +1963,7 @@ def _build_sample_loci(
             type_regions_command=sample.command,
             executed_command=executed,
             type_regions_summary=summary,
-            window_bp=config.window_bp,
+            repeat_catalog=repeat_catalog,
             loci_regions=config.loci_regions.as_record(),
             hipstr_max_str_len=max_str_len,
             bed_coverage=coverage,
@@ -1886,6 +2003,7 @@ def _build_sample_loci(
         # The manifest last: it describes the files published before it.
         publish[staging["loci_manifest"]] = finals["loci_manifest"]
         require_unchanged_binary(host_binary, pinned=settings.binary_sha256)
+        require_unchanged_catalog(repeat_catalog_path, pinned=config.repeat_catalog_sha256)
     except BaseException:
         discard_staged(staging.values())
         raise

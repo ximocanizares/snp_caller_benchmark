@@ -22,7 +22,7 @@ container. It mounts:
 | --- | --- | --- |
 | the study (`SNP_PIPELINE_WORKSPACE_ROOT`) | `/workspace` | callers are handed `/workspace/<path>` for every input a manifest names |
 | this toolkit | `/snp_caller_benchmark` (`/` + the toolkit directory's name) | the study's lock names the toolkit as `../snp_caller_benchmark`, which must resolve from `/workspace` |
-| `container.pop_var_caller_repo` | `/opt/pop_var_caller` | the pop_var_caller checkout `cargo run` builds and runs |
+| `container.pop_var_caller_repo` | `/opt/pop_var_caller` | the pop_var_caller checkout whose `target/release/pvc` the callers run |
 | each `container.data_mounts.<name>.root` | the same path, read-only | data disks the study's paths point into |
 | each `container.data_mounts.<name>.writable` entry | the same path, read-write | outputs carved out of a data disk; created on `up` |
 
@@ -104,9 +104,19 @@ are refused, naming the `container` key that replaced each.
 
 ## pop_var_caller in the container
 
-The checkout at `/opt/pop_var_caller` is built with `cargo run
---release` the first time it is used and again whenever its source changes, so
-the first run after `up` or after a checkout change compiles first. The commit
-each run records as `caller_version` is the commit of the checkout the
-container mounts, as podman reports it; `SNP_PIPELINE_POP_VAR_CALLER_REPO`, if
-set, must name that same checkout.
+Every pop_var_caller workflow runs `pvc`, the binary built in the checkout at
+`/opt/pop_var_caller` (`target/release/pvc`), as it is: nothing builds it on
+the way, and a checkout without it, or with a build of an older command line,
+is refused before anything runs. Build it after changing the checkout, inside
+the container, which has the toolchain:
+
+```bash
+podman exec snp-pipeline-dev bash -lc 'cd /opt/pop_var_caller && cargo build --release'
+```
+
+Each run records the binary by its sha256 and `--version`, and as
+`caller_version` the commit of the checkout the container mounts, as podman
+reports it, with whether its tracked files differ from it;
+`SNP_PIPELINE_POP_VAR_CALLER_REPO`, if set, must name that same checkout. Do
+not rebuild while a run uses the binary: the run fails when it sees the
+binary changed.

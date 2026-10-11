@@ -4,9 +4,10 @@ Inputs, all named by a run config (``config/ssr_benchmark.example.yaml``) and
 resolved through the machine's own configuration:
 
 * the loci: per sample, the typed-regions partition of its loci regions by
-  ``pop_var_caller_exp type-regions``, the HipSTR region file built from its
-  ``ssr_locus`` rows and the loci manifest pinning both
-  (``snp_pipeline.hipstr_loci``; ``hipstr-loci-v2`` and ``-v3`` manifests);
+  ``pvc type-regions`` (from the reference's repeat catalog), the HipSTR region
+  file built from its ``ssr_locus`` rows and the loci manifest pinning both
+  (``snp_pipeline.hipstr_loci``; ``hipstr-loci-v4`` manifests, and the v2 and
+  v3 manifests of loci built before);
 * the truth: each sample's small-variant truth VCF;
 * per (sample, coverage, seed): HipSTR's run and the small-variant callers'
   runs, where the study's results layout puts them -- the layout the run
@@ -103,6 +104,7 @@ from snp_pipeline.hipstr_loci import (
     SSR_LOCUS,
     TYPED_REGION_KINDS,
     V2_LOCI_SCHEMA_VERSION,
+    V3_LOCI_SCHEMA_VERSION,
     IndexedFasta,
     parse_hipstr_regions,
     parse_typed_regions,
@@ -1195,18 +1197,33 @@ def _loci_provenance(
     }
     type_regions = manifest.get("type_regions") or {}
     header = type_regions.get("header") or {}  # type: ignore[union-attr]
-    # Both versions record the header type-regions wrote, and so its tool.
+    # Every version records the header type-regions wrote, and so its tool.
     record["type_regions_tool"] = header.get("tool")
-    if manifest.get("schema_version") == V2_LOCI_SCHEMA_VERSION:
-        # Built by the main binary's type-regions, which read a repeat catalog.
+    schema_version = manifest.get("schema_version")
+    if schema_version == V2_LOCI_SCHEMA_VERSION:
+        # Built by the main binary's type-regions of its time, which read a
+        # repeat catalog.
         record["repeat_catalog"] = {"path": catalog.get("path"), "sha256": catalog.get("sha256")}
         return record
-    window = type_regions.get("window_bp") or {}  # type: ignore[union-attr]
     record.update(
-        type_regions_window_bp=window.get("value"),
         pop_var_caller_binary=pop_var_caller.get("binary_container_path"),
         pop_var_caller_version=pop_var_caller.get("version"),
     )
+    if schema_version == V3_LOCI_SCHEMA_VERSION:
+        # Built by the retired experimental binary, which scanned the FASTA
+        # itself, in windows: no catalog.
+        window = type_regions.get("window_bp") or {}  # type: ignore[union-attr]
+        record["type_regions_window_bp"] = window.get("value")
+        return record
+    # v4: pvc type-regions, from the repeat catalog it read through the
+    # reference view it was handed.
+    view = catalog.get("reference_view") or {}  # type: ignore[union-attr]
+    record["repeat_catalog"] = {
+        "path": catalog.get("path"),
+        "sha256": catalog.get("sha256"),
+        "size_bytes": catalog.get("size_bytes"),
+        "reference_view": view.get("path"),
+    }
     return record
 
 

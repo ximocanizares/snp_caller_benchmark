@@ -89,7 +89,6 @@ INPUT_PATH_KEYS = (
     "truth_vcf",
     "truth_vcf_tbi",
     "confident_bed",
-    "parameters_file",
 )
 WORKSPACE = "/workspace"
 RUN_CALLER_MODULE = "snp_pipeline.run_caller"
@@ -371,6 +370,19 @@ def validate_run(run: PlannedRun, project_root: Path) -> None:
     elif run.caller == "deepvariant":
         if not _manifest_value(manifest, "params.model_type"):
             fail(f"{run.manifest} names no params.model_type; DeepVariant requires one")
+    elif run.caller == "pop_var_caller":
+        if not inputs.get("repeat_catalog"):
+            fail(
+                f"{run.manifest} names no repeat_catalog; pop_var_caller requires one (build it "
+                "with: uv run python -m snp_pipeline.repeat_catalog --reference <name>)"
+            )
+        # A parameters file is named in params, not inputs: fit and defaults
+        # name none.
+        parameters = _manifest_value(manifest, "params.parameters")
+        if parameters not in (None, "", "fit", "defaults") and not (
+            project_root / str(parameters)
+        ).exists():
+            fail(f"params.parameters does not exist: {parameters}")
 
 
 def run_succeeded(output_dir: Path) -> bool:

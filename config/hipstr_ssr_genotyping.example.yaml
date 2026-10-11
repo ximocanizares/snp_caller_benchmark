@@ -1,4 +1,4 @@
-# HipSTR SSR genotyping over the SSR loci of pop_var_caller_exp type-regions.
+# HipSTR SSR genotyping over the SSR loci of pvc type-regions.
 #
 # Example only. A study copies this into its own config/ and pins the values
 # that define its experiment. No path to data appears here: samples, BEDs,
@@ -10,7 +10,7 @@
 #   build the loci:  python -m snp_pipeline.hipstr_loci --run-config <this file>
 #   run the matrix:  python -m snp_pipeline.hipstr_matrix --run-config <this file>
 
-schema_version: hipstr-ssr-genotyping-config-v3
+schema_version: hipstr-ssr-genotyping-config-v4
 
 # The study's coverage benchmark run config, relative to this file. Its
 # full_coverage block is where the study files its full-coverage runs; the
@@ -20,8 +20,8 @@ results_layout: coverage_benchmark.example.yaml
 study:
   id: example_hipstr_ssr
   description: >-
-    HipSTR genotypes of the ssr_locus rows pop_var_caller_exp type-regions types
-    in each sample's loci regions, at full coverage and at each downsampled
+    HipSTR genotypes of the ssr_locus rows pvc type-regions types in each
+    sample's loci regions, at full coverage and at each downsampled
     coverage.
 
 # The machine-configuration dataset whose samples are genotyped.
@@ -57,36 +57,45 @@ loci:
   directory: hipstr_loci
   pop_var_caller:
     # type-regions runs inside the development container, as every other
-    # pop_var_caller invocation in this toolkit does. It is a subcommand of the
-    # caller's experimental second binary, pop_var_caller_exp, built beside the
-    # main one by `cargo build --release`; the main binary has no type-regions.
-    # It reads no repeat catalog, only the reference FASTA and its .fai, which
-    # must already exist (source data is read-only).
+    # pop_var_caller invocation in this toolkit does: `pvc type-regions`, the
+    # caller's one binary, built by `cargo build --release` in the checkout the
+    # container mounts at /opt/pop_var_caller.
     container_name: snp-pipeline-dev
     container_workspace: /workspace
-    container_binary: /opt/pop_var_caller/target/release/pop_var_caller_exp
+    container_binary: /opt/pop_var_caller/target/release/pvc
     # The binary itself, pinned: the build refuses to type anything with
     # another one, and refuses to publish a sample's loci if the binary changed
     # while it ran. A rebuild is a new pin, so a new experiment. This is the
-    # sha256 of pop_var_caller_exp 0.1.0 as built from pop_var_caller a420c8b5
-    # (measured 2026-10-09 with `sha256sum <container_binary>` in the container);
-    # a study pins the build it measures.
-    binary_sha256: 9a21b3383f5569f16fd93acdfd08ef52bb000a1bf337aa08fe9e832431c5b4ab
-  # type-regions' window core (--window-bp): a memory knob only, documented not
-  # to change the output. Stated and passed; the build refuses a file whose
-  # header does not echo it, and never compares the output across windows.
-  window_bp: 100000
+    # sha256 of pvc 0.1.0 as built from pop_var_caller a87ce7b6 (measured
+    # 2026-10-11 with `sha256sum` on the binary the container mounts); a study
+    # pins the build it measures.
+    binary_sha256: b4febe6bb44ce96fd847d33ac222c0b418259d2381d8d7c0c38da5c5971b32db
+  # The reference's tandem-repeat catalog, pinned. type-regions takes no
+  # --catalog: it reads <reference>.repeats.parquet beside the reference it is
+  # given, and the catalog, not a scan, decides which repeats it finds. The
+  # build reads the catalog the machine configuration names
+  # (references.<name>.repeat_catalog, else <fasta>.repeats.parquet), hands
+  # type-regions the reference view beside it, and refuses a catalog with
+  # another sha256 before typing and again before publishing. Build it with
+  # `python -m snp_pipeline.repeat_catalog --reference <name>`; its
+  # sha256 is in <catalog>.build.json. This all-zero value pins no catalog: a
+  # study replaces it with the sha256 of the catalog it builds.
+  repeat_catalog_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
   # Every threshold, passed explicitly and compared, as a number, with the
   # header of the file type-regions writes; a header that states any other knob
-  # is refused too. These are pop_var_caller_exp type-regions' own --help
-  # defaults as of 2026-10. Those defaults are an experiment's knobs and move
-  # every few weeks; pinning them here makes a change visible rather than
-  # silent. Integers are integers, min_purity a number in [0, 1], min_copies
+  # is refused too. These are pvc type-regions' own --help defaults as of
+  # 2026-10. Those defaults are an experiment's knobs and move; pinning them
+  # here makes a change visible rather than silent. The three scan_* values are
+  # echoed in the header but do not decide detection any more (the catalog's
+  # own scan did, pinned above); they are pinned so the header is fully
+  # checked. Integers are integers, min_purity a number in [0, 1], min_copies
   # six comma-separated integers (periods 1-6) with no spaces.
   type_regions:
     min_period: 1
     max_period: 6
     max_str_len: 100
+    # Must be 15: every tract's flank floor is the catalog's fixed 15 bp, and
+    # --flank-bp moves only the bundle radius (docs/ssr_hipstr.md).
     flank_bp: 15
     min_purity: 0.8
     min_score: 0

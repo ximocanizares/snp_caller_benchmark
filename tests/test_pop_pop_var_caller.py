@@ -14,7 +14,8 @@ from snp_pipeline.pop_caller_provenance import CallerProvenance
 from snp_pipeline.pop_pop_var_caller import run_pop_var_caller_population
 from snp_pipeline.population import load_population_config
 
-# The caller the internal stage tests run under; a run measures it.
+# The caller the internal stage tests run under; a run measures it. No binary:
+# the stage tests that use it do not run one.
 CALLER = CallerProvenance(
     caller_version="a" * 40,
     container_image="localhost/snp-pipeline:test",
@@ -45,147 +46,288 @@ def _line(lines: list[str], subcommand: str) -> list[str]:
     return words
 
 
-def test_pop_var_caller_dry_run_plans_pileup_then_var_calling(tmp_path: Path) -> None:
-    output_dir, lines = _dry_run(tmp_path)
+def _values(words: list[str], option: str) -> list[str]:
+    return [words[at + 1] for at, word in enumerate(words) if word == option]
 
-    assert [shlex.split(line)[1] for line in lines] == ["pileup", "pileup", "var-calling"]
-    s1 = "/workspace/results/callers/pop_var_caller/intermediate/psp/S1.psp"
-    s2 = "/workspace/results/callers/pop_var_caller/intermediate/psp/S2.psp"
-    pileup = shlex.split(lines[0])
-    assert pileup[pileup.index("--output") + 1] == s1
-    # The alignment is positional, after every option.
-    assert pileup[-1] == "/workspace/S1.bam"
-    var_calling = _line(lines, "var-calling")
-    # Every sample's psp, positionally, called over the cohort's regions.
-    assert var_calling[-2:] == [s1, s2]
-    assert "--regions" in pileup and "--regions" in var_calling
-    assert var_calling[var_calling.index("--threads") + 1] == "2"
-    assert "--contamination-estimates" not in var_calling
-    for retired in ("generate-psps", "estimate-parameters", "call-from-psps", "--catalog",
-                    "--parameters", "--defaults"):
-        assert all(retired not in line for line in lines)
+
+S1 = "/workspace/results/callers/pop_var_caller/intermediate/psp/S1.psp"
+S2 = "/workspace/results/callers/pop_var_caller/intermediate/psp/S2.psp"
+PARAMETERS = "/workspace/results/callers/pop_var_caller/intermediate/parameters.toml"
+CALL_VCF = "/workspace/results/callers/pop_var_caller/intermediate/call.vcf.gz"
+FIT = "    parameters: fit\n"
+
+
+def test_pop_var_caller_dry_run_plans_walks_a_cohort_fit_and_a_cohort_call(
+    tmp_path: Path,
+) -> None:
+    output_dir, lines = _dry_run(tmp_path, caller_fields=FIT)
+
+    assert [shlex.split(line)[1] for line in lines] == [
+        "generate-psps", "generate-psps", "estimate-parameters", "call-from-psps", "view",
+    ]
+    catalog = "/workspace/ref.repeats.parquet"
+    walk = shlex.split(lines[0])
+    assert walk[walk.index("--alignment") + 1] == "/workspace/S1.bam"
+    assert walk[walk.index("--output-dir") + 1] == S1.rsplit("/", 1)[0]
+    # Every psp records the ground it walked: the run config's regions.
+    assert walk[walk.index("--regions") + 1] == "/workspace/regions.bed"
+    assert walk[walk.index("--catalog") + 1] == catalog
+    fit = _line(lines, "estimate-parameters")
+    assert _values(fit, "--psp") == [S1, S2]
+    assert fit[fit.index("--output") + 1] == PARAMETERS
+    assert fit[fit.index("--catalog") + 1] == catalog
+    # As many strata at once as the run has threads: its pool ignores RAYON_NUM_THREADS.
+    assert fit[-2:] == ["--str-param-estimates-at-once", "2"]
+    call = _line(lines, "call-from-psps")
+    assert _values(call, "--psp") == [S1, S2]
+    assert call[call.index("--parameters") + 1] == PARAMETERS
+    assert call[call.index("--threads") + 1] == "2"
+    assert call[call.index("--catalog") + 1] == catalog
+    # call-from-psps has no --regions: it calls over the psps' recorded ground.
+    assert "--regions" not in call and "--defaults" not in call
+    assert call[call.index("--output") + 1] == CALL_VCF
+    # The call's VCF, restricted to the records whose POS lies in the regions.
+    restrict = shlex.split(lines[-1])
+    assert restrict[:9] == [
+        "bcftools", "view", "--no-version", "--targets-file",
+        "results/callers/pop_var_caller/inputs/restrict_regions.bed",
+        "--targets-overlap", "pos", "--output-type", "z",
+    ]
+    assert restrict[-3:] == [
+        "--output",
+        "results/callers/pop_var_caller/raw.vcf.gz",
+        "results/callers/pop_var_caller/intermediate/call.vcf.gz",
+    ]
+    assert (output_dir / "inputs" / "restrict_regions.bed").read_text() == (
+        "chr2\t10\t20\nchr1\t0\t5\n"
+    )
+    for retired in ("pileup", "var-calling", "estimate-contamination"):
+        assert all(shlex.split(line)[1] != retired for line in lines)
 
     manifest = json.loads((output_dir / "run_manifest.json").read_text(encoding="utf-8"))
     assert manifest["caller"] == "pop_var_caller"
     assert manifest["caller_engine"] == "pop_var_caller"
-    assert manifest["schema_version"] == "ibs-pop-var-caller-population-run-v4"
-    assert manifest["estimate_contamination"] is False
+    assert manifest["schema_version"] == "ibs-pop-var-caller-population-run-v5"
+    assert manifest["parameters"] == "fit"
+    assert manifest["caller_parameters"] == {
+        "source": "fit",
+        "path": "results/callers/pop_var_caller/intermediate/parameters.toml",
+        "sha256": None,
+    }
+    assert manifest["repeat_catalog"] == {"path": "ref.repeats.parquet"}
     assert manifest["sample_count"] == 2
+    # A dry run names no caller, but every field is there.
+    for field in ("caller_binary", "caller_binary_sha256", "caller_binary_version"):
+        assert manifest[field] is None
     assert (output_dir / "normalized.vcf.gz").exists()
 
     runtime = (output_dir / "runtime.tsv").read_text(encoding="utf-8")
-    assert "pop_var_caller\tpop_var_caller\tpileup\tS1" in runtime
+    assert "pop_var_caller\tpop_var_caller\tgenerate-psps\tS1" in runtime
 
 
-def test_contamination_is_estimated_from_the_cohort_and_handed_to_var_calling(
-    tmp_path: Path,
-) -> None:
+def test_each_stage_takes_its_own_arguments(tmp_path: Path) -> None:
     output_dir, lines = _dry_run(
         tmp_path,
         caller_fields=(
-            "    estimate_contamination: true\n"
-            "    pileup_args: [--no-baq]\n"
-            "    contamination_args: [--min-depth, '12']\n"
-            "    var_calling_args: [--min-qual, '0']\n"
+            FIT + "    walk_args: [--max-reads-per-position, '500']\n"
+            "    fit_args: [--skip-contamination]\n"
+            "    call_args: [--min-site-quality, '0']\n"
         ),
     )
 
-    assert [shlex.split(line)[1] for line in lines] == [
-        "pileup", "pileup", "estimate-contamination", "var-calling",
-    ]
-    toml = "/workspace/results/callers/pop_var_caller/intermediate/contamination.toml"
-    estimate = _line(lines, "estimate-contamination")
-    assert estimate[estimate.index("--output") + 1] == toml
-    assert estimate[-2:][0].endswith("S1.psp") and estimate[-1].endswith("S2.psp")
-    assert "--min-depth" in estimate and "--regions" not in estimate
-    var_calling = _line(lines, "var-calling")
-    assert var_calling[var_calling.index("--contamination-estimates") + 1] == toml
-    assert "--min-qual" in var_calling and "--no-baq" not in var_calling
-    assert all("--no-baq" in shlex.split(line) for line in lines if shlex.split(line)[1] == "pileup")
-
+    for line in lines:
+        words = shlex.split(line)
+        assert ("--max-reads-per-position" in words) == (words[1] == "generate-psps")
+        assert ("--skip-contamination" in words) == (words[1] == "estimate-parameters")
+        assert ("--min-site-quality" in words) == (words[1] == "call-from-psps")
     manifest = json.loads((output_dir / "run_manifest.json").read_text(encoding="utf-8"))
-    assert manifest["estimate_contamination"] is True
-    assert manifest["pileup_args"] == ["--no-baq"]
-    assert manifest["contamination_args"] == ["--min-depth", "12"]
-    assert manifest["var_calling_args"] == ["--min-qual", "0"]
+    assert manifest["walk_args"] == ["--max-reads-per-position", "500"]
+    assert manifest["fit_args"] == ["--skip-contamination"]
+    assert manifest["call_args"] == ["--min-site-quality", "0"]
 
 
-def test_whether_to_estimate_contamination_must_be_stated(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fields", ["", "    parameters: defaults\n", "    parameters: null\n"])
+def test_with_defaults_nothing_is_fitted_and_defaults_is_the_default(
+    tmp_path: Path, fields: str
+) -> None:
+    """A fit of one whole-genome sample takes about 40-60 h, so a run calls with
+    pvc's compiled-in numbers unless its config says fit or names a file."""
+    output_dir, lines = _dry_run(tmp_path, caller_fields=fields)
+
+    assert [shlex.split(line)[1] for line in lines] == [
+        "generate-psps", "generate-psps", "call-from-psps", "view",
+    ]
+    call = _line(lines, "call-from-psps")
+    assert "--defaults" in call and "--parameters" not in call
+    manifest = json.loads((output_dir / "run_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["parameters"] == "defaults"
+    assert manifest["caller_parameters"] == {"source": "defaults"}
+
+
+def test_a_parameters_file_is_called_with_and_read_as_an_input(tmp_path: Path) -> None:
+    (tmp_path / "fits").mkdir()
+    (tmp_path / "fits" / "cohort.toml").write_text("fitted\n", encoding="utf-8")
+    config_path = _write_population_config(tmp_path, caller_fields="    parameters: fits/cohort.toml\n")
+    config = load_population_config(config_path, project_root=tmp_path)
+    settings = pop_pop_var_caller._caller_settings(config.raw["callers"]["pop_var_caller"])
+    stages = pop_pop_var_caller._build_stages(
+        config=config,
+        caller_key="pop_var_caller",
+        output_dir=tmp_path / "out",
+        settings=settings,
+        catalog=tmp_path / "ref.repeats.parquet",
+        threads=2,
+    )
+
+    assert [stage.stage for stage in stages] == [
+        "generate-psps", "generate-psps", "call-from-psps", "restrict-to-regions",
+    ]
+    call = stages[-2]
+    assert call.command[call.command.index("--parameters") + 1] == "/workspace/fits/cohort.toml"
+    assert tmp_path / "fits" / "cohort.toml" in call.reads
+
+
+def test_a_parameters_file_that_does_not_exist_is_refused(tmp_path: Path) -> None:
     with pytest.raises(InputValidationError) as raised:
-        _dry_run(tmp_path, caller_fields="    pileup_args: []\n")
+        _dry_run(tmp_path, caller_fields="    parameters: fits/absent.toml\n")
 
-    assert raised.value.code == "IBS_POP_VAR_CALLER_CONTAMINATION_UNSTATED"
-    assert "estimate_contamination" in str(raised.value)
+    assert raised.value.code == "IBS_POP_VAR_CALLER_PARAMETERS_MISSING"
+
+
+def test_fit_arguments_without_a_fit_are_refused(tmp_path: Path) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        _dry_run(
+            tmp_path,
+            caller_fields="    parameters: defaults\n    fit_args: [--skip-contamination]\n",
+        )
+
+    assert raised.value.code == "IBS_POP_VAR_CALLER_FIT_ARGS_WITHOUT_FIT"
+
+
+def test_a_binary_pin_must_be_a_sha256(tmp_path: Path) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        _dry_run(tmp_path, caller_fields="    binary_sha256: abc\n")
+
+    assert raised.value.code == "IBS_POP_VAR_CALLER_BINARY_PIN_INVALID"
 
 
 @pytest.mark.parametrize(
     ("retired", "replacement"),
-    [("psp_args", "pileup_args"), ("fit_args", "contamination_args"), ("call_args", "var_calling_args")],
+    [
+        ("psp_args", "walk_args"),
+        ("pileup_args", "walk_args"),
+        ("contamination_args", "--skip-contamination"),
+        ("var_calling_args", "call_args"),
+        ("estimate_contamination", "--skip-contamination"),
+        ("pileup_parallelism", "walk_parallelism"),
+    ],
 )
-def test_an_args_field_of_the_retired_pipeline_is_refused(
+def test_a_field_of_an_earlier_command_line_is_refused(
     tmp_path: Path, retired: str, replacement: str
 ) -> None:
     with pytest.raises(InputValidationError) as raised:
-        _dry_run(
-            tmp_path,
-            caller_fields=f"    estimate_contamination: false\n    {retired}: []\n",
-        )
+        _dry_run(tmp_path, caller_fields=f"    {retired}: []\n")
 
     assert raised.value.code == "IBS_POP_VAR_CALLER_ARGS_RETIRED"
     assert retired in str(raised.value) and replacement in str(raised.value)
 
 
-def test_pop_var_caller_needs_no_repeat_catalog(tmp_path: Path) -> None:
+def test_without_a_declared_catalog_the_one_beside_the_fasta_is_read(tmp_path: Path) -> None:
     config_path = _write_population_config(tmp_path)
     config = load_population_config(config_path, project_root=tmp_path)
+    (tmp_path / "ref.fa.repeats.parquet").write_text("catalog\n", encoding="ascii")
+    output_dir = tmp_path / "out"
 
     run_pop_var_caller_population(
         dataclasses.replace(config, repeat_catalog=None),
         caller_key="pop_var_caller",
-        output_dir=tmp_path / "out",
+        output_dir=output_dir,
         dry_run=True,
         validate_inputs=False,
     )
 
+    walk = shlex.split((output_dir / "command.sh").read_text(encoding="utf-8").splitlines()[0])
+    assert walk[walk.index("--catalog") + 1] == "/workspace/ref.fa.repeats.parquet"
 
-def test_the_cohort_stages_are_fingerprinted_on_the_files_they_read(tmp_path: Path) -> None:
-    """A changed psp or contamination estimate must invalidate the stages that read it."""
-    config_path = _write_population_config(
-        tmp_path, caller_fields="    estimate_contamination: true\n"
-    )
+
+def test_a_run_without_its_catalog_is_refused_naming_the_build(tmp_path: Path) -> None:
+    config_path = _write_population_config(tmp_path)
     config = load_population_config(config_path, project_root=tmp_path)
-    output_dir = tmp_path / "out"
+
+    with pytest.raises(InputValidationError) as raised:
+        run_pop_var_caller_population(
+            dataclasses.replace(config, repeat_catalog=None),
+            caller_key="pop_var_caller",
+            output_dir=tmp_path / "out",
+            dry_run=True,
+            validate_inputs=False,
+        )
+
+    assert raised.value.code == "POP_VAR_CALLER_CATALOG_MISSING"
+    assert "repeat-catalog" in str(raised.value)
+
+
+def _stages(tmp_path: Path, caller_fields: str = "") -> tuple[object, dict]:
+    config_path = _write_population_config(tmp_path, caller_fields=caller_fields)
+    config = load_population_config(config_path, project_root=tmp_path)
     stages = pop_pop_var_caller._build_stages(
         config=config,
         caller_key="pop_var_caller",
-        output_dir=output_dir,
-        pileup_args=[],
-        contamination_args=[],
-        var_calling_args=[],
-        estimate_contamination=True,
+        output_dir=tmp_path / "out",
+        settings=pop_pop_var_caller._caller_settings(config.raw["callers"]["pop_var_caller"]),
+        catalog=tmp_path / "ref.repeats.parquet",
         threads=2,
     )
-    by_stage = {stage.stage: stage for stage in stages if stage.sample_id is None}
-    # Inputs are recorded relative to the project root, as every other input is.
-    psps = {Path("out") / "intermediate" / "psp" / f"{s}.psp" for s in ("S1", "S2")}
+    return config, {(stage.stage, stage.sample_id): stage for stage in stages}
 
-    estimate_inputs = set(
-        pop_pop_var_caller._stage_input_paths(config=config, stage=by_stage["estimate-contamination"])
+
+def test_the_cohort_stages_are_fingerprinted_on_the_files_they_read(tmp_path: Path) -> None:
+    """A changed psp or parameters file must invalidate the stages that read it."""
+    config, by_stage = _stages(tmp_path, FIT)
+    psps = {tmp_path / "out" / "intermediate" / "psp" / f"{s}.psp" for s in ("S1", "S2")}
+
+    fit_inputs = set(
+        pop_pop_var_caller._stage_input_paths(
+            config=config, stage=by_stage[("estimate-parameters", None)], catalog=tmp_path / "c"
+        )
     )
     call_inputs = set(
-        pop_pop_var_caller._stage_input_paths(config=config, stage=by_stage["var-calling"])
+        pop_pop_var_caller._stage_input_paths(
+            config=config, stage=by_stage[("call-from-psps", None)], catalog=tmp_path / "c"
+        )
     )
 
-    assert psps <= estimate_inputs
+    assert psps <= fit_inputs
     assert psps <= call_inputs
-    assert Path("out") / "intermediate" / "contamination.toml" in call_inputs
+    assert tmp_path / "out" / "intermediate" / "parameters.toml" in call_inputs
+    assert tmp_path / "c" in fit_inputs and tmp_path / "c" in call_inputs
+    assert config.config_path not in fit_inputs | call_inputs
+
+
+def test_a_walk_depends_on_its_alignment_and_ground_not_on_the_cohort(tmp_path: Path) -> None:
+    """Adding a sample, or changing the fit's or the call's arguments, re-walks
+    nothing: no stage depends on the run config or the sample table as files,
+    only on what its command says and the files it reads."""
+    config, by_stage = _stages(tmp_path)
+
+    walk_inputs = set(
+        pop_pop_var_caller._stage_input_paths(
+            config=config, stage=by_stage[("generate-psps", "S1")], catalog=tmp_path / "c"
+        )
+    )
+
+    assert tmp_path / "S1.bam" in walk_inputs and tmp_path / "S1.bam.bai" in walk_inputs
+    assert tmp_path / "S2.bam" not in walk_inputs
+    assert config.config_path not in walk_inputs
+    assert config.sample_table not in walk_inputs
+    assert {config.reference_fasta, config.regions_bed, tmp_path / "c"} <= walk_inputs
 
 
 def test_pop_var_caller_rejects_psp_parallelism_over_thread_budget(tmp_path: Path) -> None:
     config_path = _write_population_config(
         tmp_path,
         high_fidelity_extra=(
-            "    pileup_parallelism:\n"
+            "    walk_parallelism:\n"
             "      enabled: true\n"
             "      jobs: 3\n"
         ),
@@ -243,16 +385,16 @@ def _write_population_config(
     tmp_path: Path,
     *,
     high_fidelity_extra: str = (
-        "    pileup_parallelism:\n"
+        "    walk_parallelism:\n"
         "      enabled: true\n"
         "      jobs: 2\n"
     ),
     low_fidelity_extra: str = (
-        "    pileup_parallelism:\n"
+        "    walk_parallelism:\n"
         "      enabled: true\n"
         "      jobs: 2\n"
     ),
-    caller_fields: str = "    estimate_contamination: false\n",
+    caller_fields: str = "",
     runtime_extra: str = (
         "  threads_per_job: 2\n"
         "  max_total_threads: 4\n"
@@ -322,24 +464,30 @@ def test_pop_var_caller_is_a_canonical_pop_caller() -> None:
 
 
 def test_every_cohort_stage_is_executed(monkeypatch) -> None:
-    """The run plans a contamination estimate and a cohort call. Running only the
-    first leaves no VCF, and the failure surfaces far downstream as a missing
-    output rather than as the skipped stage it is."""
+    """The run plans a cohort fit and a cohort call. Running only the first
+    leaves no VCF, and the failure surfaces far downstream as a missing output
+    rather than as the skipped stage it is."""
     planned = [
         pop_pop_var_caller._PlannedStage(
-            stage="pileup", sample_id="S1", output_path=Path("s1.psp"), command=("x",)
+            stage="generate-psps", sample_id="S1", output_path=Path("s1.psp"), command=("x",)
         ),
         pop_pop_var_caller._PlannedStage(
-            stage="pileup", sample_id="S2", output_path=Path("s2.psp"), command=("x",)
+            stage="generate-psps", sample_id="S2", output_path=Path("s2.psp"), command=("x",)
         ),
         pop_pop_var_caller._PlannedStage(
-            stage="estimate-contamination",
+            stage="estimate-parameters",
             sample_id=None,
-            output_path=Path("contamination.toml"),
+            output_path=Path("parameters.toml"),
             command=("x",),
         ),
         pop_pop_var_caller._PlannedStage(
-            stage="var-calling",
+            stage="call-from-psps",
+            sample_id=None,
+            output_path=Path("call.vcf.gz"),
+            command=("x",),
+        ),
+        pop_pop_var_caller._PlannedStage(
+            stage="restrict-to-regions",
             sample_id=None,
             output_path=Path("raw.vcf.gz"),
             command=("x",),
@@ -347,7 +495,7 @@ def test_every_cohort_stage_is_executed(monkeypatch) -> None:
     ]
     executed: list[str] = []
 
-    def record(*, config, output_dir, stage, force, telemetry_interval, provenance):
+    def record(*, config, output_dir, stage, force, telemetry_interval, provenance, catalog):
         executed.append(stage.stage)
         return pop_pop_var_caller.PopVarCallerStageResult(
             stage=stage.stage,
@@ -379,11 +527,13 @@ def test_every_cohort_stage_is_executed(monkeypatch) -> None:
         provenance=CALLER,
     )
 
-    assert executed.count("pileup") == 2
-    assert executed.count("estimate-contamination") == 1
-    assert executed.count("var-calling") == 1
-    # The call reads what the estimate wrote, so order is part of the contract.
-    assert executed.index("estimate-contamination") < executed.index("var-calling")
+    assert executed.count("generate-psps") == 2
+    assert executed.count("estimate-parameters") == 1
+    assert executed.count("call-from-psps") == 1
+    assert executed.count("restrict-to-regions") == 1
+    # The call scores with what the fit wrote, so order is part of the contract.
+    assert executed.index("estimate-parameters") < executed.index("call-from-psps")
+    assert executed.index("call-from-psps") < executed.index("restrict-to-regions")
 
 
 def test_a_reused_stage_reports_what_it_cost_when_it_ran(tmp_path: Path, monkeypatch) -> None:
@@ -404,10 +554,10 @@ def test_a_reused_stage_reports_what_it_cost_when_it_ran(tmp_path: Path, monkeyp
     output_path = tmp_path / "s1.psp"
     output_path.write_text("psp\n", encoding="ascii")
     stage = pop_pop_var_caller._PlannedStage(
-        stage="pileup",
+        stage="generate-psps",
         sample_id="S1",
         output_path=output_path,
-        command=("pop_var_caller", "pileup"),
+        command=("pop_var_caller", "generate-psps"),
     )
     config = SimpleNamespace(project_root=tmp_path)
     monkeypatch.setattr(pop_pop_var_caller, "_stage_input_paths", lambda **_: ())
@@ -447,7 +597,7 @@ def test_a_reused_stage_reports_what_it_cost_when_it_ran(tmp_path: Path, monkeyp
 def test_an_unknown_runtime_is_written_as_a_blank_cell(tmp_path: Path) -> None:
     """Blank, not zero. A consumer that sees 0.0 cannot tell it from a fast stage."""
     result = pop_pop_var_caller.PopVarCallerStageResult(
-        stage="pileup",
+        stage="generate-psps",
         sample_id="S1",
         output_path=tmp_path / "s1.psp",
         runtime_seconds=None,
@@ -481,14 +631,14 @@ def test_the_failing_walk_is_what_the_run_reports_whatever_order_walks_finish_in
 
     planned = [
         pop_pop_var_caller._PlannedStage(
-            stage="pileup", sample_id=sample, output_path=Path(f"{sample}.psp"), command=("x",)
+            stage="generate-psps", sample_id=sample, output_path=Path(f"{sample}.psp"), command=("x",)
         )
         for sample in ("S1", "S2")
     ] + [
         pop_pop_var_caller._PlannedStage(
             stage=stage, sample_id=None, output_path=Path(stage), command=("x",)
         )
-        for stage in ("estimate-contamination", "var-calling")
+        for stage in ("estimate-parameters", "call-from-psps", "restrict-to-regions")
     ]
 
     def walk(*, stage, **_):
@@ -519,3 +669,170 @@ def test_the_failing_walk_is_what_the_run_reports_whatever_order_walks_finish_in
             budget=budget,
             provenance=CALLER,
         )
+
+
+@pytest.mark.parametrize(
+    ("field", "arguments"),
+    [
+        ("walk_args", "[--regions, other.bed]"),
+        ("walk_args", "[--output-dir=elsewhere]"),
+        ("walk_args", "[--alignment, x.bam]"),
+        ("fit_args", "[--psp, x.psp]"),
+        ("fit_args", "[--output, x.toml]"),
+        ("call_args", "[--threads, '8']"),
+        ("call_args", "[--parameters, x.toml]"),
+        ("call_args", "[--defaults]"),
+        ("call_args", "[--output, x.vcf.gz]"),
+        ("call_args", "[--psp=x.psp]"),
+        ("call_args", "[--regions, x.bed]"),
+        ("call_args", "[--reference, x.fa]"),
+        ("call_args", "[--catalog, x.parquet]"),
+    ],
+)
+def test_stage_arguments_may_not_restate_what_the_run_config_decides(
+    tmp_path: Path, field: str, arguments: str
+) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        _dry_run(tmp_path, caller_fields=f"{FIT}    {field}: {arguments}\n")
+
+    assert raised.value.code == "IBS_POP_VAR_CALLER_ARG_RESERVED"
+    assert field in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        "    walk_args: [--min-copies, '9,6,6,6,5,4']\n",
+        "    call_args: [--max-str-len=90]\n",
+        "    walk_args: [--min-purity, '0.9']\n    call_args: [--min-purity, '0.85']\n",
+    ],
+)
+def test_a_walk_and_a_call_cut_alike_or_nothing_is_walked(tmp_path: Path, fields: str) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        _dry_run(tmp_path, caller_fields=fields)
+
+    assert raised.value.code == "IBS_POP_VAR_CALLER_REPEAT_CRITERIA_MISMATCH"
+
+
+def test_the_same_criteria_given_to_both_are_run(tmp_path: Path) -> None:
+    _, lines = _dry_run(
+        tmp_path,
+        caller_fields=(
+            "    walk_args: [--min-copies, '9,6,6,6,5,4']\n"
+            "    call_args: ['--min-copies=9,6,6,6,5,4']\n"
+        ),
+    )
+
+    assert "--min-copies" in shlex.split(lines[0])
+
+
+@pytest.mark.parametrize("value", ["3", "0", "x"])
+def test_a_fit_wider_than_the_run_s_threads_is_refused(tmp_path: Path, value: str) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        _dry_run(
+            tmp_path,
+            caller_fields=f"{FIT}    fit_args: [--str-param-estimates-at-once, '{value}']\n",
+        )
+
+    assert raised.value.code == "IBS_POP_VAR_CALLER_FIT_CONCURRENCY_INVALID"
+
+
+def test_a_fit_that_sets_its_strata_at_once_keeps_them(tmp_path: Path) -> None:
+    _, lines = _dry_run(
+        tmp_path, caller_fields=f"{FIT}    fit_args: [--str-param-estimates-at-once, '1']\n"
+    )
+
+    fit = _line(lines, "estimate-parameters")
+    assert _values(fit, "--str-param-estimates-at-once") == ["1"]
+
+
+def test_the_fit_stage_is_held_to_the_run_s_threads(tmp_path: Path) -> None:
+    _, by_stage = _stages(tmp_path, FIT)
+
+    assert dict(by_stage[("estimate-parameters", None)].environment) == {"RAYON_NUM_THREADS": "2"}
+    assert by_stage[("generate-psps", "S1")].environment == ()
+
+
+def test_an_unknown_parameters_value_type_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        _dry_run(tmp_path, caller_fields="    parameters: 3\n")
+
+    assert raised.value.code == "IBS_POP_VAR_CALLER_PARAMETERS_INVALID"
+
+
+@pytest.mark.parametrize("jobs", ["0", "two", "-1"])
+def test_walk_jobs_must_be_a_positive_integer(tmp_path: Path, jobs: str) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        _dry_run_with(
+            tmp_path,
+            high_fidelity_extra=f"    walk_parallelism:\n      enabled: true\n      jobs: {jobs}\n",
+            low_fidelity_extra="",
+        )
+
+    assert raised.value.code == "IBS_POP_VAR_CALLER_WALK_JOBS_INVALID"
+
+
+def _dry_run_with(tmp_path: Path, **config_fields) -> None:
+    config = load_population_config(
+        _write_population_config(tmp_path, **config_fields), project_root=tmp_path
+    )
+    run_pop_var_caller_population(
+        config,
+        caller_key="pop_var_caller",
+        output_dir=tmp_path / "out",
+        dry_run=True,
+        validate_inputs=False,
+    )
+
+
+def test_what_killed_walks_and_calls_left_is_removed_before_the_stage_runs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A killed walk leaves <SM>.psp.<pid>.partial (10-14 GB); a killed call
+    leaves <output>.tmp and <output>.paralog-spill.tmp, which pvc refuses to
+    reuse. Exact names only: another sample's partial, or any other file, stays."""
+    from snp_pipeline.population import PopCommandTelemetryResult, PopResourceTelemetry
+
+    config, by_stage = _stages(tmp_path)
+    psp_dir = tmp_path / "out" / "intermediate" / "psp"
+    psp_dir.mkdir(parents=True)
+    removed = [psp_dir / "S1.psp.4242.partial", psp_dir / "S1.psp.7.partial"]
+    kept = [psp_dir / "S2.psp.4242.partial", psp_dir / "S10.psp.1.partial",
+            psp_dir / "S1.psp.x.partial", psp_dir / "S1.psp"]
+    call_vcf = tmp_path / "out" / "intermediate" / "call.vcf.gz"
+    spills = [Path(f"{call_vcf}.tmp"), Path(f"{call_vcf}.paralog-spill.tmp")]
+    for path in (*removed, *kept, *spills):
+        path.write_text("left\n", encoding="ascii")
+    seen: list[list[str]] = []
+
+    def run(command, **kwargs):
+        seen.append(sorted(path.name for path in (*removed, *kept, *spills) if path.exists()))
+        output = Path(kwargs["cwd"]) / "out" / "intermediate"
+        (output / "psp" / "S1.psp").write_text("psp\n", encoding="ascii")
+        call_vcf.write_text("vcf\n", encoding="ascii")
+        return PopCommandTelemetryResult(
+            exit_code=0,
+            telemetry=PopResourceTelemetry(
+                start_time_utc="t", end_time_utc="t", duration_seconds=1.0,
+                sampling_interval_seconds=1.0, max_rss_mb=1.0, mean_cpu_percent=1.0,
+                max_cpu_percent=1.0, max_process_count=1, resource_samples_count=1,
+                resource_usage_path=tmp_path / "usage.jsonl",
+            ),
+        )
+
+    monkeypatch.setattr(pop_pop_var_caller, "run_command_with_resource_telemetry", run)
+    for key in (("generate-psps", "S1"), ("call-from-psps", None)):
+        pop_pop_var_caller._run_stage(
+            config=config,
+            output_dir=tmp_path / "out",
+            stage=by_stage[key],
+            force=True,
+            telemetry_interval=1.0,
+            provenance=CALLER,
+        )
+
+    walk_saw, call_saw = seen
+    assert not {path.name for path in removed} & set(walk_saw)
+    assert {path.name for path in kept} - {"S1.psp"} <= set(walk_saw)
+    assert not {path.name for path in spills} & set(call_saw)
+    assert all(path.exists() for path in kept if path.name != "S1.psp")
