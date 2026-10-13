@@ -865,6 +865,91 @@ the mixture.
 
 ## Regional extracts
 
+### Whole contigs or a BED's regions of one alignment, as a header-fixed CRAM
+
+`build_region_cram.py` (`snp_pipeline.region_cram`) copies the records of some
+contigs, or of a BED's regions, out of one indexed BAM or CRAM into an indexed
+CRAM against a given reference: a chromosome of a whole-genome alignment, for
+a pilot on it, or the source of a downsampled matrix over it. The copy has the
+header every consumer here expects, whatever the source's said: `@HD
+SO:coordinate` (pvc refuses an alignment without it), an `M5` on every `@SQ`
+(htslib's CRAM encoder adds them), the source's `@RG` lines, and a `@PG` line
+naming the pass; every other header byte is the source's, unchanged. Unlike
+`extract_cram_regions.py` (below), which extracts one BED from every CRAM of a
+directory, it copies one alignment, BAM or CRAM, by whole contigs or a BED,
+and records and checks the copy. It runs wherever samtools is: on the host
+with `uv run`, as here, or in the container through `podman exec
+snp-pipeline-dev`, from the study root either way:
+
+```bash
+uv run python ../snp_caller_benchmark/scripts/build_region_cram.py \
+  --source-alignment <sample>.bam --reference-fasta <reference.fa> \
+  --contigs <name> \
+  --output data/<dir>/<sample>.<name>.cram --sample-id <sample> \
+  --decode-threads 3 --encode-threads 6
+```
+
+- What is copied: every record the source's index returns over the selection
+  (`--contigs NAME [NAME ...]`, or `--regions-bed BED`; exactly one;
+  `samtools view -M -L`: each record once, in coordinate order), whatever its
+  flags -- secondary, supplementary, duplicate and placed-unmapped records
+  included. Records placed on no contig are not copied. Every `@SQ` is kept.
+  Whole contigs are read through a BED of them, 0 to each one's length, so a
+  contig whose name holds a colon is read as that name. The same contigs named
+  in any order are the same selection. `--samtools` names the samtools to run
+  (default: the one on `PATH`).
+- The source's index is found by its format: a CRAM's `.crai`; a BAM's
+  `.bai` or `.csi`, appended to its name or replacing its suffix. A `.bai`
+  beside a CRAM is not its index.
+- Before anything is written it refuses: a source, reference, `.fai` or
+  regions BED that is missing or empty (`REGION_CRAM_INPUT_MISSING`); a source
+  without an index (`REGION_CRAM_SOURCE_INDEX_MISSING`); an output that is the
+  source, by its path or a symlink (`REGION_CRAM_OUTPUT_OVERWRITES_SOURCE`); a
+  source whose header samtools cannot read (`REGION_CRAM_HEADER_UNREADABLE`);
+  a source `@SQ` the reference's `.fai` lacks or gives another length
+  (`REGION_CRAM_REFERENCE_MISMATCH`); a selected contig not in both the
+  reference and the header (`REGION_CRAM_CONTIG_UNKNOWN`); a selection of both
+  or neither, or a contig named twice (`REGION_CRAM_SELECTION_INVALID`); a BED
+  with no region or a malformed one (`STRATIFICATION_BED_EMPTY`,
+  `STRATIFICATION_BED_*`); an output that is not `.cram`
+  (`REGION_CRAM_OUTPUT_FORMAT_INVALID`); threads that are not a whole number
+  of at least one (`RESOURCE_THREADS_INVALID`), or a `--memory-gb` that is not
+  a finite number above zero (`RESOURCE_MEMORY_INVALID`); with `--sample-id`,
+  read groups that are missing or name another sample (`READ_GROUP_*`,
+  `SAMPLE_ID_MISMATCH`, `ALIGNMENT_MULTIPLE_SAMPLES`); a samtools that cannot
+  start (`REGION_CRAM_TOOL_UNAVAILABLE`) or names no version
+  (`REGION_CRAM_TOOL_FAILED`); an output directory that cannot be made
+  (`REGION_CRAM_OUTPUT_UNWRITABLE`); an output another pass is writing
+  (`REGION_CRAM_OUTPUT_BUSY`); and an output that exists and was made from
+  another source, reference or selection, or is not the size its record says
+  (`REGION_CRAM_OUTPUT_MISMATCH`), or has no record, or one of another schema
+  (`REGION_CRAM_OUTPUT_FOREIGN`), unless `--force`. One made by the same plan,
+  the size its record says, is reused (`REUSED`).
+- The copy is checked before it is published: the pass itself
+  (`REGION_CRAM_COPY_FAILED` when any of its three processes fails); its
+  header (`REGION_CRAM_OUTPUT_HEADER_INVALID`); its coordinate order, read back
+  decoding only each record's contig and position, since a CRAM index does
+  not check order within a contig (`REGION_CRAM_INPUT_UNSORTED`); for whole
+  contigs from a BAM, its record count per contig against the BAM's index
+  (`samtools idxstats`: `REGION_CRAM_SOURCE_INDEX_UNREADABLE`,
+  `REGION_CRAM_RECORD_COUNT_MISMATCH`; a `.crai` counts nothing, so a copy
+  from a CRAM is not compared); and `samtools quickcheck`
+  (`REGION_CRAM_OUTPUT_INVALID`, as is a read-back that fails). It is written
+  under hidden `.partial` names, flushed to disk and renamed into place,
+  alignment last (`REGION_CRAM_OUTPUT_UNWRITABLE` if that fails); a failure or
+  a signal leaves nothing but the output's lock file (SIGTERM exits 143).
+- Beside it, `<name>.region_cram.json` (`region-cram-v1`) records the source
+  and reference by path and identity (size and modification time, the source
+  index's sha256, the sha256 of the source header's bytes, the `.fai`'s
+  sha256), the selection, the selected contigs' `M5`, the read groups, the
+  record counts (per contig, and the source index's), samtools' and htslib's
+  versions, the threads, the commands, and the output's size, sha256 and
+  index sha256.
+- It reserves a caller slot for its decode plus encode threads and
+  `--memory-gb` (default 2) unless `--no-slot`. The pass runs three processes
+  at once -- the decoder, `samtools reheader` (a byte copy) and the encoder --
+  and the reservation counts their two thread pools, not their main threads.
+
 ### Reads overlapping a BED, from a directory of CRAMs
 
 Smaller, coordinate-sorted, indexed CRAMs from every `*.cram` in a

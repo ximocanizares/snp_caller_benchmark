@@ -23,6 +23,15 @@ MD5_PATTERN = re.compile(r"^[0-9a-fA-F]{32}$")
 # (inputs.repeat_catalog): pvc segments every walk and call against it.
 REPEAT_CATALOG_CALLERS = frozenset({"pop_var_caller"})
 
+# The callers that refuse an alignment whose header does not say @HD
+# SO:coordinate, or whose @SQ carries a malformed M5 (not 32 hexadecimal
+# digits); an @SQ without M5 is ordinary input to them. pvc checks both when it
+# opens an alignment (`alignment_header.coordinate_sorted_problems`). An
+# alignment the toolkit draws or copies says SO:coordinate; one made
+# elsewhere -- a source_alignment, or a downsampled alignment drawn otherwise
+# -- may not (the toolkit's build_region_cram.py makes a copy that does).
+COORDINATE_SORTED_HEADER_CALLERS = frozenset({"pop_var_caller"})
+
 # pop_var_caller's params: where the model's numbers come from -- the binary's
 # compiled defaults (the default), a fit on the run's own psp, or a parameters
 # file (a repository-relative path) -- whether the psp is kept once called, and

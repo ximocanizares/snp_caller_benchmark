@@ -38,7 +38,19 @@ runner on the host with the study's environment -- use `run_deepvariant.sh
 runner then runs on the host, the host needs samtools, bcftools and tabix on
 its `PATH`. Paths in the manifest are relative to the study root; the
 container callers receive them as `/workspace/<path>`, and DeepVariant, which
-gets the study root mounted read-only at `/input`, as `/input/<path>`.
+gets the study root mounted read-only at `/input`, as `/input/<path>`. A study
+whose `source/`, `data/` or `results/` are symlinks onto a data disk must let
+DeepVariant's container see their targets at the same paths:
+`SNP_PIPELINE_DEEPVARIANT_EXTRA_VOLUME=/media/<disk>:/media/<disk>:ro`
+(`;`-separated volumes), or make_examples cannot open the reads. Its managed
+runs also keep `run_deepvariant.sh`'s default memory cap, 8 GB, unless
+`DEEPVARIANT_MEMORY_GB` is set: the runner exports `DEEPVARIANT_CPUS` from the
+manifest's threads, but deliberately not its memory_gb, because a cgroup limit
+above the machine's physical memory does not bind, and it would trade an
+out-of-memory kill confined to the container for one the kernel aims anywhere
+on the machine. A launcher that sets `DEEPVARIANT_MEMORY_GB` must therefore
+keep it equal to the run config's DeepVariant `memory_gb` -- what its caller
+slot reserves -- and change the two together.
 
 What each caller needs beyond the example's inputs:
 

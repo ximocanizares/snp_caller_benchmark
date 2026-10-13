@@ -32,6 +32,11 @@ import pytest
 
 from conftest import REQUIRE_TOOLS_ENV, required_tool
 from snp_pipeline import coverage_single_pass as single_pass
+from snp_pipeline.alignment_header import (
+    SAM_SPEC_VERSION,
+    coordinate_sorted_header,
+    header_problems,
+)
 from snp_pipeline.benchmark.stratifications import BedInterval
 from snp_pipeline.coverage import (
     CoverageMeasurement,
@@ -49,7 +54,6 @@ from snp_pipeline.coverage_single_pass import (
     PG_ID,
     PLAN_FIELDS,
     READ_SELECTION,
-    SAM_SPEC_VERSION,
     SIDECAR_SCHEMA_VERSION,
     CoverageTarget,
     FileIdentity,
@@ -58,9 +62,7 @@ from snp_pipeline.coverage_single_pass import (
     PassTerminated,
     SinglePassGroup,
     check_bed_contigs,
-    coordinate_sorted_header,
     group_threads,
-    header_problems,
     main,
     output_record,
     output_state,
@@ -1152,3 +1154,41 @@ def test_the_tools_switch_turns_a_missing_samtools_into_a_failure(monkeypatch) -
     monkeypatch.setenv(REQUIRE_TOOLS_ENV, "1")
     with pytest.raises(pytest.fail.Exception):
         required_tool("samtools")
+
+
+def test_samtools_versions_reads_a_version_text_that_is_not_utf8(tmp_path: Path) -> None:
+    """A distribution's samtools prints its build flags, which may hold Latin-1
+    guillemets (Debian's ``-ffile-prefix-map=\\xabBUILDPATH\\xbb=.``): the
+    version is still read, rather than the pass failing on the decode."""
+    fake = tmp_path / "samtools"
+    fake.write_bytes(
+        b"#!/bin/sh\nprintf 'samtools 1.21\\nUsing htslib 1.21\\n"
+        b"CFLAGS: -ffile-prefix-map=\\253BUILDPATH\\273=.\\n'\n"
+    )
+    fake.chmod(0o755)
+
+    assert single_pass.samtools_versions(str(fake)) == {"samtools": "1.21", "htslib": "1.21"}
+
+
+def test_a_source_header_that_is_not_utf8_is_written_byte_for_byte(
+    source_files, samtools, tmp_path: Path
+) -> None:
+    """A Latin-1 @CO line in the source's header reaches every output unchanged."""
+    comment = b"@CO\tcaf\xe9 \xabsample\xbb"
+    sam = source_files["source"].with_suffix(".sam").read_bytes().split(b"\n")
+    sam.insert(1, comment)
+    latin_sam = tmp_path / "latin.sam"
+    latin_sam.write_bytes(b"\n".join(sam))
+    latin = tmp_path / "latin.bam"
+    subprocess.run([samtools, "view", "--no-PG", "-b", "-o", str(latin), str(latin_sam)], check=True)
+    subprocess.run([samtools, "index", str(latin)], check=True)
+    group = _group({**source_files, "source": latin}, tmp_path / "out", targets=(2.0,))
+
+    prepare_single_pass_group(group, samtools=samtools)
+
+    (target,) = group.targets
+    written = subprocess.run(
+        [samtools, "view", "-H", "--no-PG", str(target.output_alignment)],
+        check=True, capture_output=True,
+    ).stdout
+    assert comment in written.split(b"\n")

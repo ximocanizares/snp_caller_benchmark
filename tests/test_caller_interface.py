@@ -1190,6 +1190,8 @@ class CallerInterfaceTests(unittest.TestCase):
                 check=True,
                 capture_output=True,
                 text=True,
+                # A header's bytes kept, whatever their encoding.
+                errors="surrogateescape",
             )
             subprocess_run.assert_any_call(
                 [

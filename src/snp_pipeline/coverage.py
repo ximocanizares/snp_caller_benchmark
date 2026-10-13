@@ -50,6 +50,32 @@ def alignment_index_path(alignment: Path) -> Path:
     return Path(f"{alignment}{suffix}")
 
 
+def is_cram(alignment: Path) -> bool:
+    """Whether ``alignment`` is a CRAM, by its name; anything else is read as a BAM."""
+    return Path(alignment).suffix == ".cram"
+
+
+def alignment_index_candidates(alignment: Path) -> tuple[Path, ...]:
+    """Where an index of ``alignment`` may be, by its format: a CRAM's ``.crai``;
+    a BAM's ``.bai`` or ``.csi``. Each appended to the name, then replacing its
+    suffix. A ``.bai`` beside a CRAM indexes another file, never this one."""
+    alignment = Path(alignment)
+    suffixes = (".crai",) if is_cram(alignment) else (".bai", ".csi")
+    return tuple(
+        candidate
+        for suffix in suffixes
+        for candidate in (Path(f"{alignment}{suffix}"), alignment.with_suffix(suffix))
+    )
+
+
+def find_alignment_index(alignment: Path) -> Path | None:
+    """The first of `alignment_index_candidates` that exists, or None."""
+    for candidate in alignment_index_candidates(alignment):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def parse_bedcov_output(text: str) -> CoverageMeasurement:
     """Length-weighted mean coverage from samtools bedcov rows, summed exactly."""
     regions_bases = 0

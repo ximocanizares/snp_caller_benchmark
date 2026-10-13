@@ -52,6 +52,7 @@ from pathlib import Path
 import yaml
 
 from snp_pipeline.caller_interface import write_exit_status
+from snp_pipeline.container_image import image_inspect_command, parse_image_inspection
 from snp_pipeline.errors import (
     CallerExecutionError,
     InputValidationError,
@@ -854,7 +855,7 @@ def engine_unavailable(engine: str, exc: OSError) -> InputValidationError:
 
 def inspect_image(engine: str, reference: str) -> dict[str, str]:
     """The image's immutable identity, as the engine on this host reports it."""
-    command = [engine, "image", "inspect", "--format", "{{json .}}", reference]
+    command = image_inspect_command(engine, reference)
     try:
         result = subprocess.run(
             command, check=True, capture_output=True, text=True, timeout=INSPECT_TIMEOUT_SECONDS
@@ -875,14 +876,8 @@ def inspect_image(engine: str, reference: str) -> dict[str, str]:
             context={"container_image": reference, "engine": engine},
         ) from exc
     try:
-        payload = json.loads(result.stdout)
-        if isinstance(payload, list):
-            payload = payload[0]
-        identity = {
-            "container_image_id": str(payload["Id"]).strip(),
-            "container_image_digest": str(payload["Digest"]).strip(),
-        }
-    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        identity = parse_image_inspection(result.stdout)
+    except ValueError as exc:
         raise InputValidationError(
             f"{engine} described {reference} in a form this runner cannot read: {exc}",
             code="CONTAINER_IMAGE_PROVENANCE_UNAVAILABLE",

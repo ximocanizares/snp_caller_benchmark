@@ -33,6 +33,7 @@ from snp_pipeline.alignment_header import (
     parse_alignment_read_groups as _parse_alignment_read_groups,
 )
 from snp_pipeline.alignment_header import read_alignment_header as _read_alignment_header
+from snp_pipeline.container_image import image_inspect_command, parse_image_inspection
 from snp_pipeline.caller_slots import CallerSlot, acquire_slot
 from snp_pipeline.config_loader import load_config
 from snp_pipeline.process_telemetry import parse_memory_mb as _parse_memory_mb  # noqa: F401
@@ -253,15 +254,15 @@ def collect_output_metadata(
 def _inspect_container_image(image: str) -> dict[str, str]:
     try:
         result = subprocess.run(
-            ["podman", "image", "inspect", "--format", "{{json .}}", image],
+            image_inspect_command("podman", image),
             check=True,
             capture_output=True,
             text=True,
             timeout=30,
         )
-        payload = json.loads(result.stdout)
-        image_id = str(payload["Id"]).strip()
-        digest = str(payload["Digest"]).strip()
+        identity = parse_image_inspection(result.stdout)
+        image_id = identity["container_image_id"]
+        digest = identity["container_image_digest"]
     except (
         OSError,
         KeyError,

@@ -54,29 +54,33 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import ctypes
-import fcntl
 import json
 import math
 import os
-import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import uuid
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
+from snp_pipeline import samtools_pass
+from snp_pipeline.alignment_header import (
+    encode_header,
+    header_contigs,
+    header_problems,
+    header_tags,
+    pass_header,
+)
 from snp_pipeline.benchmark.stratifications import BedInterval, load_bed
 from snp_pipeline.coverage import (
     CoverageMeasurement,
     alignment_index_path,
     coverage_metadata_path,
+    find_alignment_index,
     measure_coverage,
     sampling_fraction,
     samtools_subsample_argument,
@@ -85,6 +89,7 @@ from snp_pipeline.coverage import (
 )
 from snp_pipeline.errors import CoveragePreparationError, InputValidationError, PipelineError
 from snp_pipeline.project_config import region_sha256
+from snp_pipeline.samtools_pass import PassErrors, PassTerminated
 
 SIDECAR_SCHEMA_VERSION = "coverage-preparation-v2"
 # Coverage records of alignments drawn before the single pass: readable, and
@@ -103,23 +108,19 @@ ACHIEVED_COVERAGE_METHOD = "measured on the output with samtools bedcov over the
 SORT_ORDER_BASIS = (
     "samtools view -M returns the records in the indexed source's coordinate order"
 )
-# The SAM specification version an @HD line this module adds declares.
-SAM_SPEC_VERSION = "1.6"
 # The @PG line naming the pass in every output's header.
 PG_ID = "coverage_single_pass"
 PG_NAME = "snp_pipeline.coverage_single_pass"
 # How much the tee reads from the producer at a time.
 TEE_CHUNK_BYTES = 1 << 20
-# How many trailing characters of a failed process's stderr an error quotes.
-STDERR_TAIL_CHARACTERS = 2000
 PARTIAL_INFIX = ".partial"
 # A pass's scratch directory, beside its first output: .<cram name>.pass.<random>
 SCRATCH_INFIX = ".pass."
 HEADER_FILE_NAME = "header.sam"
 # How a record names the header the pass writes its outputs with, a scratch file.
 HEADER_LABEL = "<the source's header with @HD SO:coordinate and the pass's @PG>"
-# prctl(2): send this process's children a signal when it dies.
-PR_SET_PDEATHSIG = 1
+# This module's failures: CoveragePreparationError, COVERAGE_* codes.
+ERRORS = PassErrors(CoveragePreparationError, "COVERAGE")
 
 COMPLETE = "complete"
 MISSING = "missing"
@@ -468,67 +469,13 @@ def output_state(target: CoverageTarget, identity: dict[str, object]) -> tuple[s
 # -- headers ----------------------------------------------------------------------------
 
 
-def _tags(line: str) -> dict[str, str]:
-    tags: dict[str, str] = {}
-    for item in line.split("\t")[1:]:
-        tag, separator, value = item.partition(":")
-        if separator:
-            tags[tag] = value
-    return tags
-
-
-def coordinate_sorted_header(header: str) -> str:
-    """``header`` with ``@HD SO:coordinate``; an ``SS`` sub-sort, which qualifies the
-    old order, is dropped. A header without ``@HD`` gets one."""
-    lines = header.rstrip("\n").split("\n") if header.strip() else []
-    edited: list[str] = []
-    found = False
-    for line in lines:
-        if line.startswith("@HD\t") and not found:
-            found = True
-            fields = [item for item in line.split("\t")[1:] if not item.startswith(("SO:", "SS:"))]
-            line = "\t".join(["@HD", *fields, "SO:coordinate"])
-        edited.append(line)
-    if not found:
-        edited.insert(0, f"@HD\tVN:{SAM_SPEC_VERSION}\tSO:coordinate")
-    return "\n".join(edited) + "\n"
-
-
 def single_pass_header(source_header: str, *, producer: Sequence[str]) -> str:
     """The outputs' header: the source's, coordinate-sorted, with a ``@PG`` line
-    for the pass. ``reheader`` replaces the producer's header, and with it the
-    ``@PG`` samtools added for the region selection and the ``-s FMAX``
-    prefilter; this line states them instead, chained after the source's last
-    ``@PG``. Each writer adds its own after it."""
-    header = coordinate_sorted_header(source_header)
-    programs = [_tags(line) for line in header.splitlines() if line.startswith("@PG\t")]
-    taken = {tags.get("ID") for tags in programs}
-    identifier, suffix = PG_ID, 1
-    while identifier in taken:
-        identifier, suffix = f"{PG_ID}.{suffix}", suffix + 1
-    fields = ["@PG", f"ID:{identifier}", f"PN:{PG_NAME}"]
-    if programs and programs[-1].get("ID"):
-        fields.append(f"PP:{programs[-1]['ID']}")
-    command = shlex.join(producer).replace("\t", " ").replace("\n", " ")
-    fields.append(f"CL:{command}")
-    return header + "\t".join(fields) + "\n"
-
-
-def header_contigs(header: str) -> list[str]:
-    return [_tags(line).get("SN", "") for line in header.splitlines() if line.startswith("@SQ\t")]
-
-
-def header_problems(header: str) -> list[str]:
-    """Why ``header`` is not ``@HD SO:coordinate`` with an ``M5`` on every ``@SQ``."""
-    problems: list[str] = []
-    hd = [line for line in header.splitlines() if line.startswith("@HD\t")]
-    sort_order = _tags(hd[0]).get("SO") if hd else None
-    if sort_order != "coordinate":
-        problems.append(f"@HD has SO:{sort_order}" if hd else "no @HD line")
-    for line in header.splitlines():
-        if line.startswith("@SQ\t") and "M5" not in _tags(line):
-            problems.append(f"@SQ {_tags(line).get('SN', '?')} has no M5")
-    return problems
+    for the pass (`snp_pipeline.alignment_header.pass_header`). ``reheader``
+    replaces the producer's header, and with it the ``@PG`` samtools added for
+    the region selection and the ``-s FMAX`` prefilter; this line states them
+    instead. Each writer adds its own after it."""
+    return pass_header(source_header, producer=producer, program_id=PG_ID, program_name=PG_NAME)
 
 
 def check_bed_contigs(
@@ -549,82 +496,32 @@ def check_bed_contigs(
 # -- running samtools -------------------------------------------------------------------
 
 
-def _run(command: Sequence[str], *, what: str, code: str) -> str:
-    try:
-        completed = subprocess.run(list(command), check=True, capture_output=True, text=True)
-    except OSError as exc:
-        raise CoveragePreparationError(
-            f"Unable to start {what}: {exc}",
-            code="COVERAGE_TOOL_UNAVAILABLE",
-            context={"command": list(command)},
-        ) from exc
-    except subprocess.CalledProcessError as exc:
-        detail = (exc.stderr or exc.stdout or str(exc)).strip()
-        raise CoveragePreparationError(
-            f"{what} failed: {detail}",
-            code=code,
-            context={"command": list(command), "return_code": exc.returncode, "detail": detail},
-        ) from exc
-    return completed.stdout
-
-
 def samtools_versions(samtools: str) -> dict[str, str]:
     """samtools' and htslib's versions, as ``samtools --version`` reports them."""
-    text = _run([samtools, "--version"], what="samtools --version", code="COVERAGE_TOOL_FAILED")
-    versions: dict[str, str] = {}
-    for line in text.splitlines():
-        words = line.split()
-        if len(words) >= 2 and words[0] == "samtools" and "samtools" not in versions:
-            versions["samtools"] = words[1]
-        if len(words) >= 3 and words[:2] == ["Using", "htslib"]:
-            versions["htslib"] = words[2]
-    if "samtools" not in versions:
-        raise CoveragePreparationError(
-            f"{samtools} --version does not name its version: {text[:200]!r}",
-            code="COVERAGE_TOOL_FAILED",
-        )
-    return versions
+    return samtools_pass.samtools_versions(samtools, errors=ERRORS)
 
 
 def read_header(alignment: Path, *, reference_fasta: Path, samtools: str) -> str:
-    return _run(
-        [samtools, "view", "-H", "--no-PG", "-T", str(reference_fasta), str(alignment)],
-        what=f"Reading the header of {alignment}",
-        code="COVERAGE_HEADER_UNREADABLE",
+    return samtools_pass.read_header(
+        alignment, reference_fasta=reference_fasta, samtools=samtools, errors=ERRORS,
+        failure="HEADER_UNREADABLE",
     )
 
 
 # -- locks and the source's coverage ----------------------------------------------------
 
 
-@contextlib.contextmanager
-def _locked(path: Path, *, blocking: bool) -> Iterator[bool]:
+def _locked(path: Path, *, blocking: bool) -> contextlib.AbstractContextManager[bool]:
     """An exclusive flock on ``path``; yields False when not blocking and busy."""
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        handle = path.open("a", encoding="utf-8")
-    except OSError as exc:
-        raise _unwritable(path, exc, "create the lock file") from exc
-    with handle:
-        flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
-        try:
-            fcntl.flock(handle.fileno(), flags)
-        except BlockingIOError:
-            yield False
-            return
-        try:
-            yield True
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    return samtools_pass.exclusive_lock(path, blocking=blocking, errors=ERRORS)
 
 
 def _write_atomically(path: Path, text: str) -> None:
-    partial = path.with_name(f".{path.name}{PARTIAL_INFIX}")
     try:
-        partial.write_text(text, encoding="utf-8")
-        os.replace(partial, path)
+        samtools_pass.write_atomically(
+            path, text, partial=path.with_name(f".{path.name}{PARTIAL_INFIX}")
+        )
     except OSError as exc:
-        partial.unlink(missing_ok=True)
         raise _unwritable(path, exc, "write") from exc
 
 
@@ -742,34 +639,11 @@ def single_pass_commands(
     return PassCommands(producer, reheader, writers, prefilter)
 
 
-def _tail(path: Path) -> str:
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
-        return ""
-    return text[-STDERR_TAIL_CHARACTERS:]
-
-
 def _write_all(descriptor: int, chunk: bytes) -> None:
     view = memoryview(chunk)
     while view:
         written = os.write(descriptor, view)
         view = view[written:]
-
-
-def _die_with_parent() -> None:  # pragma: no cover - runs in the child
-    """Ask the kernel to kill this child when its parent dies (Linux)."""
-    with contextlib.suppress(OSError, AttributeError):
-        libc = ctypes.CDLL(None, use_errno=True)
-        libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
-
-
-def _child_setup() -> Callable[[], None] | None:
-    # A preexec_fn is unsafe in a multi-threaded process (the child may inherit
-    # a lock another thread held), so it is set only when this one is not.
-    if sys.platform.startswith("linux") and threading.active_count() == 1:
-        return _die_with_parent
-    return None
 
 
 def run_single_pass(commands: PassCommands, *, logs_dir: Path) -> None:
@@ -780,7 +654,7 @@ def run_single_pass(commands: PassCommands, *, logs_dir: Path) -> None:
     KeyboardInterrupt or the module's SIGTERM).
     """
     processes: list[tuple[str, subprocess.Popen, Path]] = []
-    setup = _child_setup()
+    setup = samtools_pass.child_setup()
 
     def start(name: str, command: Sequence[str], **kwargs) -> subprocess.Popen:
         log = logs_dir / f"{name}.stderr"
@@ -820,10 +694,7 @@ def run_single_pass(commands: PassCommands, *, logs_dir: Path) -> None:
     except BaseException as exc:
         # Could not start, or interrupted: no process may go on writing the
         # partial files the caller is about to remove.
-        for _, process, _ in processes:
-            with contextlib.suppress(OSError):
-                process.kill()
-            process.wait()
+        samtools_pass.stop([process for _, process, _ in processes])
         if isinstance(exc, OSError):
             raise CoveragePreparationError(
                 f"Unable to start the single pass: {exc}",
@@ -837,7 +708,7 @@ def run_single_pass(commands: PassCommands, *, logs_dir: Path) -> None:
     for name, process, log in processes:
         return_code = process.wait()
         if return_code != 0:
-            failures.append(f"{name} exited {return_code}: {_tail(log)}")
+            failures.append(f"{name} exited {return_code}: {samtools_pass.tail(log)}")
     if failures or tee_error is not None:
         detail = "; ".join(failures) or f"the tee failed: {tee_error}"
         raise CoveragePreparationError(
@@ -906,7 +777,7 @@ def output_record(
             "sort_order": "coordinate",
             "sort_order_basis": SORT_ORDER_BASIS,
             "sq_lines": len(sq),
-            "sq_lines_with_m5": sum("M5" in _tags(line) for line in sq),
+            "sq_lines_with_m5": sum("M5" in header_tags(line) for line in sq),
             "program_id": PG_ID,
         },
         "single_pass_group": {
@@ -975,13 +846,11 @@ def _validate_inputs(group: SinglePassGroup) -> None:
                 context={"field": name, "path": str(path)},
             )
     source = Path(group.source_alignment)
-    candidates = [Path(f"{source}{suffix}") for suffix in (".bai", ".csi", ".crai")] + [
-        source.with_suffix(suffix) for suffix in (".bai", ".csi", ".crai")
-    ]
-    if not any(candidate.is_file() for candidate in candidates):
+    if find_alignment_index(source) is None:
         raise InputValidationError(
-            f"{source} has no index (.bai, .csi or .crai): the single pass iterates the "
-            "source's index over the regions, which needs a coordinate-sorted, indexed source.",
+            f"{source} has no index (a CRAM's .crai, a BAM's .bai or .csi): the single pass "
+            "iterates the source's index over the regions, which needs a coordinate-sorted, "
+            "indexed source.",
             code="COVERAGE_SOURCE_INDEX_MISSING",
             context={"path": str(source)},
         )
@@ -1137,8 +1006,9 @@ def _draw(
             group, targets, fractions, header_path=header_path, samtools=samtools
         )
         try:
-            header_path.write_text(
-                single_pass_header(source_header, producer=commands.producer), encoding="utf-8"
+            # The source's header bytes, every one kept (encode_header).
+            header_path.write_bytes(
+                encode_header(single_pass_header(source_header, producer=commands.producer))
             )
         except OSError as exc:
             raise _unwritable(header_path, exc, "write") from exc
@@ -1216,28 +1086,17 @@ def _commit(target: CoverageTarget, record: dict[str, object]) -> None:
     """Replace the output with what was written: the record, the index, then the
     alignment, so an alignment that exists is complete."""
     try:
-        # The old alignment goes first, so nothing complete-looking mixes old
-        # and new files while the new ones are renamed in.
-        for path in (target.output_alignment, target.output_index, target.metadata_path):
-            path.unlink(missing_ok=True)
-        record_partial = target.partial(target.metadata_path)
-        record_partial.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
-        os.replace(record_partial, target.metadata_path)
-        os.replace(target.partial(target.output_index), target.output_index)
-        os.replace(target.partial(target.output_alignment), target.output_alignment)
+        samtools_pass.commit_outputs(
+            alignment=(target.partial(target.output_alignment), target.output_alignment),
+            index=(target.partial(target.output_index), target.output_index),
+            record=(target.partial(target.metadata_path), target.metadata_path),
+            record_payload=record,
+        )
     except OSError as exc:
         raise _unwritable(target.output_alignment, exc, "commit") from exc
 
 
 # -- command line -----------------------------------------------------------------------
-
-
-class PassTerminated(BaseException):
-    """SIGTERM or SIGINT: stop every child and remove what was being written."""
-
-
-def _terminate(signum: int, _frame: object) -> None:
-    raise PassTerminated(signum)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1309,26 +1168,24 @@ def main(argv: list[str] | None = None) -> int:
     from snp_pipeline.caller_slots import acquire_slot
 
     args = build_parser().parse_args(argv)
-    previous = {
-        signum: signal.signal(signum, _terminate) for signum in (signal.SIGTERM, signal.SIGINT)
-    }
     try:
-        group = group_from_arguments(args)
+        with samtools_pass.terminations_raise():
+            group = group_from_arguments(args)
 
-        def reserve() -> contextlib.AbstractContextManager:
-            if args.no_slot:
-                return contextlib.nullcontext()
-            return acquire_slot(
-                Path.cwd(),
-                threads=group.threads,
-                memory_gb=group.memory_gb,
-                output_dir=None,
-                label=group.label,
+            def reserve() -> contextlib.AbstractContextManager:
+                if args.no_slot:
+                    return contextlib.nullcontext()
+                return acquire_slot(
+                    Path.cwd(),
+                    threads=group.threads,
+                    memory_gb=group.memory_gb,
+                    output_dir=None,
+                    label=group.label,
+                )
+
+            report = prepare_single_pass_group(
+                group, force=args.force, measure_only=args.measure_only, reserve=reserve
             )
-
-        report = prepare_single_pass_group(
-            group, force=args.force, measure_only=args.measure_only, reserve=reserve
-        )
     except PipelineError as error:
         print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)
         return error.exit_code
@@ -1340,9 +1197,6 @@ def main(argv: list[str] | None = None) -> int:
             flush=True,
         )
         return 128 + signum
-    finally:
-        for signum, handler in previous.items():
-            signal.signal(signum, handler)
     if args.measure_only:
         print(
             f"SOURCE {group.sample_id} {report.source_coverage:.3f}x over {group.regions_bed}",

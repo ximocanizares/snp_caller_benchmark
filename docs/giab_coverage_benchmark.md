@@ -9,9 +9,10 @@ it, and build the canonical tables the trio dashboards read.
 1. Inputs: the reference, each sample's full-coverage alignment, confident BED
    and truth VCF, declared in the machine configuration; the downsampled
    alignments ([input_preparation.md](input_preparation.md#coverage-subsamples)).
-2. Call the full-coverage arm (one managed run per sample and caller,
-   [callers.md](callers.md)) and the downsampled matrix
-   (`run_coverage_robustness_callers.py`, below).
+2. Call the downsampled matrix and the full-coverage arm, each run a managed
+   run ([callers.md](callers.md)): one per cell, and one per sample and caller
+   of its full-coverage alignment, in one sitting of
+   `run_coverage_robustness_callers.py --arms downsampled,full` (below).
 3. Run hap.py and rebuild the tables (`run_coverage_benchmarks.py`).
 4. Optionally: the false-negative SNP list, the run manifest and the runtime
    table.
@@ -31,7 +32,7 @@ From the machine configuration (`config/machine.local.yaml`):
 | `datasets.<dataset>.samples.<sample>.confident_bed`, or the field the run config's `regions.confident_field` names (v2) | the sample's **confident BED**: the regions hap.py evaluates in (`-f`), and the regions called unless the run config names calling regions (`regions.calling` in v2, `calling_regions` in v1) |
 | `datasets.<dataset>.samples.<sample>.truth_vcf` | the truth hap.py compares with, and the quality builder reads genotypes from one contig at a time (bgzipped and tabix-indexed: the builder refuses a multi-contig truth without its `.tbi` or `.csi`) |
 | `datasets.<dataset>.templates.coverage_alignment` | the downsampled alignment of `{sample}`, `{label}` (e.g. `30x`) and `{seed}` |
-| `intervals.<name>` | a pinned BED; `run_coverage_benchmarks.py` checks a sample's confident BED that an interval names against `config/intervals.manifest.yaml` before any hap.py work, and `run_coverage_robustness_callers.py` checks the interval the run config's calling regions name before anything is written (the full-coverage caller runs do not) |
+| `intervals.<name>` | a pinned BED; `run_coverage_benchmarks.py` checks a sample's confident BED that an interval names against `config/intervals.manifest.yaml` before any hap.py work, and `run_coverage_robustness_callers.py` checks the interval the run config's calling regions name before anything is written, for either arm it calls |
 | `stratification_sources.<name>.index` (and optional `.reference`) | a release of stratification BEDs, by its hap.py-format index, that the run config's stratification set (`regions.stratification` in v2, `stratification_set` in v1) selects strata from ([input_preparation.md](input_preparation.md#stratification-sets)) |
 
 From the study's run config, made from the toolkit's
@@ -69,9 +70,10 @@ order, and any other after them by name. Five keys are optional:
   ([input_preparation.md](input_preparation.md#a-calling-bed-of-whole-contigs))
   -- that every sample is called over by `run_coverage_robustness_callers.py`
   (below). Left out, each sample is called over its own confident BED. It
-  applies only to the downsampled cells that runner writes: the study calls
-  its full-coverage arm itself, and must call it over the same interval for
-  the two arms to be comparable. Both runners refuse, when resolving the run
+  applies to the runs that runner writes, the downsampled cells and, with
+  `--arms full`, the full-coverage arm (below); a full-coverage arm called
+  otherwise must be called over the same interval for the two arms to be
+  comparable. Both runners refuse, when resolving the run
   config, an interval the machine does not declare
   (`COVERAGE_BENCHMARK_CALLING_REGIONS_UNKNOWN`) or whose file is absent
   (`COVERAGE_BENCHMARK_CALLING_REGIONS_MISSING`; the runners' up-front check
@@ -225,9 +227,12 @@ uv run python ../snp_caller_benchmark/scripts/run_coverage_robustness_callers.py
   to build every missing alignment unless `--no-prepare-alignments` is given
   too; `--skip-existing-success` skips a cell whose `exit_status.json` says
   success and whose `run_metadata.json` records the `inputs.intervals_bed` its
-  new manifest names (the same file, however spelled). A cell that succeeded
-  over other regions, or that records none, is run again, saying why, and the
-  wrapper's own reuse check decides from there.
+  new manifest names (the same file, however spelled), and every other input
+  the manifest names -- the alignment and its index above all -- as the same
+  file with the size and modification time it has now. A cell that succeeded
+  over other regions or other inputs (a source alignment made again, say), or
+  that records none, is run again, saying why (`RERUN`), and the wrapper's own
+  reuse check decides from there.
 - Without `--no-prepare-alignments` it first draws the alignments the cells
   need, through `snp_pipeline.coverage_single_pass`, the toolkit's one way of
   drawing them
@@ -321,7 +326,57 @@ uv run python ../snp_caller_benchmark/scripts/run_coverage_robustness_callers.py
 
 The full-coverage arm is one managed run per sample and caller into
 `<results>/<run_directory>/<caller>/<sample>/`, `<run_directory>` as the run
-config's `full_coverage.run_directory` names it.
+config's `full_coverage.run_directory` names it (with `{sample}` or
+`{sample_lower}`, one directory per sample). The same runner calls it with
+`--arms full`, or both arms in one sitting with `--arms downsampled,full`
+(the default is `downsampled` alone):
+
+```bash
+uv run python ../snp_caller_benchmark/scripts/run_coverage_robustness_callers.py \
+  --config config/<coverage benchmark>.yaml \
+  --arms downsampled,full --jobs 48 --skip-existing-success
+```
+
+- Each run calls the sample's `source_alignment` as it is, with the index
+  found beside it by its format (a CRAM's `.crai`; a BAM's `.bai` or `.csi`,
+  appended or replacing the suffix), which its manifest's `reads_bam_bai`
+  names; with the matrix's caller settings and resources, over the same
+  calling regions (the run config's, or the sample's confident BED), inside
+  the same caller slots. Its manifest is
+  `<run_directory>/manifests/<sample>/<caller>.yaml`, its launch log
+  `<run_directory>/logs/<sample>/<caller>.launch.log`, and its run id the one
+  the results layout files it by, the run directory's name (`<run_directory>`
+  with its `{sample}` filled in; `_no_dust_no_baq` appended for that pvc
+  variant), which the caller-version comparison checks its bundle against;
+  the terminal names it `<caller> <sample> <full>x seed<seed> (full
+  coverage)`. `--skip-existing-success` skips it as it skips a cell.
+- Its runs are submitted before the matrix's. The caller slots admit waiting
+  runs in no particular order, so the order matters only with fewer `--jobs`
+  than runs: then the full-coverage runs are the first to wait for a slot.
+- `--coverage` and `--seed` narrow the downsampled arm only; given with
+  `--arms full` they are refused (`COVERAGE_ROBUSTNESS_SELECTION_INVALID`).
+  `--alignments-only` with `--arms full` is a usage error (the runner stops,
+  naming it, before reading anything): it draws the downsampled arm's
+  alignments, and there are none to draw.
+- Refused before anything is written: a run config without a
+  `full_coverage` block (`COVERAGE_ROBUSTNESS_NO_FULL_COVERAGE_ARM`); a sample
+  without `source_alignment` (`COVERAGE_SOURCE_ALIGNMENT_MISSING`), or whose
+  alignment or index is missing (`COVERAGE_ROBUSTNESS_SOURCE_ALIGNMENT_UNREADY`).
+- In either arm, when the selection runs pop_var_caller, an alignment whose
+  header (read with `samtools view -H` on the host) does not say `@HD
+  SO:coordinate`, or carries an `@SQ` `M5` that is not 32 hexadecimal digits,
+  is refused before anything is written
+  (`COVERAGE_ROBUSTNESS_ALIGNMENT_HEADER_INVALID`): pvc refuses it. An `@SQ`
+  without `M5` is ordinary input to pvc. Checked: every `source_alignment` the
+  full-coverage arm calls, and every downsampled alignment that exists and
+  would be reused (one drawn elsewhere need not be sorted; one
+  `--force-alignments` draws again is not checked). `build_region_cram.py`
+  makes a coordinate-sorted copy of a source alignment
+  ([input_preparation.md](input_preparation.md#whole-contigs-or-a-beds-regions-of-one-alignment-as-a-header-fixed-cram)).
+- A run of either arm that failed leaves a directory its wrapper will not
+  reuse (`EXISTING_RUN_NOT_REUSABLE`, kept out of `exit_status.json`, which
+  still says the earlier failure): `--force` replaces it, and with
+  `--skip-existing-success` only what did not succeed runs again.
 
 ## hap.py and the tables
 
