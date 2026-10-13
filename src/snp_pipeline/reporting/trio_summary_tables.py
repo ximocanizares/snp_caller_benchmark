@@ -918,8 +918,41 @@ PARETO_PAIRING_KEYS = (
 )
 
 
-def build_parameters(callers: Sequence[str] = TRIO_SUMMARY_CALLERS) -> dict[str, object]:
+def summary_derived_callers(accuracy: Path | None) -> dict[str, str]:
+    """The derived callers a summary is built for, each with its base: those
+    the accuracy table's sidecar records whose base is one of
+    `TRIO_SUMMARY_CALLERS` (`duplicate_allele_tables.report_callers_with_derived`,
+    the filter the per-sample page shows them by too)."""
+    from snp_pipeline.reporting.duplicate_allele_tables import (
+        recorded_derived_callers,
+        report_callers_with_derived,
+    )
+
+    if accuracy is None:
+        return {}
+    recorded = recorded_derived_callers(Path(accuracy))
     return {
+        name: recorded[name]
+        for name in report_callers_with_derived(TRIO_SUMMARY_CALLERS, recorded)
+        if name in recorded
+    }
+
+
+def summary_callers(accuracy: Path | None) -> tuple[str, ...]:
+    """The callers a summary is built for: `TRIO_SUMMARY_CALLERS`, then the
+    derived callers of them the accuracy table records
+    (`summary_derived_callers`). Without any, the list it always was."""
+    return (*TRIO_SUMMARY_CALLERS, *summary_derived_callers(accuracy))
+
+
+def build_parameters(
+    callers: Sequence[str] = TRIO_SUMMARY_CALLERS, derived: Mapping[str, str] | None = None
+) -> dict[str, object]:
+    """The tables' parameters; ``derived`` -- the derived callers among
+    ``callers``, with their bases -- only when there are any, so a summary
+    without them has the parameters it always had."""
+    return {
+        **({"derived_callers": dict(derived)} if derived else {}),
         "callers": list(callers),
         "pareto_pairing_keys": list(PARETO_PAIRING_KEYS),
         "qual_boxplot_statuses": list(QUAL_BOXPLOT_STATUSES),
@@ -1044,9 +1077,12 @@ def build_trio_summary_tables(
     *,
     command: Sequence[str],
     callers: Sequence[str] = TRIO_SUMMARY_CALLERS,
+    derived: Mapping[str, str] | None = None,
     allow_partial_quality: bool = False,
 ) -> dict[str, Path]:
     """Read the inputs, build every table, and write each with its sidecar.
+    ``derived`` names the derived callers among ``callers``, with their
+    bases, which the sidecars record for the page.
 
     Returns the path of each table by key. The TSVs depend only on the
     inputs and parameters; the sidecars also carry the build time.
@@ -1057,7 +1093,7 @@ def build_trio_summary_tables(
         inputs, callers=callers, allow_partial_quality=allow_partial_quality
     )
     rows = build_trio_summary_rows(loaded, callers=callers)
-    parameters = build_parameters(callers)
+    parameters = build_parameters(callers, derived)
     builder = builder_fingerprint()
     build_id = _build_id(loaded.fingerprints, parameters, builder)
     git_commit = _git_commit()
@@ -1331,6 +1367,28 @@ class TrioSummaryTables:
     def input_state(self, role: str) -> dict[str, object] | None:
         """The recorded fingerprint of an input, from the first table built from it."""
         return self.input_states.get(role)
+
+    @property
+    def callers(self) -> tuple[str, ...]:
+        """The callers the tables were built for, in drawing order, as the first
+        readable sidecar records them; `TRIO_SUMMARY_CALLERS` when none does."""
+        for table in self.tables.values():
+            recorded = (table.metadata or {}).get("parameters", {}).get("callers")
+            if isinstance(recorded, list) and recorded:
+                return tuple(str(caller) for caller in recorded)
+        return TRIO_SUMMARY_CALLERS
+
+    @property
+    def derived_callers(self) -> dict[str, str]:
+        """The derived callers among `callers`, with their bases, as the
+        first readable sidecar records them; none when it records none."""
+        for table in self.tables.values():
+            recorded = (table.metadata or {}).get("parameters", {}).get("derived_callers")
+            if isinstance(recorded, dict):
+                return {str(name): str(base) for name, base in recorded.items()}
+            if table.metadata:
+                return {}
+        return {}
 
 
 def load_trio_summary_tables(
@@ -1632,6 +1690,8 @@ def main(argv: list[str] | None = None) -> int:
             inputs,
             output_dir,
             command=command,
+            callers=summary_callers(inputs.accuracy),
+            derived=summary_derived_callers(inputs.accuracy),
             allow_partial_quality=args.allow_partial_quality,
         )
     except PipelineError as error:

@@ -27,6 +27,7 @@ from typing import Any, Iterable, NamedTuple
 import yaml
 
 from snp_pipeline.benchmark.accuracy import caller_sort_key
+from snp_pipeline.benchmark.duplicate_alleles import DERIVED_PROVENANCE_NAME
 from snp_pipeline.benchmark.trio import (
     DEFAULT_TRIO,
     Trio,
@@ -122,7 +123,9 @@ def build_run_manifest(
     discovery = discover_run_dirs(root, results_dir=search_root, allowed_roots=allowed_roots)
     run_dirs = discovery.run_dirs
     runs = [
-        summarize_run_dir(root, run_dir, trio=trio, results_dir=search_root)
+        summarize_derived_run_dir(root, run_dir, trio=trio, results_dir=search_root)
+        if _is_derived_run(run_dir)
+        else summarize_run_dir(root, run_dir, trio=trio, results_dir=search_root)
         for run_dir in run_dirs
     ]
     experiments = _group_runs_by_experiment(runs)
@@ -163,7 +166,9 @@ def discover_run_dirs(
     allowed_roots: Sequence[Path] = (),
 ) -> RunDiscovery:
     """Find directories containing a managed caller bundle: ``run_metadata.json``
-    beside ``effective_config.yaml`` or ``exit_status.json``.
+    beside ``effective_config.yaml`` or ``exit_status.json`` -- or a derived
+    caller's run, which ran nothing and is found by its provenance record
+    (`duplicate_alleles.DERIVED_PROVENANCE_NAME`).
 
     The results root may itself be a symlink -- to a data disk, say -- and is
     taken for where it really is. Below it, a symlinked directory is followed
@@ -231,9 +236,10 @@ def discover_run_dirs(
                     skipped.append(SkippedLink(child, target))
                     continue
             heapq.heappush(pending, (through_link or is_link, child.parts))
-        if "run_metadata.json" in files and (
-            "effective_config.yaml" in files or "exit_status.json" in files
-        ):
+        if (
+            "run_metadata.json" in files
+            and ("effective_config.yaml" in files or "exit_status.json" in files)
+        ) or DERIVED_PROVENANCE_NAME in files:
             run_dirs.append(directory)
     return RunDiscovery(
         sorted(run_dirs), sorted(skipped, key=lambda link: (link.path.parts, link.target))
@@ -307,6 +313,65 @@ def summarize_run_dir(
         "inputs": _summarize_inputs(metadata),
         "artifacts": _collect_artifacts(root, resolved_run_dir, metadata),
         "normalization": _summarize_normalization(metadata),
+    }
+
+
+def _is_derived_run(run_dir: Path) -> bool:
+    return (run_dir / DERIVED_PROVENANCE_NAME).is_file() and not (
+        run_dir / "run_metadata.json"
+    ).is_file()
+
+
+def summarize_derived_run_dir(
+    project_root: Path,
+    run_dir: Path,
+    *,
+    trio: Trio = DEFAULT_TRIO,
+    results_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Summarize a derived caller's run (`duplicate_alleles`): its caller is
+    the derived caller, its run and sample are its base run's, its status is
+    ``derived``, and ``derived_from`` is what its provenance records -- the
+    base caller, run and VCF, the rule and its counts. It ran nothing, so it
+    has no resources, engine or inputs of its own."""
+    root = project_root.resolve()
+    resolved_run_dir = _lexical(root, run_dir)
+    provenance = _read_json(resolved_run_dir / DERIVED_PROVENANCE_NAME)
+    derived_from = provenance.get("derived_from")
+    derived_from = derived_from if isinstance(derived_from, dict) else {}
+    base = derived_from.get("run_metadata")
+    base = base if isinstance(base, dict) else {}
+    experiment_id, experiment_kind = infer_experiment(
+        root, resolved_run_dir, base, results_dir=results_dir
+    )
+    sample_id = base.get("sample_id") if isinstance(base.get("sample_id"), str) else None
+    return {
+        "experiment_id": experiment_id,
+        "experiment_kind": experiment_kind,
+        "run_id": base.get("run_id"),
+        "caller": provenance.get("derived_caller"),
+        "caller_engine": None,
+        "caller_args": [],
+        "non_default_options": {},
+        "sample_id": sample_id,
+        "family_role": trio.roles.get(sample_id) if sample_id else None,
+        "coverage": infer_coverage(base, {}, resolved_run_dir),
+        "replicate": infer_replicate(base, {}, resolved_run_dir),
+        "seed": infer_seed(base, {}, resolved_run_dir),
+        "status": "derived",
+        "exit_code": None,
+        "exit_stage": None,
+        "output_dir": _relative_path(root, resolved_run_dir),
+        "derived_from": {
+            **derived_from,
+            "rule": provenance.get("rule"),
+            "counts": provenance.get("counts"),
+        },
+        "artifacts": {
+            name: _artifact_for_path(root, resolved_run_dir / name)
+            for name in (DERIVED_PROVENANCE_NAME, *OUTPUT_ARTIFACTS)
+            if (resolved_run_dir / name).is_file()
+        },
     }
 
 

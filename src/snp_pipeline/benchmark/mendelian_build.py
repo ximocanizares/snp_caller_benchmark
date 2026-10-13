@@ -685,6 +685,7 @@ def write_tables(request: MendelianRequest, tables: TrioTables, staged: StagedOu
                 grids=grids,
                 run=request.run_context,
                 command=request.command,
+                duplicate_alleles=tables.duplicate_alleles_record(request.build),
             ),
             encoding="utf-8",
         )
@@ -749,6 +750,22 @@ def write_variant_quality(request: MendelianRequest, tables: TrioTables, path: P
     )
 
 
+def report_dropped_duplicates(build: TrioBuild, tables: TrioTables) -> None:
+    """A warning for each VCF whose repeated alleles the rule dropped, and
+    one for the merged trio's rows of them."""
+    for vcf, dropped in tables.dropped_records.items():
+        if dropped:
+            print(dropped.warning(vcf), file=sys.stderr, flush=True)
+    if tables.dropped_sites:
+        print(
+            tables.dropped_sites.warning(
+                f"the merged trio of {', '.join(str(vcf) for vcf in build.caller_vcfs)}"
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
+
+
 def build_outputs(request: MendelianRequest) -> list[Path]:
     """Count the trio and publish every output; return what was published."""
     outputs = request.outputs
@@ -767,6 +784,7 @@ def build_outputs(request: MendelianRequest) -> list[Path]:
             # The merged BCFs and the sweep spool are gone once this returns.
             tables = count_trio(request.build, scratch=scratch, write_violations=write_violations)
             stack.close()
+            report_dropped_duplicates(request.build, tables)
             write_tables(request, tables, staged)
             if tables.denovo is not None and tables.denovo.directory is not None:
                 shutil.rmtree(tables.denovo.directory, ignore_errors=True)

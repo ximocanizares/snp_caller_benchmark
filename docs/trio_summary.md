@@ -70,3 +70,12 @@ summary reports a fixed set of callers, in a fixed order
 (`reporting.trio_summary_tables.TRIO_SUMMARY_CALLERS`: freebayes, gatk,
 deepvariant, pop_var_caller and pop_var_caller_previous), and leaves the
 rows of any other caller out of every table; its page draws those callers.
+The one addition is a coverage benchmark's derived callers of those callers
+([giab_coverage_benchmark.md](giab_coverage_benchmark.md#derived-callers)),
+which the accuracy input's sidecar records (`derived_callers`): they follow
+the fixed set, grouped by base, by the filter the per-sample page uses too
+([dashboards.md](dashboards.md#derived-callers-and-alleles-written-more-than-once)).
+The tables' sidecars record the callers they were built for
+(`parameters.callers`) and, only when there are any, each derived caller's
+base (`parameters.derived_callers`); the page draws those callers, a derived
+one as `<base label> (<name>)` in a shade of its base's colour.

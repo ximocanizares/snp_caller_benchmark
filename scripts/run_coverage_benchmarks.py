@@ -142,6 +142,16 @@ from snp_pipeline.benchmark.dependency_manifest import (
     dependency_manifest_path,
     write_dependency_manifest,
 )
+from snp_pipeline.benchmark import duplicate_alleles
+from snp_pipeline.benchmark.duplicate_alleles import (
+    DEFAULT_TRUTH_WINDOW,
+    DERIVED_CALLERS_KEY,
+    DROPPED_SIDECAR_KEY,
+    DuplicateScan,
+    build_derived_run,
+    derived_callers_record,
+    dropped_sidecar_record,
+)
 from snp_pipeline.benchmark.coverage_benchmark_config import (
     CONFIG_V2_SCHEMA_VERSION,
     QUALITY_STORAGE_PARQUET,
@@ -757,35 +767,195 @@ def selected_jobs(
     callers: Iterable[str],
     coverages: Iterable[float],
     seeds: Iterable[int],
+    unbuilt_derived: bool = False,
 ) -> Iterable[BenchmarkJob]:
     """Every job of a selection, in the order the tables list them.
 
     The full-coverage arm is one run per sample and caller, labelled with the
-    layout's seed whichever seeds are selected.
+    layout's seed whichever seeds are selected. A derived caller's job is
+    one only once its run is built (`derived_run_built`) -- its base run
+    did not succeed otherwise, which `build_derived_callers` said -- unless
+    ``unbuilt_derived`` asks for every one, as that build does.
     """
     samples = tuple(samples)
     callers = tuple(callers)
     seeds = tuple(seeds)
-    for coverage in coverages:
-        if plan.layout.is_full_coverage(coverage):
-            for sample_id in samples:
-                for caller in callers:
-                    yield BenchmarkJob(
-                        sample_id=sample_id,
-                        caller=caller,
-                        coverage=coverage,
-                        seed=plan.layout.full_coverage_seed,
-                    )
-            continue
-        for seed in seeds:
-            for sample_id in samples:
-                for caller in callers:
-                    yield BenchmarkJob(
-                        sample_id=sample_id,
-                        caller=caller,
-                        coverage=coverage,
-                        seed=seed,
-                    )
+
+    def jobs() -> Iterator[BenchmarkJob]:
+        for coverage in coverages:
+            if plan.layout.is_full_coverage(coverage):
+                for sample_id in samples:
+                    for caller in callers:
+                        yield BenchmarkJob(
+                            sample_id=sample_id,
+                            caller=caller,
+                            coverage=coverage,
+                            seed=plan.layout.full_coverage_seed,
+                        )
+                continue
+            for seed in seeds:
+                for sample_id in samples:
+                    for caller in callers:
+                        yield BenchmarkJob(
+                            sample_id=sample_id,
+                            caller=caller,
+                            coverage=coverage,
+                            seed=seed,
+                        )
+
+    if unbuilt_derived or not plan.config.derived_callers:
+        yield from jobs()
+        return
+    yield from (
+        job
+        for job in jobs()
+        if plan.config.derived_caller(job.caller) is None or derived_run_built(plan, job)
+    )
+
+
+# -- derived callers ----------------------------------------------------------------------
+
+
+def base_callers(plan: CoverageBenchmarkPlan, callers: Iterable[str]) -> tuple[str, ...]:
+    """The callers of a selection that are run, not derived."""
+    return tuple(caller for caller in callers if plan.config.derived_caller(caller) is None)
+
+
+def selected_derived_callers(plan: CoverageBenchmarkPlan, callers: Iterable[str]) -> dict:
+    """The run config's derived callers a selection names, by name."""
+    return {
+        caller: derived
+        for caller in callers
+        if (derived := plan.config.derived_caller(caller)) is not None
+    }
+
+
+def derived_callers_extra(
+    plan: CoverageBenchmarkPlan, callers: Iterable[str]
+) -> dict[str, object] | None:
+    """What a table's sidecar records of the derived callers among its
+    callers (`duplicate_alleles.DERIVED_CALLERS_KEY`), which the dashboards
+    read to show them; None without any, so a run config without derived
+    callers writes the sidecars it always wrote."""
+    derived = selected_derived_callers(plan, callers)
+    if not derived:
+        return None
+    return {DERIVED_CALLERS_KEY: derived_callers_record(derived.values())}
+
+
+def derived_run_built(plan: CoverageBenchmarkPlan, job: BenchmarkJob) -> bool:
+    """Whether a derived caller's run of a job is there to be measured: its
+    provenance is (`duplicate_alleles.DERIVED_PROVENANCE_NAME`), which a
+    build writes last and a skip removes."""
+    run_dir = plan.run_paths(job.sample_id, job.coverage, job.seed).caller_run_dir(job.caller)
+    return (run_dir / duplicate_alleles.DERIVED_PROVENANCE_NAME).is_file()
+
+
+def derived_measurements(plan: CoverageBenchmarkPlan, job: BenchmarkJob) -> list[Path]:
+    """What hap.py and the accuracy stage made of a derived caller's run:
+    hap.py's summary and extended counts, the records of the strata and
+    regions it ran with, and the accuracy and per-stratum fragments with
+    their manifests -- all of which describe the derived VCF they were made
+    from, and must go when it does."""
+    prefix = plan.happy_prefix(job.sample_id, job.caller, job.coverage, job.seed)
+    paths = plan.run_paths(job.sample_id, job.coverage, job.seed)
+    fragments = (
+        plan.accuracy_fragment_path(job.sample_id, job.caller, job.coverage, job.seed),
+        plan.accuracy_by_stratum_fragment_path(job.sample_id, job.caller, job.coverage, job.seed),
+    )
+    return [
+        plan.happy_summary(job.sample_id, job.caller, job.coverage, job.seed),
+        paths.happy_extended_csv(job.caller),
+        happy_stratification_record_path(prefix),
+        happy_regions_record_path(prefix),
+        *fragments,
+        *(dependency_manifest_path(fragment) for fragment in fragments),
+    ]
+
+
+def build_one_derived_run(
+    job: BenchmarkJob, *, plan: CoverageBenchmarkPlan, tabix: str, bgzip: str = "bgzip"
+) -> list[str]:
+    """One derived caller's run of one cell and sample, from its base run
+    (`duplicate_alleles.build_derived_run`); what it did, as lines to print.
+
+    A base run that has not succeeded (`duplicate_alleles.base_run_unready`)
+    derives nothing: a derived run left from an earlier base is removed, so
+    nothing reads it, and the later stages skip the job (`selected_jobs`).
+    A derived VCF made again, or removed, takes hap.py's outputs and the
+    accuracy fragments of it along (`derived_measurements`), so they are
+    made again from the VCF there is."""
+    derived = plan.config.derived_caller(job.caller)
+    assert derived is not None
+    paths = plan.run_paths(job.sample_id, job.coverage, job.seed)
+    base_dir = paths.caller_run_dir(derived.base)
+    run_dir = paths.caller_run_dir(derived.name)
+    why = duplicate_alleles.base_run_unready(base_dir)
+    if why is not None:
+        removed = duplicate_alleles.remove_derived_outputs(run_dir, derived)
+        removed += _remove_paths(derived_measurements(plan, job))
+        return [
+            f"SKIP derived caller {job.label}: its base run {base_dir} cannot be derived from "
+            f"({why}); hap.py, the accuracy and the quality stages skip it this sitting"
+            + (f"; removed {', '.join(map(str, removed))}" if removed else "")
+        ]
+    result = build_derived_run(
+        derived,
+        base_run_dir=base_dir,
+        run_dir=run_dir,
+        tabix=tabix,
+        bgzip=bgzip,
+        path_key=cache_key,
+    )
+    counts = result.counts
+    verb = "REUSE" if result.status == "reused" else "BUILD"
+    lines = [
+        f"{verb} derived caller {job.label} from {derived.base}: "
+        f"{counts.duplicate_groups} repeated alleles, {counts.dropped_records} records dropped, "
+        f"{counts.no_match_groups} without a record that {derived.keep.describe()}"
+    ]
+    if result.status == "built":
+        lines += [
+            f"REMOVE {path} (of the derived caller's previous VCF)"
+            for path in _remove_paths(derived_measurements(plan, job))
+        ]
+    return lines
+
+
+def build_derived_callers(
+    *,
+    plan: CoverageBenchmarkPlan,
+    samples: tuple[str, ...],
+    callers: tuple[str, ...],
+    coverages: tuple[float, ...],
+    seeds: tuple[int, ...],
+    tabix: str,
+    bgzip: str = "bgzip",
+) -> None:
+    """Make or reuse every selected derived caller's runs, in the downsampled
+    cells and the full-coverage arm alike, before hap.py reads them: each at
+    the path any caller's run of that cell has (`RunPaths.caller_run_dir`).
+    A run config without derived callers, or a selection naming none, does
+    nothing.
+
+    In this process, one run after another: a derivation is one streaming
+    pass over its base VCF, reused on every later sitting while the base is
+    unchanged. (Run in a spawned process pool, the pool's shutdown was seen
+    to hang inside the test suite; the builds are cheap enough not to need
+    it.)"""
+    derived = tuple(selected_derived_callers(plan, callers))
+    if not derived:
+        return
+    for job in selected_jobs(
+        plan=plan,
+        samples=samples,
+        callers=derived,
+        coverages=coverages,
+        seeds=seeds,
+        unbuilt_derived=True,
+    ):
+        for line in build_one_derived_run(job, plan=plan, tabix=tabix, bgzip=bgzip):
+            print(line, flush=True)
 
 
 def is_ready_sdf(sdf_dir: Path) -> bool:
@@ -1287,9 +1457,26 @@ def matrix_entries(
                 "coverage": job.coverage,
                 "replicate": plan.replicate(job.coverage, job.seed),
                 "filters": ["ALL", "PASS"],
+                **derived_from_entry(plan, job),
             }
         )
     return entries
+
+
+def derived_from_entry(plan: CoverageBenchmarkPlan, job: BenchmarkJob) -> dict[str, object]:
+    """What a matrix entry of a derived caller says of where its VCF came
+    from (``derived_from``: its base caller, rule and provenance record);
+    nothing for a caller, whose entry is what it always was."""
+    derived = plan.config.derived_caller(job.caller)
+    if derived is None:
+        return {}
+    run_dir = plan.run_paths(job.sample_id, job.coverage, job.seed).caller_run_dir(job.caller)
+    return {
+        "derived_from": {
+            **derived.as_record(),
+            "provenance": cache_key(run_dir / duplicate_alleles.DERIVED_PROVENANCE_NAME),
+        }
+    }
 
 
 def write_matrix(entries: list[dict[str, object]], output_path: Path) -> None:
@@ -1403,16 +1590,21 @@ def build_accuracy_table(
     seeds: tuple[int, ...],
     output_path: Path,
     force_accuracy: bool,
+    scans: Mapping[BenchmarkJob, DuplicateScan] | None = None,
 ) -> None:
+    """``accuracy.tsv`` from the runs' accuracy fragments. Its sidecar names
+    the derived callers, and the runs that write an allele more than once
+    (``scans``, `duplicate_scans`): hap.py reads every record of those, the
+    quality tables the first of each allele, so the two tables are made of
+    other records there."""
     records = []
     fragment_paths = []
-    for job in selected_jobs(
-        plan=plan,
-        samples=samples,
-        callers=callers,
-        coverages=coverages,
-        seeds=seeds,
-    ):
+    jobs = list(
+        selected_jobs(plan=plan, samples=samples, callers=callers, coverages=coverages, seeds=seeds)
+    )
+    if scans is None:
+        scans = duplicate_scans(plan, jobs)
+    for job in jobs:
         fragment_paths.append(
             plan.accuracy_fragment_path(job.sample_id, job.caller, job.coverage, job.seed)
         )
@@ -1434,6 +1626,7 @@ def build_accuracy_table(
         command=["aggregate_accuracy_fragments", cache_key(output_path)],
         results_layout=plan.layout,
         run_config=plan.config.path,
+        extra=duplicate_alleles_extra(plan, scans, callers, rule_applied=False),
     )
 
 
@@ -1452,10 +1645,12 @@ def build_run_resources_table(
     One row per job, in the accuracy table's order; a run whose record is
     missing or incomplete is a row that says so, never a refusal. The
     sidecar names the records read and the layout the runs were found
-    through.
+    through. A derived caller ran nothing, and has no row: what it cost is
+    its base caller's (`duplicate_alleles`).
     """
     rows = []
     inputs = []
+    callers = base_callers(plan, callers)
     for job in selected_jobs(
         plan=plan, samples=samples, callers=callers, coverages=coverages, seeds=seeds
     ):
@@ -1692,7 +1887,10 @@ def build_accuracy_by_stratum_table(
             # the index (its first directory is its family), its selector's
             # group label, in the pins' order. Not compared by freshness, and
             # not in the table, whose bytes stay what they were.
-            extra={STRATUM_INDEX_KEY: plan.stratification.stratum_index()},
+            extra={
+                STRATUM_INDEX_KEY: plan.stratification.stratum_index(),
+                **(derived_callers_extra(plan, callers) or {}),
+            },
         )
     except BaseException:
         remove_accuracy_by_stratum_table(output_path, reason="its rebuild did not complete")
@@ -1857,8 +2055,13 @@ def load_or_build_analysis_bcf(
 
 
 def quality_cache_parameters(
-    plan: CoverageBenchmarkPlan, job: BenchmarkJob
+    plan: CoverageBenchmarkPlan, job: BenchmarkJob, *, dropped: int = 0
 ) -> dict[str, object]:
+    """A quality fragment's parameters. ``dropped`` is the records the rule
+    on repeated alleles drops from the run's VCF (`duplicate_alleles`): a
+    run that repeats an allele names the rule and the count, so a fragment
+    built before the rule -- or from another VCF -- is stale; one that
+    repeats none has the parameters it always had."""
     parameters: dict[str, object] = {
         "caller": job.caller,
         "coverage": job.coverage,
@@ -1870,6 +2073,11 @@ def quality_cache_parameters(
     # is the one it always was and every existing cache stays fresh.
     if plan.config.quality_storage != QUALITY_STORAGE_TSV:
         parameters["storage"] = plan.config.quality_storage
+    if dropped:
+        parameters["duplicate_alleles"] = {
+            "rule": duplicate_alleles.DUPLICATE_RULE,
+            "dropped_records": dropped,
+        }
     return parameters
 
 
@@ -1909,6 +2117,7 @@ def is_fresh_quality_cache(
     query_bcf: Path,
     truth_bcf: Path,
     bcftools: str,
+    dropped: int = 0,
 ) -> bool:
     if not cache_path.exists() or cache_path.stat().st_size == 0:
         return False
@@ -1921,7 +2130,7 @@ def is_fresh_quality_cache(
         artifact_type="quality_fragment",
         inputs=input_paths,
         outputs=(cache_path,),
-        parameters=quality_cache_parameters(plan, job),
+        parameters=quality_cache_parameters(plan, job, dropped=dropped),
         command=quality_cache_command(query_bcf=query_bcf, truth_bcf=truth_bcf),
         tool_versions={bcftools: first_tool_version_line(bcftools)},
     )
@@ -1975,11 +2184,15 @@ def quality_worker_setup(plan: CoverageBenchmarkPlan) -> Callable[[], None] | No
     return None
 
 
-def dashboard_manifest_recorder(quality_table_path: Path) -> Callable[[str, DashboardTable], None]:
-    """What writes a published dashboard table's dependency manifest."""
+def dashboard_manifest_recorder(
+    quality_table_path: Path, *, genotype_extra: Mapping[str, object] | None = None
+) -> Callable[[str, DashboardTable], None]:
+    """What writes a published dashboard table's dependency manifest; the
+    two genotype tables' carry ``genotype_extra`` too, when given."""
 
     def record(artifact_name: str, table: DashboardTable) -> None:
         write_dependency_manifest(
+            extra=genotype_extra if artifact_name in GENOTYPE_TABLE_FILENAMES else None,
             manifest_path=dependency_manifest_path(table.path),
             artifact_type=f"dashboard_{artifact_name}",
             inputs=(quality_table_path, *table.extra_inputs),
@@ -2191,7 +2404,10 @@ def write_streamed_dashboard_tables(
     cells_dir = cache_dir / "cells"
     cells_dir.mkdir(parents=True, exist_ok=True)
     sweep_stale_scratch(cells_dir, (CELL_SCRATCH_PREFIX,))
+    # The overlap's columns are the callers alone: a derived caller shares
+    # nearly every call with its base, which would only split each count.
     fieldnames = dashboard_table_fieldnames(plan.config.callers)
+    cell_jobs_by_key = quality_cells(plan, jobs)
     cells = [
         plan_cell(
             plan,
@@ -2201,7 +2417,7 @@ def write_streamed_dashboard_tables(
             overlap_fieldnames=fieldnames["caller_overlap"],
             tabix=tabix,
         )
-        for cell_key, cell_jobs in quality_cells(plan, jobs).items()
+        for cell_key, cell_jobs in cell_jobs_by_key.items()
     ]
     stale = [cell for cell in cells if not is_fresh_cell(cell)]
     print(
@@ -2236,13 +2452,18 @@ def write_streamed_dashboard_tables(
     spools = {name: RowSpool(None, names) for name, names in fieldnames.items()}
     offenders = NonPassAltGenotypes()
     genotype_inputs: set[Path] = set()
-    for cell in cells:
+    repeated: list[dict[str, object]] = []
+    for cell, cell_jobs in zip(cells, cell_jobs_by_key.values(), strict=True):
         blocks = read_cell_blocks(cell.directory)
         for name, entries in blocks.blocks.items():
             for key, path in entries:
                 spools[name].add_file(key, path)
         offenders.merge(blocks.offenders)
         genotype_inputs.update(blocks.genotype_inputs)
+        repeated += [
+            dropped_entry(plan, job, blocks.duplicates_dropped.get(job.caller, 0))
+            for job in cell_jobs
+        ]
     inputs = tuple(sorted(genotype_inputs))
     tables = {
         name: DashboardTable(
@@ -2256,7 +2477,16 @@ def write_streamed_dashboard_tables(
         tables,
         offenders=offenders,
         tables_dir=tables_dir,
-        record=dashboard_manifest_recorder(quality_table_path),
+        record=dashboard_manifest_recorder(
+            quality_table_path,
+            # The runs whose genotypes the rule on repeated alleles read one
+            # record of, only when there are any.
+            genotype_extra=(
+                None
+                if (dropped := dropped_sidecar_record(repeated)) is None
+                else {DROPPED_SIDECAR_KEY: dropped}
+            ),
+        ),
     )
 
 
@@ -2269,13 +2499,18 @@ def load_or_build_quality_cache(
     bcftools: str,
     force_quality: bool,
     force_analysis_cache: bool,
+    first_analysed: Mapping[duplicate_alleles.Allele, bool] | None = None,
+    dropped: int = 0,
 ) -> Path:
     """The run's quality fragment: reused when fresh, else classified again.
 
     The run's calls are classified against its truth one contig at a time
     and written sorted in bounded chunks, so neither the truth nor the run is
     ever held whole; the fragment's bytes are the ones the in-memory
-    classification wrote.
+    classification wrote. With ``first_analysed``, of the run's scan
+    (`DuplicateScan.first_analysed`), an allele its VCF writes more than
+    once is read under the rule (`duplicate_alleles.keep_first_analysed`):
+    its first record or nothing; ``dropped`` is the records the rule drops.
     """
     cache_path = plan.quality_cache_path(job.sample_id, job.caller, job.coverage, job.seed)
     query_path = plan.query_vcf(job.sample_id, job.caller, job.coverage, job.seed)
@@ -2302,6 +2537,7 @@ def load_or_build_quality_cache(
             query_bcf=query_bcf,
             truth_bcf=truth_bcf,
             bcftools=bcftools,
+            dropped=dropped,
         )
     ):
         print(f"REUSE quality cache {cache_path}", flush=True)
@@ -2324,7 +2560,11 @@ def load_or_build_quality_cache(
     )
     write_fragment(
         classify_quality_stream(
-            iter_normalized_bcf(query_bcf, bcftools=bcftools),
+            duplicate_alleles.keep_first_analysed(
+                iter_normalized_bcf(query_bcf, bcftools=bcftools),
+                first_analysed or {},
+                source=query_bcf,
+            ),
             truth_keys=lambda contig: truth_contig_keys(truth_bcf, contig, bcftools=bcftools),
             truth_totals=truth_totals,
             caller=job.caller,
@@ -2344,11 +2584,237 @@ def load_or_build_quality_cache(
             truth_bcf=truth_bcf,
         ),
         outputs=(cache_path,),
-        parameters=quality_cache_parameters(plan, job),
+        parameters=quality_cache_parameters(plan, job, dropped=dropped),
         command=quality_cache_command(query_bcf=query_bcf, truth_bcf=truth_bcf),
         tool_versions={bcftools: first_tool_version_line(bcftools)},
     )
     return cache_path
+
+
+# -- alleles a run writes more than once ---------------------------------------------------
+
+
+def load_or_build_duplicate_scan(
+    job: BenchmarkJob, *, plan: CoverageBenchmarkPlan, force: bool = False
+) -> DuplicateScan | None:
+    """The run's scan of the alleles its VCF writes more than once, kept
+    beside its quality fragment (`duplicate_alleles.load_or_build_scan`):
+    reused while the VCF is the one it scanned, else made again. None for a
+    run without a VCF, which its later stages refuse."""
+    query_vcf = plan.query_vcf(job.sample_id, job.caller, job.coverage, job.seed)
+    if not query_vcf.is_file():
+        return None
+    path = plan.duplicate_scan_path(job.sample_id, job.caller, job.coverage, job.seed)
+    scan, built = duplicate_alleles.load_or_build_scan(query_vcf, path, force=force)
+    if built:
+        print(f"BUILD duplicate-allele scan {path}", flush=True)
+    return scan
+
+
+def duplicate_scans(
+    plan: CoverageBenchmarkPlan,
+    jobs: Sequence[BenchmarkJob],
+    *,
+    processes: int = 1,
+    force: bool = False,
+) -> dict[BenchmarkJob, DuplicateScan]:
+    """Every job's scan, made where stale up to ``processes`` at once and
+    read once; each run that repeats an allele is warned about here. A
+    sitting asks once (`main`), and hands the scans to the stages that read
+    them."""
+    worker_plan = dataclasses.replace(plan, stratification=None, detail=None)
+    scans: dict[BenchmarkJob, DuplicateScan] = {}
+    results = ordered_results(
+        call,
+        (partial(load_or_build_duplicate_scan, job, plan=worker_plan, force=force) for job in jobs),
+        processes=processes,
+        import_paths=(str(Path(__file__).resolve().parent),),
+        worker_setup=quality_worker_setup(plan),
+    )
+    for job, scan in zip(jobs, results, strict=True):
+        if scan is None:
+            continue
+        scans[job] = scan
+        if scan.dropped:
+            print(
+                scan.dropped_duplicates().warning(
+                    plan.query_vcf(job.sample_id, job.caller, job.coverage, job.seed)
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+    return scans
+
+
+def scan_dropped(scans: Mapping[BenchmarkJob, DuplicateScan], job: BenchmarkJob) -> int:
+    scan = scans.get(job)
+    return 0 if scan is None else scan.dropped
+
+
+def dropped_entry(
+    plan: CoverageBenchmarkPlan, job: BenchmarkJob, dropped: int
+) -> dict[str, object]:
+    """A run's entry in a sidecar's `duplicate_alleles.DROPPED_SIDECAR_KEY`:
+    the run in full, and the records the rule drops of its VCF."""
+    return {
+        "run_id": plan.run_id(job.sample_id, job.caller, job.coverage, job.seed),
+        "sample_id": job.sample_id,
+        "caller": job.caller,
+        "coverage": job.coverage,
+        "seed": job.seed,
+        "dropped_records": dropped,
+    }
+
+
+# What the two report tables are: bumped when the same scans and truth
+# would give other bytes.
+DUPLICATE_TABLES_VERSION = 2
+
+
+def build_duplicate_allele_tables(
+    *,
+    plan: CoverageBenchmarkPlan,
+    jobs: Sequence[BenchmarkJob],
+    scans: Mapping[BenchmarkJob, DuplicateScan],
+    tables_dir: Path,
+    selection: Mapping[str, object],
+    truth_window: int = DEFAULT_TRUTH_WINDOW,
+    bcftools: str = "bcftools",
+    tabix: str = "tabix",
+    force: bool = False,
+) -> None:
+    """The report of the alleles each run writes more than once: every
+    record of them (``duplicate_allele_sites``, in the run config's quality
+    storage, ``.tsv`` or ``.parquet``) and a summary per run and record
+    class (``duplicate_allele_summary.tsv``), from the runs' scans, each
+    sample's truth near those alleles -- split and normalized against the
+    reference -- and its confident BED (`duplicate_alleles.duplicate_site_rows`).
+
+    The sites are written a run at a time, so a sitting holds one run's.
+    Reused while their sidecars record these scans, truths, reference and
+    BEDs, the classes, the window and the selection; the other storage's
+    sites table is removed. A run that repeats no allele has a summary row
+    of zeros."""
+    storage = plan.config.quality_storage
+    sites_path = duplicate_alleles.sites_table_path(tables_dir, storage)
+    summary_path = tables_dir / duplicate_alleles.SUMMARY_TABLE_NAME
+    runs = [job for job in jobs if job in scans]
+    samples = sorted({job.sample_id for job in runs if scans[job].groups})
+    inputs: list[Path] = [
+        plan.duplicate_scan_path(job.sample_id, job.caller, job.coverage, job.seed)
+        for job in runs
+    ]
+    for sample_id in samples:
+        truth = plan.truth_vcf(sample_id)
+        index = vcf_index_path(truth)
+        inputs += [truth, *(() if index is None else (index,)), plan.confident_bed(sample_id)]
+    if samples:
+        inputs.append(plan.reference_fasta)
+    parameters = {
+        "version": DUPLICATE_TABLES_VERSION,
+        "sites_schema_version": duplicate_alleles.SITES_SCHEMA_VERSION,
+        "summary_schema_version": duplicate_alleles.SUMMARY_SCHEMA_VERSION,
+        "storage": storage,
+        "truth_window": truth_window,
+        "classes": {
+            caller: classes.as_record()
+            for caller, classes in sorted(plan.config.duplicate_allele_classes.items())
+        },
+        **selection,
+    }
+
+    def manifest(path: Path) -> dict[str, object]:
+        return {
+            "manifest_path": dependency_manifest_path(path),
+            "artifact_type": f"duplicate_allele_{'sites' if path == sites_path else 'summary'}",
+            "inputs": inputs,
+            "outputs": (path,),
+            "parameters": parameters,
+            "command": ["build_duplicate_allele_tables", cache_key(path)],
+        }
+
+    if not force and all(
+        dependency_manifest_is_fresh(**manifest(path))
+        and _records_this_plan(dependency_manifest_path(path), plan)
+        for path in (sites_path, summary_path)
+    ):
+        print(f"REUSE duplicate-allele tables {sites_path.name}, {summary_path.name}", flush=True)
+    else:
+        print(f"BUILD duplicate-allele tables {sites_path.name}, {summary_path.name}", flush=True)
+        confident: dict[str, Callable[[str, int, str], bool]] = {}
+        summary: list[dict[str, object]] = []
+        with duplicate_alleles.sites_table_writer(sites_path, storage=storage) as write_sites:
+            for job in runs:
+                scan = scans[job]
+                identity = duplicate_alleles.RunIdentity(
+                    dataset=plan.config.dataset,
+                    run_id=plan.run_id(job.sample_id, job.caller, job.coverage, job.seed),
+                    sample_id=job.sample_id,
+                    caller=job.caller,
+                    coverage=job.coverage,
+                    seed=job.seed,
+                    full_coverage=plan.layout.is_full_coverage(job.coverage),
+                )
+                rows: list[dict[str, object]] = []
+                if scan.groups:
+                    if job.sample_id not in confident:
+                        confident[job.sample_id] = duplicate_alleles.in_intervals(
+                            duplicate_alleles.confident_intervals(plan.confident_bed(job.sample_id))
+                        )
+                    rows = duplicate_alleles.duplicate_site_rows(
+                        scan,
+                        identity=identity,
+                        classes=plan.config.duplicate_allele_classes.get(job.caller),
+                        truth=duplicate_alleles.truth_near(
+                            plan.truth_vcf(job.sample_id),
+                            scan.groups,
+                            window=truth_window,
+                            reference_fasta=plan.reference_fasta,
+                            bcftools=bcftools,
+                            tabix=tabix,
+                        ),
+                        in_confident=confident[job.sample_id],
+                        window=truth_window,
+                    )
+                    write_sites(rows)
+                summary += duplicate_alleles.duplicate_summary_rows(identity, rows)
+        duplicate_alleles.write_summary_table(summary, summary_path)
+        callers = tuple(dict.fromkeys(job.caller for job in jobs))
+        for path in (sites_path, summary_path):
+            write_dependency_manifest(
+                **manifest(path),
+                results_layout=plan.layout,
+                run_config=plan.config.path,
+                extra=derived_callers_extra(plan, callers),
+            )
+    for other in QUALITY_STORAGES:
+        if other == storage:
+            continue
+        stale = duplicate_alleles.sites_table_path(tables_dir, other)
+        for path in _remove_paths((stale, dependency_manifest_path(stale))):
+            print(f"REMOVE duplicate-allele table of the other storage {path}", flush=True)
+
+
+def duplicate_alleles_extra(
+    plan: CoverageBenchmarkPlan,
+    scans: Mapping[BenchmarkJob, DuplicateScan],
+    callers: Iterable[str],
+    *,
+    rule_applied: bool = True,
+) -> dict[str, object] | None:
+    """A table's sidecar keys of the alleles runs write more than once: the
+    runs the rule drops records of (`duplicate_alleles.dropped_sidecar_record`,
+    ``rule_applied`` saying whether this table's reader applied it) and the
+    derived callers; None when there is neither."""
+    extra: dict[str, object] = {}
+    dropped = dropped_sidecar_record(
+        (dropped_entry(plan, job, scan.dropped) for job, scan in scans.items()),
+        rule_applied=rule_applied,
+    )
+    if dropped is not None:
+        extra[DROPPED_SIDECAR_KEY] = dropped
+    extra.update(derived_callers_extra(plan, callers) or {})
+    return extra or None
 
 
 def quality_build_lock(tables_dir: Path) -> AbstractContextManager[None]:
@@ -2371,6 +2837,11 @@ def sweep_quality_scratch(
         (
             LEGACY_TABLE_SCRATCH_PREFIX,
             *(scratch_prefix(tables_dir / name) for name in QUALITY_TABLE_NAMES),
+            *(
+                scratch_prefix(duplicate_alleles.sites_table_path(tables_dir, storage))
+                for storage in QUALITY_STORAGES
+            ),
+            scratch_prefix(tables_dir / duplicate_alleles.SUMMARY_TABLE_NAME),
         ),
     )
     by_directory: dict[Path, set[str]] = defaultdict(set)
@@ -2385,6 +2856,7 @@ def sweep_quality_scratch(
                 for storage in QUALITY_STORAGES
             ),
             plan.analysis_bcf_path(job.sample_id, job.caller, job.coverage, job.seed),
+            plan.duplicate_scan_path(job.sample_id, job.caller, job.coverage, job.seed),
         ):
             by_directory[target.parent].add(scratch_prefix(target))
     for sample_id in samples:
@@ -2472,10 +2944,11 @@ def publish_quality_dataset(
     tables_dir: Path,
     parameters: dict[str, object],
     force_quality: bool,
+    extra: Mapping[str, object] | None = None,
 ) -> Path:
     """The Parquet quality table: the dataset ``quality/`` of the runs'
     Parquet fragments, one directory per caller and sample; return its
-    sidecar.
+    sidecar (with ``extra``'s keys, which freshness does not compare).
 
     Each fragment is hard-linked into place, so the table costs no disk of
     its own; where the filesystem refuses the link -- the fragment caches on
@@ -2535,6 +3008,7 @@ def publish_quality_dataset(
         results_layout=plan.layout,
         run_config=plan.config.path,
         dataset=quality_dataset_record(runs, directory),
+        extra=extra,
     )
     return sidecar
 
@@ -2623,8 +3097,21 @@ def build_quality_table(
     force_analysis_cache: bool,
     processes: int = 1,
     tabix: str = "tabix",
+    truth_window: int = DEFAULT_TRUTH_WINDOW,
+    scans: Mapping[BenchmarkJob, DuplicateScan] | None = None,
 ) -> None:
-    """``quality.tsv`` and the five dashboard tables, one run at a time.
+    """``quality.tsv``, the five dashboard tables and the duplicate-allele
+    report, one run at a time.
+
+    Each run's VCF is scanned for the alleles it writes more than once
+    (``scans``, of `duplicate_scans`, kept beside its fragment; made here
+    when not given); a run that repeats one has its fragment and genotypes
+    read under the rule -- the first record of an allele -- and its count
+    recorded in the fragment's and the tables' sidecars. The report of those
+    alleles (`build_duplicate_allele_tables`) is written last, with
+    ``truth_window``. The caller-overlap table counts the callers alone,
+    without the derived callers, which share most of their calls with
+    their base.
 
     Each run's quality fragment is reused or built, up to ``processes`` at
     once; ``quality.tsv`` is their stable merge in job order
@@ -2668,6 +3155,8 @@ def build_quality_table(
         # The plan a worker is handed: its strata are hap.py's business, and
         # its detail draws tier 2's, whose regions it would carry to every task.
         worker_plan = dataclasses.replace(plan, stratification=None, detail=None)
+        if scans is None:
+            scans = duplicate_scans(plan, jobs, processes=processes, force=force_quality)
         builds = stale_fragment_builds(
             plan=plan,
             worker_plan=worker_plan,
@@ -2675,6 +3164,7 @@ def build_quality_table(
             bcftools=bcftools,
             force_quality=force_quality,
             force_analysis_cache=force_analysis_cache,
+            scans=scans,
         )
         for _fragment in ordered_results(
             call,
@@ -2687,6 +3177,7 @@ def build_quality_table(
         parameters = quality_table_parameters(
             samples=samples, callers=callers, coverages=coverages, seeds=seeds
         )
+        table_extra = duplicate_alleles_extra(plan, scans, callers)
         if plan.config.quality_storage == QUALITY_STORAGE_PARQUET:
             source_table = publish_quality_dataset(
                 plan=plan,
@@ -2694,6 +3185,7 @@ def build_quality_table(
                 tables_dir=tables_dir,
                 parameters=parameters,
                 force_quality=force_quality,
+                extra=table_extra,
             )
         elif not force_quality and is_fresh_quality_table(
             output_path, quality_fragment_paths, plan=plan, parameters=parameters
@@ -2723,6 +3215,7 @@ def build_quality_table(
                 command=["aggregate_quality_fragments", cache_key(output_path)],
                 results_layout=plan.layout,
                 run_config=plan.config.path,
+                extra=table_extra,
             )
             source_table = output_path
         remove_other_quality_table(plan, tables_dir)
@@ -2735,6 +3228,17 @@ def build_quality_table(
             processes=processes,
             tabix=tabix,
         )
+        build_duplicate_allele_tables(
+            plan=plan,
+            jobs=jobs,
+            scans=scans,
+            tables_dir=tables_dir,
+            selection=parameters,
+            truth_window=truth_window,
+            bcftools=bcftools,
+            tabix=tabix,
+            force=force_quality,
+        )
         remove_other_quality_fragments(plan, jobs)
 
 
@@ -2746,11 +3250,14 @@ def stale_fragment_builds(
     bcftools: str,
     force_quality: bool,
     force_analysis_cache: bool,
+    scans: Mapping[BenchmarkJob, DuplicateScan] | None = None,
 ) -> Iterator[Callable[[], Path]]:
     """The fragment builds this sitting needs, as calls for a worker: one per
     run whose fragment is not fresh, made as the jobs are reached so the
     workers start on the first while the parent prepares the next sample's
-    truth."""
+    truth. ``scans`` are the runs' duplicate-allele scans (`duplicate_scans`):
+    a run that repeats an allele is built, and judged fresh, under the rule."""
+    scans = scans or {}
     truth_bcf_cache: dict[str, Path] = {}
     truth_totals_cache: dict[str, dict[str, int]] = {}
     for job in jobs:
@@ -2775,6 +3282,7 @@ def stale_fragment_builds(
                 query_bcf=query_bcf,
                 truth_bcf=truth_bcf,
                 bcftools=bcftools,
+                dropped=scan_dropped(scans, job),
             )
         ):
             print(f"REUSE quality cache {cache_path}", flush=True)
@@ -2801,6 +3309,8 @@ def stale_fragment_builds(
             bcftools=bcftools,
             force_quality=force_quality,
             force_analysis_cache=force_analysis_cache,
+            first_analysed=scans[job].first_analysed() if job in scans else None,
+            dropped=scan_dropped(scans, job),
         )
 
 
@@ -3465,13 +3975,20 @@ def resolve_selection(
     The run config bounds what may be selected, so a value outside it is
     refused rather than run against a layout nothing declared for it. Within
     it, any sample the machine declares and any caller is measured: a sample's
-    family role is the one the run config's trio gives it.
+    family role is the one the run config's trio gives it. The callers are
+    the run config's and then its derived callers
+    (`CoverageBenchmarkConfig.benchmark_callers`), either selectable.
     """
     config = plan.config
     named = f"The run config {config.path}"
     return (
         validate_selection(samples or config.samples, config.samples, "sample", source=named),
-        validate_selection(callers or config.callers, config.callers, "caller", source=named),
+        validate_selection(
+            callers or config.benchmark_callers,
+            config.benchmark_callers,
+            "caller",
+            source=named,
+        ),
         validate_selection(
             [float(value) for value in coverages] if coverages else config.coverages,
             config.coverages,
@@ -3653,7 +4170,8 @@ def build_parser() -> argparse.ArgumentParser:
         default="tabix",
         help=(
             "tabix, which the quality builder reads each truth VCF's contigs through "
-            "for the genotype tables (default: tabix on PATH)."
+            "for the genotype tables and the duplicate-allele report, and which indexes "
+            "the derived callers' VCFs (default: tabix on PATH)."
         ),
     )
     parser.add_argument(
@@ -3666,6 +4184,21 @@ def build_parser() -> argparse.ArgumentParser:
             f"{QUALITY_WORKER_MEMORY_GB:g} GB against --max-total-threads and "
             f"--max-memory-gb ({CENSUS_WORKER_MEMORY_GB:g} GB when they count a census, "
             "regions.detail_census). Neither it nor hap.py reserves caller slots."
+        ),
+    )
+    parser.add_argument(
+        "--bgzip",
+        default="bgzip",
+        help="bgzip, which compresses the derived callers' VCFs (default: bgzip on PATH).",
+    )
+    parser.add_argument(
+        "--duplicate-truth-window",
+        type=int,
+        default=DEFAULT_TRUTH_WINDOW,
+        help=(
+            "Bases either side of a repeated allele within which the duplicate-allele "
+            "report looks for another truth variant (its truth_nearby column; default "
+            f"{DEFAULT_TRUTH_WINDOW})."
         ),
     )
     parser.add_argument("--happy-image", default=DEFAULT_HAPPY_IMAGE)
@@ -3761,6 +4294,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         resource_budget,
         census=config.detail_census and not args.skip_accuracy,
     )
+    if args.duplicate_truth_window < 0:
+        raise SystemExit("--duplicate-truth-window must be at least 0")
+    # The derived callers' runs, from their base runs, before anything reads
+    # them; reused where their base and rule are unchanged.
+    try:
+        build_derived_callers(
+            plan=plan,
+            samples=samples,
+            callers=callers,
+            coverages=coverages,
+            seeds=seeds,
+            tabix=args.tabix,
+            bgzip=args.bgzip,
+        )
+    except PipelineError as error:
+        print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)
+        return error.exit_code
 
     if not args.skip_happy:
         sdf_dir = args.sdf_dir if args.sdf_dir is not None else plan.vcfeval_sdf
@@ -3834,6 +4384,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         seeds=seeds,
         output_path=tables_dir / RUN_RESOURCES_TABLE_NAME,
     )
+    # The runs' duplicate-allele scans, once per sitting, for the stages
+    # that read them: the accuracy table's sidecar and the quality stage.
+    scans: dict[BenchmarkJob, DuplicateScan] | None = None
+    if not (args.skip_accuracy and args.skip_quality):
+        try:
+            scans = duplicate_scans(
+                plan,
+                list(
+                    selected_jobs(
+                        plan=plan,
+                        samples=samples,
+                        callers=callers,
+                        coverages=coverages,
+                        seeds=seeds,
+                    )
+                ),
+                processes=quality_jobs,
+                force=args.force_quality,
+            )
+        except PipelineError as error:
+            print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)
+            return error.exit_code
     if not args.skip_accuracy:
         build_accuracy_table(
             plan=plan,
@@ -3843,6 +4415,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             seeds=seeds,
             output_path=tables_dir / "accuracy.tsv",
             force_accuracy=args.force_accuracy,
+            scans=scans,
         )
         if config.stratification_set is not None:
             try:
@@ -3872,6 +4445,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 force_analysis_cache=args.force_analysis_cache,
                 processes=quality_jobs,
                 tabix=args.tabix,
+                truth_window=args.duplicate_truth_window,
+                scans=scans,
             )
         except PipelineError as error:
             print(f"ERROR [{error.code}] {error}", file=sys.stderr, flush=True)

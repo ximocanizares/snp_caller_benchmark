@@ -17,6 +17,7 @@ from __future__ import annotations
 import dataclasses
 import gc
 import gzip
+import json
 import os
 import random
 import subprocess
@@ -736,21 +737,44 @@ def test_a_streamed_refusal_names_what_the_batch_one_names(
     assert not (tables / "genotype_quality_summary.tsv").exists()
 
 
-def test_a_caller_vcf_that_repeats_an_allele_is_refused(tmp_path: Path, monkeypatch) -> None:
+def test_a_caller_vcf_that_repeats_an_allele_is_read_once_and_counted(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The rule on repeated alleles: the genotype tables read the first
+    record of an allele and drop the repeat, so they are the tables of the
+    VCF without it; the dropped record is counted in their sidecars."""
     monkeypatch.chdir(tmp_path)
     records, jobs = _stream_fixture(samples=("S1",), callers=("gatk",), coverages=(30.0,))
+    tables = Path("tables")
+    write_quality_tsv(records, tables / "quality.tsv")
+    coverage_benchmarks.write_streamed_dashboard_tables(
+        plan=STREAM_PLAN, jobs=jobs, quality_table_path=tables / "quality.tsv",
+        tables_dir=tables,
+    )
+    clean = {name: (tables / name).read_bytes() for name in DASHBOARD_TABLES}
     query = STREAM_PLAN.query_vcf("S1", "gatk", 30.0, FIXTURE_LAYOUT.full_coverage_seed)
     with gzip.open(query, "rt", encoding="utf-8") as handle:
         lines = handle.read().splitlines()
+    # The last record again, with another genotype: the first one is read.
+    repeat = lines[-1].split("\t")
+    repeat[9] = "1/1" + repeat[9][3:]
     with gzip.open(query, "wt", encoding="utf-8") as handle:
-        handle.write("\n".join([*lines, lines[-1]]) + "\n")
-    write_quality_tsv(records, Path("tables") / "quality.tsv")
+        handle.write("\n".join([*lines, "\t".join(repeat)]) + "\n")
 
-    with pytest.raises(ComparisonError, match="Duplicate normalized allele"):
-        coverage_benchmarks.write_streamed_dashboard_tables(
-            plan=STREAM_PLAN, jobs=jobs, quality_table_path=Path("tables") / "quality.tsv",
-            tables_dir=Path("tables"),
-        )
+    coverage_benchmarks.write_streamed_dashboard_tables(
+        plan=STREAM_PLAN, jobs=jobs, quality_table_path=tables / "quality.tsv",
+        tables_dir=tables,
+    )
+
+    assert {name: (tables / name).read_bytes() for name in DASHBOARD_TABLES} == clean
+    sidecar = json.loads(
+        (tables / "genotype_quality_summary.tsv.metadata.json").read_text(encoding="utf-8")
+    )
+    assert sidecar["duplicate_alleles_dropped"]["rule"] == "keep_first"
+    assert [
+        (run["caller"], run["dropped_records"])
+        for run in sidecar["duplicate_alleles_dropped"]["runs"]
+    ] == [("gatk", 1)]
 
 
 def test_a_truth_that_repeats_an_allele_is_refused_as_reading_it_whole_refused_it(

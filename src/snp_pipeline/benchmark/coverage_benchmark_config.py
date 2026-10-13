@@ -19,10 +19,20 @@ which every sample is then called over instead;
 executes: every path it names is the machine's or the layout's. Only the
 optional keys -- ``trio``, ``caller_settings``, ``calling_regions``,
 ``alignment_preparation``, ``stratification_set``, the ``downsampled`` arm,
-the ``full_coverage`` arm and ``full_coverage.run_id`` -- may be left out, each
+the ``full_coverage`` arm, ``full_coverage.run_id``,
+``duplicate_allele_classes`` and ``derived_callers`` -- may be left out, each
 with the meaning documented beside it; any other missing value is an error
-naming it. A run config without a ``full_coverage`` block (or with it null)
-has no full-coverage arm: its matrix is the downsampled arm alone, and its
+naming it.
+
+``duplicate_allele_classes`` and ``derived_callers`` (both schemas) are about
+the alleles a caller's VCF writes more than once
+(`benchmark.duplicate_alleles`): the classes the duplicate-allele report
+labels a caller's records with, and pseudo-callers made from a caller's VCF
+by keeping one record of each such allele. A derived caller is never called;
+hap.py and every table measure it beside the callers
+(`CoverageBenchmarkConfig.benchmark_callers`). Neither block changes what a
+run config without it means. A run config without a ``full_coverage`` block
+(or with it null) has no full-coverage arm: its matrix is the downsampled arm alone, and its
 layout is `ResultsLayout.without_full_coverage`. One of the two arms is
 required.
 
@@ -67,6 +77,7 @@ tier 2 (`benchmark.detail_regions`).
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
@@ -75,11 +86,21 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
+from snp_pipeline.benchmark.duplicate_alleles import (
+    SELECTOR_KINDS,
+    DerivedCaller,
+    InfoPresent,
+    RecordClasses,
+    class_label_problem,
+    selector_of,
+)
 from snp_pipeline.benchmark.run_paths import (
     ResultsLayout,
+    RESERVED_RUN_DIRECTORY_NAMES,
     RunPaths,
     coverage_run_id,
     coverage_run_root,
+    full_coverage_caller_dir,
     recorded_results_layout,
 )
 from snp_pipeline.benchmark.stratification_set import (
@@ -124,6 +145,8 @@ TOP_LEVEL_KEYS = (
     "alignment_preparation",
     "stratification_set",
     "outputs",
+    "duplicate_allele_classes",
+    "derived_callers",
 )
 # v2: the regions block in place of v1's top-level stratification_set and
 # calling_regions. A key of it ending in _field names a per-sample field of
@@ -235,6 +258,31 @@ class CoverageBenchmarkConfig:
     # run config that does not is refused before it converts a tables
     # directory of the other storage. Not part of what the config means.
     quality_storage_explicit: bool = dataclass_field(default=False, compare=False)
+    # duplicate_allele_classes: per caller, the classes the duplicate-allele
+    # report labels its records of a repeated allele with
+    # (`duplicate_alleles.RecordClasses`); a caller without one labels them
+    # by ordinal. Read by that report alone.
+    duplicate_allele_classes: Mapping[str, RecordClasses] = dataclass_field(default_factory=dict)
+    # derived_callers: pseudo-callers made from a caller's VCF by reducing
+    # each repeated allele to one record (`duplicate_alleles.DerivedCaller`),
+    # in the order the run config lists them. Never called: the callers
+    # runner reads `callers` alone; hap.py and every table read them too
+    # (`benchmark_callers`).
+    derived_callers: tuple[DerivedCaller, ...] = ()
+
+    @property
+    def benchmark_callers(self) -> tuple[str, ...]:
+        """Every caller hap.py and the tables measure: the run config's
+        callers, then its derived callers. Without derived callers, the
+        callers alone."""
+        return (*self.callers, *(derived.name for derived in self.derived_callers))
+
+    def derived_caller(self, name: str) -> DerivedCaller | None:
+        """The derived caller of that name, or None for a caller."""
+        for derived in self.derived_callers:
+            if derived.name == name:
+                return derived
+        return None
 
     @property
     def calling_key(self) -> str:
@@ -619,6 +667,153 @@ def _caller_resources(value: object, *, path: Path, field: str) -> dict[str, Any
     return {"threads": threads, "memory_gb": memory_gb}
 
 
+CLASSES_KEYS = (InfoPresent.kind, "present", "absent")
+DERIVED_CALLER_KEYS = ("from", "duplicate_alleles")
+DERIVED_DUPLICATE_KEYS = ("keep",)
+# A derived caller names a directory: letters, digits, '.', '_' and '-'.
+_DERIVED_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _duplicate_allele_classes(
+    raw: object, callers: Sequence[str], *, path: Path
+) -> dict[str, RecordClasses]:
+    """``duplicate_allele_classes``: per caller of ``callers``, the classes
+    the duplicate-allele report labels its records of a repeated allele
+    with -- ``present`` for a record whose INFO holds the key
+    ``info_present`` names, else ``absent``. Left out, or null, no caller
+    has classes, and every record is labelled by its ordinal. A label may
+    not be ``ALL`` (the summary's row of every class) nor look like an
+    ordinal label (``record_<n>``)."""
+    if raw is None:
+        return {}
+    field = "duplicate_allele_classes"
+    if not isinstance(raw, dict):
+        raise _invalid(path, field, f"must be a mapping of caller to its classes, not {raw!r}.")
+    unknown = sorted(set(map(str, raw)) - set(callers))
+    if unknown:
+        raise _invalid(
+            path,
+            field,
+            f"names {', '.join(unknown)}, which callers does not list (a derived caller "
+            "repeats no allele, so it has no classes).",
+        )
+    classes: dict[str, RecordClasses] = {}
+    for caller, entry in raw.items():
+        where = f"{field}.{caller}"
+        if not isinstance(entry, dict):
+            raise _invalid(
+                path, where, f"must be a mapping of {', '.join(CLASSES_KEYS)}, not {entry!r}."
+            )
+        _refuse_unknown(entry, CLASSES_KEYS, path=path, prefix=where)
+        key = entry.get(InfoPresent.kind)
+        if not _is_name(key):
+            raise _invalid(
+                path,
+                f"{where}.{InfoPresent.kind}",
+                f"is {key!r}; it must be a non-empty string (an INFO key).",
+            )
+        labels = {}
+        for name in ("present", "absent"):
+            problem = class_label_problem(entry.get(name))
+            if problem is not None:
+                raise _invalid(path, f"{where}.{name}", f"{problem}.")
+            labels[name] = entry[name]
+        if labels["present"] == labels["absent"]:
+            raise _invalid(
+                path, where, f"labels both classes {labels['present']!r}: give each its own label."
+            )
+        classes[str(caller)] = RecordClasses(
+            info_key=key, present=labels["present"], absent=labels["absent"]
+        )
+    return classes
+
+
+def _derived_name_problem(name: object, callers: Sequence[str]) -> str | None:
+    if not isinstance(name, str) or not _DERIVED_NAME.fullmatch(name) or name in {".", ".."}:
+        return (
+            f"names {name!r}; a derived caller's name is a directory name: letters, digits, "
+            "'.', '_' and '-', starting with a letter or digit"
+        )
+    if name in RESERVED_RUN_DIRECTORY_NAMES:
+        return (
+            f"names {name!r}, a directory the results layout keeps beside the callers' "
+            f"({', '.join(sorted(RESERVED_RUN_DIRECTORY_NAMES))}); choose another name"
+        )
+    if full_coverage_caller_dir(name) != name:
+        return (
+            f"names {name!r}, whose full-coverage run directory the results layout spells "
+            f"{full_coverage_caller_dir(name)!r}; choose another name"
+        )
+    if name in callers:
+        return f"names {name!r}, a caller of callers; a derived caller needs a name of its own"
+    return None
+
+
+def _derived_callers(
+    raw: object, callers: Sequence[str], *, path: Path
+) -> tuple[DerivedCaller, ...]:
+    """``derived_callers``: each pseudo-caller's name, base caller and
+    selector, in the order the block lists them.
+
+    A name must be usable as a directory name, must not be a directory the
+    results layout keeps beside the callers' (`RESERVED_RUN_DIRECTORY_NAMES`)
+    nor a caller's; ``from`` must name a caller of ``callers`` (not another
+    derived one); ``duplicate_alleles.keep`` holds exactly one selector of
+    `duplicate_alleles.SELECTOR_KINDS`: ``first: true``, or ``info_present``
+    or ``info_absent`` naming an INFO key. Any other key is refused, so the
+    block can grow without an old toolkit misreading a new one."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, dict):
+        raise _invalid(
+            path,
+            "derived_callers",
+            f"must be a mapping of derived caller name to its definition, not {raw!r}.",
+        )
+    derived: list[DerivedCaller] = []
+    for name, entry in raw.items():
+        problem = _derived_name_problem(name, callers)
+        if problem is not None:
+            raise _invalid(path, "derived_callers", f"{problem}.")
+        where = f"derived_callers.{name}"
+        if not isinstance(entry, dict):
+            raise _invalid(
+                path, where, f"must be a mapping of from and duplicate_alleles, not {entry!r}."
+            )
+        _refuse_unknown(entry, DERIVED_CALLER_KEYS, path=path, prefix=where)
+        base = entry.get("from")
+        if base not in callers:
+            raise _invalid(
+                path,
+                f"{where}.from",
+                f"is {base!r}; it must name a caller of callers ({', '.join(callers)}).",
+            )
+        rule = entry.get("duplicate_alleles")
+        if not isinstance(rule, dict):
+            raise _invalid(
+                path, f"{where}.duplicate_alleles", f"must be a mapping with keep, not {rule!r}."
+            )
+        _refuse_unknown(
+            rule, DERIVED_DUPLICATE_KEYS, path=path, prefix=f"{where}.duplicate_alleles"
+        )
+        keep = rule.get("keep")
+        if not isinstance(keep, dict) or len(keep) != 1:
+            raise _invalid(
+                path,
+                f"{where}.duplicate_alleles.keep",
+                f"is {keep!r}; it must hold exactly one selector: "
+                f"{', '.join(SELECTOR_KINDS)}.",
+            )
+        _refuse_unknown(keep, SELECTOR_KINDS, path=path, prefix=f"{where}.duplicate_alleles.keep")
+        ((kind, value),) = keep.items()
+        try:
+            selector = selector_of(kind, value)
+        except ValueError as error:
+            raise _invalid(path, f"{where}.duplicate_alleles.keep.{kind}", f"{error}.") from None
+        derived.append(DerivedCaller(name=name, base=base, keep=selector))
+    return tuple(derived)
+
+
 def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig:
     """Read a run config, refusing a missing value or an unknown key."""
     if path is None:
@@ -778,6 +973,10 @@ def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig
             "outputs.quality_storage",
             f"is {quality_storage!r}; it must be one of {', '.join(QUALITY_STORAGES)}.",
         )
+    duplicate_allele_classes = _duplicate_allele_classes(
+        raw.get("duplicate_allele_classes"), callers, path=path
+    )
+    derived_callers = _derived_callers(raw.get("derived_callers"), callers, path=path)
     if any(layout.is_full_coverage(value) for value in coverages):
         raise _invalid(
             path,
@@ -809,6 +1008,8 @@ def load_coverage_benchmark_config(path: Path | None) -> CoverageBenchmarkConfig
         detail_census=regions.detail_census,
         detail_bootstrap=regions.detail_bootstrap,
         quality_storage_explicit=quality_storage_explicit,
+        duplicate_allele_classes=duplicate_allele_classes,
+        derived_callers=derived_callers,
     )
 
 
@@ -958,6 +1159,11 @@ class CoverageBenchmarkPlan:
         return self.run_paths(sample_id, coverage, seed).detail_fragment(
             caller, region_draw, kind, regions_sha256
         )
+
+    def duplicate_scan_path(self, sample_id: str, caller: str, coverage: float, seed: int) -> Path:
+        """The run's scan of the alleles its VCF writes more than once
+        (`RunPaths.duplicate_scan`)."""
+        return self.run_paths(sample_id, coverage, seed).duplicate_scan(caller)
 
     def analysis_bcf_path(self, sample_id: str, caller: str, coverage: float, seed: int) -> Path:
         return self.run_paths(sample_id, coverage, seed).query_analysis_bcf(caller)

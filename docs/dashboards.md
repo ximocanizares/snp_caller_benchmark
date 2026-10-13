@@ -265,6 +265,41 @@ The older "Runtime and memory" panel above it reads the selected run's own
 takes a number by the same rules as `run_resources.tsv`); an unreadable
 record is named there (`RUN_METADATA_UNREADABLE`) instead of failing the page.
 
+### Derived callers and alleles written more than once
+
+A run config's derived callers -- pseudo-callers that keep one record of each
+allele a caller's VCF writes more than once
+([giab_coverage_benchmark.md](giab_coverage_benchmark.md#derived-callers)) --
+are shown beside their base caller on both trio pages, by one filter
+(`reporting.duplicate_allele_tables.report_callers_with_derived`): a derived
+caller recorded in `accuracy.tsv`'s sidecar (`derived_callers`) is shown when
+its base is a caller the page reports, after the callers, grouped by base.
+The per-sample page applies it to its known callers; the trio summary builder
+(`build_trio_summary_tables.py`) to its own callers, recording the list and
+each derived caller's base in the summary tables' sidecars, and the summary
+page draws the callers recorded there. A derived caller is labelled `<base
+label> (<name>)` and drawn in a shade of its base's colour, distinct for each
+derived caller of one base and the same on every page
+(`DerivedCallerStyle`). They have no run resources (a derived caller ran
+nothing), and no column of the caller-overlap table.
+
+The per-sample page's last section, **Alleles written more than once**,
+reads the coverage benchmark's duplicate-allele report
+([giab_coverage_benchmark.md](giab_coverage_benchmark.md#alleles-written-more-than-once)):
+`duplicate_allele_summary.tsv` and the sites table in the storage the
+summary's sidecar records (`duplicate_allele_sites.parquet` or `.tsv`; the
+Parquet one first when the sidecar says none). For the page's sample it
+shows the callers that write an allele more than once; the summary by caller,
+coverage and record class (each run's `ALL` row, and a row per class); and
+every record -- its class, FILTER, QUAL, GT, GQ, DP, dosage, the truth's
+genotype, whether it is in the confident region, whether it carries the
+truth's number of copies of the ALT, and the truth variants near it.
+Selectors narrow both tables by caller, coverage (in coverage and seed order)
+and record class, and the records to the alleles whose records disagree in
+genotype or that lie in the confident region; each table is searchable and
+sortable, and downloads as TSV. Without the report, the section says which
+files it needs and what writes them.
+
 ### Contig compatibility
 
 Before a caller run, check that a manifest's reference index, alignment

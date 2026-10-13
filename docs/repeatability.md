@@ -104,6 +104,16 @@ and refuses with the count of missing VCFs if any is absent. An
 a `--min-qual CALLER=VALUE` naming a caller it does not record
 (`REPEATABILITY_MIN_QUAL_CALLER_UNKNOWN`).
 
+A replicate's VCF that writes an allele more than once is read under the
+toolkit's rule for caller VCFs
+([giab_coverage_benchmark.md](giab_coverage_benchmark.md#alleles-written-more-than-once)):
+the first record of the allele in file order -- a call or not -- and none of
+the others. It used to be refused when two of its records carried the ALT.
+Each such VCF gets a `WARNING [DUPLICATE_ALLELES_DROPPED]` line on stderr,
+and the dashboard tables' sidecar records each such VCF -- its sample,
+caller, replicate and path -- with its count under
+`run.duplicate_alleles_dropped` (none when nothing was dropped).
+
 It writes `repeatability.tsv`, `repeatability_pairs.tsv` and
 `repeatability_variants.tsv` at the requested thresholds (`--filter-mode`,
 `--min-qual`) and, unless `--no-dashboard-tables` is given, the four tables

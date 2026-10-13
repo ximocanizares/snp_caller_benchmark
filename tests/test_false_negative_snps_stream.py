@@ -535,3 +535,82 @@ def test_the_memory_bound_catches_a_truth_kept_across_contigs_and_blocks(
     slope = _contig_slope(tmp_path, 4, 12)
     assert kept
     assert slope >= _BYTES_PER_EXTRA_CONTIG, slope
+
+
+# -- the rule on repeated alleles ---------------------------------------------------------
+
+
+def _hidden_run(root: Path, hidden: frozenset) -> FalseNegativeRun:
+    contigs = {"cA": 1000}
+    truth = _bcf(root / "truth.bcf", contigs, [("cA", 100, "A", "C", "50", "0/1"), ("cA", 200, "G", "T", "50", "1/1")])
+    # The analysis BCF holds the later, PASS, record of cA:100: the first,
+    # LowQual, was filtered out of it.
+    query = _bcf(root / "query.bcf", contigs, [("cA", 100, "A", "C", "40", "0/1"), ("cA", 200, "G", "T", "40", "1/1")])
+    return FalseNegativeRun(
+        run_id="run",
+        caller="toy",
+        sample_id="S1",
+        coverage=5.0,
+        replicate=1,
+        region_stratum="A",
+        filter_mode="PASS",
+        truth_bcf=truth,
+        query_bcf=query,
+        hidden=hidden,
+    )
+
+
+def test_an_allele_whose_first_record_is_not_a_call_is_a_false_negative(tmp_path: Path) -> None:
+    """As the quality tables read it: the run's first record of cA:100 is
+    LowQual, so its later PASS record is not read, and the truth SNP there
+    is missed; the run's fragment names what it hid, and only such a run's."""
+    plain = _hidden_run(tmp_path / "plain", frozenset())
+    hiding = _hidden_run(tmp_path / "hiding", frozenset({("cA", 100, "A", "C")}))
+
+    write_false_negative_snps_stream([plain], tmp_path / "plain.tsv", jobs=1)
+    write_false_negative_snps_stream([hiding], tmp_path / "hiding.tsv", jobs=1)
+
+    def missed(path: Path) -> list[str]:
+        return [line.split("\t")[10] for line in path.read_text().splitlines()[1:]]
+
+    assert missed(tmp_path / "plain.tsv") == []
+    assert missed(tmp_path / "hiding.tsv") == ["100"]
+    plain_runs = false_negatives._fragment_parameters(plain.block, [plain])["runs"]
+    hiding_runs = false_negatives._fragment_parameters(hiding.block, [hiding])["runs"]
+    assert "duplicate_alleles" not in plain_runs[0]
+    assert hiding_runs[0]["duplicate_alleles"]["hidden_alleles"] == 1
+
+
+def test_the_alleles_a_run_hides_come_from_its_scan_or_its_vcf(tmp_path: Path, monkeypatch) -> None:
+    from snp_pipeline.benchmark import duplicate_alleles
+    from snp_pipeline.benchmark.run_paths import ResultsLayout, RunPaths
+
+    monkeypatch.chdir(tmp_path)
+    paths = RunPaths(
+        "S1", 5.0, 7, layout=ResultsLayout.without_full_coverage(), results_root=Path("results")
+    )
+    header = (
+        "##fileformat=VCFv4.2\n"
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="GT">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n"
+    )
+    rows = [
+        "cA\t100\t.\tA\tC\t5\tLowQual\t.\tGT\t0/1\n",
+        "cA\t100\t.\tA\tC\t40\tPASS\t.\tGT\t0/1\n",
+        "cA\t150\t.\tAT\tA\t5\tLowQual\t.\tGT\t0/1\n",
+        "cA\t150\t.\tAT\tA\t40\tPASS\t.\tGT\t0/1\n",
+        "cA\t200\t.\tG\tT\t40\tPASS\t.\tGT\t1/1\n",
+        "cA\t200\t.\tG\tT\t5\tLowQual\t.\tGT\t1/1\n",
+    ]
+    vcf = paths.query_vcf("toy")
+    vcf.parent.mkdir(parents=True)
+    vcf.write_text(header + "".join(rows), encoding="utf-8")
+
+    # No scan beside the run: the VCF is scanned here, and an INDEL is not
+    # a SNP the table counts.
+    assert false_negatives.hidden_snp_alleles(paths, "toy") == {("cA", 100, "A", "C")}
+    assert not paths.duplicate_scan("toy").exists()
+    # A scan of the VCF as it is now is read instead.
+    duplicate_alleles.load_or_build_scan(vcf, paths.duplicate_scan("toy"))
+    monkeypatch.setattr(false_negatives, "scan_duplicate_alleles", None)
+    assert false_negatives.hidden_snp_alleles(paths, "toy") == {("cA", 100, "A", "C")}

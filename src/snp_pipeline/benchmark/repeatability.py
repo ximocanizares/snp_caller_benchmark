@@ -16,6 +16,11 @@ from statistics import mean
 from typing import ClassVar, Iterable, Mapping, Sequence
 
 from snp_pipeline.benchmark.accuracy import FILTER_MODES
+from snp_pipeline.benchmark.duplicate_alleles import (
+    DROPPED_SIDECAR_KEY,
+    DroppedDuplicates,
+    dropped_sidecar_record,
+)
 
 # The rank-based grid rule, not a second copy of it. Nothing in it is about a
 # trio or about replicates: a grid taken at evenly spaced ranks of the distinct
@@ -306,7 +311,14 @@ def load_repeatability_vcf(
     caller: str,
     sample_id: str,
     replicate: int,
+    dropped: DroppedDuplicates | None = None,
 ) -> list[RepeatabilityCall]:
+    """A replicate's calls: each record of a sequence ALT whose GT carries it.
+
+    Of an allele the VCF writes more than once, the first record is read --
+    whether or not its GT carries the ALT -- and the others are dropped,
+    counted in ``dropped`` when it is given (`duplicate_alleles.DUPLICATE_RULE`).
+    """
     opener = gzip.open if vcf_path.suffix == ".gz" else open
     calls: list[RepeatabilityCall] = []
     seen: set[tuple[str, int, str, str]] = set()
@@ -320,6 +332,15 @@ def load_repeatability_vcf(
             chrom, pos_text, _, ref, alt, qual_text, filter_value = fields[:7]
             if alt.startswith("<") or alt == "*" or "," in alt:
                 continue
+            try:
+                key = (chrom, int(pos_text), ref, alt)
+            except ValueError as exc:
+                raise ComparisonError(f"Invalid POS or QUAL in {vcf_path}") from exc
+            if key in seen:
+                if dropped is not None:
+                    dropped.add(key)
+                continue
+            seen.add(key)
             format_keys = fields[8].split(":")
             sample_values = fields[9].split(":")
             if "GT" not in format_keys:
@@ -346,9 +367,6 @@ def load_repeatability_vcf(
                 filter_value=filter_value,
                 genotype=canonical_gt,
             )
-            if call.key in seen:
-                raise ComparisonError(f"Duplicate normalized allele in {vcf_path}: {call.key}")
-            seen.add(call.key)
             calls.append(call)
     return calls
 
@@ -555,6 +573,7 @@ def load_repeatability_runs(
     *,
     samples: Iterable[str],
     callers: Iterable[str],
+    dropped: dict[tuple[str, str, int], DroppedDuplicates] | None = None,
 ) -> tuple[
     dict[tuple[str, str], dict[int, list[RepeatabilityCall]]],
     list[Path],
@@ -582,6 +601,9 @@ def load_repeatability_runs(
                     caller=caller,
                     sample_id=sample_id,
                     replicate=replicate,
+                    dropped=None
+                    if dropped is None
+                    else dropped.setdefault((sample_id, caller, replicate), DroppedDuplicates()),
                 )
                 for replicate, path in paths.items()
             }
@@ -2104,7 +2126,27 @@ def main(argv: list[str] | None = None) -> int:
         )
     output_dir = args.output_dir or runs_dir.parent / "tables"
 
-    calls_by_group, missing = load_repeatability_runs(runs_dir, samples=samples, callers=callers)
+    dropped: dict[tuple[str, str, int], DroppedDuplicates] = {}
+    calls_by_group, missing = load_repeatability_runs(
+        runs_dir, samples=samples, callers=callers, dropped=dropped
+    )
+    dropped_entries = []
+    for (sample_id, caller, replicate), drops in sorted(dropped.items()):
+        vcf = repeatability_vcf_path(
+            runs_dir, sample_id=sample_id, caller=caller, replicate=replicate
+        )
+        if drops:
+            print(drops.warning(vcf), file=sys.stderr, flush=True)
+        dropped_entries.append(
+            {
+                "sample_id": sample_id,
+                "caller": caller,
+                "replicate": replicate,
+                "vcf": str(vcf),
+                "dropped_records": drops.count,
+            }
+        )
+    dropped_record = dropped_sidecar_record(dropped_entries)
     if missing:
         raise ComparisonError(
             f"Missing {len(missing)} repeatability VCFs; first missing path: {missing[0]}"
@@ -2185,6 +2227,8 @@ def main(argv: list[str] | None = None) -> int:
             "callers": sorted({caller for _sample_id, caller in calls_by_group}),
             "filter_modes": list(DASHBOARD_FILTER_MODES),
             "qual_sweep_points": args.qual_sweep_points,
+            # Only when the rule on repeated alleles dropped a record.
+            **({} if dropped_record is None else {DROPPED_SIDECAR_KEY: dropped_record}),
         },
         command=list(argv) if argv is not None else list(sys.argv[1:]),
     )

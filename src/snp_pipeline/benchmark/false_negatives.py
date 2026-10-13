@@ -12,6 +12,14 @@ Since plan P3.5 the table is built without holding any run whole
   the contig read through the BCF's index (``bcftools view -r``, up to
   `vcf_regions.CONTIG_BATCH_SIZE` contigs a call), merged across the block's
   runs in the old stable order.
+- **The rule on repeated alleles.** A run whose caller VCF writes an allele
+  more than once is read as every reader of a caller VCF reads it: the
+  first record of the allele (`duplicate_alleles.DUPLICATE_RULE`). Its
+  analysis BCF holds every PASS record that carries the ALT, so an allele
+  whose first record is not one of those -- a later one is -- is taken out
+  of the run's calls (`FalseNegativeRun.hidden`, from the run's
+  duplicate-allele scan, `duplicate_alleles.DuplicateScan.hidden_alleles`):
+  a truth SNP there is missed, as the quality tables count it.
 - **Fragments.** Each block's rows are kept as a fragment under
   ``<table stem>_parts/``, with a dependency manifest (its BCFs and their
   indexes, its runs' labels, bcftools' version): a later build remakes only
@@ -34,6 +42,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -44,6 +53,11 @@ from pathlib import Path
 from typing import ClassVar, Iterable
 
 from snp_pipeline.benchmark.accuracy import load_accuracy_tsv
+from snp_pipeline.benchmark.duplicate_alleles import (
+    DUPLICATE_RULE,
+    fresh_scan,
+    scan_duplicate_alleles,
+)
 from snp_pipeline.benchmark.dependency_manifest import (
     dependency_manifest_is_fresh,
     dependency_manifest_path,
@@ -268,6 +282,9 @@ class FalseNegativeRun:
     filter_mode: str
     truth_bcf: Path
     query_bcf: Path
+    # The alleles of the run's calls the rule on repeated alleles hides:
+    # their first record is not a call the analysis reads, a later one is.
+    hidden: frozenset[tuple[str, int, str, str]] = frozenset()
 
     @property
     def block(self) -> tuple[str, float, int, str, str]:
@@ -310,6 +327,26 @@ def _require_existing(path: Path, *, label: str) -> Path:
     return path
 
 
+def hidden_snp_alleles(paths: RunPaths, caller: str) -> frozenset[tuple[str, int, str, str]]:
+    """The SNP alleles of a run's calls the rule on repeated alleles hides
+    (`duplicate_alleles.DuplicateScan.hidden_alleles`): from the run's scan
+    when it is of its VCF as it is now, else from a scan of the VCF made
+    here (and not kept). A run whose VCF is gone hides nothing, and says so."""
+    vcf = paths.query_vcf(caller)
+    if not vcf.is_file():
+        print(
+            f"WARNING [FALSE_NEGATIVE_VCF_MISSING] {vcf} is gone: its repeated alleles, if "
+            "any, cannot be read under the rule on repeated alleles.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return frozenset()
+    scan = fresh_scan(vcf, paths.duplicate_scan(caller)) or scan_duplicate_alleles(vcf)
+    return frozenset(
+        allele for allele in scan.hidden_alleles() if len(allele[2]) == 1 and len(allele[3]) == 1
+    )
+
+
 def false_negative_runs(
     *,
     accuracy_path: Path,
@@ -317,10 +354,12 @@ def false_negative_runs(
     filter_mode: str,
 ) -> list[FalseNegativeRun]:
     """The SNP rows of ``filter_mode`` in the accuracy table, each with its
-    analysis BCFs, in the table's order; a missing or empty BCF is refused
-    (``FALSE_NEGATIVE_BCF_MISSING``) before any is read."""
+    analysis BCFs and the alleles the rule on repeated alleles hides
+    (`hidden_snp_alleles`), in the table's order; a missing or empty BCF is
+    refused (``FALSE_NEGATIVE_BCF_MISSING``) before any is read."""
     layout = recorded_results_layout(accuracy_path)
     runs = []
+    hidden: dict[Path, frozenset[tuple[str, int, str, str]]] = {}
     for record in load_accuracy_tsv(accuracy_path):
         if record.variant_type != "SNP" or record.filter_mode != filter_mode:
             continue
@@ -333,6 +372,8 @@ def false_negative_runs(
             paths.query_analysis_bcf(record.caller),
             label=f"query BCF for {record.sample_id}/{record.caller}/{record.run_id}",
         )
+        if query_bcf not in hidden:
+            hidden[query_bcf] = hidden_snp_alleles(paths, record.caller)
         runs.append(
             FalseNegativeRun(
                 run_id=record.run_id,
@@ -344,6 +385,7 @@ def false_negative_runs(
                 filter_mode=record.filter_mode,
                 truth_bcf=truth_bcf,
                 query_bcf=query_bcf,
+                hidden=hidden[query_bcf],
             )
         )
     return runs
@@ -462,7 +504,9 @@ def block_false_negative_snps(
                     query_variants=(),
                     **run.labels(),  # type: ignore[arg-type]
                     truth_snp_total=truths[run.truth_bcf].total,
-                    missing=lambda variant, keys=keys: variant.key not in keys,
+                    missing=lambda variant, keys=keys, hidden=run.hidden: (
+                        variant.key not in keys or variant.key in hidden
+                    ),
                 )
                 del keys
                 rows.sort(key=attrgetter("pos", "ref", "alt", "reason"))
@@ -508,11 +552,31 @@ def _fragment_inputs(runs: Sequence[FalseNegativeRun]) -> list[Path]:
 
 
 def _fragment_parameters(block: tuple, runs: Sequence[FalseNegativeRun]) -> dict[str, object]:
+    """A fragment's parameters; a run that hides alleles under the rule on
+    repeated alleles names them (sorted, as a digest), and only such a run,
+    so the fragments of runs that repeat nothing stay fresh."""
     return {
         "schema_version": FALSE_NEGATIVE_SNP_SCHEMA_VERSION,
         "block": list(block),
         "runs": [
-            {**run.labels(), "truth_bcf": str(run.truth_bcf), "query_bcf": str(run.query_bcf)}
+            {
+                **run.labels(),
+                "truth_bcf": str(run.truth_bcf),
+                "query_bcf": str(run.query_bcf),
+                **(
+                    {
+                        "duplicate_alleles": {
+                            "rule": DUPLICATE_RULE,
+                            "hidden_alleles": len(run.hidden),
+                            "hidden_sha256": hashlib.sha256(
+                                json.dumps(sorted(run.hidden)).encode("utf-8")
+                            ).hexdigest(),
+                        }
+                    }
+                    if run.hidden
+                    else {}
+                ),
+            }
             for run in runs
         ],
     }

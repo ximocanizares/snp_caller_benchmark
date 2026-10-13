@@ -13,7 +13,7 @@ from typing import ClassVar, Generic, Iterable, Iterator, TextIO, TypeVar
 from snp_pipeline.benchmark.stratifications import BedInterval, load_bed, merge_intervals
 from snp_pipeline.command_stream import stream_command_lines
 from snp_pipeline.errors import ComparisonError, InputValidationError, PipelineError
-from snp_pipeline.region_io import merge_spans, spans_overlap
+from snp_pipeline.region_io import ContigIntervals, merge_spans, open_region_text, spans_overlap
 
 
 VCF_POSITION_SCHEMA_VERSION = "vcf-position-in-bed-v1"
@@ -133,6 +133,62 @@ def _named_contigs(contigs: Sequence[str]) -> str:
     if len(contigs) == 1:
         return contigs[0]
     return f"{len(contigs)} contigs ({contigs[0]} .. {contigs[-1]})"
+
+
+# -- spans of a VCF ---------------------------------------------------------------------
+
+# The most regions one tabix call is given in `vcf_region_lines`.
+REGIONS_PER_TABIX_CALL = 500
+
+
+def vcf_region_lines(
+    vcf_path: Path, regions: Sequence[tuple[str, int, int]], *, tabix: str = "tabix"
+) -> Iterator[str]:
+    """The data lines of a VCF whose REF span meets one of ``regions`` --
+    ``(contig, start, end)``, 1-based and closed -- as written.
+
+    Through tabix when the VCF has an index, `REGIONS_PER_TABIX_CALL`
+    regions a call, which reads only those spans; tabix answers each region
+    on its own, so a line meeting two regions comes twice. Otherwise by one
+    scan of the whole file, which gives each line once. Either way a reader
+    that needs each line once removes the repeats."""
+    if not regions:
+        return
+    if vcf_index_path(vcf_path) is None:
+        index = ContigIntervals.from_spans(
+            (contig, start - 1, end) for contig, start, end in regions
+        )
+        with open_region_text(Path(vcf_path)) as handle:
+            for line in handle:
+                if line.startswith("#") or not line.strip():
+                    continue
+                fields = line.split("\t", 5)
+                if len(fields) < 5:
+                    continue
+                try:
+                    pos = int(fields[1])
+                except ValueError:
+                    continue
+                if index.overlaps(fields[0], pos - 1, pos - 1 + len(fields[3])):
+                    yield line
+        return
+    spelled = [f"{htslib_region(contig)}:{start}-{end}" for contig, start, end in regions]
+    for first in range(0, len(spelled), REGIONS_PER_TABIX_CALL):
+        batch = spelled[first : first + REGIONS_PER_TABIX_CALL]
+        yield from stream_command_lines(
+            [tabix, str(vcf_path), *batch],
+            error=ComparisonError,
+            start_failure=("Unable to start tabix", "TABIX_UNAVAILABLE"),
+            exit_failure=(
+                lambda code, count=len(batch): (
+                    f"tabix failed with exit code {code} reading {count} regions of "
+                    f"{vcf_path}."
+                ),
+                "TABIX_FAILED",
+            ),
+            context={"vcf": str(vcf_path), "regions": batch[:5]},
+            error_marker="[E::",
+        )
 
 
 # -- many contigs of one file, in a few calls -----------------------------------------

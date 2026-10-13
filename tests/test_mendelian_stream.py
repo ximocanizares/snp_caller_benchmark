@@ -13,6 +13,7 @@ creation-time line blanked.
 from __future__ import annotations
 
 import gc
+import json
 import os
 import random
 import subprocess
@@ -38,6 +39,7 @@ from snp_pipeline.benchmark.mendelian import (
     write_ordered_variant_quality_parquet,
 )
 from snp_pipeline.benchmark.mendelian_build import main
+from snp_pipeline.benchmark.duplicate_alleles import DUPLICATE_RULE_DESCRIPTION
 from snp_pipeline.benchmark.mendelian_stream import (
     SiteCounts,
     aligned_contigs,
@@ -509,14 +511,19 @@ def _real(tool: str) -> str:
     return required_tool(tool)
 
 
-def _small_trio(tmp_path: Path, *, duplicate: bool = False) -> None:
+def _small_trio(tmp_path: Path, *, duplicate: bool = False, once: bool = False) -> None:
+    """A trio over two contigs. ``duplicate`` has the father write
+    ctg1:5000 A>C twice, a second time with another genotype; ``once`` has
+    him write it once, as the first of those records."""
     contigs = {"ctg1": 100_000, "ctg2": 1000}
     for role in ROLES:
         lines = "".join(
             f"ctg1\t{pos}\t.\tA\tC\t30\tPASS\t.\tGT:GQ\t0/1:30\n" for pos in range(10, 5000, 7)
         )
+        if (duplicate or once) and role == "father":
+            lines += "ctg1\t5000\t.\tA\tC\t30\tPASS\t.\tGT:GQ\t0/1:30\n"
         if duplicate and role == "father":
-            lines += "ctg1\t5000\t.\tA\tC\t30\tPASS\t.\tGT:GQ\t0/1:30\n" * 2
+            lines += "ctg1\t5000\t.\tA\tC\t40\tPASS\t.\tGT:GQ\t1/1:20\n"
         lines += "".join(
             f"ctg2\t{pos}\t.\tA\tG\t20\tPASS\t.\tGT:GQ\t0/1:30\n" for pos in range(5, 900, 9)
         )
@@ -644,29 +651,65 @@ def test_tabix_failing_is_a_coded_error(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_a_build_that_stops_early_stops_and_reaps_bcftools(tmp_path: Path, monkeypatch) -> None:
-    """A refusal on the first contig -- a repeated allele in one member --
-    while ``bcftools query`` still has rows to write: the query is killed and
+    """A refusal on the first row -- a contig the BED does not name -- while
+    ``bcftools query`` still has rows to write: the query is killed and
     waited for, not left running or a zombie."""
     _tools()
-    _small_trio(tmp_path, duplicate=True)
+    _small_trio(tmp_path)
     pids = tmp_path / "pids"
     stub = _stub(
         tmp_path / "bcftools",
         f'if [ "$1" = "query" ]; then\n'
         f'  echo $$ >> "{pids}"\n'
-        f'  "{_real("bcftools")}" "$@"\n'
         "  # Rows enough to fill any pipe: the reader must stop the writer.\n"
-        "  yes 'ctg2\t1\tA\tC\tPASS\t0/1\t0/1\t0/1' | head -n 2000000\n"
+        "  yes 'ctg9\t1\tA\tC\tPASS\t0/1\t0/1\t0/1' | head -n 2000000\n"
+        f'  "{_real("bcftools")}" "$@"\n'
         "  exit 0\n"
         "fi\n"
         f'exec "{_real("bcftools")}" "$@"\n',
     )
     monkeypatch.chdir(tmp_path)
-    with pytest.raises(ComparisonError, match="Duplicate normalized allele"):
+    with pytest.raises(ComparisonError) as raised:
         main(_small_arguments("--bcftools", str(stub), "--qual-sweep-output", "out/s.tsv"))
+    assert raised.value.code == "MENDELIAN_MERGE_ORDER_UNEXPECTED"
     gc.collect()
     for pid in pids.read_text().split():
         assert not Path(f"/proc/{pid}").exists(), f"bcftools query {pid} is still there"
+
+
+def test_a_member_that_repeats_an_allele_is_read_as_if_it_wrote_it_once(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """The father writes ctg1:5000 A>C twice: every table is the one of the
+    trio in which he wrote its first record alone, and the sidecars and a
+    warning count what was dropped."""
+    _tools()
+    outputs = ("mendelian.tsv", "violations.tsv", "s.tsv")
+    tables = {}
+    for name, flags in (("once", {"once": True}), ("twice", {"duplicate": True})):
+        root = tmp_path / name
+        root.mkdir()
+        _small_trio(root, **flags)
+        monkeypatch.chdir(root)
+        assert main(_small_arguments("--qual-sweep-output", "out/s.tsv")) == 0
+        tables[name] = {output: (root / "out" / output).read_bytes() for output in outputs}
+
+    assert tables["twice"] == tables["once"]
+    err = capsys.readouterr().err
+    assert "WARNING [DUPLICATE_ALLELES_DROPPED] in/father.vcf.gz: 1 record" in err
+    # And the merged trio's row of it, which bcftools merge wrote apart.
+    assert "WARNING [DUPLICATE_ALLELES_DROPPED] the merged trio of in/child.vcf.gz" in err
+    sidecar = json.loads((tmp_path / "twice" / "out" / "s.metadata.json").read_text())
+    assert sidecar["duplicate_alleles_dropped"] == {
+        "rule": "keep_first",
+        "description": DUPLICATE_RULE_DESCRIPTION,
+        "rule_applied": True,
+        "runs": [{"sample_id": "HG003", "vcf": "in/father.vcf.gz", "dropped_records": 1}],
+        "merged_site_rows_dropped": 1,
+    }
+    assert "duplicate_alleles_dropped" not in json.loads(
+        (tmp_path / "once" / "out" / "s.metadata.json").read_text()
+    )
 
 
 # -- many contigs -------------------------------------------------------------------------

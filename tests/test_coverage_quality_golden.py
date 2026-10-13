@@ -198,10 +198,14 @@ def test_a_changed_caller_vcf_rebuilds_only_its_run_s_fragment_and_cell(
 
     out = capsys.readouterr().out
     built = [line for line in out.splitlines() if line.startswith("BUILD")]
+    # The run's scan for alleles written more than once is made again too,
+    # and the duplicate-allele report, which reads it.
     assert built == [
+        "BUILD duplicate-allele scan out/coverage_40x.seed1/duplicate_alleles/S2/toy_caller.json",
         "BUILD quality cache out/coverage_40x.seed1/quality/S2/toy_caller.tsv",
         "BUILD analysis BCF cache out/analysis_cache/full_query/S2/toy_caller.analysis_norm.bcf",
         "BUILD quality table out/study/tables/quality.tsv",
+        "BUILD duplicate-allele tables duplicate_allele_sites.tsv, duplicate_allele_summary.tsv",
     ]
     assert "QUALITY CELLS 14 reused, 1 to build" in out
     assert "CHECKED truth VCF" not in out

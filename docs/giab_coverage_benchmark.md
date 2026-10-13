@@ -50,7 +50,7 @@ trio_benchmark/tables`.
 The samples are any the machine's dataset declares -- HG001, the Han Chinese
 trio HG005-HG007, as well as the Ashkenazi trio -- and the callers any whose
 runs are there: the tables put the callers the toolkit knows first, in its
-order, and any other after them by name. Five keys are optional:
+order, and any other after them by name. Seven keys are optional:
 
 - `trio` (`child`, `father`, `mother`) says whose child and parents the
   samples are, and so the `family_role` of every accuracy row; a sample
@@ -89,6 +89,13 @@ order, and any other after them by name. Five keys are optional:
   gets its sample's strata, and the runner writes `accuracy_by_stratum.tsv`
   ([below](#per-stratum-accuracy)). Left out (or `null`), hap.py runs without
   strata and nothing else changes.
+- `duplicate_allele_classes` labels, per caller, the records of an allele its
+  VCF writes more than once in the duplicate-allele report, by an INFO key; and
+  `derived_callers` declares pseudo-callers that keep one record of each
+  such allele by a rule of their own, which hap.py and every table then
+  measure beside the callers. Both are read in v1 and v2 alike, and neither
+  changes what a run config without it means
+  ([below](#alleles-written-more-than-once)).
 
 ### Run config schemas: v1 and v2
 
@@ -402,6 +409,7 @@ then rebuilds every table from all of them:
 | `coverage_benchmark_run_history.tsv`, `coverage_benchmark_run_summary.json` | what each invocation did |
 | `accuracy_by_stratum.tsv` | only with a stratification set (`regions.stratification`, or v1's `stratification_set`): hap.py's `ALL` and `PASS` rows per stratum, from its `extended.csv` ([below](#per-stratum-accuracy)) |
 | `run_resources.tsv` | what each selected run cost -- wall time, peak RSS, mean CPU, CPU hours, declared threads, concurrent jobs, host, stages and parameter source -- from its `run_metadata.json`, or the `run_resources.json` of a run made by hand; rewritten on every sitting, `--skip-accuracy` too ([below](#run-resources)) |
+| `duplicate_allele_sites.tsv` (or `.parquet`, as `outputs.quality_storage` says), `duplicate_allele_summary.tsv` | every record of every allele a run's VCF writes more than once, with its class, genotype, the truth's and whether it is right; and their counts per run and class ([below](#alleles-written-more-than-once)) |
 | `detail/<draw set>/accuracy_detail.tsv`, `detail/<draw set>/accuracy_cells/`, `detail/<draw set>/quality/`, `detail/<draw set>/regions/` | only with a v2 `regions.detail`: hap.py's counts, per cell and summed, the quality rows and the regions of each detail draw ([below](#detail-draws-tier-2)) |
 | `detail/<draw set>/accuracy_detail_estimates.tsv`, `detail/<draw set>/detail_draw_spread.tsv` | with `regions.detail`: each draw's weighted estimates with bootstrap intervals, and their spread across the draws ([below](#weighted-estimates-and-their-intervals)) |
 | `detail/<draw set>/accuracy_detail_census.tsv`, `detail/<draw set>/census_cells/`, `detail/<draw set>/census_regions.parquet` | with `regions.detail_census: true`: the census pseudo-draw, every cell of the frame, summed, per cell, and its cells ([below](#the-census-pseudo-draw)) |
@@ -443,15 +451,25 @@ Options worth knowing:
   summary records it under `quality_builder`. Neither hap.py nor the builder
   reserves caller slots: a caller campaign running beside a sitting must
   leave room for both.
-- `--happy-image`, `--bcftools` and `--tabix` name the tools; `tabix` (htslib
-  1.10 or later, which reads a braced contig name such as `{ctg:1}`) is
-  required by the quality builder.
+- `--happy-image`, `--bcftools`, `--tabix` and `--bgzip` name the tools;
+  `tabix` (htslib 1.10 or later, which reads a braced contig name such as
+  `{ctg:1}`) is required by the quality builder and the duplicate-allele
+  report, and indexes the derived callers' VCFs, which `bgzip` compresses;
+  `bcftools` also splits the truth near the duplicate-allele report's alleles.
+- `--duplicate-truth-window` (bases, default 30) is how far either side of an
+  allele written more than once the duplicate-allele report looks for another
+  truth variant ([below](#alleles-written-more-than-once)).
 - `--machine-config` names the machine configuration; `--tables-dir` and
   `--matrix-output` override the run config's outputs.
 
 A tables directory belongs to the run config that first wrote it: another run
 config aimed at it is refused, since each run rebuilds its tables from its own
 matrix alone. The same holds for a full-coverage query cache directory.
+
+A run config with `derived_callers` has them made, or reused, before hap.py
+runs, and they are callers of every step after it: `--caller` selects them
+too, the matrix lists them, and every table has their rows
+([below](#derived-callers)).
 
 ### How the quality tables are built
 
@@ -461,6 +479,19 @@ matrix: a whole-genome callset is millions of calls a run, and holding every
 run's calls at once, as the builder once did, costs about half a kilobyte a
 call -- terabytes over a matrix of a few hundred whole-genome runs.
 
+0. **A scan per run.** Each run's VCF is read once for the alleles it
+   writes more than once, beside its quality fragment
+   (`<fragment cache root>/duplicate_alleles/<sample>/<caller>.json`: the
+   coverage cell for a downsampled run, and for a full-coverage one the cell
+   of the layout's label -- or, with a directory-named layout, the run's own
+   directory), with a dependency manifest on the VCF, so it is read again
+   only when the VCF changes. A sitting reads each scan once, before the
+   accuracy table, and every table below reads such an allele under the
+   toolkit's rule ([below](#alleles-written-more-than-once)). A record whose
+   POS is not a number is refused there (`CALLER_VCF_ROW_INVALID`; a line of
+   fewer than eight columns is no record, and is left to the readers that
+   parse records), and a VCF cut short (a gzip stream that ends early) is
+   `CALLER_VCF_UNREADABLE`.
 1. **A fragment per run.** Each run's PASS calls, normalized into its query
    analysis BCF, are classified TP or FP against the sample's truth analysis
    BCF one contig at a time (the truth's keys on that contig are read through
@@ -486,7 +517,8 @@ call -- terabytes over a matrix of a few hundred whole-genome runs.
 3. **The truth, checked whole once.** Before any cell reads genotypes, each
    sample's truth VCF is read once, whole, in a streaming pass holding one
    contig's alleles: a malformed record, or an allele repeated on a contig
-   (`Duplicate normalized allele`), is refused as it always was. The check is
+   (`Duplicate normalized allele`), is refused as it always was -- a caller's
+   VCF may repeat an allele, a truth may not. The check is
    kept under `quality_cache/truth/` with a dependency manifest on the truth
    and its index, so it runs once per version of the truth, not per run. A
    truth of more than one contig without an index is refused
@@ -502,7 +534,9 @@ call -- terabytes over a matrix of a few hundred whole-genome runs.
    braced, `{ctg:1}`) serves every caller of the cell, each run's allele
    statuses there come back from its fragment's byte range for the contig,
    and only a line whose allele the fragment classified has its GQ and DP
-   parsed. GQ and DP are counted into running sums.
+   parsed. GQ and DP are counted into running sums. Of an allele a VCF
+   writes more than once, the first line is read and the others are counted
+   and passed over.
 5. **Kept between sittings.** Each cell's rows of the five tables are
    written as blocks under `quality_cache/cells/` in the tables directory,
    with a dependency manifest on the cell's fragments, its caller VCFs, the
@@ -555,6 +589,262 @@ The tables are the bytes the in-memory builder wrote:
 and compares every table with files that builder wrote, and the fragments
 with their digests, with the bcftools, bgzip and tabix versions recorded
 beside them.
+
+### Alleles written more than once
+
+A caller's normalized VCF (`bcftools norm -m -any`) may hold one allele -- one
+`CHROM`, `POS`, `REF` and `ALT` -- in more than one record. A caller can do it
+on purpose: one that calls a repeat through two paths and writes a record
+from each, often with different genotypes. Another may simply write a record
+twice. The tables used to refuse such a VCF (`Duplicate normalized allele`);
+they now read it under one rule.
+
+**The rule.** Every reader of a caller VCF reads the **first record of the
+allele, in file order, and drops the others**, as `bcftools norm --rm-dup
+exact` does: the quality fragment and `quality.tsv`, the genotype tables, the
+false-negative SNP table (`build_false_negative_snps.py`), the Mendelian
+builder ([mendelian.md](mendelian.md)) and the repeatability tables
+([repeatability.md](repeatability.md)). So every table reads the VCF with its
+repeats removed. Where the first record is one the quality tables do not
+count -- a filtered record, or one whose genotype carries no ALT -- the allele
+is absent from them, even when a later record of it would count: the first
+record is the allele's. (The quality tables keep the analysis BCF's records,
+which hold every PASS record carrying the ALT, and drop the later ones of an
+allele and every one whose first record is not among them; an allele the
+analysis BCF holds twice that the scan did not record -- one normalization
+made a repeat of -- is refused, `DUPLICATE_ALLELE_NOT_SCANNED`. The
+false-negative SNP table counts a truth SNP whose allele the run's first
+record does not call as missed, from the same scan.) A truth VCF that
+repeats an allele is still refused. hap.py is not one of these readers: it
+is given a caller's VCF as written, and reconciles a repeated allele its own
+way, so for a run that repeats an allele the accuracy tables and the quality
+tables are made of other records; a derived caller with `keep: {first:
+true}` (below) is the VCF the tables read, sent through hap.py.
+
+What the rule dropped is never silent:
+
+- the sitting prints, once for each run whose VCF repeats an allele,
+  `WARNING [DUPLICATE_ALLELES_DROPPED] <VCF>: <n> records repeat an allele an
+  earlier record already wrote (e.g. ...)`;
+- that run's quality fragment records the rule and the count in its
+  parameters (`"duplicate_alleles": {"rule": "keep_first", "dropped_records":
+  n}`), so a fragment built before the rule is rebuilt once; a run that
+  repeats no allele has the fragment, and the parameters, it always had;
+- the sidecars of `quality.tsv` (or `quality.metadata.json`), of the two
+  genotype tables and of `accuracy.tsv` carry `duplicate_alleles_dropped`,
+  only when a run repeats an allele: `{"rule": "keep_first", "description":
+  ..., "rule_applied": ..., "runs": [{"run_id", "sample_id", "caller",
+  "coverage", "seed", "dropped_records"}, ...]}` -- `rule_applied` is `false`
+  on `accuracy.tsv`'s, whose hap.py read every record;
+- the Mendelian tables' sidecars carry the same key, with each member VCF
+  that repeats an allele (`sample_id`, `vcf`) and the merged trio's rows
+  dropped (`merged_site_rows_dropped`), and the repeatability dashboard
+  tables' sidecar `run.duplicate_alleles_dropped`, with each replicate VCF
+  (`sample_id`, `caller`, `replicate`, `vcf`), each only when something was
+  dropped, with the same warning on stderr; the false-negative SNP
+  fragments name the alleles a run hides in their parameters;
+- and the report below lists every record.
+
+The VCF must be sorted, as every tabix-indexed one is: the scan finds an
+allele's records by position, and refuses a contig that comes back or a
+position that goes back (`CALLER_VCF_UNSORTED`).
+
+**The report.** The quality stage writes two tables beside the others, from
+each run's scan, the sample's truth VCF, the reference and its confident BED
+(they are reused while their sidecars record the same scans, truth, reference,
+BED, classes, window, storage and selection, and rebuilt with
+`--force-quality`), a run at a time:
+
+`duplicate_allele_sites.tsv` (`duplicate-allele-sites-v1`; with
+`outputs.quality_storage: parquet`, `duplicate_allele_sites.parquet`, typed):
+one row per record of every allele a run writes more than once.
+
+| Column | Content |
+| --- | --- |
+| `dataset`, `run_id`, `sample_id`, `caller`, `coverage`, `seed`, `full_coverage` | the run: its cell is its coverage and seed, or the full-coverage arm |
+| `chrom`, `pos`, `ref`, `alt` | the allele |
+| `record_ordinal` | the record's place among the allele's records, in file order, from 1 |
+| `record_class` | its class: the run config's `duplicate_allele_classes` label for the caller, or `record_<ordinal>` without one |
+| `kept` | whether it is the record the tables read (the first) |
+| `filter`, `qual`, `gt`, `gq`, `dp` | the record's FILTER, QUAL and its sample's GT, GQ and DP, as every genotype reader reads them -- a GQ estimated from GL or PL where none is written (null when absent) |
+| `dosage` | copies of the ALT the record's diploid GT carries (null when it is not diploid, or an allele of it is missing) |
+| `truth_gt`, `truth_dosage` | the truth's GT of exactly this allele and its copies of it, from the truth near the allele split into biallelic records and normalized against the reference (`bcftools norm -m -any -f`): one ALT of a multiallelic truth record is found, its other ALTs read as the reference -- 0 when the truth has no record of it |
+| `in_confident` | whether the allele's REF span meets the sample's confident BED, as the quality tables' `bcftools view -R` keeps it |
+| `correct` | whether the record's dosage is the truth's -- a comparison of copies of the ALT, not of the genotypes as written; judged inside the confident region only (null outside it, or without a dosage) |
+| `truth_nearby`, `truth_nearby_variants` | whether the split truth has a record other than exactly this allele whose REF span meets `--duplicate-truth-window` bases (default 30) either side of the allele's; and then the truth's records there, as written, but for one written exactly as the allele, as `pos:REF>ALT:GT;...` -- where the records may describe a truth event another way |
+
+`duplicate_allele_summary.tsv` (`duplicate-allele-summary-v1`): per run, an
+`ALL` row -- always, so a run that repeats nothing says 0 -- and a row per
+record class it has.
+
+| Column | Content |
+| --- | --- |
+| `duplicated_alleles` | the alleles written more than once (with a record of the class) |
+| `records`, `records_dropped` | their records (of the class), and those the rule drops |
+| `genotype_disagreements` | of those alleles, the ones whose records disagree in genotype, phase and allele order aside |
+| `alleles_in_confident` | of those alleles, the ones in the confident region |
+| `correct_records` | the records (of the class) that are correct |
+| `only_class_correct` | the alleles where this class alone is correct; on the `ALL` row, those where exactly one class is |
+
+**Classes.** `duplicate_allele_classes`, optional and keyed by caller, labels
+a caller's records by whether their INFO holds a key (written with a value or
+as a flag, whatever the value):
+
+```yaml
+duplicate_allele_classes:
+  <caller>:
+    info_present: <INFO key>   # a record whose INFO has this key ...
+    present: <label>           # ... is labelled so,
+    absent: <other label>      # any other this way
+```
+
+It names only callers of `callers`, each with exactly those three keys and
+two different labels, neither `ALL` (the summary's row of every class) nor
+starting with `record_` (the ordinal labels); anything else is refused
+(`COVERAGE_BENCHMARK_CONFIG_INVALID`, naming the field). It changes the
+report's labels and nothing else: no run, fragment or other table.
+
+#### Derived callers
+
+A derived caller is a pseudo-caller: a caller's VCF with each allele written
+more than once reduced to one record, chosen by a rule of its own. Two of
+them, one per path, compare a caller's two ways of calling the same alleles
+through hap.py and every table; a third shows hap.py the VCF the other
+tables read:
+
+```yaml
+derived_callers:
+  <caller>_<one path>:
+    from: <caller>
+    duplicate_alleles: {keep: {info_absent: <INFO key>}}
+  <caller>_<other path>:
+    from: <caller>
+    duplicate_alleles: {keep: {info_present: <INFO key>}}
+  <caller>_first:
+    from: <caller>
+    duplicate_alleles: {keep: {first: true}}
+```
+
+Of each allele written more than once, the derived caller keeps the first
+record, in file order, that `keep` selects -- `first: true` (any record, so
+the first), `info_present` (its INFO has the key) or `info_absent` (it has
+not) -- or, when none does, the first record, counted as `no_match`. Every
+other record is the base's, line for line, so a derived caller differs from
+its base only where the base repeats an allele. The header gains one line,
+`##derivedCaller=<ID=...,From=...,Keep=...,NoMatch=first>`.
+
+Refused (`COVERAGE_BENCHMARK_CONFIG_INVALID`, naming the field): a name that
+is a caller's, that is not a directory name (letters, digits, `.`, `_`, `-`),
+that is a directory the results layout keeps beside the callers'
+(`run_paths.RESERVED_RUN_DIRECTORY_NAMES`: `benchmark`, `accuracy`,
+`accuracy_by_stratum`, `quality`, `duplicate_alleles`, `detail`, `cache`,
+`manifests`, `logs`), or whose full-coverage directory the layout spells
+otherwise; a `from` that is not one of `callers` (a derived caller is not a
+base); a `keep` without exactly one selector, an unknown selector, an empty
+key, `first` other than `true`, or any key the block does not define. A
+derived caller is not a caller to call: `run_coverage_robustness_callers.py`
+reads `callers` alone, and `caller_settings` may not name one.
+
+**Built before hap.py.** Every sitting of `run_coverage_benchmarks.py` makes
+each selected derived caller's runs -- in every downsampled cell and in the
+full-coverage arm -- from its base run, before hap.py, one after another in
+the runner's process. A run sits where any caller's run of that cell does:
+`<coverage run>/<derived caller>/<sample>/normalized.vcf.gz` (compressed by
+`bgzip`) and its `.tbi` (`tabix -p vcf`), or
+`<run_directory>/<derived caller>/<sample>/` at full coverage; so hap.py, the
+analysis BCFs, the quality fragments and every table find it as they find a
+caller's. Beside them, `derived_caller.json` (`derived-caller-run-v1`)
+records what it was made from and how:
+
+```json
+{
+  "schema_version": "derived-caller-run-v1",
+  "derived_caller": "<name>",
+  "derived_from": {
+    "caller": "<base>",
+    "run_dir": "<base run directory>",
+    "vcf": {"path": "...", "sha256": "...", "size_bytes": 0, "mtime_ns": 0},
+    "run_metadata": {"run_id": "...", "sample_id": "...", "caller": "...", "caller_version": "..."}
+  },
+  "rule": {"version": 2, "duplicate_alleles": {"keep": {"info_absent": "<INFO key>"}, "no_match": "first"}},
+  "counts": {"records_in": 0, "records_out": 0, "duplicate_groups": 0, "dropped_records": 0, "no_match_groups": 0},
+  "outputs": {"vcf": {"path": "...", "sha256": "...", "size_bytes": 0, "mtime_ns": 0}, "index": {"path": "...", "size_bytes": 0, "mtime_ns": 0}},
+  "toolkit": {"package_version": "...", "repository": "...", "commit": "...", "commit_time": "...", "tracked_files_clean": true},
+  "created_time_utc": "..."
+}
+```
+
+`derived_from.run_metadata` copies the base run's identity from its
+`run_metadata.json` (run id, sample, caller, version, binary sha256,
+interface version), for provenance; `toolkit` names the toolkit that derived,
+its commit and whether its tracked files differed from it. A run is reused
+(`REUSE derived caller ...`) while its provenance records the base VCF as it
+is now -- by sha256, recomputed only when the file's size or modification
+time changed -- and the same rule, and its VCF and index are as recorded;
+otherwise it is made again (`BUILD derived caller ...`, with its counts).
+
+A build holds a lock in the run's directory (`.derived_caller.lock`; a
+second sitting building it is refused, `DERIVED_CALLER_BUSY`). Everything
+that only reads -- the directory's check, the base VCF's fingerprint and
+sha256, the toolkit's identity -- comes before the directory is touched. The
+VCF is written and indexed in a scratch directory inside the run's
+(`.derive-*`; any left by a killed build is removed under the lock), the
+base VCF checked unchanged since it was first fingerprinted
+(`DERIVED_CALLER_BASE_CHANGED` otherwise: nothing is replaced, and the next
+sitting builds from the VCF its caller finished), a pending marker written
+(`.derived_caller.pending`), the old provenance removed, the VCF and index
+moved into place, the provenance written and the marker removed: a sitting
+killed anywhere leaves a run that reads as stale and rebuildable, never as
+current. A base run that cannot be derived from -- no normalized VCF, no
+`exit_status.json` (it has not finished), or one that does not say `success:
+true` -- derives nothing: the derived run left from an earlier base is
+removed (`SKIP derived caller ...`, saying why), and hap.py, the accuracy,
+the quality and the tier-2 stages and the matrix skip that derived caller's
+job for the sitting, as a job without a built run.
+
+A derived VCF made again, or removed, takes along what was measured of the
+previous one: its hap.py summary and extended counts, the records of the
+strata and regions hap.py ran with, and its accuracy and per-stratum
+fragments (`REMOVE ... (of the derived caller's previous VCF)`), so the
+sitting runs hap.py on the new VCF and rebuilds them. (A caller's run, by
+contrast, keeps its hap.py summary until `--force`.)
+
+A derived caller writes only its three files, and never into a directory it
+did not make: one that holds anything else, or those files without a
+provenance or pending marker of that derived caller, is refused before
+anything is written or removed (`DERIVED_CALLER_DIRECTORY_NOT_DERIVED`,
+naming the directory and what is in it). A VCF tabix cannot index is
+`DERIVED_CALLER_INDEX_FAILED`; a bgzip that cannot start or fails,
+`BGZIP_UNAVAILABLE` or `BGZIP_FAILED`; an unsorted base,
+`CALLER_VCF_UNSORTED`; a base with a line that is no record (fewer than
+eight columns, which a derived VCF would otherwise drop silently) or a POS
+that is not a number, `CALLER_VCF_ROW_INVALID`; one cut short,
+`CALLER_VCF_UNREADABLE`.
+
+**What it costs.** A derived caller ran nothing: it has no `run_metadata.json`
+and no row in `run_resources.tsv` ([below](#run-resources)) -- its cost is its
+base caller's. Its matrix entry says where it came from (`derived_from`: the
+base caller, the rule, and its provenance's path), and the run manifest
+(`run_manifest.py`) lists it from its provenance, with status `derived` and
+its `derived_from`.
+
+**Where it shows.** The tables carry it as a caller: `accuracy.tsv`,
+`accuracy_by_stratum.tsv`, `quality.tsv`, the genotype and QUAL tables and
+the duplicate-allele report (a summary row of zeros). The caller-overlap
+table counts the callers alone: a derived caller shares nearly every call
+with its base, and a column of its own would only split each count. The
+sidecars of `accuracy.tsv`, `accuracy_by_stratum.tsv`, the quality table and
+the report record the derived callers under `derived_callers` -- only when
+there are any, so a run config without them writes the sidecars it always
+wrote -- and the trio dashboards read them there to show each beside its
+base caller ([dashboards.md](dashboards.md#derived-callers-and-alleles-written-more-than-once)).
+The Mendelian builder reads a derived caller's VCFs by their paths, like any
+caller's ([mendelian.md](mendelian.md)).
+
+Adding either block to a run config changes no fingerprint of a caller's run:
+its hap.py outputs, accuracy fragment, analysis BCF and quality fragment are
+reused as they are; the tables over the selection gain the derived callers'
+rows.
 
 ### Keeping the quality table as Parquet
 
@@ -883,7 +1173,8 @@ INFO lists every stratum a record lies in.
 
 Every sitting -- with `--skip-accuracy` too: it reads a few small files --
 rewrites `run_resources.tsv` (`run-resources-v1`, `benchmark/run_resources.py`):
-one row per selected run, in the accuracy table's order, from the record in
+one row per selected run of a caller (a derived caller ran nothing and has
+none, [above](#derived-callers)), in the accuracy table's order, from the record in
 the run's directory -- the directory its query VCF is in
 (`<coverage run>/<caller>/<sample>/`, or the full-coverage arm's
 `<run_directory>/<caller>/<sample>/`). Its sidecar names the records read and

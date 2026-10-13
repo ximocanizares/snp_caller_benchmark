@@ -778,9 +778,14 @@ def read_cell(
     *,
     run_id: str,
     annotate: Annotate = by_variant_type,
+    overlap_callers: Collection[str] | None = None,
 ) -> CellCalls:
     """One pass over a cell's fragments, ``(caller, fragment)`` each -- a path
     is read as the form its name says (`open_quality_fragment`).
+
+    ``overlap_callers``, when given, are the callers the overlap counts: an
+    allele's set is of those of them that called it, and an allele none of
+    them called is not counted there.
 
     The fragments are merged on the allele -- each is sorted by variant type,
     contig, position and alleles, its caller being one -- so every allele of
@@ -831,6 +836,10 @@ def read_cell(
             true = true or status == "TP"
             cell.rows[caller] += 1
             callers.add(caller)
+        if overlap_callers is not None:
+            callers &= set(overlap_callers)
+            if not callers:
+                continue
         for group in groups:
             counts = cell.overlap[group][frozenset(callers)]
             counts[0] += 1

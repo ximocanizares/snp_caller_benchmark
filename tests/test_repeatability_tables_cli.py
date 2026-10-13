@@ -215,3 +215,53 @@ def test_an_experiment_must_record_its_samples_and_callers(
     with pytest.raises(InputValidationError) as raised:
         read_experiment_metadata(tmp_path / "e")
     assert raised.value.code == "REPEATABILITY_EXPERIMENT_METADATA_INVALID"
+
+
+def test_a_replicate_that_repeats_an_allele_is_read_once_and_recorded(
+    tmp_path: Path, capsys
+) -> None:
+    """One replicate writes its last record twice, with another genotype:
+    every table is the one of the replicate that wrote it once, a warning
+    names the VCF, and the sidecar names the run (`DROPPED_SIDECAR_KEY`)."""
+    import gzip
+
+    from snp_pipeline.benchmark.duplicate_alleles import DROPPED_SIDECAR_KEY
+    from snp_pipeline.benchmark.repeatability import repeatability_vcf_path
+
+    built = {}
+    for name in ("once", "twice"):
+        runs = write_repeatability_fixture(tmp_path / name)
+        sample_id = sorted(path.name for path in runs.iterdir())[0]
+        caller = sorted(path.name for path in (runs / sample_id).iterdir())[0]
+        vcf = repeatability_vcf_path(runs, sample_id=sample_id, caller=caller, replicate=2)
+        if name == "twice":
+            with gzip.open(vcf, "rt", encoding="utf-8") as handle:
+                lines = handle.read().splitlines()
+            repeat = lines[-1].split("\t")
+            repeat[9] = "1/1" + repeat[9][3:]
+            with gzip.open(vcf, "wt", encoding="utf-8") as handle:
+                handle.write("\n".join([*lines, "\t".join(repeat)]) + "\n")
+        capsys.readouterr()
+        assert main(["--runs-dir", str(runs), "--qual-sweep-points", "4"]) == 0
+        err = capsys.readouterr().err
+        tables = tmp_path / name / "tables"
+        built[name] = {
+            path.name: path.read_bytes() for path in sorted(tables.glob("*.tsv"))
+        }
+        run = load_repeatability_table_metadata(tables / SUMMARY_SWEEP_TABLE)["run"]
+        if name == "once":
+            assert DROPPED_SIDECAR_KEY not in run
+            assert "DUPLICATE_ALLELES_DROPPED" not in err
+            continue
+        assert f"WARNING [DUPLICATE_ALLELES_DROPPED] {vcf}: 1 record" in err
+        assert run[DROPPED_SIDECAR_KEY]["runs"] == [
+            {
+                "sample_id": sample_id,
+                "caller": caller,
+                "replicate": 2,
+                "vcf": str(vcf),
+                "dropped_records": 1,
+            }
+        ]
+
+    assert built["twice"] == built["once"]

@@ -72,7 +72,10 @@ def _():
     )
     from snp_pipeline.reporting.qc import load_titv_rows, plot_titv
 
-    report_callers = {
+    # The callers this page reports; the tables' derived callers -- pseudo-
+    # callers made from one of these callers' VCFs -- join them once the
+    # tables are read.
+    known_report_callers = {
         "freebayes",
         "gatk",
         "deepvariant",
@@ -132,7 +135,7 @@ def _():
         quality_sweep_by_run,
         recorded_results_layout,
         export_command,
-        report_callers,
+        known_report_callers,
         require_quality_tsv,
         rows_to_tsv_bytes,
         select_histogram_rows,
@@ -165,6 +168,7 @@ def _(
     InputValidationError,
     export_command,
     genotype_quality_histogram_path,
+    known_report_callers,
     load_accuracy_tsv,
     load_false_negative_snps_tsv,
     load_genotype_quality_histogram_tsv,
@@ -172,7 +176,6 @@ def _(
     mo,
     os,
     recorded_results_layout,
-    report_callers,
     require_quality_tsv,
 ):
     # Every table is read from one directory: GIAB_TRIO_BENCHMARK_ROOT's
@@ -185,6 +188,26 @@ def _(
     accuracy_path = tables_root / "accuracy_with_baseline.tsv"
     if not accuracy_path.is_file():
         accuracy_path = tables_root / "accuracy.tsv"
+    # A run config's derived callers, as the accuracy table's writer recorded
+    # them beside it: reported wherever their base caller is, by the filter
+    # the trio summary uses too, and named and drawn after their base.
+    from snp_pipeline.reporting.duplicate_allele_tables import (
+        DerivedCallerStyle as _DerivedCallerStyle,
+    )
+    from snp_pipeline.reporting.duplicate_allele_tables import (
+        recorded_derived_callers as _recorded_derived_callers,
+    )
+    from snp_pipeline.reporting.duplicate_allele_tables import (
+        report_callers_with_derived as _report_callers_with_derived,
+    )
+
+    _recorded = _recorded_derived_callers(tables_root / "accuracy.tsv")
+    report_callers = set(
+        _report_callers_with_derived(sorted(known_report_callers), _recorded)
+    )
+    caller_style = _DerivedCallerStyle(
+        {name: base for name, base in _recorded.items() if name in report_callers}
+    )
     # Where the rows' runs are is the study's results layout, which the
     # table's writer recorded beside it; the runtime and Ti/Tv panels read the
     # runs through it. A table that records none costs those two panels only.
@@ -317,11 +340,13 @@ def _(
     )
     return (
         accuracy_records,
+        caller_style,
         false_negative_snp_records,
         fixed_sample_id,
         genotype_histogram_problem,
         genotype_histogram_rows,
         quality_records,
+        report_callers,
         results_layout,
         results_layout_problem,
         tables_root,
@@ -2924,6 +2949,211 @@ def _(
             )
         )
     mo.vstack(_sweep_panels) if _sweep_panels else mo.md("_No QUAL sweep data._")
+    return
+
+
+@app.cell
+def _(mo):
+    mo.md("""
+    ## Alleles written more than once
+
+    A caller's normalized VCF can hold one allele -- one CHROM, POS, REF and
+    ALT -- in more than one record: two calling paths that both write a
+    record at a repeat, or a record written twice. Every table on this page
+    but the accuracy ones reads the **first record of such an allele**, in
+    file order, and drops the others, as `bcftools norm --rm-dup exact`
+    would; hap.py, which the accuracy tables come from, reads every record.
+    Here are all of them: each record's class (from the run config's
+    `duplicate_allele_classes` INFO key, or its ordinal), its genotype, the
+    truth's genotype of the allele -- read from the truth split into
+    biallelic records, so one ALT of a multiallelic truth record counts --
+    and whether the record carries the truth's number of copies of the ALT
+    (`correct`, a dosage comparison judged inside the confident region
+    only). `truth_nearby` marks a truth variant near the allele that is not
+    this allele exactly, where the records may describe the same event
+    another way. A run config's derived callers (`derived_callers`) keep one
+    record of each such allele by a rule of their own, and appear beside
+    their base caller in every section of the page.
+
+    The summary counts, per run and record class, the alleles written more
+    than once, their records, the records the tables drop, the alleles whose
+    records disagree in genotype, the correct records, and the alleles where
+    this class alone is correct (on the `ALL` row: where exactly one class is).
+    """)
+    return
+
+
+@app.cell
+def _(fixed_sample_id, report_callers, tables_root):
+    from snp_pipeline.reporting.duplicate_allele_tables import (
+        load_duplicate_report as _load_duplicate_report,
+    )
+    from snp_pipeline.reporting.duplicate_allele_tables import (
+        select_report_rows as _select_report_rows,
+    )
+
+    _report = _load_duplicate_report(tables_root)
+    duplicate_problem = _report.problem
+    duplicate_summary_rows = _select_report_rows(
+        _report.summary, sample_id=fixed_sample_id, callers=report_callers
+    )
+    duplicate_site_rows = _select_report_rows(
+        _report.sites, sample_id=fixed_sample_id, callers=report_callers
+    )
+    return duplicate_problem, duplicate_site_rows, duplicate_summary_rows
+
+
+@app.cell
+def _(caller_style, duplicate_site_rows, duplicate_summary_rows, mo, sample_selector):
+    from snp_pipeline.benchmark.accuracy import ordered_callers as _ordered_callers
+    from snp_pipeline.benchmark.duplicate_alleles import ALL_CLASSES as _ALL_CLASSES
+    from snp_pipeline.reporting.duplicate_allele_tables import cell_names as _cell_names
+
+    _rows = [
+        row for row in duplicate_summary_rows if row["sample_id"] == sample_selector.value
+    ]
+    _all = "All"
+    _callers = _ordered_callers(row["caller"] for row in _rows)
+    _classes = sorted(
+        {
+            str(row["record_class"])
+            for row in (*_rows, *duplicate_site_rows)
+            if row["record_class"] != _ALL_CLASSES
+        }
+    )
+    duplicate_caller_selector = mo.ui.dropdown(
+        options={_all: _all, **{caller_style.label(caller): caller for caller in _callers}},
+        value=_all,
+        label="Caller",
+    )
+    duplicate_cell_selector = mo.ui.dropdown(
+        options=[_all, *_cell_names(_rows)], value=_all, label="Coverage"
+    )
+    duplicate_class_selector = mo.ui.dropdown(
+        options=[_all, *_classes], value=_all, label="Record class"
+    )
+    duplicate_disagree_only = mo.ui.checkbox(
+        label="Only alleles whose records disagree in genotype"
+    )
+    duplicate_confident_only = mo.ui.checkbox(label="Only alleles in the confident region")
+    mo.hstack(
+        [
+            duplicate_caller_selector,
+            duplicate_cell_selector,
+            duplicate_class_selector,
+            duplicate_disagree_only,
+            duplicate_confident_only,
+        ],
+        justify="start",
+    )
+    return (
+        duplicate_caller_selector,
+        duplicate_cell_selector,
+        duplicate_class_selector,
+        duplicate_confident_only,
+        duplicate_disagree_only,
+    )
+
+
+@app.cell
+def _(
+    duplicate_caller_selector,
+    duplicate_cell_selector,
+    duplicate_class_selector,
+    duplicate_confident_only,
+    duplicate_disagree_only,
+    duplicate_problem,
+    duplicate_site_rows,
+    duplicate_summary_rows,
+    mo,
+    rows_to_tsv_bytes,
+    sample_selector,
+):
+    from snp_pipeline.benchmark.duplicate_alleles import ALL_CLASSES as _ALL_CLASSES
+    from snp_pipeline.reporting.dashboard_views import caller_table as _caller_table
+    from snp_pipeline.reporting.duplicate_allele_tables import (
+        coverage_name as _coverage_name,
+    )
+    from snp_pipeline.reporting.duplicate_allele_tables import (
+        disagreeing_alleles as _disagreeing_alleles,
+    )
+    from snp_pipeline.reporting.duplicate_allele_tables import (
+        select_report_rows as _select_report_rows,
+    )
+
+    def _open(value):
+        return None if value == "All" else value
+
+    _selection = {
+        "sample_id": sample_selector.value,
+        "caller": _open(duplicate_caller_selector.value),
+        "cell": _open(duplicate_cell_selector.value),
+    }
+    _class = _open(duplicate_class_selector.value)
+    _summary = [
+        {"cell": _coverage_name(row), **row}
+        for row in _select_report_rows(duplicate_summary_rows, **_selection, record_class=_class)
+    ]
+    if _class is not None:
+        # A class's rows, and each run's row of every class beside them.
+        _summary += [
+            {"cell": _coverage_name(row), **row}
+            for row in _select_report_rows(
+                duplicate_summary_rows, **_selection, record_class=_ALL_CLASSES
+            )
+        ]
+    _sites = _select_report_rows(duplicate_site_rows, **_selection)
+    if duplicate_disagree_only.value:
+        _sites = _disagreeing_alleles(_sites)
+    if duplicate_confident_only.value:
+        _sites = [row for row in _sites if row["in_confident"]]
+    if _class is not None:
+        _sites = [row for row in _sites if row["record_class"] == _class]
+    _sites = [{"cell": _coverage_name(row), **row} for row in _sites]
+    if duplicate_problem is not None:
+        _duplicate_view = mo.callout(mo.md(duplicate_problem), kind="warn")
+    elif not _summary:
+        _duplicate_view = mo.md("_No duplicate-allele rows for this selection._")
+    else:
+        _repeating = sorted(
+            {
+                str(row["caller"])
+                for row in _summary
+                if row["record_class"] == _ALL_CLASSES and int(row["duplicated_alleles"]) > 0
+            }
+        )
+        _duplicate_view = mo.vstack(
+            [
+                mo.md(
+                    "Callers that write an allele more than once in this selection: "
+                    + (", ".join(f"`{caller}`" for caller in _repeating) or "none")
+                    + "."
+                ),
+                mo.md("### Summary by caller, coverage and class"),
+                _caller_table(_summary, page_size=20, selection=None),
+                mo.download(
+                    data=lambda rows=_summary: rows_to_tsv_bytes(rows),
+                    filename="duplicate_allele_summary.tsv",
+                    mimetype="text/tab-separated-values",
+                    label="TSV",
+                ),
+                mo.md(f"### Every record ({len(_sites)} rows)"),
+                *(
+                    [
+                        _caller_table(_sites, page_size=25, selection=None),
+                        mo.download(
+                            data=lambda rows=_sites: rows_to_tsv_bytes(rows),
+                            filename="duplicate_allele_sites.tsv",
+                            mimetype="text/tab-separated-values",
+                            label="TSV",
+                        ),
+                    ]
+                    if _sites
+                    else [mo.md("_No record matches these filters._")]
+                ),
+            ]
+        )
+    _duplicate_view
     return
 
 

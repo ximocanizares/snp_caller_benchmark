@@ -23,11 +23,16 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from snp_pipeline.benchmark.accuracy import ordered_callers
 from snp_pipeline.benchmark.coverage_benchmark_config import CoverageBenchmarkPlan
+from snp_pipeline.benchmark.duplicate_alleles import (
+    DROPPED_SIDECAR_KEY,
+    DroppedDuplicates,
+    dropped_sidecar_record,
+)
 from snp_pipeline.benchmark.genotype_quality import (
     GENOTYPE_QUALITY_SUMMARY_FIELDNAMES,
     GenotypeQualityCounts,
@@ -139,9 +144,12 @@ def cell_quality_rows(
     sample_id: str,
     coverage: float,
     bins: int = QUAL_HISTOGRAM_BINS,
+    overlap_callers: Iterable[str] | None = None,
 ) -> CellRows:
     """The QUAL histogram, sweep and caller-overlap rows of one cell, from one
-    pass over its fragments (`quality_stream.read_cell`).
+    pass over its fragments (`quality_stream.read_cell`); the overlap's
+    columns are ``overlap_callers`` when given (the cell was read with them),
+    else every caller.
 
     Each group of the cell -- its variant type, today: the group's first
     element is the ``variant_type`` column -- has a histogram scaled to the
@@ -202,10 +210,15 @@ def cell_quality_rows(
             }
             for called, (allele_count, tp_count, fp_count) in cell.overlap[group].items()
         }
+        overlapping = (
+            callers
+            if overlap_callers is None
+            else [caller for caller in callers if caller in set(overlap_callers)]
+        )
         overlap_rows.extend(
             {"schema_version": CALLER_OVERLAP_SCHEMA_VERSION, **identity, **row}
             for row in caller_overlap_rows(
-                intersections, present_callers=callers, variant_type_label=variant_type
+                intersections, present_callers=overlapping, variant_type_label=variant_type
             )
         )
     return CellRows(
@@ -266,13 +279,16 @@ class CellSpec:
 @dataclass(frozen=True)
 class CellBlocks:
     """A cell's blocks on disk, as its ``cell.json`` records them: the block
-    of each table with its key, the FILTER refusal's count of the cell, and
-    the VCFs its genotypes were read from."""
+    of each table with its key, the FILTER refusal's count of the cell, the
+    VCFs its genotypes were read from, and per caller the records the walk
+    dropped as repeats of an allele (`duplicate_alleles.DUPLICATE_RULE`) --
+    none recorded for a cell whose runs repeat none."""
 
     directory: Path
     blocks: dict[str, list[tuple[tuple, Path]]]
     offenders: NonPassAltGenotypes
     genotype_inputs: tuple[Path, ...]
+    duplicates_dropped: dict[str, int] = field(default_factory=dict)
 
     def files(self) -> list[Path]:
         return [path for blocks in self.blocks.values() for _key, path in blocks]
@@ -288,9 +304,19 @@ def build_cell_blocks(spec: CellSpec) -> Path:
     QUALs, then one contig of the truth and each run's statuses there, and
     the runs' counts.
     """
-    cell = read_cell([(run.caller, run.fragment) for run in spec.runs], run_id=spec.run_id)
+    # The overlap counts the callers its columns name, and no other.
+    overlap_callers = spec.overlap_fieldnames[len(CALLER_OVERLAP_BASE_FIELDNAMES) :]
+    cell = read_cell(
+        [(run.caller, run.fragment) for run in spec.runs],
+        run_id=spec.run_id,
+        overlap_callers=overlap_callers,
+    )
     rows = cell_quality_rows(
-        cell, run_id_value=spec.run_id, sample_id=spec.sample_id, coverage=spec.coverage
+        cell,
+        run_id_value=spec.run_id,
+        sample_id=spec.sample_id,
+        coverage=spec.coverage,
+        overlap_callers=overlap_callers,
     )
     fieldnames = {
         "qual_histograms": QUAL_HISTOGRAM_FIELDNAMES,
@@ -319,8 +345,13 @@ def build_cell_blocks(spec: CellSpec) -> Path:
     counts = [GenotypeQualityCounts() for _run in walked]
     read = [0] * len(walked)
     offenders = NonPassAltGenotypes()
+    dropped = [DroppedDuplicates() for _run in walked]
     for index, genotype in walk_cell_genotypes(
-        walked, sample_id=spec.sample_id, truth_path=spec.truth_vcf, tabix=spec.tabix
+        walked,
+        sample_id=spec.sample_id,
+        truth_path=spec.truth_vcf,
+        tabix=spec.tabix,
+        dropped=dropped,
     ):
         counts[index].add(genotype)
         # Ties among the named offenders break as a list of every run's
@@ -346,6 +377,18 @@ def build_cell_blocks(spec: CellSpec) -> Path:
             write_dict_rows(run_rows, spec.directory / filename, fieldnames=names)
             record["blocks"][name].append([key, filename])
     record["offenders"] = offenders.as_record()
+    repeated = dropped_sidecar_record(
+        {
+            "run_id": spec.run_id,
+            "sample_id": spec.sample_id,
+            "coverage": spec.coverage,
+            "caller": run.caller,
+            "dropped_records": drops.count,
+        }
+        for run, drops in zip(walked, dropped)
+    )
+    if repeated is not None:
+        record[DROPPED_SIDECAR_KEY] = repeated
     inputs = {str(run.query_vcf) for run in walked}
     if walked:
         inputs.add(str(spec.truth_vcf))
@@ -367,6 +410,10 @@ def read_cell_blocks(directory: Path) -> CellBlocks:
         },
         offenders=NonPassAltGenotypes.from_record(record["offenders"]),
         genotype_inputs=tuple(Path(path) for path in record["genotype_inputs"]),
+        duplicates_dropped={
+            str(entry["caller"]): int(entry["dropped_records"])
+            for entry in (record.get(DROPPED_SIDECAR_KEY) or {}).get("runs", [])
+        },
     )
 
 

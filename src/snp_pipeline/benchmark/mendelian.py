@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from math import isfinite
 from pathlib import Path
-from typing import ClassVar, Iterable, Iterator, Sequence
+from typing import ClassVar, Iterable, Iterator, Mapping, Sequence
 
 import yaml
 
@@ -2312,8 +2312,13 @@ def table_metadata_text(
     grids: dict[str, Sequence[float]],
     run: dict[str, object],
     command: Sequence[str] | None = None,
+    duplicate_alleles: Mapping[str, object] | None = None,
 ) -> str:
     """The sidecar that says which grid a table was built on, as text.
+
+    ``duplicate_alleles``, when given, is what the rule on repeated alleles
+    dropped (`mendelian_stream.TrioTables.duplicate_alleles_record`); a
+    build that dropped nothing records no such key.
 
     The swept tables are joined on ``min_qual`` and the de novo table is
     selected against the same thresholds, so a consumer that mixes two runs
@@ -2356,6 +2361,10 @@ def table_metadata_text(
         },
         "run": run,
     }
+    if duplicate_alleles is not None:
+        from snp_pipeline.benchmark.duplicate_alleles import DROPPED_SIDECAR_KEY
+
+        payload[DROPPED_SIDECAR_KEY] = dict(duplicate_alleles)
     return json.dumps(payload, indent=2) + "\n"
 
 

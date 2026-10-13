@@ -17,6 +17,11 @@ holding a whole VCF:
 - the genotypes are counted as they go by (`GenotypeQualityCounts`), and the
   non-PASS ALT ones that would refuse the tables are counted and the first
   few kept (`NonPassAltGenotypes`).
+
+A caller VCF that writes an allele more than once is read under the
+toolkit's rule (`duplicate_alleles.DUPLICATE_RULE`): the first record of the
+allele, in file order, and none of the others, which are counted. A truth
+VCF that does is refused.
 """
 
 from __future__ import annotations
@@ -32,6 +37,7 @@ from math import isfinite
 from pathlib import Path
 
 from snp_pipeline.benchmark.coverage_benchmark_config import CoverageBenchmarkPlan
+from snp_pipeline.benchmark.duplicate_alleles import DroppedDuplicates
 from snp_pipeline.benchmark.mendelian import (
     classify_variant_type,
     iter_vcf_qualities,
@@ -651,6 +657,7 @@ def walk_cell_genotypes(
     sample_id: str,
     truth_path: Path,
     tabix: str = "tabix",
+    dropped: Sequence[DroppedDuplicates] | None = None,
 ) -> Iterator[tuple[int, ClassifiedGenotype]]:
     """Each run's classified genotypes, as ``(index of the run, genotype)``.
 
@@ -662,10 +669,13 @@ def walk_cell_genotypes(
     read again. Each run's genotypes come in its VCF's order.
 
     Every line is checked as reading the whole VCF checked it -- columns, GT
-    present, POS and QUAL -- and an allele repeated within a contig is
-    refused; only a line whose allele the run's fragment classified has its
-    GQ, DP and genotype parsed, the rest are not counted anyway. The truth is
-    read only for a contig with such a line.
+    present, POS and QUAL. Of an allele written more than once within a
+    contig only the first record is read (`duplicate_alleles.DUPLICATE_RULE`,
+    the record the run's quality fragment kept); each later one is counted in
+    ``dropped[index]`` when ``dropped`` is given, and skipped. Only a line
+    whose allele the run's fragment classified has its GQ, DP and genotype
+    parsed, the rest are not counted anyway. The truth is read only for a
+    contig with such a line.
     """
     cursors = [_VcfCursor(run.query_vcf) for run in runs]
     try:
@@ -697,9 +707,9 @@ def walk_cell_genotypes(
                         raise ComparisonError(f"Invalid QUAL in {path}: {qual_text}")
                     allele = (pos, ref, alt)
                     if allele in seen:
-                        raise ComparisonError(
-                            f"Duplicate normalized allele in {path}: {(chrom, pos, ref, alt)}"
-                        )
+                        if dropped is not None:
+                            dropped[index].add((chrom, pos, ref, alt))
+                        continue
                     seen.add(allele)
                     allele_status = statuses.get(allele)
                     if allele_status is None:

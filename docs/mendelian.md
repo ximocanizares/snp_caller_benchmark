@@ -138,9 +138,21 @@ are byte for byte those of the builder that held the whole callset
   time, in its own order. One tabix call reads up to 1,000 contigs (and at
   most 60,000 characters of their names), so a human genome is one call per
   sample and pass, and an assembly of 10^5 scaffolds about a hundred, not one
-  per scaffold. A repeated allele in a sample's VCF is refused (`Duplicate
-  normalized allele`) on the contigs the BED names; the builder that held the
-  whole callset also looked at the contigs outside it.
+  per scaffold. Of an allele a sample's VCF writes more than once on a
+  contig the BED names, the first record is read and the others dropped --
+  the toolkit's rule for caller VCFs
+  ([giab_coverage_benchmark.md](giab_coverage_benchmark.md#alleles-written-more-than-once)),
+  which used to be a refusal (`Duplicate normalized allele`). The merged
+  trio's later rows of such an allele -- `bcftools merge` writes a member's
+  later records of it in rows of their own, the other members absent -- are
+  dropped too, which is merging the VCFs with their repeats removed. Each
+  VCF that dropped records, and the merged trio, gets a `WARNING
+  [DUPLICATE_ALLELES_DROPPED]` line on stderr, and the tables' sidecars a
+  `duplicate_alleles_dropped` record: each member VCF that dropped records,
+  with its sample, and the merged trio's rows (`merged_site_rows_dropped`);
+  none when nothing was dropped.
+  A derived caller's VCF ([giab_coverage_benchmark.md](giab_coverage_benchmark.md#derived-callers))
+  is a member VCF like any other, at its run's path.
 - **Held.** One contig's sites, records and truth sites, the summary, GQ and
   genotype-pattern counts, and 8 bytes per member QUAL, from which the grid
   is drawn once every contig is read. The swept families then read the sites

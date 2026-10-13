@@ -534,8 +534,10 @@ def test_a_point_on_the_edge_of_a_fitted_axis_is_drawn_whole() -> None:
         and node.func.attr in {"plot", "scatter"}
         and any(
             keyword.arg == "label"
-            and isinstance(keyword.value, ast.Subscript)
-            and ast.unparse(keyword.value).startswith("CALLER_LABELS")
+            and isinstance(keyword.value, (ast.Subscript, ast.Call))
+            and ast.unparse(keyword.value).startswith(
+                ("CALLER_LABELS", "caller_label(", "caller_style.label(")
+            )
             for keyword in node.keywords
         )
     ]

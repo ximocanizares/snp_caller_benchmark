@@ -104,6 +104,31 @@ RUN_ID_DIRECTORY = "directory"
 RUN_ID_STYLES = (RUN_ID_COVERAGE, RUN_ID_DIRECTORY)
 # Where the truth caches go, under the results root.
 TRUTH_CACHE_DIRECTORY = Path("analysis_cache") / "truth"
+# The directories a coverage cell (`RunPaths.coverage_run_root`) or a
+# full-coverage run directory holds beside its callers' directories: hap.py's
+# outputs, the fragment caches, the query caches, and the callers runner's
+# manifests and logs. A caller -- or a derived caller -- of one of these names
+# would share its directory with them.
+BENCHMARK_DIRECTORY = "benchmark"
+ACCURACY_FRAGMENT_DIRECTORY = "accuracy"
+ACCURACY_BY_STRATUM_FRAGMENT_DIRECTORY = "accuracy_by_stratum"
+QUALITY_FRAGMENT_DIRECTORY = "quality"
+DUPLICATE_SCAN_DIRECTORY = "duplicate_alleles"
+DETAIL_CACHE_DIRECTORY = "detail"
+QUERY_CACHE_DIRECTORY = "cache"
+RESERVED_RUN_DIRECTORY_NAMES = frozenset(
+    {
+        BENCHMARK_DIRECTORY,
+        ACCURACY_FRAGMENT_DIRECTORY,
+        ACCURACY_BY_STRATUM_FRAGMENT_DIRECTORY,
+        QUALITY_FRAGMENT_DIRECTORY,
+        DUPLICATE_SCAN_DIRECTORY,
+        DETAIL_CACHE_DIRECTORY,
+        QUERY_CACHE_DIRECTORY,
+        "manifests",
+        "logs",
+    }
+)
 
 # The one caller arm whose results directory spells the variant on the
 # experiment and not on the caller: `<run directory>_no_dust_no_baq/
@@ -703,11 +728,11 @@ class RunPaths:
     def happy_prefix(self, caller: str) -> Path:
         """The path hap.py was given as `-o`; every output extends it."""
         if self.is_full_coverage:
-            benchmark = self.full_coverage_root(caller) / "benchmark"
+            benchmark = self.full_coverage_root(caller) / BENCHMARK_DIRECTORY
             if self.layout.run_directory_is_per_sample:
                 return benchmark / caller
             return benchmark / self.sample_id / caller
-        return self.coverage_run_root() / "benchmark" / self.sample_id / caller
+        return self.coverage_run_root() / BENCHMARK_DIRECTORY / self.sample_id / caller
 
     def happy_summary(self, caller: str) -> Path:
         return Path(f"{self.happy_prefix(caller)}.summary.csv")
@@ -735,13 +760,18 @@ class RunPaths:
         return self.coverage_run_root()
 
     def accuracy_fragment(self, caller: str) -> Path:
-        return self.fragment_cache_root(caller) / "accuracy" / self.sample_id / f"{caller}.tsv"
+        return (
+            self.fragment_cache_root(caller)
+            / ACCURACY_FRAGMENT_DIRECTORY
+            / self.sample_id
+            / f"{caller}.tsv"
+        )
 
     def accuracy_by_stratum_fragment(self, caller: str) -> Path:
         """The run's per-stratum accuracy rows, beside its accuracy fragment."""
         return (
             self.fragment_cache_root(caller)
-            / "accuracy_by_stratum"
+            / ACCURACY_BY_STRATUM_FRAGMENT_DIRECTORY
             / self.sample_id
             / f"{caller}.tsv"
         )
@@ -750,13 +780,27 @@ class RunPaths:
         """The run's quality fragment: ``.tsv``, or ``.parquet`` for a run
         config that keeps its quality table as Parquet."""
         return (
-            self.fragment_cache_root(caller) / "quality" / self.sample_id / f"{caller}{suffix}"
+            self.fragment_cache_root(caller)
+            / QUALITY_FRAGMENT_DIRECTORY
+            / self.sample_id
+            / f"{caller}{suffix}"
+        )
+
+    def duplicate_scan(self, caller: str) -> Path:
+        """The run's scan of the alleles its VCF writes more than once
+        (`duplicate_alleles.scan_duplicate_alleles`), beside its quality
+        fragment's directory: ``duplicate_alleles/<sample>/<caller>.json``."""
+        return (
+            self.fragment_cache_root(caller)
+            / DUPLICATE_SCAN_DIRECTORY
+            / self.sample_id
+            / f"{caller}.json"
         )
 
     def detail_cache_root(self, caller: str) -> Path:
         """Where the run's tier-2 caches go: ``detail/`` under its fragment
         cache root (`fragment_cache_root`)."""
-        return self.fragment_cache_root(caller) / "detail"
+        return self.fragment_cache_root(caller) / DETAIL_CACHE_DIRECTORY
 
     def detail_fragment(
         self, caller: str, region_draw: str, kind: str, regions_sha256: str
@@ -797,7 +841,7 @@ class RunPaths:
             )
         return (
             self.coverage_run_root()
-            / "cache"
+            / QUERY_CACHE_DIRECTORY
             / self.sample_id
             / f"{caller}.analysis_norm.bcf"
         )

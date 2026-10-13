@@ -18,8 +18,12 @@ holding one contig of them:
 - **Quality records.** Each sample's records of a contig come from its VCF
   through ``tabix`` (the file's own lines, so QUAL keeps every digit it was
   written with), restricted to the BED as before (REF span overlap,
-  `region_io.ContigIntervals`), with the duplicate-allele check over the
-  contig. One tabix call reads up to `vcf_regions.CONTIG_BATCH_SIZE` contigs
+  `region_io.ContigIntervals`). Of an allele a VCF writes more than once
+  within a contig, the first record is read and the rest dropped and
+  counted (`duplicate_alleles.DUPLICATE_RULE`); so are the merged trio's
+  later rows of an allele (`first_site_rows`), which ``bcftools merge``
+  writes for a member's later records of it. One tabix call reads up to
+  `vcf_regions.CONTIG_BATCH_SIZE` contigs
   (`vcf_regions.vcf_contig_reader`), so an assembly of many scaffolds is not
   one process per contig.
 - **The truth trio**, merged and streamed the same way, is joined to the
@@ -74,6 +78,7 @@ from snp_pipeline.benchmark.mendelian import (
     variant_quality_order,
     violating_site_rows,
 )
+from snp_pipeline.benchmark.duplicate_alleles import DroppedDuplicates, dropped_sidecar_record
 from snp_pipeline.benchmark.quality import DEFAULT_QUAL_SWEEP_POINTS, ranked_qual_thresholds
 from snp_pipeline.benchmark.vcf_regions import vcf_contig_reader, vcf_index_path
 from snp_pipeline.command_stream import stream_command_lines
@@ -241,20 +246,47 @@ def contig_qualities(
     vcf_path: Path,
     sample_id: str,
     regions: ContigIntervals,
+    dropped: DroppedDuplicates | None = None,
 ) -> list[VariantQuality]:
     """One sample's quality records on one contig -- ``lines``, the contig's
     lines of its VCF -- inside the BED, in the file's order: the old
-    whole-file reader and its region filter, over that contig. A repeated
-    allele is refused as the whole-file reader refused it; a sorted VCF holds
-    an allele's records on one contig."""
+    whole-file reader and its region filter, over that contig. Of a repeated
+    allele the first record is kept and the others dropped, counted in
+    ``dropped`` when it is given (`duplicate_alleles.DUPLICATE_RULE`); a
+    sorted VCF holds an allele's records on one contig."""
     seen: set[tuple[str, int, str, str]] = set()
     kept: list[VariantQuality] = []
     for record in iter_vcf_qualities(lines, sample_id=sample_id, vcf_path=vcf_path):
         if record.key in seen:
-            raise ComparisonError(f"Duplicate normalized allele in {vcf_path}: {record.key}")
+            if dropped is not None:
+                dropped.add(record.key)
+            continue
         seen.add(record.key)
         if in_regions(regions, record.chrom, record.pos, record.ref):
             kept.append(record)
+    return kept
+
+
+def first_site_rows(rows: Sequence[str], dropped: DroppedDuplicates | None = None) -> list[str]:
+    """A contig's merged trio rows with each allele's first row alone.
+
+    ``bcftools merge`` pairs every member's first record of an allele in one
+    row and writes a member's later records of it in rows of their own, the
+    other members filled in as absent: keeping each allele's first row is
+    merging the members with their repeats removed, as every reader of a
+    caller VCF reads one (`duplicate_alleles.DUPLICATE_RULE`). The rows
+    dropped are counted in ``dropped`` when it is given."""
+    seen: set[tuple[str, str, str, str]] = set()
+    kept: list[str] = []
+    for row in rows:
+        chrom, pos, ref, alt = row.split("\t", 4)[:4]
+        key = (chrom, pos, ref, alt)
+        if key in seen:
+            if dropped is not None:
+                dropped.add((chrom, int(pos), ref, alt))
+            continue
+        seen.add(key)
+        kept.append(row)
     return kept
 
 
@@ -597,6 +629,30 @@ class TrioTables:
     sweeps: dict[str, object]
     denovo: RowSpool | None
     denovo_rows: int
+    # What the rule on repeated alleles dropped (`duplicate_alleles`): the
+    # merged trio's later rows of an allele, and each member VCF's later
+    # records of one (read only for the outputs built on QUAL).
+    dropped_sites: DroppedDuplicates = field(default_factory=DroppedDuplicates)
+    dropped_records: dict[str, DroppedDuplicates] = field(default_factory=dict)
+
+    def duplicate_alleles_record(self, build: TrioBuild) -> dict[str, object] | None:
+        """What a sidecar records of the drops
+        (`duplicate_alleles.dropped_sidecar_record`): each member VCF that
+        repeats an allele, with its sample, and the merged trio's rows
+        dropped; None when nothing was."""
+        return dropped_sidecar_record(
+            (
+                {
+                    "sample_id": sample_id,
+                    "vcf": str(vcf),
+                    "dropped_records": self.dropped_records.get(
+                        str(vcf), DroppedDuplicates()
+                    ).count,
+                }
+                for sample_id, vcf in zip(build.sample_ids, build.caller_vcfs, strict=True)
+            ),
+            merged_site_rows_dropped=self.dropped_sites.count,
+        )
 
 
 def read_regions(build: TrioBuild) -> ContigIntervals:
@@ -672,6 +728,8 @@ def count_trio(
         sweeps=sweeps,
         denovo=state.denovo,
         denovo_rows=state.denovo_rows,
+        dropped_sites=state.dropped_sites,
+        dropped_records=state.dropped_records,
     )
 
 
@@ -698,6 +756,8 @@ class _FirstPass:
         )
         self.denovo_rows = 0
         self.spool = SweepSpool(scratch / "sweep.tsv.gz") if build.sweep_families else None
+        self.dropped_sites = DroppedDuplicates()
+        self.dropped_records = {str(vcf): DroppedDuplicates() for vcf in build.caller_vcfs}
         self.spool_truth = "testability" in build.sweep_families
         # Each sample's records, read a contig at a time in the BED's order,
         # by the outputs built on QUAL.
@@ -725,7 +785,11 @@ class _FirstPass:
             {
                 record.key: record
                 for record in contig_qualities(
-                    reader.read(contig), vcf_path=vcf, sample_id=sample_id, regions=self.regions
+                    reader.read(contig),
+                    vcf_path=vcf,
+                    sample_id=sample_id,
+                    regions=self.regions,
+                    dropped=self.dropped_records[str(vcf)],
                 )
             }
             for reader, vcf, sample_id in zip(
@@ -741,6 +805,7 @@ class _FirstPass:
 
     def add_contig(self, contig: str, caller_rows: list[str], truth_rows: list[str]) -> None:
         build = self.build
+        caller_rows = first_site_rows(caller_rows, self.dropped_sites)
         sites = [parse_site_row(row) for row in caller_rows]
         truth_sites = [parse_site_row(row) for row in truth_rows]
         members = self._members(contig, sites) if build.needs_grid and sites else []
@@ -851,6 +916,7 @@ __all__ = [
     "contig_qualities",
     "count_trio",
     "ensure_index",
+    "first_site_rows",
     "in_regions",
     "merge_trio",
     "ordered_variant_qualities",

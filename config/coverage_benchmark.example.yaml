@@ -9,7 +9,8 @@
 # (config/machine.local.yaml). Nothing has a default but full_coverage.run_id,
 # trio, caller_settings, alignment_preparation, regions.calling,
 # regions.detail (with its detail_census and detail_bootstrap),
-# regions.stratification and outputs.quality_storage; either arm, the
+# regions.stratification, duplicate_allele_classes, derived_callers and
+# outputs.quality_storage; either arm, the
 # downsampled one or full_coverage, may be left out, not both -- any other
 # missing value is an error.
 #
@@ -231,6 +232,52 @@ caller_settings:
       # run_metadata.json states it (docs/callers.md#pop_var_caller).
       parameters: defaults
     caller_args: []
+
+# Optional. Alleles a caller's VCF writes more than once -- one CHROM, POS,
+# REF and ALT in two or more records -- are read by every table under one
+# rule: the first record in file order, the others dropped, as bcftools norm
+# --rm-dup exact does (docs/giab_coverage_benchmark.md#alleles-written-more-than-once).
+# The quality stage reports every record of them, in
+# duplicate_allele_sites.<quality_storage> and duplicate_allele_summary.tsv,
+# each record labelled with a class: per caller, by whether its INFO holds a
+# key -- present, else absent. A caller without an entry labels its records
+# record_1, record_2, ... in file order. Only callers above may be named; a
+# label may not be ALL nor start with record_.
+# duplicate_allele_classes:
+#   <caller>:
+#     info_present: <INFO key>
+#     present: <label of a record whose INFO has the key>
+#     absent: <label of one whose INFO has not>
+
+# Optional. Derived callers: pseudo-callers made from a caller's VCF by
+# keeping one record of each allele it writes more than once -- the first in
+# file order that `keep` selects (first: true, the first record; or
+# info_present or info_absent, naming an INFO key), or the first when none
+# does (counted as no_match). Every other record is the base's, so a derived
+# caller differs from its base only there; with first: true it is the VCF
+# every table but hap.py's reads. Before hap.py, run_coverage_benchmarks.py
+# writes each one's run beside its base caller's, at
+# <cell>/<derived caller>/<SAMPLE>/normalized.vcf.gz (and the full-coverage
+# equivalent), with derived_caller.json saying from what and how, and reuses
+# it while its base VCF and rule are unchanged; hap.py and every table then
+# measure it as a caller (the caller-overlap table excepted). Its base run
+# must have finished with exit_status.json success: true; otherwise the
+# sitting skips it. It is never called (run_coverage_robustness_callers.py
+# reads `callers` alone), takes no caller_settings, and has no row in
+# run_resources.tsv: it ran nothing. A name must not be a caller's nor a
+# directory the results layout keeps (benchmark, accuracy,
+# accuracy_by_stratum, quality, duplicate_alleles, detail, cache, manifests,
+# logs); `from` must be one of `callers`.
+# derived_callers:
+#   <caller>_<one path>:
+#     from: <caller>
+#     duplicate_alleles: {keep: {info_present: <INFO key>}}
+#   <caller>_<other path>:
+#     from: <caller>
+#     duplicate_alleles: {keep: {info_absent: <INFO key>}}
+#   <caller>_first:
+#     from: <caller>
+#     duplicate_alleles: {keep: {first: true}}
 
 # Optional; read by run_coverage_robustness_callers.py only, when it draws the
 # downsampled alignments it finds missing (snp_pipeline.coverage_single_pass:

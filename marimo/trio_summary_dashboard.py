@@ -11,6 +11,7 @@ def _():
 
     from snp_pipeline.errors import ReportingError
     from snp_pipeline.reporting.accuracy import CALLER_COLORS, CALLER_LABELS
+    from snp_pipeline.reporting.duplicate_allele_tables import DerivedCallerStyle
     from snp_pipeline.reporting.dashboard_views import folded_table
     from snp_pipeline.reporting.export import figure_to_svg_bytes, rows_to_tsv_bytes
     from snp_pipeline.reporting.performance import load_runtime_rows
@@ -25,7 +26,6 @@ def _():
         pareto_regions_statement,
     )
     from snp_pipeline.reporting.trio_summary_tables import (
-        TRIO_SUMMARY_CALLERS,
         TRIO_SUMMARY_TABLE_SPECS,
         TRIO_SUMMARY_TABLES_COMMAND,
         load_trio_summary_tables,
@@ -33,8 +33,6 @@ def _():
         select_rows,
     )
 
-    # The builder keeps these callers, in this order; the page draws them.
-    report_callers = TRIO_SUMMARY_CALLERS
     # The smallest span the Pareto's Mendelian axis is drawn over.
     MENDELIAN_RATE_AXIS_MIN_SPAN = 0.002
     return (
@@ -42,6 +40,7 @@ def _():
         CALLER_COLORS,
         CALLER_LABELS,
         ReportingError,
+        DerivedCallerStyle,
         TRIO_SUMMARY_TABLE_SPECS,
         TRIO_SUMMARY_TABLES_COMMAND,
         figure_to_svg_bytes,
@@ -57,7 +56,6 @@ def _():
         plt,
         qual_boxplot_summary_from_rows,
         rate_axis_limits,
-        report_callers,
         rows_to_tsv_bytes,
         select_rows,
     )
@@ -91,7 +89,13 @@ def _(CALLER_LABELS, mo):
 
 
 @app.cell
-def _(TRIO_SUMMARY_TABLE_SPECS, TRIO_SUMMARY_TABLES_COMMAND, load_trio_summary_tables, mo):
+def _(
+    DerivedCallerStyle,
+    TRIO_SUMMARY_TABLE_SPECS,
+    TRIO_SUMMARY_TABLES_COMMAND,
+    load_trio_summary_tables,
+    mo,
+):
     from pathlib import Path
 
     from snp_pipeline.reporting.dashboard_roots import trio_tables_root
@@ -171,6 +175,13 @@ def _(TRIO_SUMMARY_TABLE_SPECS, TRIO_SUMMARY_TABLES_COMMAND, load_trio_summary_t
             )
         )
     _notes.extend(mo.callout(mo.md(note), kind="danger") for note in summary.stale_notes)
+    # The builder kept these callers, in this order, as the tables' sidecars
+    # record -- its known callers, then the derived callers of the accuracy
+    # table -- and the page draws them.
+    report_callers = summary.callers
+    # How each is named and drawn: a derived caller as "<base> (<name>)", in
+    # a shade of its base's colour.
+    caller_style = DerivedCallerStyle(summary.derived_callers)
     mo.vstack(
         [
             mo.md(
@@ -186,6 +197,8 @@ def _(TRIO_SUMMARY_TABLE_SPECS, TRIO_SUMMARY_TABLES_COMMAND, load_trio_summary_t
         input_records,
         input_state,
         pareto_accuracy_name,
+        caller_style,
+        report_callers,
         stale_callouts,
         summary,
     )
@@ -362,8 +375,7 @@ def _(filter_selector, mo, stratum_selector, variant_selector):
 
 @app.cell
 def _(
-    CALLER_COLORS,
-    CALLER_LABELS,
+    caller_style,
     accuracy_empty_note,
     figure_to_svg_bytes,
     figure_with_folded_tables,
@@ -418,8 +430,8 @@ def _(
                     [float(row[_metric]) for row in _caller_rows],
                     marker="o",
                     linewidth=1.8,
-                    color=CALLER_COLORS[_caller],
-                    label=CALLER_LABELS[_caller],
+                    color=caller_style.color(_caller),
+                    label=caller_style.label(_caller),
                     clip_on=False,
                 )
             _axis.set_xscale("log")
@@ -647,8 +659,7 @@ def _(select_rows, summary, variant_selector):
 
 @app.cell
 def _(
-    CALLER_COLORS,
-    CALLER_LABELS,
+    caller_style,
     figure_to_svg_bytes,
     figure_with_folded_tables,
     genotype_quality_trend_rows,
@@ -685,8 +696,8 @@ def _(
                     [float(row[_metric]) for row in _rows],
                     marker="o",
                     linewidth=1.8,
-                    color=CALLER_COLORS[_caller],
-                    label=CALLER_LABELS[_caller],
+                    color=caller_style.color(_caller),
+                    label=caller_style.label(_caller),
                 )
             _axis.set_xscale("log")
             _axis.set_xticks(
@@ -796,8 +807,7 @@ def _(
 
 @app.cell
 def _(
-    CALLER_COLORS,
-    CALLER_LABELS,
+    caller_style,
     MENDELIAN_RATE_AXIS_MIN_SPAN,
     figure_to_svg_bytes,
     figure_with_folded_tables,
@@ -859,12 +869,12 @@ def _(
                     [float(row[_metric]) for row in _caller_rows],
                     [float(row["mendelian_violation_rate"]) for row in _caller_rows],
                     s=64,
-                    color=CALLER_COLORS[_caller],
+                    color=caller_style.color(_caller),
                     edgecolor="white",
                     linewidth=1.0,
                     zorder=3,
                     clip_on=False,
-                    label=CALLER_LABELS[_caller],
+                    label=caller_style.label(_caller),
                 )
                 if _several_coverages:
                     for _row in _caller_rows:
@@ -989,8 +999,7 @@ def _(filter_selector, mo, stratum_selector, variant_selector):
 
 @app.cell
 def _(
-    CALLER_COLORS,
-    CALLER_LABELS,
+    caller_style,
     accuracy_empty_note,
     caller_output_trend_rows,
     figure_to_svg_bytes,
@@ -1055,8 +1064,8 @@ def _(
                         [float(row[_metric]) for row in _caller_rows],
                         marker="o",
                         linewidth=1.8,
-                        color=CALLER_COLORS[_caller],
-                        label=CALLER_LABELS[_caller],
+                        color=caller_style.color(_caller),
+                        label=caller_style.label(_caller),
                     )
             _axis.set_xscale("log")
             _axis.set_xticks(
