@@ -18,15 +18,18 @@ the study's coverage benchmark run config (relative to this file), whose
 ``full_coverage.coverage`` and ``seed`` below must be that layout's, so the
 HipSTR cell of the full-coverage arm lands beside the callers' runs of it.
 
-v4 is what the loci build reads. The loci come from ``pvc type-regions``,
-which has no window (``loci.window_bp`` is gone) and reads the reference's
-repeat catalog, the one the machine configuration names
+v5 is what the loci build reads. The loci come from ``pvc dev type-regions``
+(pop_var_caller 04077a95 on), which has no window (``loci.window_bp`` is gone),
+takes the bundle cap ``max_str_bundle_len`` among its thresholds, and reads the
+reference's repeat catalog, the one the machine configuration names
 (``repeat_catalog.catalog_path``): it decides which repeats are found, so
 ``loci.repeat_catalog_sha256`` pins it, as ``loci.pop_var_caller.binary_sha256``
 pins the binary.
 
 Older configs still load, so the HipSTR runs over loci built under them keep
-reading them; only the loci build refuses them. A v3 config (the retired
+reading them; only the loci build refuses them. A v4 config (``pvc
+type-regions`` before 04077a95) has v5's keys and every threshold but
+``max_str_bundle_len``. A v3 config (the retired
 experimental binary, which scanned the FASTA itself and took a window) is
 read with its ``loci.window_bp`` checked as v3 checked it, and a v2 config
 (the main binary's catalog-based build of the time) with its
@@ -50,6 +53,7 @@ from snp_pipeline.benchmark.run_paths import ResultsLayout
 from snp_pipeline.errors import InputValidationError
 from snp_pipeline.hipstr import DIGEST_PATTERN, validate_hipstr_params
 from snp_pipeline.hipstr_loci import (
+    PRE_BUNDLE_LEN_THRESHOLDS,
     TYPE_REGIONS_THRESHOLD_FLAGS,
     validate_type_regions_thresholds,
 )
@@ -60,14 +64,17 @@ from snp_pipeline.project_config import RegionSource, parse_region_source
 # v3: loci_regions instead of regions_field, loci.window_bp, and no
 # loci.typed_regions_reference_directory (the loci came from the retired
 # experimental binary's type-regions, which scanned the FASTA itself).
-# v4: pvc type-regions: no loci.window_bp (pvc has no window), and
+# v4: pvc type-regions (a87ce7b6): no loci.window_bp (pvc has no window), and
 # loci.repeat_catalog_sha256, the catalog it reads beside the reference.
+# v5: pvc dev type-regions (04077a95): loci.type_regions.max_str_bundle_len too.
 V2_CONFIG_SCHEMA_VERSION = "hipstr-ssr-genotyping-config-v2"
 V3_CONFIG_SCHEMA_VERSION = "hipstr-ssr-genotyping-config-v3"
-CONFIG_SCHEMA_VERSION = "hipstr-ssr-genotyping-config-v4"
+V4_CONFIG_SCHEMA_VERSION = "hipstr-ssr-genotyping-config-v4"
+CONFIG_SCHEMA_VERSION = "hipstr-ssr-genotyping-config-v5"
 READABLE_CONFIG_SCHEMA_VERSIONS = (
     V2_CONFIG_SCHEMA_VERSION,
     V3_CONFIG_SCHEMA_VERSION,
+    V4_CONFIG_SCHEMA_VERSION,
     CONFIG_SCHEMA_VERSION,
 )
 _COMMON_TOP_LEVEL_KEYS = (
@@ -85,6 +92,7 @@ _COMMON_TOP_LEVEL_KEYS = (
 TOP_LEVEL_KEYS_BY_VERSION = {
     V2_CONFIG_SCHEMA_VERSION: (*_COMMON_TOP_LEVEL_KEYS, "regions_field"),
     V3_CONFIG_SCHEMA_VERSION: (*_COMMON_TOP_LEVEL_KEYS, "loci_regions"),
+    V4_CONFIG_SCHEMA_VERSION: (*_COMMON_TOP_LEVEL_KEYS, "loci_regions"),
     CONFIG_SCHEMA_VERSION: (*_COMMON_TOP_LEVEL_KEYS, "loci_regions"),
 }
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
@@ -96,12 +104,26 @@ LOCI_KEYS_BY_VERSION = {
         "type_regions",
     ),
     V3_CONFIG_SCHEMA_VERSION: ("directory", "pop_var_caller", "window_bp", "type_regions"),
+    V4_CONFIG_SCHEMA_VERSION: (
+        "directory",
+        "pop_var_caller",
+        "repeat_catalog_sha256",
+        "type_regions",
+    ),
     CONFIG_SCHEMA_VERSION: (
         "directory",
         "pop_var_caller",
         "repeat_catalog_sha256",
         "type_regions",
     ),
+}
+# The type-regions thresholds each version declares: a config before v5 has no
+# max_str_bundle_len, which type-regions took first as of 04077a95.
+THRESHOLDS_BY_VERSION = {
+    V2_CONFIG_SCHEMA_VERSION: PRE_BUNDLE_LEN_THRESHOLDS,
+    V3_CONFIG_SCHEMA_VERSION: PRE_BUNDLE_LEN_THRESHOLDS,
+    V4_CONFIG_SCHEMA_VERSION: PRE_BUNDLE_LEN_THRESHOLDS,
+    CONFIG_SCHEMA_VERSION: tuple(TYPE_REGIONS_THRESHOLD_FLAGS),
 }
 
 
@@ -171,8 +193,8 @@ class HipstrStudyConfig:
     loci_directory: Path
     pop_var_caller: PopVarCallerSettings
     type_regions_thresholds: dict[str, object]
-    # The sha256 the repeat catalog type-regions reads must have (v4); None
-    # for a v2 or v3 config, neither of which can build loci.
+    # The sha256 the repeat catalog type-regions reads must have (v4, v5);
+    # None for a v2 or v3 config. Only a v5 config builds loci.
     repeat_catalog_sha256: str | None
     image: HipstrImage
     hipstr_params: dict[str, object]
@@ -187,10 +209,12 @@ class HipstrStudyConfig:
 
     @property
     def describes_loci_build(self) -> bool:
-        """Whether this config can build loci: a v4 config, which pins the pvc
-        binary and the repeat catalog type-regions reads. A v3 config
-        describes the retired experimental binary's build, a v2 config the
-        main binary's of its time, whatever else they state."""
+        """Whether this config can build loci: a v5 config, which pins the pvc
+        binary and the repeat catalog type-regions reads and states every
+        threshold pvc dev type-regions takes. A v4 config describes pvc
+        type-regions before 04077a95 (no max_str_bundle_len), a v3 config the
+        retired experimental binary's build, a v2 config the main binary's of
+        its time, whatever else they state."""
         return (
             self.schema_version == CONFIG_SCHEMA_VERSION
             and self.repeat_catalog_sha256 is not None
@@ -324,8 +348,9 @@ def load_hipstr_study_config(path: Path) -> HipstrStudyConfig:
     if schema_version not in READABLE_CONFIG_SCHEMA_VERSIONS:
         raise _fail(
             path,
-            f"schema_version must be {CONFIG_SCHEMA_VERSION} (or {V3_CONFIG_SCHEMA_VERSION} "
-            f"or {V2_CONFIG_SCHEMA_VERSION}, read for HipSTR runs over loci built before).",
+            f"schema_version must be {CONFIG_SCHEMA_VERSION} (or {V4_CONFIG_SCHEMA_VERSION}, "
+            f"{V3_CONFIG_SCHEMA_VERSION} or {V2_CONFIG_SCHEMA_VERSION}, read for HipSTR runs "
+            "over loci built before).",
             "schema_version",
         )
     top_level_keys = TOP_LEVEL_KEYS_BY_VERSION[schema_version]
@@ -406,16 +431,17 @@ def load_hipstr_study_config(path: Path) -> HipstrStudyConfig:
             ),
         )
     thresholds = _get(loci, "type_regions", path=path, prefix="loci")
-    if not isinstance(thresholds, dict) or set(thresholds) != set(TYPE_REGIONS_THRESHOLD_FLAGS):
+    threshold_keys = THRESHOLDS_BY_VERSION[schema_version]
+    if not isinstance(thresholds, dict) or set(thresholds) != set(threshold_keys):
         present = sorted(thresholds) if isinstance(thresholds, dict) else []
         raise _fail(
             path,
-            "loci.type_regions must declare exactly the type-regions thresholds "
-            f"{list(TYPE_REGIONS_THRESHOLD_FLAGS)}; found {present}.",
+            f"loci.type_regions must declare exactly the type-regions thresholds of "
+            f"{schema_version}, {list(threshold_keys)}; found {present}.",
             "loci.type_regions",
         )
     try:
-        thresholds = validate_type_regions_thresholds(thresholds)
+        thresholds = validate_type_regions_thresholds(thresholds, keys=threshold_keys)
     except InputValidationError as exc:
         if exc.code == "TYPE_REGIONS_FLANK_FIXED":
             raise InputValidationError(
@@ -477,7 +503,7 @@ def load_hipstr_study_config(path: Path) -> HipstrStudyConfig:
             ),
             binary_sha256=binary_sha256,
         ),
-        type_regions_thresholds={key: thresholds[key] for key in TYPE_REGIONS_THRESHOLD_FLAGS},
+        type_regions_thresholds={key: thresholds[key] for key in threshold_keys},
         repeat_catalog_sha256=repeat_catalog_sha256,
         image=HipstrImage(
             repository=_text(image, "repository", path=path, prefix="hipstr.image"),

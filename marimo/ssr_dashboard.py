@@ -1561,9 +1561,9 @@ def _(
             "loci": (_entry.get("kept") or {}).get("rows"),
             "typed_by_pop_var_caller_commit": _entry.get("pop_var_caller_commit"),
             "pop_var_caller_binary_sha256": _entry.get("pop_var_caller_binary_sha256"),
-            # The header's own tool: pvc type-regions for hipstr-loci-v4,
-            # the retired experimental binary's for v3, the main binary's of
-            # its time for v2.
+            # The header's own tool: pvc dev type-regions for hipstr-loci-v5,
+            # pvc type-regions for v4, the retired experimental binary's for
+            # v3, the main binary's of its time for v2.
             "typed_by": _entry.get("type_regions_tool") or "not recorded",
             # v3 only: the retired binary scanned in windows; pvc has none.
             "type_regions_window_bp": _entry.get("type_regions_window_bp"),

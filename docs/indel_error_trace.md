@@ -5,7 +5,8 @@ of one run: the builder re-runs the caller on the run's own inputs with its
 per-locus explanation switched on, and classifies each error site.
 
 **Parked.** pvc has `call-from-psps --explain-loci` and `inspect-psp` again
-(2026-10-11, pop_var_caller main at a87ce7b6), but the trace re-runs a managed
+(2026-10-11, pop_var_caller main at a87ce7b6; `inspect-psp` is `pvc dev
+inspect-psp` as of 04077a95), but the trace re-runs a managed
 run's call as an earlier `run-pipeline` wrote it (`--psp-dir`, one psp
 directory called with `--parameters` or `--defaults`). A managed run of pvc now
 walks whole contigs into `intermediate/psp/`, calls with pvc's defaults unless
@@ -14,10 +15,11 @@ configured to fit (`intermediate/parameters.toml`) or given a parameters file
 the intervals afterwards, so the trace refuses
 (`TRACE_PARKED`) before it asks anything of the container, until it is adapted
 to that layout. It also reads the typed regions of the HipSTR loci build, now
-from `pvc type-regions`, and its cross-check of those regions against the
+from `pvc dev type-regions`, and its cross-check of those regions against the
 caller's own walk reads report lines to be checked against what generate-psps
 prints now. It also still passes the run's own `intervals_bed` as the loci
-regions (the v2 equality, not v3's containment).
+regions (the v2 equality, not v3's containment), and a run whose walk was given
+`--generic-path-only` carries no `--catalog`, which its re-run must not add.
 
 ## Inputs
 
@@ -74,7 +76,7 @@ For each sample it (steps 2 and 3 only for a sample with INDEL errors):
    against its `command.sh`), adding `--explain-loci` over windows around the
    errors, and refuses unless the re-run VCF is the run's record by record and
    its report agrees with the run's `stdout.log`;
-3. runs `pop_var_caller inspect-psp` over the same windows;
+3. runs `pvc dev inspect-psp` over the same windows;
 4. reads and checks its typed regions, typed over the run's own BED, and
    classifies every error site (`missing_data`, `not_called`,
    `genotype_error`, with a finer cause and the SSR stratum), by the rules of

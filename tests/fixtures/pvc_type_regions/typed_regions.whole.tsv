@@ -1,9 +1,10 @@
-## tool: pvc type-regions
+## tool: pvc dev type-regions
 ## version: 0.1.0
 ## reference: ref.fa
 ## min_period: 1
 ## max_period: 6
 ## max_str_len: 100
+## max_str_bundle_len: 100
 ## flank_bp: 15
 ## min_purity: 0.8
 ## min_score: 0
@@ -25,7 +26,7 @@ ctgA	998	1034	ssr_locus	TAGA	4	9.0	0.9722222	.
 ctgA	1034	1200	generic	.	.	.	.	.
 ctgA	1200	1320	satellite	.	.	.	.	.
 ctgA	1320	1500	generic	.	.	.	.	.
-ctgA	1500	1542	ssr_bundle	.	.	.	.	[{"start":1500,"end":1516,"period":2},{"start":1518,"end":1542,"period":3}]
+ctgA	1500	1542	ssr_bundle	.	.	.	.	[{"start":1500,"end":1516,"period":2,"motif":"TG"},{"start":1518,"end":1542,"period":3,"motif":"TCA"}]
 ctgA	1542	1750	generic	.	.	.	.	.
 ctgA	1750	1780	ssr_locus	AATGG	5	6.0	1.0	.
 ctgA	1780	1900	generic	.	.	.	.	.
@@ -34,5 +35,5 @@ ctgA	1930	2100	generic	.	.	.	.	.
 ctgB	0	300	generic	.	.	.	.	.
 ctgB	300	320	ssr_locus	GT	2	10.0	1.0	.
 ctgB	320	595	generic	.	.	.	.	.
-ctgB	595	652	ssr_bundle	.	.	.	.	[{"start":595,"end":634,"period":3},{"start":640,"end":652,"period":1}]
+ctgB	595	652	ssr_bundle	.	.	.	.	[{"start":595,"end":634,"period":3,"motif":"TAC"},{"start":640,"end":652,"period":1,"motif":"G"}]
 ctgB	652	1000	generic	.	.	.	.	.

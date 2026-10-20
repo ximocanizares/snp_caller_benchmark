@@ -4,10 +4,10 @@ Inputs, all named by a run config (``config/ssr_benchmark.example.yaml``) and
 resolved through the machine's own configuration:
 
 * the loci: per sample, the typed-regions partition of its loci regions by
-  ``pvc type-regions`` (from the reference's repeat catalog), the HipSTR region
+  ``pvc dev type-regions`` (from the reference's repeat catalog), the HipSTR region
   file built from its ``ssr_locus`` rows and the loci manifest pinning both
-  (``snp_pipeline.hipstr_loci``; ``hipstr-loci-v4`` manifests, and the v2 and
-  v3 manifests of loci built before);
+  (``snp_pipeline.hipstr_loci``; ``hipstr-loci-v5`` manifests, and the v2, v3
+  and v4 manifests of loci built before);
 * the truth: each sample's small-variant truth VCF;
 * per (sample, coverage, seed): HipSTR's run and the small-variant callers'
   runs, where the study's results layout puts them -- the layout the run
@@ -1215,8 +1215,8 @@ def _loci_provenance(
         window = type_regions.get("window_bp") or {}  # type: ignore[union-attr]
         record["type_regions_window_bp"] = window.get("value")
         return record
-    # v4: pvc type-regions, from the repeat catalog it read through the
-    # reference view it was handed.
+    # v4 and v5: pvc type-regions (pvc dev type-regions as of 04077a95, v5),
+    # from the repeat catalog it read through the reference view it was handed.
     view = catalog.get("reference_view") or {}  # type: ignore[union-attr]
     record["repeat_catalog"] = {
         "path": catalog.get("path"),

@@ -7,7 +7,7 @@ hap.py says which INDELs a run missed (FN) or called that the truth lacks
   calling run decided at a locus -- the alleles it assembled and dropped, the
   reads behind each, the genotype likelihoods, GT, GQ, QUAL and FILTER, the
   hidden-paralog verdict and what became of the record;
-- ``pop_var_caller inspect-psp`` writes what the walk stored in the psp the run
+- ``pvc dev inspect-psp`` writes what the walk stored in the psp the run
   called from, one row per locus and observation.
 
 The pure part is here: reading those two files (refusing a column layout this

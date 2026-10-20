@@ -357,9 +357,10 @@ def build_caller_manifest(
         "reference_fasta": str(reference.fasta),
         "reference_fasta_fai": str(reference.fai),
     }
-    if caller in caller_interface.REPEAT_CATALOG_CALLERS:
-        # pop_var_caller is always handed its catalog by name (the declared
-        # one, else <fasta>.repeats.parquet); the run refuses one not built.
+    if caller_interface.reads_repeat_catalog(caller, list(config.caller_args(caller))):
+        # pop_var_caller is handed its catalog by name (the declared one, else
+        # <fasta>.repeats.parquet), unless its walk is given --generic-path-only,
+        # which reads none; the run refuses one not built.
         inputs["repeat_catalog"] = str(reference.catalog)
     inputs.update(
         {

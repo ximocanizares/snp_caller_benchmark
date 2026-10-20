@@ -41,6 +41,7 @@ def config_mapping() -> dict:
                 "min_period": 1,
                 "max_period": 6,
                 "max_str_len": 100,
+                "max_str_bundle_len": 100,
                 "flank_bp": 15,
                 "min_purity": 0.8,
                 "min_score": 0,
@@ -126,7 +127,7 @@ def test_a_complete_config_loads_with_every_value_as_written(tmp_path: Path) -> 
     assert config.loci_directory == Path("hipstr_loci")
     assert config.repeat_catalog_sha256 == CATALOG_SHA256
     assert config.loci_regions == RegionSource(sample_field="confident_bed")
-    assert config.schema_version == "hipstr-ssr-genotyping-config-v4"
+    assert config.schema_version == "hipstr-ssr-genotyping-config-v5"
     assert not hasattr(config, "window_bp")
 
 
@@ -362,7 +363,7 @@ def test_a_downsampled_block_that_is_there_must_be_complete(
     assert raised.value.context["field"] == field
 
 
-# -- v4: the loci come from pvc type-regions, which reads the repeat catalog ------------
+# -- v5: the loci come from pvc dev type-regions, which reads the repeat catalog ------------
 
 
 def test_the_example_names_pvc_its_catalog_and_every_knob() -> None:
@@ -376,11 +377,12 @@ def test_the_example_names_pvc_its_catalog_and_every_knob() -> None:
     assert len(config.repeat_catalog_sha256) == 64
     assert config.loci_regions == RegionSource(sample_field="confident_bed")
     assert config.describes_loci_build is True
-    # The current pvc type-regions --help defaults, every one stated.
+    # The current pvc dev type-regions --help defaults (04077a95), every one stated.
     assert config.type_regions_thresholds == {
         "min_period": 1,
         "max_period": 6,
         "max_str_len": 100,
+        "max_str_bundle_len": 100,
         "flank_bp": 15,
         "min_purity": 0.8,
         "min_score": 0,
@@ -419,7 +421,7 @@ def test_the_pinned_catalog_sha256_is_read_lowercase(tmp_path: Path) -> None:
 
 
 def test_the_window_of_v3_is_refused_in_v4(tmp_path: Path) -> None:
-    """pvc type-regions has no --window-bp: a key nothing passes would look
+    """pvc dev type-regions has no --window-bp: a key nothing passes would look
     like it configures something."""
     mapping = config_mapping()
     mapping["loci"]["window_bp"] = 100000
@@ -494,10 +496,47 @@ def test_regions_field_is_a_v2_key(tmp_path: Path) -> None:
     assert "regions_field" in str(raised.value)
 
 
+def v4_mapping() -> dict:
+    """A config pvc type-regions' loci were built under before 04077a95: v5's
+    keys, and every threshold but the bundle cap, which it did not take."""
+    mapping = config_mapping()
+    mapping["schema_version"] = "hipstr-ssr-genotyping-config-v4"
+    del mapping["loci"]["type_regions"]["max_str_bundle_len"]
+    return mapping
+
+
+def test_a_v4_config_still_loads_for_the_hipstr_runs_over_its_loci(tmp_path: Path) -> None:
+    config = hipstr_config.load_hipstr_study_config(write(tmp_path, v4_mapping()))
+
+    assert config.schema_version == "hipstr-ssr-genotyping-config-v4"
+    assert config.repeat_catalog_sha256 == CATALOG_SHA256
+    assert "max_str_bundle_len" not in config.type_regions_thresholds
+    assert config.describes_loci_build is False
+
+
+def test_a_v4_config_states_v4_s_thresholds_and_a_v5_config_v5_s(tmp_path: Path) -> None:
+    """The bundle cap is a v5 threshold: a v4 config naming it, or a v5 config
+    without it, is refused naming the thresholds of its version."""
+    for mapping, version in (
+        (v4_mapping(), "hipstr-ssr-genotyping-config-v4"),
+        (config_mapping(), "hipstr-ssr-genotyping-config-v5"),
+    ):
+        type_regions = mapping["loci"]["type_regions"]
+        if "max_str_bundle_len" in type_regions:
+            del type_regions["max_str_bundle_len"]
+        else:
+            type_regions["max_str_bundle_len"] = 100
+        with pytest.raises(InputValidationError) as raised:
+            hipstr_config.load_hipstr_study_config(write(tmp_path, mapping))
+        assert raised.value.code == "HIPSTR_CONFIG_INVALID"
+        assert f"type-regions thresholds of {version}" in str(raised.value)
+
+
 def v3_mapping() -> dict:
     """A config the retired experimental binary's loci were built under."""
     mapping = config_mapping()
     mapping["schema_version"] = "hipstr-ssr-genotyping-config-v3"
+    del mapping["loci"]["type_regions"]["max_str_bundle_len"]
     del mapping["loci"]["repeat_catalog_sha256"]
     mapping["loci"]["window_bp"] = 100000
     mapping["loci"]["pop_var_caller"]["container_binary"] = "/opt/pvc/target/release/exp_binary"
@@ -551,7 +590,7 @@ def test_a_v2_config_still_loads_with_its_regions_field_as_the_loci_regions(
     tmp_path: Path,
 ) -> None:
     """HipSTR runs over loci built under a v2 config keep reading it; only the
-    loci build needs v4."""
+    loci build needs v5."""
     config = hipstr_config.load_hipstr_study_config(write(tmp_path, v2_mapping()))
 
     assert config.schema_version == "hipstr-ssr-genotyping-config-v2"
@@ -639,12 +678,14 @@ def test_a_purity_written_as_an_integer_is_a_purity(tmp_path: Path) -> None:
     assert config.type_regions_thresholds["min_purity"] == 1.0
 
 
-def test_only_a_v4_config_describes_the_loci_build(tmp_path: Path) -> None:
-    v4 = hipstr_config.load_hipstr_study_config(write(tmp_path, config_mapping()))
+def test_only_a_v5_config_describes_the_loci_build(tmp_path: Path) -> None:
+    v5 = hipstr_config.load_hipstr_study_config(write(tmp_path, config_mapping()))
+    v4 = hipstr_config.load_hipstr_study_config(write(tmp_path, v4_mapping()))
     v3 = hipstr_config.load_hipstr_study_config(write(tmp_path, v3_mapping()))
     v2 = hipstr_config.load_hipstr_study_config(write(tmp_path, v2_mapping()))
 
-    assert v4.describes_loci_build is True
+    assert v5.describes_loci_build is True
+    assert v4.describes_loci_build is False
     assert v3.describes_loci_build is False
     assert v2.describes_loci_build is False
 

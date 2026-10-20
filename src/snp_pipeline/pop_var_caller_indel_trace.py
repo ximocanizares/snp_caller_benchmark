@@ -10,7 +10,7 @@ own such as the trio_common_100 cohort -- this:
    its ``command.sh`` -- adding ``--explain-loci`` over windows around the
    errors, and refuses unless the re-run VCF is the run's, record by record
    and GT by GT, and its report agrees with the run's ``stdout.log``;
-3. runs ``pop_var_caller inspect-psp`` over the same windows;
+3. runs ``pvc dev inspect-psp`` over the same windows;
 4. classifies every error site (`snp_pipeline.benchmark.indel_error_trace`),
    with its SSR stratum from the study's typed regions, read and checked as
    the SSR benchmark reads them -- typed over the run's own BED. They are read
@@ -27,13 +27,15 @@ and are removed afterwards.
 
 **Parked.** The trace was written against an earlier form of the managed run
 (``run-pipeline --psp-dir``, one call-from-psps over a psp directory). pvc has
-``call-from-psps --explain-loci`` and ``inspect-psp`` again, but a managed run
+``call-from-psps --explain-loci`` and ``dev inspect-psp`` again, but a managed run
 now walks whole contigs into ``intermediate/psp/``, calls with pvc's defaults
 unless it is configured to fit (into ``intermediate/parameters.toml``) or names
 a parameters file, and restricts its VCF to the intervals afterwards, so
-re-running "the run's own call" means something new. Until the trace is
-adapted to that (``TRACE_ADAPTED_TO_PVC``), `prepare_caller` refuses before
-anything is asked of the container (``TRACE_PARKED``).
+re-running "the run's own call" means something new; and a run whose walk was
+given ``--generic-path-only`` carries no ``--catalog``, which a re-run must not
+add. Until the trace is adapted to that (``TRACE_ADAPTED_TO_PVC``),
+`prepare_caller` refuses before anything is asked of the container
+(``TRACE_PARKED``).
 """
 
 from __future__ import annotations
@@ -71,7 +73,13 @@ from snp_pipeline.dev_container import (
 )
 from snp_pipeline.errors import CallerExecutionError, InputValidationError, PipelineError
 from snp_pipeline.hipstr_loci import toolkit_revision
-from snp_pipeline.pop_var_caller_cli import CONTAINER_PVC_BINARY, require_subcommands
+from snp_pipeline.pop_var_caller_cli import (
+    CALL_SUBCOMMAND,
+    CONTAINER_PVC_BINARY,
+    INSPECT_PSP_SUBCOMMAND,
+    help_command,
+    require_subcommands,
+)
 from snp_pipeline.project_config import POP_VAR_CALLER_REPO_CONTAINER_PATH, load_machine_config
 from snp_pipeline.ssr_benchmark import (
     FastaReference,
@@ -90,7 +98,7 @@ CONTAINER_BINARY = CONTAINER_PVC_BINARY
 # It does not yet: see the module's docstring and the study's D2 draft.
 TRACE_ADAPTED_TO_PVC = False
 # The subcommands the trace re-runs a call and reads its evidence with.
-TRACE_SUBCOMMANDS = ("call-from-psps", "inspect-psp")
+TRACE_SUBCOMMANDS = ((CALL_SUBCOMMAND,), INSPECT_PSP_SUBCOMMAND)
 CONTAINER_TEMP_PREFIX = "/tmp/pop-var-caller-indel-trace."
 RUN_PIPELINE_WRAPPER = "run_pop_var_caller.sh"
 DEFAULT_OUTPUT_DIRECTORY = Path("results") / "diagnostics" / "pop_var_caller_indel_errors"
@@ -608,7 +616,9 @@ class CallerCheckout:
 def require_trace_subcommands(runner: PodmanRunner) -> None:
     """Refuse a checked-out pop_var_caller that cannot re-run or inspect a call."""
     require_subcommands(
-        runner.run([CONTAINER_BINARY, "--help"], what="ask pop_var_caller its subcommands"),
+        lambda parent: runner.run(
+            help_command(CONTAINER_BINARY, parent), what="ask pop_var_caller its subcommands"
+        ),
         TRACE_SUBCOMMANDS,
         workflow="The INDEL error trace",
         code="TRACE_CALLER_CLI_UNSUPPORTED",
@@ -626,7 +636,7 @@ def prepare_caller(
             "managed run of pvc now walks whole contigs into intermediate/psp/, calls "
             "with pvc's defaults (or a parameters file, or a fit into "
             "intermediate/parameters.toml) and restricts its VCF to the intervals "
-            "afterwards. pvc has call-from-psps --explain-loci and inspect-psp; adapting "
+            "afterwards. pvc has call-from-psps --explain-loci and dev inspect-psp; adapting "
             "the trace to the current run layout unparks it.",
             "TRACE_PARKED",
         )
@@ -942,7 +952,8 @@ def trace_run(
                 trace.gzip_text_lines(raw_vcf), runner.read_lines(output), source=str(raw_vcf)
             )
             inspect_argv = [
-                caller.binary, "inspect-psp", "--psp", psp, "--regions", bed, "--output", inspect,
+                caller.binary, *INSPECT_PSP_SUBCOMMAND, "--psp", psp, "--regions", bed,
+                "--output", inspect,
             ]
             runner.run(inspect_argv, what=f"inspect {sample}'s psp")
             explained = trace.parse_explain_loci(

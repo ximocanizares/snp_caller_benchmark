@@ -1,6 +1,6 @@
-Run step 3's walk over a reference and write the typed-region partition to a file (contig, span, kind, and STR detail per region)
+How the reference is divided into repeat and non-repeat ground, as a table
 
-Usage: pvc type-regions [OPTIONS] --reference <REFERENCE> --output <OUTPUT>
+Usage: pvc dev type-regions [OPTIONS] --reference <REFERENCE> --output <OUTPUT>
 
 Options:
       --reference <REFERENCE>
@@ -11,6 +11,9 @@ Options:
 
       --regions <REGIONS>
           BED of regions to emit; omit for the whole genome. A narrow BED still scans the whole contig, so it costs scan time, not memory or correctness (spec T10)
+
+      --quiet
+          Print only warnings and errors. The run's log, where a subcommand keeps one, is complete either way
 
   -h, --help
           Print help (see a summary with '-h')
@@ -39,6 +42,11 @@ Advanced:
 
       --max-str-len <MAX_STR_LEN>
           Satellite cap and scan margin (bp), one field: a tract longer than this is a `Satellite`, not an STR. Must be `>= --flank-bp` (the walk enforces it, spec T3)
+          
+          [default: 100]
+
+      --max-str-bundle-len <MAX_STR_BUNDLE_LEN>
+          Bundle cap (bp): an STR bundle whose hull — its first repeat's start to the furthest end of any of its repeats — is longer than this is a satellite. 0 makes every bundle a satellite
           
           [default: 100]
 

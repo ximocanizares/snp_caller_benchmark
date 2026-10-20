@@ -109,10 +109,13 @@ callers:
     # Per-stage passthrough arguments (default []): each sample's
     # generate-psps, the cohort's estimate-parameters (only with parameters:
     # fit), and the cohort's call-from-psps. None may restate what the run
-    # config decides (paths, regions, psps, parameters, threads). Repeat
-    # criteria (--min-copies, --min-period, --max-period, --max-str-len,
-    # --min-purity) must be the same in walk_args and call_args, or the run is
-    # refused before anything is walked.
+    # config decides (paths, regions, psps, parameters, threads, logs). What
+    # counts as a repeat (--min-copies, --min-period, --max-period,
+    # --max-str-len, --max-str-bundle-len, --min-purity) and --call-satellites
+    # or --generic-path-only are walk_args alone (pvc 04077a95: the psps record
+    # them, and the fit and the call follow them); in call_args they are
+    # refused before anything is walked. --generic-path-only reads no repeat
+    # catalog. fit_args may set --threads, up to the run's.
     walk_args: []
     fit_args: []
     call_args: []

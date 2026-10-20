@@ -437,19 +437,26 @@ PROVENANCE_ENVIRONMENT = (
 )
 
 
-# What pvc --help lists: the subcommands the toolkit runs, and more.
+# What pvc --help lists (pop_var_caller 04077a95): the subcommands the toolkit
+# runs, and more; the developer tools under dev.
 FAKE_PVC_HELP = (
-    "Top-level CLI for the `pvc` binary\n\nUsage: pvc <COMMAND>\n\nCommands:\n"
-    "  type-regions            Type a reference's regions\n"
-    "  repeat-catalog          Scan a reference for tandem repeats\n"
-    "  call-from-alignments    Call a cohort of alignment files\n"
-    "  generate-psps           Walk each sample's alignment files once\n"
-    "  regenerate-census       Rebuild each psp's census\n"
-    "  estimate-parameters     Fit a cohort's parameters from its psps\n"
-    "  call-from-psps          Call a cohort of stored psps\n"
-    "  estimate-contamination  Estimate contamination\n"
-    "  inspect-psp             Dump what one psp file stored\n"
-    "  help                    Print this message\n\nOptions:\n  -h, --help     Print help\n"
+    "Call SNPs, indels and short tandem repeats.\n\nUsage: pvc [OPTIONS] <COMMAND>\n\n"
+    "Commands:\n"
+    "  repeat-catalog        Build the reference's repeat catalogue\n"
+    "  call-from-alignments  Call samples from their BAM/CRAM files\n"
+    "  generate-psps         Store each sample's evidence as a psp file\n"
+    "  estimate-parameters   Fit the model's parameters from psp files\n"
+    "  call-from-psps        Call samples from their psp files\n"
+    "  dev                   Tools for developing and debugging the caller\n"
+    "  help                  Print this message\n\nOptions:\n  -h, --help     Print help\n"
+)
+FAKE_PVC_DEV_HELP = (
+    "Tools for developing and debugging the caller\n\nUsage: pvc dev [OPTIONS] <COMMAND>\n\n"
+    "Commands:\n"
+    "  inspect-psp             What one psp stored over a BED\n"
+    "  type-regions            How the reference is divided into repeat ground\n"
+    "  estimate-contamination  Contamination estimated on its own\n"
+    "  help                    Print this message\n\nOptions:\n  -h, --help  Print help\n"
 )
 FAKE_PVC_VERSION = "pvc 0.1.0"
 # What the binary of the previous command line listed.
@@ -457,15 +464,43 @@ OLD_CLI_HELP = (
     "Usage: pop_var_caller <COMMAND>\n\nCommands:\n"
     "  pileup       Stage 1\n  var-calling  Call SNPs\n  help  Print help\n\n"
 )
+# Each run stage's --help, as the binary the toolkit follows prints it
+# (tests/fixtures/pvc_help), and as pop_var_caller a87ce7b6 printed it
+# (tests/fixtures/pvc_help_a87ce7b6): a binary with the current subcommands but
+# not their current options.
+PVC_HELP_FIXTURES = Path(__file__).parent / "fixtures" / "pvc_help"
+A87CE7B6_HELP_FIXTURES = Path(__file__).parent / "fixtures" / "pvc_help_a87ce7b6"
+RUN_STAGES = ("generate-psps", "estimate-parameters", "call-from-psps")
+
+
+def stage_help(directory: Path) -> dict[tuple[str, ...], str]:
+    """Each run stage's --help in a help fixture directory, by its subcommand path."""
+    return {(stage,): (directory / f"{stage}.txt").read_text(encoding="utf-8") for stage in RUN_STAGES}
+
+
+FAKE_PVC_STAGE_HELP = stage_help(PVC_HELP_FIXTURES)
+A87CE7B6_STAGE_HELP = stage_help(A87CE7B6_HELP_FIXTURES)
+
+
+def pvc_question(command: Sequence[str]) -> tuple[str, ...] | str | None:
+    """What a command asks pvc, in the container or where it runs: ``"--version"``, or
+    the subcommand path whose ``--help`` it asks (``()`` for the binary's own); None
+    if it asks no such thing."""
+    for index, word in enumerate(command):
+        if str(word).endswith("/target/release/pvc"):
+            rest = [str(part) for part in command[index + 1 :]]
+            if rest == ["--version"]:
+                return "--version"
+            if rest and rest[-1] == "--help" and all(not part.startswith("-") for part in rest[:-1]):
+                return tuple(rest[:-1])
+            return None
+    return None
 
 
 def is_pvc_question(command: Sequence[str]) -> bool:
-    """``pvc --help`` or ``pvc --version``, in the container or where it runs."""
-    return (
-        len(command) >= 2
-        and command[-1] in ("--help", "--version")
-        and str(command[-2]).endswith("/target/release/pvc")
-    )
+    """``pvc [<subcommand>...] --help`` or ``pvc --version``, in the container or where
+    it runs."""
+    return pvc_question(command) is not None
 
 
 class FakePodman:
@@ -474,7 +509,8 @@ class FakePodman:
     ``calls`` records every command, so a test can say nothing was asked. git
     answers for the checkout the container mounts and for no other tree: a run
     that read another one would otherwise record that tree's commit. pvc
-    answers --help and --version as the binary built in that checkout does;
+    answers --version, its --help, ``dev --help`` and each run stage's --help
+    (``pvc_stage_help``) as the binary built in that checkout does;
     the binary itself is a file in the checkout, which ``rebuild`` replaces.
     """
 
@@ -500,6 +536,8 @@ class FakePodman:
         }
         self.calls: list[list[str]] = []
         self.pvc_help = FAKE_PVC_HELP
+        self.pvc_dev_help = FAKE_PVC_DEV_HELP
+        self.pvc_stage_help = dict(FAKE_PVC_STAGE_HELP)
         self.build = 0
         self.rebuild()
 
@@ -545,8 +583,15 @@ class FakePodman:
                 return "2026-10-01T10:00:00+02:00\n"
         if command[-3:] == ["bash", "-c", "glnexus_cli --help 2>&1"]:
             return self.glnexus_help
-        if is_pvc_question(command):
-            return self.pvc_help if command[-1] == "--help" else FAKE_PVC_VERSION + "\n"
+        question = pvc_question(command)
+        if question == "--version":
+            return FAKE_PVC_VERSION + "\n"
+        if question == ():
+            return self.pvc_help
+        if question == ("dev",):
+            return self.pvc_dev_help
+        if question in self.pvc_stage_help:
+            return self.pvc_stage_help[question]
         raise AssertionError(f"unexpected command {command}")
 
     def read_caller_version(self, caller: str, *, cwd: Path | None = None) -> str:

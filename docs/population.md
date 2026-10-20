@@ -126,29 +126,51 @@ the retired pileup; that is unmeasured for pvc's walk.) Then, only with
 `parameters: fit`, one `estimate-parameters` over every psp, which fits the
 cohort's parameters, contamination included unless `fit_args` names
 `--skip-contamination` (`pvc estimate-contamination`, a side tool, is not run),
-with `RAYON_NUM_THREADS` and `--str-param-estimates-at-once` set to
-`runtime.threads_per_job` (unless `fit_args` sets the latter, never above it).
+with `RAYON_NUM_THREADS` and `--threads` set to `runtime.threads_per_job`
+(unless `fit_args` sets `--threads` lower, once; never above it, never 0), its log
+in `intermediate/pvc_call_parameters.log`.
 Then one `call-from-psps` over every psp, with pvc's compiled-in defaults
 (`parameters: defaults`, the default: a fit of one whole-genome sample takes
 about 40-60 h, and defaults assume no base-quality calibration, no
 contamination and no inbreeding -- not the same claim as a fit), the fit, or a
 parameters file (`parameters: <path>`), and `runtime.threads_per_job` threads,
-into `intermediate/call.vcf.gz`. It calls over the psps' recorded ground: it
-takes no BED. Last, `restrict-to-regions` keeps the records whose POS lies
+into `intermediate/call.vcf.gz`, its log (which records the parameters it
+scored with) in `intermediate/pvc_calls.log`. It calls over the psps' recorded
+ground: it takes no BED. Last, `restrict-to-regions` keeps the records whose POS lies
 inside the BED (`bcftools view -T <BED intervals> --targets-overlap pos`), as
 a managed run's VCF is restricted, into `raw.vcf.gz`. The run manifest records
 `parameters` as configured and `caller_parameters`, the source the call scored
-with (`defaults`, `fit` or `file`, a file by its sha256).
+with (`defaults`, `fit` or `file`, a file by its sha256), and lists pvc's logs
+among its `outputs`: `walk_logs` (each psp's `<SM>.psp.log`), `fit_log` (null
+when nothing is fitted) and `call_log`.
 
 `walk_args`, `fit_args` and `call_args` pass arguments to each stage; none may
 restate what the runner hands the stage itself -- the reference, catalog,
-alignments, BED, psps, output paths, parameters or threads
-(`IBS_POP_VAR_CALLER_ARG_RESERVED`) -- and `walk_args` and `call_args` must
-agree on the repeat criteria (`--min-copies`, `--min-period`, `--max-period`,
-`--max-str-len`, `--min-purity`, pvc's defaults filling what is unset;
-`IBS_POP_VAR_CALLER_REPEAT_CRITERIA_MISMATCH`), refused before anything is
-walked. Every stage names the repeat catalog, `reference.repeat_catalog` in the
-run config (else `<fasta>.repeats.parquet`), which must be built. A walk is
+alignments, BED, psps, output paths, parameters, the call's threads, the fit's
+and the call's `--log`, the call's `--force`, or its `--tmp-dir` (its scratch
+stays beside its VCF, where a killed call's is found and removed)
+(`IBS_POP_VAR_CALLER_ARG_RESERVED`). What counts as a repeat (`--min-copies`,
+`--min-period`, `--max-period`, `--max-str-len`, `--max-str-bundle-len`,
+`--min-purity`) and which ground the SNP/indel model calls
+(`--call-satellites`, `--generic-path-only`) are `walk_args` alone: every psp
+records them and the fit and the call follow the psps (as of pop_var_caller
+04077a95), so one in `fit_args` or `call_args` is refused
+(`IBS_POP_VAR_CALLER_WALK_OPTION_IN_FIT_ARGS`,
+`IBS_POP_VAR_CALLER_WALK_OPTION_IN_CALL_ARGS`), as is a value given to either
+flag (`--generic-path-only=false`: `IBS_POP_VAR_CALLER_WALK_FLAG_WITH_VALUE`)
+and an option of an earlier pvc command line, naming its replacement
+(`IBS_POP_VAR_CALLER_STAGE_OPTION_RETIRED`; the table is in
+[callers.md](callers.md#pop_var_caller)), all before anything is walked.
+Before anything is walked, too, each stage's `--help` must document every
+option the stage would be handed, the runner's and the configured ones
+(`POP_VAR_CALLER_STAGE_OPTION_UNKNOWN`): a build with the current subcommands
+but not their options is refused there. Every
+stage names the repeat catalog, `reference.repeat_catalog` in the run config
+(else `<fasta>.repeats.parquet`), which must be built -- unless `walk_args`
+names `--generic-path-only`: then no stage reads or is handed a catalog, none
+need be built, and the run manifest records `repeat_catalog: null`; with it,
+`--call-satellites` or a setting of what counts as a repeat is refused, as pvc
+refuses them (`IBS_POP_VAR_CALLER_GENERIC_PATH_ONLY_CONFLICT`). A walk is
 reused while its alignment, the reference, the catalog, the BED, its arguments
 and the pvc binary (by its sha256) are unchanged: adding a sample walks that
 sample alone and runs the fit (if any), the call and the restriction again;
@@ -156,8 +178,9 @@ changing the call's arguments or a parameters file runs the call and the
 restriction again; a psp rewritten runs again what reads it, not its walk.
 Before a walk the runner removes what a killed walk of that sample left,
 `<SM>.psp.<pid>.partial` (exact names only, 10-14 GB each on a whole genome),
-and before the call `call.vcf.gz.tmp` and `call.vcf.gz.paralog-spill.tmp`,
-which pvc would refuse. `callers.pop_var_caller.binary_sha256` optionally pins
+and before the call `call.vcf.gz.tmp`, an earlier call's `pvc_calls.log`
+(which pvc would refuse to write over) and the `pvc_tmp_*` scratch directories
+a killed call leaves beside its VCF. `callers.pop_var_caller.binary_sha256` optionally pins
 the binary. The earlier command line's `pileup_args`, `contamination_args`,
 `var_calling_args`, `estimate_contamination` and `pileup_parallelism` are
 refused, naming what replaced each.

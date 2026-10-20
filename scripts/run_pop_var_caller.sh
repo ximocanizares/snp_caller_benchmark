@@ -12,7 +12,7 @@ PVC_BINARY="${POP_VAR_CALLER_REPO_DIR}/target/release/pvc"
 
 print_usage() {
   echo "Usage (managed, with telemetry): $0 --manifest <manifest.yaml> --output-dir <dir> [--caller-arg <arg> ...]"
-  echo "Usage (pipeline): $0 run-pipeline --reference <ref.fa> [--fai <ref.fa.fai>] --catalog <ref.repeats.parquet> --alignment <sample.cram|bam> --work-dir <dir> --output-vcf <raw.vcf.gz> (--defaults|--fit|--parameters <file>) [--threads N] [--regions regions.bed] [--discard-psp] [--walk-arg <arg> ...] [--fit-arg <arg> ...] [extra call-from-psps args...]"
+  echo "Usage (pipeline): $0 run-pipeline --reference <ref.fa> [--fai <ref.fa.fai>] [--catalog <ref.repeats.parquet>] --alignment <sample.cram|bam> --work-dir <dir> --output-vcf <raw.vcf.gz> (--defaults|--fit|--parameters <file>) [--threads N] [--regions regions.bed] [--discard-psp] [--walk-arg <arg> ...] [--fit-arg <arg> ...] [extra call-from-psps args...]"
   echo "Usage (raw): $0 <pvc args...>"
 }
 
@@ -101,10 +101,20 @@ fi
 #
 # --walk-arg <arg> passes one argument to generate-psps, --fit-arg <arg> one to
 # estimate-parameters; any other unknown argument goes to call-from-psps.
-# Options that decide what a repeat is (--min-copies, --min-period,
-# --max-period, --max-str-len, --min-purity) must reach both generate-psps and
-# call-from-psps alike, or pvc refuses the call (a managed run is refused
-# before the walk: snp_pipeline.caller_interface).
+# What counts as a repeat (--min-copies, --min-period, --max-period,
+# --max-str-len, --max-str-bundle-len, --min-purity) and which ground goes to
+# the SNP/indel model (--call-satellites, --generic-path-only) are the walk's
+# alone as of pop_var_caller 04077a95: every psp records them, and
+# estimate-parameters and call-from-psps follow the psps and take none of them.
+# They are refused among the fit's and the call's arguments before the walk, as
+# are options of earlier command lines and what this wrapper hands a stage
+# itself, which pvc would refuse only when their stage starts. (These lists are
+# pop_var_caller_cli's; tests/test_pop_var_caller_wrapper.py checks this copy
+# against them.)
+#
+# --catalog is required, except when the walk is given --generic-path-only:
+# that walk reads no repeat catalog, and pvc refuses one named to any stage of
+# its run, so none is passed (and one given here is refused).
 if [[ "$1" == "run-pipeline" ]]; then
   shift
 
@@ -166,7 +176,96 @@ if [[ "$1" == "run-pipeline" ]]; then
     esac
   done
 
-  for required in reference catalog alignment work_dir output_vcf; do
+  # Refused before anything runs: each would stop its stage only when it
+  # starts, and the call starts after the walk, hours in.
+  refuse() {
+    echo "run-pipeline: $*" >&2
+    exit 2
+  }
+  walk_only_options="--min-copies --min-period --max-period --max-str-len --max-str-bundle-len --min-purity --call-satellites --generic-path-only"
+  is_walk_only() {
+    [[ " ${walk_only_options} " == *" $1 "* ]]
+  }
+  generic_path_only=false
+  for argument in ${walk_args[@]+"${walk_args[@]}"}; do
+    case "${argument%%=*}" in
+      --reference|--catalog|--alignment|--output-dir|--regions|--force)
+        refuse "--walk-arg ${argument%%=*} is the wrapper's to pass generate-psps: set it with run-pipeline's own options." ;;
+      --max-reads-per-position) refuse "--walk-arg ${argument%%=*} belongs to an earlier pvc command line; generate-psps' read cap is --max-depth." ;;
+      --log) refuse "--walk-arg --log: generate-psps keeps one log beside each psp, <work-dir>/psp/<SM>.psp.log, and takes no --log." ;;
+    esac
+    case "$argument" in
+      --generic-path-only=*|--call-satellites=*)
+        refuse "--walk-arg ${argument}: ${argument%%=*} is a flag, which pvc takes with no value. Name it alone to set it, or leave it out." ;;
+      --generic-path-only) generic_path_only=true ;;
+    esac
+  done
+  if [[ "$generic_path_only" == true ]]; then
+    for argument in ${walk_args[@]+"${walk_args[@]}"}; do
+      case "${argument%%=*}" in
+        --call-satellites|--min-copies|--min-period|--max-period|--max-str-len|--max-str-bundle-len|--min-purity)
+          refuse "--walk-arg --generic-path-only and --walk-arg ${argument%%=*} are refused together by pvc generate-psps: --generic-path-only sorts no repeats and already sends satellites to the SNP/indel model. Keep one." ;;
+      esac
+    done
+    if [[ -n "$catalog" ]]; then
+      refuse "--catalog with --walk-arg --generic-path-only: that walk reads no repeat catalog, and pvc refuses one named to any stage of its run. Leave --catalog out."
+    fi
+  fi
+  fit_threads=""
+  fit_threads_given=0
+  for index in "${!fit_args[@]}"; do
+    argument="${fit_args[$index]}"
+    if is_walk_only "${argument%%=*}"; then
+      refuse "--fit-arg ${argument%%=*} is a generate-psps option, recorded in every psp, and estimate-parameters takes none: pass it as --walk-arg ${argument%%=*}."
+    fi
+    case "${argument%%=*}" in
+      --reference|--catalog|--psp|--output|--force)
+        refuse "--fit-arg ${argument%%=*} is the wrapper's to pass estimate-parameters: its inputs are the run's, its output <work-dir>/parameters.toml, and an earlier attempt's is replaced." ;;
+      --str-param-estimates-at-once) refuse "--fit-arg --str-param-estimates-at-once was removed from pvc estimate-parameters; the fit's threads are --threads (the run's, unless --fit-arg --threads sets fewer)." ;;
+      --log) refuse "--fit-arg --log: the fit's log is the wrapper's to place, <work-dir>/pvc_call_parameters.log." ;;
+    esac
+    case "$argument" in
+      --threads)
+        fit_threads_given=$((fit_threads_given + 1))
+        if (( index + 1 >= ${#fit_args[@]} )); then
+          refuse "--fit-arg --threads takes a value (--fit-arg --threads --fit-arg N), and nothing follows it."
+        fi
+        fit_threads="${fit_args[$((index + 1))]}"
+        ;;
+      --threads=*)
+        fit_threads_given=$((fit_threads_given + 1))
+        fit_threads="${argument#*=}"
+        ;;
+    esac
+  done
+  if (( fit_threads_given > 1 )); then
+    refuse "--fit-arg --threads is given ${fit_threads_given} times; give it once."
+  fi
+  for argument in ${call_args[@]+"${call_args[@]}"}; do
+    replacement=""
+    if is_walk_only "${argument%%=*}"; then
+      refuse "${argument%%=*} is a generate-psps option, recorded in every psp, and call-from-psps takes none: pass it as --walk-arg ${argument%%=*}."
+    fi
+    case "${argument%%=*}" in
+      --output|--psp|--log|--force|--tmp-dir)
+        refuse "${argument%%=*} is the wrapper's to set for call-from-psps: its psps are <work-dir>/psp, its VCF <work-dir>/call.vcf.gz (then --output-vcf), its log <work-dir>/pvc_calls.log, its scratch beside its VCF, and an earlier attempt's outputs are removed before the call." ;;
+      --paralog-fdr) replacement="--hidden-dup-fdr" ;;
+      --paralog-filter-tag) replacement="--hidden-dup-tag" ;;
+      --max-cohort-locus-span) replacement="--max-locus-span" ;;
+      --max-read-group-depth) replacement="--max-depth" ;;
+      --cohort-locus-builder-regions-len) replacement="--locus-builder-regions-len" ;;
+      --max-candidate-alleles) replacement="--max-generic-alleles" ;;
+    esac
+    if [[ -n "$replacement" ]]; then
+      refuse "${argument%%=*} belongs to an earlier pvc command line; call-from-psps' option is ${replacement}."
+    fi
+  done
+
+  required_inputs=(reference alignment work_dir output_vcf)
+  if [[ "$generic_path_only" != true ]]; then
+    required_inputs+=(catalog)
+  fi
+  for required in "${required_inputs[@]}"; do
     if [[ -z "${!required}" ]]; then
       echo "run-pipeline requires --${required//_/-}." >&2
       print_usage
@@ -191,28 +290,20 @@ if [[ "$1" == "run-pipeline" ]]; then
   fi
   fai="${fai:-${reference}.fai}"
 
-  # estimate-parameters has no --threads. Its pool, rayon's, is sized by
-  # RAYON_NUM_THREADS, except the strata it fits at once: a pool of exactly
-  # --str-param-estimates-at-once threads (no value changes a fitted number).
   # A managed run's threads are the ones its caller slot reserved, so every
-  # stage is held to them: the fit is passed them unless its arguments set the
-  # option, and never more.
+  # stage is held to them. rayon's pools are sized by RAYON_NUM_THREADS;
+  # estimate-parameters takes --threads (as of pop_var_caller 04077a95; 0, its
+  # default, takes every core), so the fit is passed the run's unless its
+  # arguments set fewer, never more.
   if [[ -n "$threads" ]]; then
     export RAYON_NUM_THREADS="$threads"
   fi
   if [[ "$fit" == true ]]; then
-    at_once=""
-    for index in "${!fit_args[@]}"; do
-      case "${fit_args[$index]}" in
-        --str-param-estimates-at-once) at_once="${fit_args[$((index + 1))]:-}" ;;
-        --str-param-estimates-at-once=*) at_once="${fit_args[$index]#*=}" ;;
-      esac
-    done
-    if [[ -z "$at_once" && -n "$threads" ]]; then
-      fit_args+=("--str-param-estimates-at-once" "$threads")
-    elif [[ -n "$at_once" && -n "$threads" ]] \
-      && { [[ ! "$at_once" =~ ^[1-9][0-9]*$ ]] || (( at_once > threads )); }; then
-      echo "run-pipeline: --str-param-estimates-at-once ${at_once} must be a whole number from 1 to the run's ${threads} threads: estimate-parameters runs that many threads whatever RAYON_NUM_THREADS says." >&2
+    if (( fit_threads_given == 0 )) && [[ -n "$threads" ]]; then
+      fit_args+=("--threads" "$threads")
+    elif (( fit_threads_given == 1 )) && [[ -n "$threads" ]] \
+      && { [[ ! "$fit_threads" =~ ^[1-9][0-9]*$ ]] || (( fit_threads > threads )); }; then
+      echo "run-pipeline: --fit-arg --threads ${fit_threads:-(no value)} must be a whole number from 1 to the run's ${threads} threads: 0 would take every core, and more would take cores the run did not reserve." >&2
       exit 2
     fi
   fi
@@ -237,10 +328,18 @@ if [[ "$1" == "run-pipeline" ]]; then
   }
 
   walk_regions_args=()
-  # The call writes into the work directory, and pvc writes the parameters it
-  # called with beside its VCF (call.parameters.toml); the run's VCF is then
-  # this one moved, or restricted to --regions.
+  # The call writes into the work directory; the run's VCF is then this one
+  # moved, or restricted to --regions. Each stage keeps its log in the work
+  # directory too, where the run's audit finds it: the walk one per psp
+  # (psp/<SM>.psp.log), the fit pvc_call_parameters.log, the call
+  # pvc_calls.log (which records the parameters the call scored with).
   call_output="${work_dir}/call.vcf.gz"
+  call_log="${work_dir}/pvc_calls.log"
+  fit_log="${work_dir}/pvc_call_parameters.log"
+  catalog_args=()
+  if [[ "$generic_path_only" != true ]]; then
+    catalog_args=("--catalog" "$catalog")
+  fi
   if [[ -n "$regions" ]]; then
     walk_regions="${work_dir}/walk_regions.bed"
     # The contigs the regions name, whole, in the reference's order, from the
@@ -260,7 +359,7 @@ if [[ "$1" == "run-pipeline" ]]; then
   find "$psp_dir" -maxdepth 1 -type f -regextype posix-extended \
     -regex '.*/[^/]+\.psp\.[0-9]+\.partial' -delete
 
-  walk_cmd=("generate-psps" "--reference" "$reference" "--catalog" "$catalog"
+  walk_cmd=("generate-psps" "--reference" "$reference" ${catalog_args[@]+"${catalog_args[@]}"}
             "--alignment" "$alignment" "--output-dir" "$psp_dir"
             ${walk_regions_args[@]+"${walk_regions_args[@]}"} "--force"
             ${walk_args[@]+"${walk_args[@]}"})
@@ -268,8 +367,9 @@ if [[ "$1" == "run-pipeline" ]]; then
 
   if [[ "$fit" == true ]]; then
     parameters="${work_dir}/parameters.toml"
-    fit_cmd=("estimate-parameters" "--reference" "$reference" "--catalog" "$catalog"
-             "--psp" "$psp_dir" "--output" "$parameters" "--force"
+    # --force replaces an earlier attempt's parameters file and log.
+    fit_cmd=("estimate-parameters" "--reference" "$reference" ${catalog_args[@]+"${catalog_args[@]}"}
+             "--psp" "$psp_dir" "--output" "$parameters" "--log" "$fit_log" "--force"
              ${fit_args[@]+"${fit_args[@]}"})
     stage estimate-parameters run_pvc "${fit_cmd[@]}"
   fi
@@ -282,11 +382,15 @@ if [[ "$1" == "run-pipeline" ]]; then
   if [[ -n "$threads" ]]; then
     threads_args=("--threads" "$threads")
   fi
-  # A killed call leaves <output>.tmp and <output>.paralog-spill.tmp, and pvc
-  # refuses a spill path that exists.
-  rm -f "$call_output" "${call_output}.tmp" "${call_output}.paralog-spill.tmp"
-  call_cmd=("call-from-psps" "--reference" "$reference" "--catalog" "$catalog"
-            "--psp" "$psp_dir" "--output" "$call_output" "${model_args[@]}"
+  # An earlier attempt's call is removed before this one: its VCF and log,
+  # which pvc refuses to replace without --force once a call succeeded; the
+  # <output>.tmp a killed call leaves; and the scratch directory a killed call
+  # leaves in the VCF's directory (pvc_tmp_<random>, several times a compressed
+  # VCF's size while the hidden-dup filter is on). Only those exact names.
+  rm -f "$call_output" "${call_output}.tmp" "$call_log"
+  find "$work_dir" -mindepth 1 -maxdepth 1 -type d -name 'pvc_tmp_*' -exec rm -rf {} +
+  call_cmd=("call-from-psps" "--reference" "$reference" ${catalog_args[@]+"${catalog_args[@]}"}
+            "--psp" "$psp_dir" "--output" "$call_output" "--log" "$call_log" "${model_args[@]}"
             ${threads_args[@]+"${threads_args[@]}"} ${call_args[@]+"${call_args[@]}"})
   stage call-from-psps run_pvc "${call_cmd[@]}"
 

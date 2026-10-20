@@ -129,7 +129,7 @@ def _manifest(sample: str, caller: str, run_id: str, **overrides: object) -> str
         *(f"  {key}: {value}" for key, value in inputs.items()),
         "params:",
         *(f"  {key}: {'null' if value is None else value}" for key, value in params.items()),
-        "caller_args: []",
+        f"caller_args: {overrides.get('caller_args', [])}",
     ]
     return "\n".join(lines) + "\n"
 
@@ -445,6 +445,44 @@ def test_a_manifest_that_does_not_hold_up_stops_the_sweep_before_any_run(
 
     assert caller_sweep.main(study.args()) != 0
     assert message in capsys.readouterr().err
+    assert study.calls() == []
+
+
+def test_a_generic_path_only_pop_var_caller_manifest_needs_no_repeat_catalog(
+    study: Study, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Its walk reads no catalog (pvc 04077a95), so none is required."""
+    study.add(
+        "pop_var_caller", "S1", repeat_catalog=None,
+        caller_args=["--walk-arg", "--generic-path-only"],
+    )
+
+    assert caller_sweep.main(study.args("--print-commands")) == 0, capsys.readouterr().err
+
+
+def test_a_generic_path_only_pop_var_caller_manifest_naming_a_catalog_stops_the_sweep(
+    study: Study, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One rule with caller_interface: a run that reads no catalog names none."""
+    study.add("pop_var_caller", "S1", caller_args=["--walk-arg", "--generic-path-only"])
+
+    assert caller_sweep.main(study.args()) != 0
+    assert "--generic-path-only, which reads none" in capsys.readouterr().err
+    assert study.calls() == []
+
+
+def test_the_sweep_reads_a_walk_argument_as_the_wrapper_does(
+    study: Study, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Pairs of --walk-arg <arg>, as caller_interface splits them: a
+    --generic-path-only that is the call's, or a --walk-arg's value, is no walk's."""
+    study.add(
+        "pop_var_caller", "S1", repeat_catalog=None,
+        caller_args=["--walk-arg", "--max-depth", "--walk-arg", "500", "--generic-path-only"],
+    )
+
+    assert caller_sweep.main(study.args()) != 0
+    assert "generate-psps option" in capsys.readouterr().err
     assert study.calls() == []
 
 

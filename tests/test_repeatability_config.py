@@ -253,6 +253,20 @@ def test_only_pop_var_caller_is_handed_the_repeat_catalog(tmp_path: Path, machin
     assert all(m["runtime"]["existing_output_policy"] == "replace" for m in built.values())
 
 
+def test_a_generic_path_only_pop_var_caller_is_handed_no_catalog(tmp_path: Path, machine) -> None:
+    """Its walk reads none, so its manifest names none (caller_interface refuses one)."""
+    raw = _raw()
+    raw["caller_settings"]["pop_var_caller"]["caller_args"] = ["--walk-arg", "--generic-path-only"]
+    config = load_repeatability_config(_write(tmp_path, raw))
+
+    manifest = build_caller_manifest(
+        config, machine=machine, sample_id="HG002", caller="pop_var_caller", replicate=1, force=True
+    )
+
+    assert "repeat_catalog" not in manifest["inputs"]
+    assert manifest["caller_args"] == ["--walk-arg", "--generic-path-only"]
+
+
 def test_without_a_declared_catalog_pop_var_caller_reads_the_one_beside_the_fasta(
     tmp_path: Path, machine
 ) -> None:

@@ -8,12 +8,15 @@ SNP tables.
 
 ## Where the loci come from
 
-The loci are the `ssr_locus` rows of `pvc type-regions`, a subcommand of
-pop_var_caller's binary, `pvc`. A `cargo build --release` of the checkout
+The loci are the `ssr_locus` rows of `pvc dev type-regions`, a developer
+subcommand of pop_var_caller's binary, `pvc` (under `pvc dev` as of
+pop_var_caller 04077a95; top-level at a87ce7b6). A `cargo build --release` of the checkout
 builds it, and the development container has it at
 `/opt/pop_var_caller/target/release/pvc`. The build asks the configured
-binary's `--help` first and refuses (`HIPSTR_LOCI_CALLER_CLI_UNSUPPORTED`) when
-it does not list `type-regions`: an older build, or a retired binary.
+binary's `--help` and `dev --help` first and refuses
+(`HIPSTR_LOCI_CALLER_CLI_UNSUPPORTED`) when they do not list `dev type-regions`:
+an older build (one with a top-level `type-regions` among them), or a retired
+binary.
 
 `type-regions` types every base of the regions it is given as one of
 `ssr_locus` (one motif, period 1-6: homopolymers included), `ssr_bundle`,
@@ -56,7 +59,8 @@ repeats there are to type. So nothing is left to either.
 - the binary, by `loci.pop_var_caller.binary_sha256`;
 - the repeat catalog, by `loci.repeat_catalog_sha256` (its build record,
   `<catalog>.build.json`, states it);
-- all ten `type-regions` thresholds, each typed when the config is read
+- all eleven `type-regions` thresholds (`max_str_bundle_len`, the bundle cap,
+  is the eleventh as of 04077a95: a `-v5` config), each typed when the config is read
   (integers as integers, `min_purity` a number in [0, 1], `min_copies` six
   comma-separated integers with no spaces). The three `scan_*` ones are pinned
   and compared like the others, so the header is checked whole, though the
@@ -85,11 +89,13 @@ repeats there are to type. So nothing is left to either.
 - a header that states a knob the build does not pin. A new knob comes with
   its own default (`TYPED_REGIONS_HEADER_KEY_UNKNOWN`). A `window_bp`, which
   only the retired experimental binary wrote, is one;
-- a header whose `## tool:` does not end in ` type-regions`
+- a header whose `## tool:` does not end in ` dev type-regions` (so a file a
+  build before 04077a95 wrote, `pvc type-regions`, is refused too)
   (`TYPED_REGIONS_TOOL_MISMATCH`). The binary's file name is not checked: the
   sha256 pin is what identifies it.
 
-**Recorded** in the loci manifest (`hipstr-loci-v4`):
+**Recorded** in the loci manifest (`hipstr-loci-v5`; `-v4` manifests, typed
+before 04077a95 without `max_str_bundle_len`, are still read):
 
 - the binary's path in the container and on the host, its sha256 measured
   both ways and the pinned one;
@@ -126,7 +132,7 @@ Two run configs, each copied from the toolkit's example into the study's
 `config/`:
 
 - [`config/hipstr_ssr_genotyping.example.yaml`](../config/hipstr_ssr_genotyping.example.yaml)
-  (`hipstr-ssr-genotyping-config-v4`): `results_layout` (the coverage run
+  (`hipstr-ssr-genotyping-config-v5`): `results_layout` (the coverage run
   config, relative to this file), the dataset and samples, `loci_regions`
   (the regions the loci are typed over: see below), the full-coverage cell and
   its `alignment_field`, the optional downsampled cells and their
@@ -134,9 +140,11 @@ Two run configs, each copied from the toolkit's example into the study's
   the `pvc` binary that run `type-regions`, `loci.repeat_catalog_sha256` and
   every `type-regions` threshold), HipSTR's image pinned by digest and every
   parameter that can change a genotype, and `outputs.matrix_directory`. A
-  `-v3` or `-v2` config still loads for HipSTR runs over loci built under it;
-  the loci build refuses it (`HIPSTR_LOCI_CONFIG_OUTDATED`), naming the keys
-  to change: `-v3` had `loci.window_bp` and no catalog pin.
+  `-v4`, `-v3` or `-v2` config still loads for HipSTR runs over loci built
+  under it; the loci build refuses it (`HIPSTR_LOCI_CONFIG_OUTDATED`), naming
+  the keys to change: `-v4` (pvc `type-regions` before 04077a95) has no
+  `loci.type_regions.max_str_bundle_len`; `-v3` had `loci.window_bp` and no
+  catalog pin.
 - [`config/ssr_benchmark.example.yaml`](../config/ssr_benchmark.example.yaml)
   (`ssr-benchmark-config-v3`): `results_layout`, the dataset and samples,
   `loci_regions`, the truth (`vcf_field`, `confident_bed_field`, a `label`),
@@ -172,7 +180,7 @@ container mounts.
 Build the reference's repeat catalog first, once (it is reused while its build
 record matches it), and pin its sha256 in the run config. Then, from the study
 root, on the host, with the development container up (it runs
-`pvc type-regions` there):
+`pvc dev type-regions` there):
 
 ```bash
 uv run python ../snp_caller_benchmark/scripts/build_hipstr_loci.py \

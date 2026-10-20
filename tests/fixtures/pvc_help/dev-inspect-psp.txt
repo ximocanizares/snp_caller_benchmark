@@ -1,0 +1,21 @@
+What one psp stored over a BED, as a table.
+
+For tracing whether a missing variant's reads reached the psp, with how many reads and from which read group.
+
+Usage: pvc dev inspect-psp [OPTIONS] --psp <PSP> --regions <REGIONS>
+
+Options:
+      --psp <PSP>
+          The psp file to read
+
+      --regions <REGIONS>
+          BED of the regions to dump. Every stored locus overlapping one is written, including a locus that starts before the region and reaches into it
+
+      --output <OUTPUT>
+          Where to write the TSV. Standard output when not given
+
+      --quiet
+          Print only warnings and errors. The run's log, where a subcommand keeps one, is complete either way
+
+  -h, --help
+          Print help (see a summary with '-h')

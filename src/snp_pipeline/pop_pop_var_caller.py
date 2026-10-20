@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -26,10 +27,25 @@ from snp_pipeline.pop_caller_provenance import (
     require_unchanged_caller,
 )
 from snp_pipeline.pop_var_caller_cli import (
-    fit_concurrency_args,
+    CALL_LOG_NAME,
+    CALL_RESERVED_OPTIONS,
+    CALL_SCRATCH_PREFIX,
+    FIT_LOG_NAME,
+    FIT_RESERVED_OPTIONS,
+    GROUND_OPTIONS,
+    RETIRED_CALL_OPTIONS,
+    RETIRED_FIT_OPTIONS,
+    RETIRED_WALK_OPTIONS,
+    WALK_LOG_SUFFIX,
+    WALK_RESERVED_OPTIONS,
+    fit_threads_args,
+    refuse_flag_values,
     refuse_reserved_options,
-    require_matching_repeat_criteria,
+    refuse_retired_options,
+    refuse_walk_options,
+    require_coherent_walk_ground,
     require_pinned_binary,
+    run_stage_options,
     run_workflow,
     sha256_of,
     validate_binary_pin,
@@ -95,31 +111,20 @@ CALL_STAGE = "call-from-psps"
 RESTRICT_STAGE = "restrict-to-regions"
 # The cohort-wide stages, in the order they run.
 COHORT_STAGES = (FIT_STAGE, CALL_STAGE, RESTRICT_STAGE)
-# What the runner hands each stage itself: walk_args, fit_args and call_args
-# may not restate any of it.
-WALK_RESERVED_OPTIONS = frozenset(
-    {"--reference", "--catalog", "--alignment", "--output-dir", "--regions", "--force"}
-)
-FIT_RESERVED_OPTIONS = frozenset(
-    {"--reference", "--catalog", "--psp", "--output", "--force", "--threads"}
-)
-CALL_RESERVED_OPTIONS = frozenset(
-    {
-        "--reference",
-        "--catalog",
-        "--psp",
-        "--output",
-        "--output-dir",
-        "--parameters",
-        "--defaults",
-        "--threads",
-        "--regions",
-    }
-)
+# What the runner hands each stage itself, and decides for it, is
+# pop_var_caller_cli's WALK_/FIT_/CALL_RESERVED_OPTIONS: walk_args, fit_args and
+# call_args may not restate any of it.
 _RESERVED_WHY = (
     "the reference, the catalog, the alignments, the regions (regions.bed), the psps, "
-    "the output paths, parameters and runtime.threads_per_job come from the run config"
+    "the output paths, parameters and runtime.threads_per_job come from the run config; "
+    "each stage's log is kept in intermediate/ (--log), an earlier attempt's outputs are "
+    "removed before a stage replaces them (--force), and the call's scratch stays beside "
+    "its VCF (--tmp-dir)"
 )
+# The logs the cohort stages keep in intermediate/ (pop_var_caller 04077a95):
+# the fit's, and the call's, which records the parameters the call scored with.
+FIT_LOG = FIT_LOG_NAME
+CALL_LOG = CALL_LOG_NAME
 # A walk killed part-way leaves <SM>.psp.<pid>.partial beside the psps (pvc's
 # generate-psps), 10-14 GB on a whole genome, which no later walk replaces.
 _PARTIAL_PSP = re.compile(r"\.psp\.[0-9]+\.partial")
@@ -153,6 +158,8 @@ class PopVarCallerSettings:
     parameters: str
     # An optional pin of the pvc binary, by its sha256.
     binary_sha256: str | None = None
+    # Whether walk_args name --generic-path-only: the run reads no catalog.
+    generic_path_only: bool = False
 
     @property
     def fits(self) -> bool:
@@ -266,14 +273,20 @@ def _run_pop_var_caller_population(
     settings = _caller_settings(caller_config)
     budget = _execution_budget(config.raw, caller_config, sample_count=len(config.samples))
     if settings.fits:
-        fit_concurrency_args(
+        fit_threads_args(
             settings.fit_args,
             threads=budget.threads_per_job,
             field=f"callers.{caller_key}.fit_args",
-            code="IBS_POP_VAR_CALLER_FIT_CONCURRENCY_INVALID",
+            code="IBS_POP_VAR_CALLER_FIT_THREADS_INVALID",
         )
     telemetry_interval = telemetry_sampling_interval_seconds(config.raw)
-    catalog = require_catalog(catalog_path(config.reference_fasta, config.repeat_catalog))
+    # A walk with --generic-path-only reads no catalog, and pvc refuses one
+    # named to any stage of its run: none is required, recorded or passed.
+    catalog = (
+        None
+        if settings.generic_path_only
+        else require_catalog(catalog_path(config.reference_fasta, config.repeat_catalog))
+    )
     parameters_file = settings.parameters_file(config)
     if parameters_file is not None and not parameters_file.is_file():
         raise InputValidationError(
@@ -291,6 +304,13 @@ def _run_pop_var_caller_population(
             "pop_var_caller",
             workspace=config.project_root,
             pvc_workflow=run_workflow(fits=settings.fits),
+            pvc_stage_options=run_stage_options(
+                walk_args=settings.walk_args,
+                fit_args=settings.fit_args,
+                call_args=settings.call_args,
+                fits=settings.fits,
+                generic_path_only=settings.generic_path_only,
+            ),
         )
     )
     if provenance is not None and provenance.binary is not None:
@@ -398,7 +418,7 @@ def _build_stages(
     caller_key: str,
     output_dir: Path,
     settings: PopVarCallerSettings,
-    catalog: Path,
+    catalog: Path | None,
     threads: int,
 ) -> list[_PlannedStage]:
     """Plan the cohort's stages: generate-psps per sample, estimate-parameters (only
@@ -420,7 +440,8 @@ def _build_stages(
     """
     wrapper = str(caller_wrapper("pop_var_caller").path)
     reference = _container_path(config, config.reference_fasta)
-    catalog_argument = _container_path(config, catalog)
+    # None under --generic-path-only, whose stages read no catalog.
+    catalog_arguments = () if catalog is None else ("--catalog", _container_path(config, catalog))
     stages: list[_PlannedStage] = []
     psp_dir = output_dir / "intermediate" / "psp"
     psp_paths: list[Path] = []
@@ -437,8 +458,7 @@ def _build_stages(
                     WALK_STAGE,
                     "--reference",
                     reference,
-                    "--catalog",
-                    catalog_argument,
+                    *catalog_arguments,
                     "--alignment",
                     _container_path(config, sample.bam),
                     "--output-dir",
@@ -468,18 +488,20 @@ def _build_stages(
                     FIT_STAGE,
                     "--reference",
                     reference,
-                    "--catalog",
-                    catalog_argument,
+                    *catalog_arguments,
                     *psp_arguments,
                     "--output",
                     _container_path(config, parameters_file),
+                    "--log",
+                    _container_path(config, output_dir / "intermediate" / FIT_LOG),
+                    # Replaces an earlier attempt's parameters file and log.
                     "--force",
                     *settings.fit_args,
-                    *fit_concurrency_args(
+                    *fit_threads_args(
                         settings.fit_args,
                         threads=threads,
                         field=f"callers.{caller_key}.fit_args",
-                        code="IBS_POP_VAR_CALLER_FIT_CONCURRENCY_INVALID",
+                        code="IBS_POP_VAR_CALLER_FIT_THREADS_INVALID",
                     ),
                 ),
                 reads=tuple(psp_paths),
@@ -490,6 +512,7 @@ def _build_stages(
 
     final_vcf = output_dir / "raw.vcf.gz"
     call_vcf = output_dir / "intermediate" / "call.vcf.gz"
+    call_log = output_dir / "intermediate" / CALL_LOG
     model = (
         ("--defaults",)
         if parameters_file is None
@@ -505,22 +528,22 @@ def _build_stages(
                 CALL_STAGE,
                 "--reference",
                 reference,
-                "--catalog",
-                catalog_argument,
+                *catalog_arguments,
                 *psp_arguments,
                 "--output",
                 _container_path(config, call_vcf),
+                "--log",
+                _container_path(config, call_log),
                 *model,
                 "--threads",
                 str(threads),
                 *settings.call_args,
             ),
             reads=(*psp_paths, *(() if parameters_file is None else (parameters_file,))),
-            # A killed call leaves both, and pvc refuses a spill path that exists.
-            leftovers=(
-                Path(f"{call_vcf}.tmp"),
-                Path(f"{call_vcf}.paralog-spill.tmp"),
-            ),
+            # A killed call leaves <output>.tmp; an earlier call's log, which pvc
+            # will not replace without --force once that call succeeded, goes with
+            # the VCF it described.
+            leftovers=(Path(f"{call_vcf}.tmp"), call_log),
         )
     )
     # The records whose POS lies inside the regions, as a managed run keeps
@@ -707,6 +730,8 @@ def _run_stage(
         output_index.unlink(missing_ok=True)
     for leftover in (*stage.leftovers, *_partial_psps(stage)):
         leftover.unlink(missing_ok=True)
+    for scratch in _call_scratch_directories(stage):
+        shutil.rmtree(scratch)
     # The sidecar goes with the output it described. Left behind, it would
     # claim whatever this stage leaves if it is refused, fails or is killed --
     # for the caller that made the old output, under which a later run would
@@ -775,6 +800,20 @@ def _run_stage(
         exit_code=0,
         telemetry=completed.telemetry,
     )
+
+
+def _call_scratch_directories(stage: _PlannedStage) -> list[Path]:
+    """The scratch directories a killed call left beside its VCF: pvc's own names only."""
+    if stage.stage != CALL_STAGE:
+        return []
+    directory = stage.output_path.parent
+    if not directory.is_dir():
+        return []
+    return [
+        path
+        for path in directory.iterdir()
+        if path.name.startswith(CALL_SCRATCH_PREFIX) and path.is_dir() and not path.is_symlink()
+    ]
 
 
 def _partial_psps(stage: _PlannedStage) -> list[Path]:
@@ -898,10 +937,10 @@ def _caller_settings(caller_config: dict[str, Any]) -> PopVarCallerSettings:
         )
     walk_args = _args(caller_config, field="walk_args")
     call_args = _args(caller_config, field="call_args")
-    for field, arguments, reserved in (
-        ("walk_args", walk_args, WALK_RESERVED_OPTIONS),
-        ("fit_args", fit_args, FIT_RESERVED_OPTIONS),
-        ("call_args", call_args, CALL_RESERVED_OPTIONS),
+    for field, arguments, reserved, retired, stage in (
+        ("walk_args", walk_args, WALK_RESERVED_OPTIONS, RETIRED_WALK_OPTIONS, WALK_STAGE),
+        ("fit_args", fit_args, FIT_RESERVED_OPTIONS, RETIRED_FIT_OPTIONS, FIT_STAGE),
+        ("call_args", call_args, CALL_RESERVED_OPTIONS, RETIRED_CALL_OPTIONS, CALL_STAGE),
     ):
         refuse_reserved_options(
             arguments,
@@ -910,14 +949,37 @@ def _caller_settings(caller_config: dict[str, Any]) -> PopVarCallerSettings:
             code="IBS_POP_VAR_CALLER_ARG_RESERVED",
             why=_RESERVED_WHY,
         )
-    require_matching_repeat_criteria(
+        refuse_retired_options(
+            arguments,
+            retired,
+            field=f"pop_var_caller {field}",
+            stage=stage,
+            code="IBS_POP_VAR_CALLER_STAGE_OPTION_RETIRED",
+        )
+    for field, arguments, stage, code in (
+        ("fit_args", fit_args, FIT_STAGE, "IBS_POP_VAR_CALLER_WALK_OPTION_IN_FIT_ARGS"),
+        ("call_args", call_args, CALL_STAGE, "IBS_POP_VAR_CALLER_WALK_OPTION_IN_CALL_ARGS"),
+    ):
+        refuse_walk_options(
+            arguments,
+            stage=stage,
+            field=f"pop_var_caller {field}",
+            walk_field="walk_args",
+            code=code,
+        )
+    refuse_flag_values(
         walk_args,
-        call_args,
-        walk_field="pop_var_caller walk_args",
-        call_field="call_args",
-        code="IBS_POP_VAR_CALLER_REPEAT_CRITERIA_MISMATCH",
+        GROUND_OPTIONS,
+        field="pop_var_caller walk_args",
+        code="IBS_POP_VAR_CALLER_WALK_FLAG_WITH_VALUE",
+    )
+    generic_path_only = require_coherent_walk_ground(
+        walk_args,
+        field="pop_var_caller walk_args",
+        code="IBS_POP_VAR_CALLER_GENERIC_PATH_ONLY_CONFLICT",
     )
     return PopVarCallerSettings(
+        generic_path_only=generic_path_only,
         walk_args=walk_args,
         fit_args=fit_args,
         call_args=call_args,
@@ -1081,7 +1143,7 @@ def _write_run_manifest(
     normalization: CanonicalVcfNormalizationResult,
     dry_run: bool,
     settings: PopVarCallerSettings,
-    catalog: Path,
+    catalog: Path | None,
     budget: PopVarCallerExecutionBudget,
     telemetry_interval: float,
     stages: Iterable[PopVarCallerStageResult],
@@ -1105,9 +1167,12 @@ def _write_run_manifest(
         "sample_count": len(config.samples),
         "samples": [sample.sample_id for sample in config.samples],
         # The catalog every stage segmented against; by its sha256 once a run
-        # has used it, its path alone in a dry run.
+        # has used it, its path alone in a dry run; null when the walk was given
+        # --generic-path-only, whose stages read none.
         "repeat_catalog": (
-            {"path": _project_path(config, catalog)}
+            None
+            if catalog is None
+            else {"path": _project_path(config, catalog)}
             if dry_run
             else _recorded_catalog(config, catalog)
         ),
@@ -1138,6 +1203,20 @@ def _write_run_manifest(
             "raw_vcf_index": _project_path(config, Path(f"{final_vcf}.tbi")),
             "normalized_vcf": _project_path(config, normalization.output_vcf),
             "normalized_vcf_index": _project_path(config, normalization.output_index),
+            # pvc's own logs: the walk's beside each psp, the fit's (null when
+            # nothing was fitted), and the call's, which records the parameters
+            # the call scored with.
+            "walk_logs": [
+                _project_path(config, Path(f"{stage.output_path}{WALK_LOG_SUFFIX}"))
+                for stage in stage_list
+                if stage.stage == WALK_STAGE
+            ],
+            "fit_log": (
+                _project_path(config, output_dir / "intermediate" / FIT_LOG)
+                if settings.fits
+                else None
+            ),
+            "call_log": _project_path(config, output_dir / "intermediate" / CALL_LOG),
         },
         "normalization": normalization.to_metadata(project_root=config.project_root),
         "resources": summarize_pop_resource_telemetry(
@@ -1172,7 +1251,7 @@ def _write_run_manifest(
             config.sample_table,
             config.reference_fasta,
             config.reference_fai,
-            catalog,
+            *(() if catalog is None else (catalog,)),
             config.regions_bed,
             final_vcf,
             Path(f"{final_vcf}.tbi"),

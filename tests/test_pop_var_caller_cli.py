@@ -11,42 +11,77 @@ from snp_pipeline.errors import CallerExecutionError, InputValidationError
 from snp_pipeline.pop_var_caller_cli import (
     CONTAINER_PVC_BINARY,
     REQUIRED_SUBCOMMANDS,
+    RETIRED_CALL_OPTIONS,
+    WALK_ONLY_OPTIONS,
     binary_in_checkout,
-    fit_concurrency_args,
+    documented_options,
+    fit_threads_args,
     measure_binary,
     option_values,
+    refuse_flag_values,
     refuse_reserved_options,
-    repeat_criteria,
+    refuse_retired_options,
+    refuse_walk_options,
+    refuse_walk_options_in_call,
+    require_stage_options,
+    run_stage_options,
+    require_coherent_walk_ground,
     require_current_cli,
-    require_matching_repeat_criteria,
     require_pinned_binary,
     require_subcommands,
     require_unchanged_binary,
     run_workflow,
     subcommands,
     validate_binary_pin,
+    walks_generic_path_only,
 )
 
-# `pvc --help` of pop_var_caller main at a87ce7b6, as clap prints it.
-PVC_HELP = """Top-level CLI for the `pvc` binary
+# `pvc --help` and `pvc dev --help` of pop_var_caller main at 04077a95, as clap
+# prints them (their Commands sections).
+PVC_HELP = """Call SNPs, indels and short tandem repeats (STRs) from aligned reads.
+
+Usage: pvc [OPTIONS] <COMMAND>
+
+Commands:
+  repeat-catalog        Build the reference's repeat catalogue, once per reference
+  call-from-alignments  Call samples from their BAM/CRAM files and write a VCF
+  generate-psps         Store each sample's evidence as a psp file
+  estimate-parameters   Fit the model's parameters from psp files
+  call-from-psps        Call samples from their psp files and write a VCF
+  dev                   Tools for developing and debugging the caller
+  help                  Print this message or the help of the given subcommand(s)
+
+Options:
+      --quiet
+          Print only warnings and errors.
+"""
+DEV_HELP = """Tools for developing and debugging the caller
+
+Usage: pvc dev [OPTIONS] <COMMAND>
+
+Commands:
+  inspect-psp             What one psp stored over a BED, as a table
+  type-regions            How the reference is divided into repeat and non-repeat ground, as a table
+  estimate-contamination  Contamination estimated on its own, for comparing methods
+  help                    Print this message or the help of the given subcommand(s)
+
+Options:
+      --quiet  Print only warnings and errors.
+"""
+# `pvc --help` at a87ce7b6, when type-regions and inspect-psp were top-level.
+A87CE7B6_HELP = """Top-level CLI for the `pvc` binary
 
 Usage: pvc <COMMAND>
 
 Commands:
-  type-regions            Run step 3's walk over a reference and write the typed-region partition to a file (contig, span, kind, and STR detail per region)
-  repeat-catalog          Scan a reference for tandem repeats once and write the catalog beside it, so that every later run reads the file instead of re-scanning the genome (doc/devel/ng/spec/repeat_catalog.md)
-  call-from-alignments    Call a cohort of alignment files and write a VCF, in one process
-  generate-psps           Walk each sample's alignment files once and store what they showed as a psp, one file per sample, calling nothing
-  regenerate-census       Rebuild each psp's census from the records it already holds, without re-reading a single alignment file
-  estimate-parameters     Fit a cohort's parameters from its psps and write them as a parameters file
-  call-from-psps          Call a cohort of stored psps and write a VCF — psp mode's second stage
-  estimate-contamination  Estimate, for each sample in a panel of alignments, what share of its reads came from another individual, and write the answers as JSON
-  inspect-psp             Dump what one psp file stored over the regions of a BED, as a TSV with one row per locus and observation
+  type-regions            Run step 3's walk over a reference
+  repeat-catalog          Scan a reference for tandem repeats once
+  generate-psps           Walk each sample's alignment files once
+  regenerate-census       Rebuild each psp's census
+  estimate-parameters     Fit a cohort's parameters from its psps
+  call-from-psps          Call a cohort of stored psps
+  inspect-psp             Dump what one psp file stored
   help                    Print this message or the help of the given subcommand(s)
-
-Options:
-  -h, --help     Print help
-  -V, --version  Print version
 """
 
 # The previous command line, which the toolkit no longer speaks.
@@ -60,20 +95,35 @@ Commands:
 """
 
 
+def _help_of(root: str, dev: str = DEV_HELP, asked: list | None = None):
+    """``help_of`` for a binary whose ``--help`` is ``root`` and ``dev --help`` is ``dev``."""
+
+    def help_of(parent: tuple[str, ...]) -> str:
+        if asked is not None:
+            asked.append(parent)
+        if parent == ():
+            return root
+        if parent == ("dev",):
+            return dev
+        raise AssertionError(f"asked the help of {parent}")
+
+    return help_of
+
+
 def test_the_subcommands_are_read_from_the_commands_section() -> None:
     assert subcommands(PVC_HELP) == frozenset(
         {
-            "type-regions",
             "repeat-catalog",
             "call-from-alignments",
             "generate-psps",
-            "regenerate-census",
             "estimate-parameters",
             "call-from-psps",
-            "estimate-contamination",
-            "inspect-psp",
+            "dev",
             "help",
         }
+    )
+    assert subcommands(DEV_HELP) == frozenset(
+        {"inspect-psp", "type-regions", "estimate-contamination", "help"}
     )
 
 
@@ -82,13 +132,13 @@ def test_a_help_without_a_commands_section_names_none() -> None:
 
 
 def test_each_workflow_names_exactly_the_subcommands_it_runs() -> None:
-    """A run fits only when configured to, so only then does it need estimate-parameters."""
+    """A run fits only when configured to; type-regions is a developer tool, under dev."""
     assert REQUIRED_SUBCOMMANDS == {
-        "run": ("generate-psps", "call-from-psps"),
-        "run_fit": ("generate-psps", "estimate-parameters", "call-from-psps"),
-        "type_regions": ("type-regions",),
-        "catalog_build": ("repeat-catalog",),
-        "catalog_adopt": ("type-regions",),
+        "run": (("generate-psps",), ("call-from-psps",)),
+        "run_fit": (("generate-psps",), ("estimate-parameters",), ("call-from-psps",)),
+        "type_regions": (("dev", "type-regions"),),
+        "catalog_build": (("repeat-catalog",),),
+        "catalog_adopt": (("dev", "type-regions"),),
     }
     assert run_workflow(fits=False) == "run"
     assert run_workflow(fits=True) == "run_fit"
@@ -96,7 +146,8 @@ def test_each_workflow_names_exactly_the_subcommands_it_runs() -> None:
 
 @pytest.mark.parametrize("workflow", sorted(REQUIRED_SUBCOMMANDS))
 def test_the_current_pvc_has_every_subcommand_each_workflow_runs(workflow: str) -> None:
-    assert set(REQUIRED_SUBCOMMANDS[workflow]) <= require_current_cli(PVC_HELP, workflow=workflow)
+    top = {path[0] for path in REQUIRED_SUBCOMMANDS[workflow]}
+    assert top <= require_current_cli(_help_of(PVC_HELP), workflow=workflow)
 
 
 def _without(help_text: str, subcommand: str) -> str:
@@ -106,44 +157,76 @@ def _without(help_text: str, subcommand: str) -> str:
 
 
 @pytest.mark.parametrize(
-    ("workflow", "subcommand"),
-    [(workflow, name) for workflow, names in sorted(REQUIRED_SUBCOMMANDS.items()) for name in names],
+    ("workflow", "path"),
+    [(workflow, path) for workflow, paths in sorted(REQUIRED_SUBCOMMANDS.items()) for path in paths],
 )
 def test_a_help_lacking_a_subcommand_a_workflow_runs_is_refused(
-    workflow: str, subcommand: str
+    workflow: str, path: tuple[str, ...]
 ) -> None:
-    help_text = _without(PVC_HELP, subcommand)
-    assert subcommand not in subcommands(help_text)
+    root, dev = PVC_HELP, DEV_HELP
+    if len(path) == 1:
+        root = _without(PVC_HELP, path[0])
+    else:
+        dev = _without(DEV_HELP, path[1])
 
     with pytest.raises(InputValidationError) as raised:
-        require_current_cli(help_text, workflow=workflow)
+        require_current_cli(_help_of(root, dev), workflow=workflow)
 
     assert raised.value.code == "POP_VAR_CALLER_CLI_OUTDATED"
-    assert raised.value.context["missing"] == [subcommand]
+    assert raised.value.context["missing"] == [" ".join(path)]
+
+
+def test_a_binary_where_type_regions_was_top_level_is_refused_without_asking_dev() -> None:
+    """a87ce7b6 has type-regions but no dev: it is refused for lacking dev type-regions."""
+    asked: list = []
+    with pytest.raises(InputValidationError) as raised:
+        require_current_cli(_help_of(A87CE7B6_HELP, asked=asked), workflow="type_regions")
+
+    assert raised.value.context["missing"] == ["dev type-regions"]
+    assert "pvc dev type-regions" in str(raised.value)
+    assert asked == [()]
+
+
+def test_a_parent_s_help_is_asked_once_and_only_when_needed() -> None:
+    asked: list = []
+    require_current_cli(_help_of(PVC_HELP, asked=asked), workflow="run_fit")
+    assert asked == [()]
+    asked.clear()
+    require_subcommands(
+        _help_of(PVC_HELP, asked=asked),
+        (("dev", "type-regions"), ("dev", "inspect-psp"), "call-from-psps"),
+        workflow="W",
+        code="X",
+    )
+    assert asked == [(), ("dev",)]
 
 
 def test_a_workflow_does_not_need_what_it_does_not_run() -> None:
     """A run with defaults needs no estimate-parameters; a catalog build only repeat-catalog."""
-    require_current_cli(_without(PVC_HELP, "estimate-parameters"), workflow="run")
-    require_current_cli(_without(PVC_HELP, "generate-psps"), workflow="catalog_build")
-    require_current_cli(_without(PVC_HELP, "repeat-catalog"), workflow="type_regions")
+    require_current_cli(_help_of(_without(PVC_HELP, "estimate-parameters")), workflow="run")
+    require_current_cli(_help_of(_without(PVC_HELP, "generate-psps")), workflow="catalog_build")
+    require_current_cli(_help_of(_without(PVC_HELP, "repeat-catalog")), workflow="type_regions")
 
 
 def test_a_binary_of_the_previous_command_line_is_refused_naming_the_build() -> None:
     with pytest.raises(InputValidationError) as raised:
-        require_current_cli(OLD_HELP, workflow="run_fit")
+        require_current_cli(_help_of(OLD_HELP), workflow="run_fit")
 
     assert raised.value.code == "POP_VAR_CALLER_CLI_OUTDATED"
     message = str(raised.value)
     assert "generate-psps" in message and "var-calling" in message
     assert "cargo build --release" in message
-    assert raised.value.context["missing"] == list(REQUIRED_SUBCOMMANDS["run_fit"])
+    assert raised.value.context["missing"] == [
+        " ".join(path) for path in REQUIRED_SUBCOMMANDS["run_fit"]
+    ]
 
 
 def test_a_workflow_names_the_subcommands_it_needs() -> None:
-    require_subcommands(PVC_HELP, ("inspect-psp",), workflow="A trace", code="X")
+    require_subcommands(_help_of(PVC_HELP), (("dev", "inspect-psp"),), workflow="A trace", code="X")
     with pytest.raises(InputValidationError) as raised:
-        require_subcommands(OLD_HELP, ("inspect-psp",), workflow="A trace", code="X_UNSUPPORTED")
+        require_subcommands(
+            _help_of(OLD_HELP), (("dev", "inspect-psp"),), workflow="A trace", code="X_UNSUPPORTED"
+        )
     assert raised.value.code == "X_UNSUPPORTED"
     assert "A trace" in str(raised.value)
 
@@ -161,7 +244,7 @@ def test_a_binary_is_measured_by_its_sha256_and_version(tmp_path: Path) -> None:
 
     def run(command):
         asked.append(list(command))
-        return PVC_HELP if command[-1] == "--help" else "pvc 0.1.0\n"
+        return _help_of(PVC_HELP)(tuple(command[1:-1])) if command[-1] == "--help" else "pvc 0.1.0\n"
 
     measured = measure_binary(host_path=binary, run=run, workflow="run")
 
@@ -230,7 +313,9 @@ def test_a_binary_that_prints_no_version_is_refused(tmp_path: Path) -> None:
     with pytest.raises(InputValidationError) as raised:
         measure_binary(
             host_path=binary,
-            run=lambda command: PVC_HELP if command[-1] == "--help" else "  \n",
+            run=lambda command: (
+                _help_of(PVC_HELP)(tuple(command[1:-1])) if command[-1] == "--help" else "  \n"
+            ),
             workflow="run",
         )
 
@@ -248,47 +333,126 @@ def test_an_option_is_read_in_either_form_and_a_later_one_wins() -> None:
     assert option_values(["--min-period"], ("--min-period",)) == {"--min-period": ""}
 
 
-def test_unset_repeat_criteria_are_pvc_s_defaults_compared_as_numbers() -> None:
-    assert repeat_criteria([]) == {
-        "--min-copies": (8, 6, 6, 6, 5, 4),
-        "--min-period": 1,
-        "--max-period": 6,
-        "--max-str-len": 100,
-        "--min-purity": 0.8,
+def test_the_walk_only_options_are_pvc_s_repeat_criteria_and_ground_settings() -> None:
+    """generate-psps --help, "What counts as a repeat" and Advanced, at 04077a95."""
+    assert set(WALK_ONLY_OPTIONS) == {
+        "--min-copies", "--min-period", "--max-period", "--max-str-len",
+        "--max-str-bundle-len", "--min-purity", "--call-satellites", "--generic-path-only",
     }
-    # The default stated, or written another way, is the same criterion.
-    require_matching_repeat_criteria(
-        ["--min-purity", "0.80", "--max-str-len=100"],
-        ["--min-copies", "8,6,6,6,5,4"],
-        walk_field="walk",
-        call_field="call",
-        code="X",
+
+
+@pytest.mark.parametrize("option", sorted(WALK_ONLY_OPTIONS))
+def test_a_walk_option_among_the_call_s_arguments_is_refused(option: str) -> None:
+    for arguments in ([option, "1"], [f"{option}=1"]):
+        with pytest.raises(InputValidationError) as raised:
+            refuse_walk_options_in_call(
+                ["--min-site-quality", "0", *arguments], field="call_args", walk_field="walk_args",
+                code="X_WALK_OPTION",
+            )
+        assert raised.value.code == "X_WALK_OPTION"
+        assert raised.value.context["options"] == [option]
+        assert raised.value.context["stage"] == "call-from-psps"
+        assert "generate-psps option" in str(raised.value) and "walk_args" in str(raised.value)
+
+
+@pytest.mark.parametrize("option", sorted(WALK_ONLY_OPTIONS))
+def test_a_walk_option_among_the_fit_s_arguments_is_refused(option: str) -> None:
+    """estimate-parameters reads them from the psps too, and takes none."""
+    with pytest.raises(InputValidationError) as raised:
+        refuse_walk_options(
+            ["--skip-contamination", option], stage="estimate-parameters", field="fit_args",
+            walk_field="walk_args", code="X_WALK_OPTION_IN_FIT",
+        )
+    assert raised.value.code == "X_WALK_OPTION_IN_FIT"
+    assert raised.value.context == {
+        "field": "fit_args", "stage": "estimate-parameters", "options": [option],
+    }
+    assert "which estimate-parameters does not take" in str(raised.value)
+
+
+@pytest.mark.parametrize("argument", ["--generic-path-only=false", "--call-satellites=1"])
+def test_a_flag_given_a_value_is_refused(argument: str) -> None:
+    refuse_flag_values(["--generic-path-only", "--max-depth=5"], ("--generic-path-only",),
+                       field="f", code="X")
+    with pytest.raises(InputValidationError) as raised:
+        refuse_flag_values(["--max-depth", "5", argument],
+                           ("--generic-path-only", "--call-satellites"), field="walk_args",
+                           code="X_FLAG")
+    assert raised.value.code == "X_FLAG"
+    assert raised.value.context["arguments"] == [argument]
+    assert "takes with no value" in str(raised.value)
+
+
+def test_call_arguments_without_walk_options_pass() -> None:
+    refuse_walk_options_in_call(
+        ["--min-site-quality", "0", "--hidden-dup-fdr", "0", "--max-depth", "500"],
+        field="f", walk_field="w", code="X",
     )
 
 
 @pytest.mark.parametrize(
-    ("walk", "call"),
+    ("retired", "replacement"),
     [
-        (["--min-copies", "9,6,6,6,5,4"], []),
-        ([], ["--max-str-len=90"]),
-        (["--min-period", "2"], ["--min-period", "3"]),
-        (["--min-purity", "0.9"], ["--min-purity", "0.85"]),
+        ("--paralog-fdr", "--hidden-dup-fdr"),
+        ("--paralog-filter-tag", "--hidden-dup-tag"),
+        ("--max-cohort-locus-span", "--max-locus-span"),
+        ("--max-read-group-depth", "--max-depth"),
+        ("--cohort-locus-builder-regions-len", "--locus-builder-regions-len"),
+        ("--max-candidate-alleles", "--max-generic-alleles"),
     ],
 )
-def test_a_walk_and_a_call_that_disagree_about_a_repeat_are_refused(
-    walk: list[str], call: list[str]
+def test_a_retired_call_option_is_refused_naming_its_replacement(
+    retired: str, replacement: str
 ) -> None:
+    assert RETIRED_CALL_OPTIONS[retired] == replacement
     with pytest.raises(InputValidationError) as raised:
-        require_matching_repeat_criteria(
-            walk, call, walk_field="walk_args", call_field="call_args", code="X_MISMATCH"
+        refuse_retired_options(
+            [f"{retired}=1"], RETIRED_CALL_OPTIONS, field="call_args", stage="call-from-psps",
+            code="X_RETIRED",
         )
+    assert raised.value.code == "X_RETIRED"
+    assert raised.value.context["options"] == [retired]
+    assert f"{retired} -> {replacement}" in str(raised.value)
 
-    assert raised.value.code == "X_MISMATCH"
-    assert "walk_args" in str(raised.value) and "call_args" in str(raised.value)
+
+def test_max_reads_per_position_is_still_a_call_option() -> None:
+    """call-from-psps keeps it, as a Developer option following --max-depth."""
+    refuse_retired_options(
+        ["--max-reads-per-position", "500"], RETIRED_CALL_OPTIONS, field="f", stage="s", code="X"
+    )
+
+
+def test_generic_path_only_is_read_in_either_form() -> None:
+    assert walks_generic_path_only(["--generic-path-only"])
+    assert not walks_generic_path_only(["--call-satellites", "--max-depth", "500"])
+    assert not walks_generic_path_only([])
+
+
+def test_a_generic_path_only_walk_alone_or_with_other_walk_options_is_coherent() -> None:
+    assert require_coherent_walk_ground(
+        ["--generic-path-only", "--max-depth", "500"], field="f", code="X"
+    )
+    assert not require_coherent_walk_ground(
+        ["--call-satellites", "--min-copies", "9,6,6,6,5,4"], field="f", code="X"
+    )
+
+
+@pytest.mark.parametrize(
+    "other",
+    [["--call-satellites"], ["--min-copies", "8,6,6,6,5,4"], ["--max-str-bundle-len=0"],
+     ["--min-purity", "0.8"]],
+)
+def test_generic_path_only_with_what_pvc_refuses_beside_it_is_refused(other: list[str]) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        require_coherent_walk_ground(
+            ["--generic-path-only", *other], field="walk_args", code="X_CONFLICT"
+        )
+    assert raised.value.code == "X_CONFLICT"
+    assert raised.value.context["options"] == [other[0].split("=")[0]]
 
 
 def test_reserved_options_are_refused_in_either_form() -> None:
-    refuse_reserved_options(["--max-reads-per-position", "500"], frozenset({"--regions"}),
+    refuse_reserved_options(["--max-depth", "500"], frozenset({"--regions"}),
                             field="f", code="X", why="w")
     for arguments in (["--regions", "r.bed"], ["--regions=r.bed"]):
         with pytest.raises(InputValidationError) as raised:
@@ -298,17 +462,128 @@ def test_reserved_options_are_refused_in_either_form() -> None:
         assert raised.value.context["options"] == ["--regions"]
 
 
-def test_a_fit_is_given_the_run_s_threads_unless_its_arguments_set_them() -> None:
-    assert fit_concurrency_args([], threads=6, field="f", code="X") == [
-        "--str-param-estimates-at-once",
-        "6",
-    ]
-    assert fit_concurrency_args(["--str-param-estimates-at-once", "2"], threads=6,
-                                field="f", code="X") == []
-    assert fit_concurrency_args(["--str-param-estimates-at-once=6"], threads=6,
-                                field="f", code="X") == []
+def test_a_fit_is_given_the_run_s_threads_unless_its_arguments_set_fewer() -> None:
+    assert fit_threads_args([], threads=6, field="f", code="X") == ["--threads", "6"]
+    assert fit_threads_args(["--threads", "2"], threads=6, field="f", code="X") == []
+    assert fit_threads_args(["--threads=6"], threads=6, field="f", code="X") == []
     for value in ("7", "0", "two", ""):
         with pytest.raises(InputValidationError) as raised:
-            fit_concurrency_args(["--str-param-estimates-at-once", value], threads=6,
-                                 field="fit_args", code="X_CONCURRENCY")
-        assert raised.value.code == "X_CONCURRENCY"
+            fit_threads_args(["--threads", value], threads=6, field="fit_args", code="X_THREADS")
+        assert raised.value.code == "X_THREADS"
+        assert raised.value.context["value"] == value
+    # A trailing --threads has no value.
+    with pytest.raises(InputValidationError) as raised:
+        fit_threads_args(["--skip-contamination", "--threads"], threads=6, field="f", code="X")
+    assert "(no value)" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "arguments", [["--threads", "2", "--threads", "2"], ["--threads=2", "--threads", "3"]]
+)
+def test_the_fit_s_threads_given_twice_are_refused(arguments: list[str]) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        fit_threads_args(arguments, threads=6, field="fit_args", code="X_THREADS")
+    assert raised.value.code == "X_THREADS"
+    assert "set it once" in str(raised.value)
+
+
+# -- each stage's options, against its --help ---------------------------------------
+
+HELP_DIR = Path(__file__).parent / "fixtures" / "pvc_help"
+A87CE7B6_HELP_DIR = Path(__file__).parent / "fixtures" / "pvc_help_a87ce7b6"
+
+
+def _stage_help(directory: Path):
+    def help_of(path: tuple[str, ...]) -> str:
+        return (directory / f"{'-'.join(path)}.txt").read_text(encoding="utf-8")
+
+    return help_of
+
+
+def test_the_option_lines_of_a_help_are_its_options() -> None:
+    options = documented_options((HELP_DIR / "estimate-parameters.txt").read_text(encoding="utf-8"))
+    assert {"--reference", "--psp", "--output", "--log", "--threads", "--skip-contamination",
+            "--help"} <= options
+    # The description of --call-satellites names --max-locus-span: not an option.
+    assert "--max-locus-span" not in documented_options(
+        (HELP_DIR / "generate-psps.txt").read_text(encoding="utf-8")
+    )
+    assert documented_options("Usage: pvc x\n  some text --not-an-option\n") == frozenset()
+
+
+@pytest.mark.parametrize("fits", [False, True])
+@pytest.mark.parametrize("generic_path_only", [False, True])
+def test_every_option_a_run_hands_a_stage_is_in_the_current_help(
+    fits: bool, generic_path_only: bool
+) -> None:
+    stages = run_stage_options(
+        walk_args=["--max-depth", "500", *(["--generic-path-only"] if generic_path_only else [])],
+        fit_args=["--skip-contamination", "--threads=2"],
+        call_args=["--min-site-quality", "0", "--hidden-dup-tag"],
+        fits=fits,
+        generic_path_only=generic_path_only,
+    )
+    assert (("estimate-parameters",) in stages) is fits
+    assert all(("--catalog" in options) is not generic_path_only for options in stages.values())
+    require_stage_options(_stage_help(HELP_DIR), stages, binary="pvc")
+
+
+def test_a87ce7b6_has_the_subcommands_but_not_the_options_and_is_refused() -> None:
+    stages = run_stage_options(
+        walk_args=[], fit_args=[], call_args=[], fits=True, generic_path_only=False
+    )
+    with pytest.raises(InputValidationError) as raised:
+        require_stage_options(_stage_help(A87CE7B6_HELP_DIR), stages, binary="pvc-a87ce7b6")
+
+    assert raised.value.code == "POP_VAR_CALLER_STAGE_OPTION_UNKNOWN"
+    assert raised.value.context["unknown"] == {
+        "estimate-parameters": ["--log", "--threads"],
+        "call-from-psps": ["--log"],
+    }
+    assert "pvc-a87ce7b6 does not document" in str(raised.value)
+    assert "pvc estimate-parameters: --log, --threads; pvc call-from-psps: --log" in str(
+        raised.value
+    )
+
+
+def test_an_unknown_option_names_its_replacement_or_the_walk() -> None:
+    stages = {
+        ("generate-psps",): ["--max-reads-per-position"],
+        ("estimate-parameters",): ["--str-param-estimates-at-once", "--min-copies"],
+        ("call-from-psps",): ["--paralog-fdr", "--no-such-option"],
+    }
+    with pytest.raises(InputValidationError) as raised:
+        require_stage_options(_stage_help(HELP_DIR), stages, binary="pvc")
+
+    notes = raised.value.context["notes"]
+    assert "generate-psps --max-reads-per-position -> --max-depth (generate-psps' read cap)" in notes
+    assert any(note.startswith("estimate-parameters --str-param-estimates-at-once -> --threads")
+               for note in notes)
+    assert "estimate-parameters --min-copies: a generate-psps option, recorded in every psp; " \
+        "give it to the walk" in notes
+    assert "call-from-psps --paralog-fdr -> --hidden-dup-fdr" in notes
+    assert raised.value.context["unknown"]["call-from-psps"] == ["--paralog-fdr", "--no-such-option"]
+
+
+def test_measuring_a_binary_checks_its_stages_when_asked(tmp_path: Path) -> None:
+    binary = _built(tmp_path)
+    asked: list[tuple[str, ...]] = []
+
+    def run(command):
+        if command[-1] == "--version":
+            return "pvc 0.1.0\n"
+        path = tuple(command[1:-1])
+        asked.append(path)
+        if path in ((), ("dev",)):
+            return _help_of(PVC_HELP)(path)
+        return _stage_help(A87CE7B6_HELP_DIR)(path)
+
+    measure_binary(host_path=binary, run=run, workflow="run_fit")
+    assert asked == [()]
+    with pytest.raises(InputValidationError) as raised:
+        measure_binary(
+            host_path=binary, run=run, workflow="run_fit",
+            stage_options={("estimate-parameters",): ["--log"]},
+        )
+    assert raised.value.code == "POP_VAR_CALLER_STAGE_OPTION_UNKNOWN"
+    assert ("estimate-parameters",) in asked

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate the ``pvc type-regions`` fixture the HipSTR loci tests parse.
+"""Regenerate the ``pvc dev type-regions`` fixture the HipSTR loci tests parse.
 
 The fixture is what the real binary writes, so the loci build's parser and
 checks are tested against the tool's own output rather than against a copy of
@@ -19,7 +19,7 @@ What it does, in a scratch directory it deletes afterwards:
    so that locus straddles the BED's edge;
 3. builds the reference's repeat catalog (``pvc repeat-catalog``), which
    type-regions reads beside the reference;
-4. runs ``pvc type-regions`` over the BED, every threshold passed explicitly,
+4. runs ``pvc dev type-regions`` over the BED, every threshold passed explicitly,
    as the loci build passes them, and once over the whole reference;
 5. copies here the reference, its index, the BED, both typed-region files,
    their stderr, and ``generated_with.json``: the binary's sha256 and version,
@@ -49,6 +49,7 @@ THRESHOLDS = {
     "min_period": 1,
     "max_period": 6,
     "max_str_len": 100,
+    "max_str_bundle_len": 100,
     "flank_bp": 15,
     "min_purity": 0.8,
     "min_score": 0,
@@ -109,7 +110,7 @@ def write_reference(directory: Path) -> Path:
 
 
 def type_regions_command(pvc: str, *, output: str, regions: str | None) -> list[str]:
-    command = [pvc, "type-regions", "--reference", "ref.fa", "--output", output]
+    command = [pvc, "dev", "type-regions", "--reference", "ref.fa", "--output", output]
     if regions is not None:
         command += ["--regions", regions]
     for key, value in THRESHOLDS.items():

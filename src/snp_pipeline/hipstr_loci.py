@@ -5,7 +5,8 @@ they are asked about the same loci. So the loci are not taken from a HipSTR
 reference panel: they are the `ssr_locus` rows of `type-regions`, run over each
 sample's loci regions, and converted to HipSTR's region format.
 
-`type-regions` is a subcommand of pop_var_caller's binary, `pvc`. It scans
+`type-regions` is a developer subcommand of pop_var_caller's binary, run as
+`pvc dev type-regions` (under `pvc dev` as of 04077a95; top-level at a87ce7b6). It scans
 nothing: it reads the reference's tandem-repeat catalog (built once by `pvc
 repeat-catalog`, see `snp_pipeline.repeat_catalog`) and types the regions from
 it. It takes no `--catalog`: it reads `<reference>.repeats.parquet` beside the
@@ -92,8 +93,11 @@ from snp_pipeline.dev_container import (
 from snp_pipeline.errors import CallerExecutionError, InputValidationError, PipelineError
 from snp_pipeline.pop_var_caller_cli import (
     REQUIRED_SUBCOMMANDS,
+    TYPE_REGIONS_SUBCOMMAND,
     TYPE_REGIONS_WORKFLOW,
+    help_command,
     require_subcommands,
+    subcommand_text,
 )
 from snp_pipeline.project_config import (
     POP_VAR_CALLER_REPO_CONTAINER_PATH,
@@ -112,18 +116,24 @@ from snp_pipeline.repeat_catalog import (
 # v3: typed by the retired experimental binary's type-regions from the FASTA
 # alone: no repeat_catalog provenance, the pinned binary sha256, the window it
 # ran with, the loci regions' source, and the reference's per-contig digests.
-# v4: typed by `pvc type-regions` from the repeat catalog: no window;
-# provenance.repeat_catalog (the catalog's path, size, sha256 and pin, its
-# build record, and the reference view type-regions was handed), and
-# type_regions.scan_thresholds, saying what the echoed scan_* knobs are.
+# v4: typed by `pvc type-regions` (pop_var_caller a87ce7b6) from the repeat
+# catalog: no window; provenance.repeat_catalog (the catalog's path, size,
+# sha256 and pin, its build record, and the reference view type-regions was
+# handed), and type_regions.scan_thresholds, saying what the echoed scan_*
+# knobs are.
+# v5: typed by `pvc dev type-regions` (as of 04077a95), which takes and echoes
+# one threshold more, max_str_bundle_len (a bundle whose hull is longer is a
+# satellite); otherwise v4's keys.
 V2_LOCI_SCHEMA_VERSION = "hipstr-loci-v2"
 V3_LOCI_SCHEMA_VERSION = "hipstr-loci-v3"
-LOCI_SCHEMA_VERSION = "hipstr-loci-v4"
-# Every loci manifest a reader accepts: v2 and v3 manifests, built before v4,
-# keep the keys every reader reads.
+V4_LOCI_SCHEMA_VERSION = "hipstr-loci-v4"
+LOCI_SCHEMA_VERSION = "hipstr-loci-v5"
+# Every loci manifest a reader accepts: v2, v3 and v4 manifests, built before
+# v5, keep the keys every reader reads.
 READABLE_LOCI_SCHEMA_VERSIONS = (
     V2_LOCI_SCHEMA_VERSION,
     V3_LOCI_SCHEMA_VERSION,
+    V4_LOCI_SCHEMA_VERSION,
     LOCI_SCHEMA_VERSION,
 )
 
@@ -197,13 +207,13 @@ HIPSTR_CONSTRAINT_SOURCE = (
 HIPSTR_REGION_COLUMNS = ("chrom", "start", "end", "period", "num_copies", "name")
 HIPSTR_LOCUS_NAME_FORMAT = "{chrom}:{start}-{end}:{motif}"
 
-TYPE_REGIONS_SUBCOMMAND = "type-regions"
 # The `## tool:` header line type-regions writes (src/cli/typed_regions.rs
-# write_header): `pvc type-regions` today. Only the subcommand is checked; the
+# write_header): `pvc dev type-regions` as of pop_var_caller 04077a95, which
+# moved the subcommand under `pvc dev`. Only the subcommand is checked; the
 # binary is identified by its pinned sha256, so a versioned copy of it, which
 # might write its own name, is the same binary.
 TYPE_REGIONS_TOOL_HEADER_KEY = "tool"
-TYPE_REGIONS_TOOL_SUFFIX = f" {TYPE_REGIONS_SUBCOMMAND}"
+TYPE_REGIONS_TOOL_SUFFIX = f" {subcommand_text(TYPE_REGIONS_SUBCOMMAND)}"
 
 # Every type-regions threshold, in the order the command line passes them. The
 # keys are also the `##` header keys the tool writes back, so one table both
@@ -212,6 +222,8 @@ TYPE_REGIONS_THRESHOLD_FLAGS = {
     "min_period": "--min-period",
     "max_period": "--max-period",
     "max_str_len": "--max-str-len",
+    # The bundle cap (04077a95): a bundle whose hull is longer is a satellite.
+    "max_str_bundle_len": "--max-str-bundle-len",
     "flank_bp": "--flank-bp",
     "min_purity": "--min-purity",
     "min_score": "--min-score",
@@ -220,7 +232,15 @@ TYPE_REGIONS_THRESHOLD_FLAGS = {
     "scan_mismatch_penalty": "--scan-mismatch-penalty",
     "scan_min_copies": "--scan-min-copies",
 }
-# pvc type-regions reads the repeat catalog, whose tracts all have at least
+# The bundle cap, which type-regions took first as of 04077a95 (a v5 config
+# and loci manifest). The thresholds of an older config (v2, v3, v4) are the
+# others: such a config is still read, for the HipSTR runs over loci built
+# under it, but builds none.
+BUNDLE_LEN_THRESHOLD = "max_str_bundle_len"
+PRE_BUNDLE_LEN_THRESHOLDS = tuple(
+    key for key in TYPE_REGIONS_THRESHOLD_FLAGS if key != BUNDLE_LEN_THRESHOLD
+)
+# pvc dev type-regions reads the repeat catalog, whose tracts all have at least
 # 15 bp of flank on each side (CATALOG_MIN_FLANK_BP, src/repeat_catalog/
 # criteria.rs): it asks the catalog with that floor whatever --flank-bp says.
 # --flank-bp sets only the bundle radius -- how close two tracts must be to be
@@ -240,6 +260,7 @@ INTEGER_THRESHOLDS = (
     "min_period",
     "max_period",
     "max_str_len",
+    "max_str_bundle_len",
     "flank_bp",
     "min_score",
     "scan_match_reward",
@@ -251,7 +272,7 @@ COPY_FLOORS_THRESHOLD = "min_copies"
 # One floor per period 1..6, comma-separated with no spaces, as type-regions
 # parses it and writes it back.
 COPY_FLOORS_PATTERN = re.compile(r"^\d+(,\d+){5}$")
-# The scanner's three knobs. pvc type-regions still takes them and echoes them
+# The scanner's three knobs. pvc dev type-regions still takes them and echoes them
 # in its header, but reads the catalog instead of scanning: which tracts are
 # detected was decided by the catalog's own scan (pvc repeat-catalog's
 # --match-reward, --mismatch-penalty and --min-copies), so the catalog's pin
@@ -259,7 +280,7 @@ COPY_FLOORS_PATTERN = re.compile(r"^\d+(,\d+){5}$")
 # header is checked whole.
 SCAN_THRESHOLDS_NOTE = (
     "scan_match_reward, scan_mismatch_penalty and scan_min_copies are passed and "
-    "echoed in the header, but pvc type-regions reads the repeat catalog instead of "
+    "echoed in the header, but pvc dev type-regions reads the repeat catalog instead of "
     "scanning: the catalog's own scan decided which tracts were detected, so "
     "provenance.repeat_catalog (its sha256, pinned) is what fixes detection"
 )
@@ -765,16 +786,20 @@ def _thresholds_error(message: str, **context: object) -> InputValidationError:
     )
 
 
-def validate_type_regions_thresholds(thresholds: Mapping[str, object]) -> dict[str, object]:
+def validate_type_regions_thresholds(
+    thresholds: Mapping[str, object], *, keys: Sequence[str] = tuple(TYPE_REGIONS_THRESHOLD_FLAGS)
+) -> dict[str, object]:
     """Every threshold, and only those, each of its own type; the values to pass.
 
     Integer knobs are integers (not booleans, not 1.0); ``min_purity`` is a
     number in [0, 1], returned as a float; ``min_copies`` is six integers,
     comma-separated with no spaces. A threshold of the wrong type would
     otherwise be refused only after a whole run, by the header comparison.
+    ``keys`` are the thresholds expected: the current ones unless an older
+    config's (``PRE_BUNDLE_LEN_THRESHOLDS``) are read.
     """
-    missing = sorted(set(TYPE_REGIONS_THRESHOLD_FLAGS) - set(thresholds))
-    unknown = sorted(set(thresholds) - set(TYPE_REGIONS_THRESHOLD_FLAGS))
+    missing = sorted(set(keys) - set(thresholds))
+    unknown = sorted(set(thresholds) - set(keys))
     if missing or unknown:
         raise _thresholds_error(
             "type-regions thresholds must name every threshold, and only those: "
@@ -784,7 +809,7 @@ def validate_type_regions_thresholds(thresholds: Mapping[str, object]) -> dict[s
             unknown=unknown,
         )
     validated: dict[str, object] = {}
-    for key in TYPE_REGIONS_THRESHOLD_FLAGS:
+    for key in keys:
         value = thresholds[key]
         if key in INTEGER_THRESHOLDS:
             if isinstance(value, bool) or not isinstance(value, int):
@@ -814,7 +839,7 @@ def validate_type_regions_thresholds(thresholds: Mapping[str, object]) -> dict[s
     if validated["flank_bp"] != TYPE_REGIONS_CATALOG_FLANK_BP:
         raise InputValidationError(
             f"type-regions threshold flank_bp is {validated['flank_bp']}; it must be "
-            f"{TYPE_REGIONS_CATALOG_FLANK_BP}. pvc type-regions reads every tract from the repeat "
+            f"{TYPE_REGIONS_CATALOG_FLANK_BP}. pvc dev type-regions reads every tract from the repeat "
             f"catalog with its fixed {TYPE_REGIONS_CATALOG_FLANK_BP} bp flank floor (src/"
             "repeat_catalog/criteria.rs CATALOG_MIN_FLANK_BP); --flank-bp moves only the "
             "bundle radius, so any other value would be recorded as a flank floor that was "
@@ -856,7 +881,7 @@ def build_type_regions_command(
     output: Path,
     thresholds: Mapping[str, object],
 ) -> list[str]:
-    """`<binary> type-regions` with every threshold stated.
+    """`<binary> dev type-regions` with every threshold stated.
 
     ``reference`` is the reference view: the path beside which the catalog
     is, since type-regions takes no --catalog and reads
@@ -866,7 +891,7 @@ def build_type_regions_command(
     validated = validate_type_regions_thresholds(thresholds)
     command = [
         binary,
-        TYPE_REGIONS_SUBCOMMAND,
+        *TYPE_REGIONS_SUBCOMMAND,
         "--reference",
         str(reference),
         "--regions",
@@ -1347,13 +1372,16 @@ def plan_loci_build(config, machine, *, workspace: Path) -> LociBuildPlan:
     if not config.describes_loci_build:
         raise InputValidationError(
             f"{config.path} is {config.schema_version}, which describes an older build of "
-            "the loci (the retired experimental binary's type-regions, or before it the "
-            f"main binary's of its time). The loci build needs {CONFIG_SCHEMA_VERSION}: "
-            "schema_version, loci.pop_var_caller.container_binary naming pvc "
-            "(/opt/pop_var_caller/target/release/pvc) and its loci.pop_var_caller."
-            "binary_sha256, loci.repeat_catalog_sha256 pinning the reference's repeat "
-            "catalog, and no loci.window_bp (pvc has no window). Copy those keys from the "
-            "toolkit's config/hipstr_ssr_genotyping.example.yaml.",
+            "the loci (v4: pvc type-regions as it was before pop_var_caller 04077a95, "
+            "without the max_str_bundle_len threshold; v3: the retired experimental "
+            "binary's type-regions; v2: the main binary's of its time). The loci build "
+            f"needs {CONFIG_SCHEMA_VERSION}: schema_version, loci.pop_var_caller."
+            "container_binary naming pvc (/opt/pop_var_caller/target/release/pvc) and its "
+            "loci.pop_var_caller.binary_sha256, loci.repeat_catalog_sha256 pinning the "
+            "reference's repeat catalog, every loci.type_regions threshold including "
+            f"{BUNDLE_LEN_THRESHOLD} (pvc dev type-regions --help gives its default), and "
+            "no loci.window_bp (pvc has no window). Copy those keys from the toolkit's "
+            "config/hipstr_ssr_genotyping.example.yaml.",
             code="HIPSTR_LOCI_CONFIG_OUTDATED",
             context={"path": str(config.path), "schema_version": config.schema_version},
         )
@@ -1637,7 +1665,7 @@ def catalog_provenance(plan: LociBuildPlan, *, pinned: str) -> dict[str, object]
             "fai": f"{plan.reference_view}.fai",
         },
         "read_by": (
-            "pvc type-regions, which takes no --catalog and reads "
+            "pvc dev type-regions, which takes no --catalog and reads "
             "<--reference>.repeats.parquet: it was handed reference_view.path"
         ),
     }
@@ -1684,7 +1712,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(
         description=(
-            "Build each sample's HipSTR loci from the ssr_locus rows of `pvc type-regions` "
+            "Build each sample's HipSTR loci from the ssr_locus rows of `pvc dev type-regions` "
             "(the binary the run config's loci.pop_var_caller.container_binary names) over "
             "its loci regions, typed from the reference's repeat catalog (the machine "
             "configuration's references.<name>.repeat_catalog, else "
@@ -1791,9 +1819,9 @@ def main(argv: list[str] | None = None) -> int:
             what=f"ask {settings.container_binary} its version",
         ).strip()
         require_subcommands(
-            _run(
+            lambda parent: _run(
                 in_container(
-                    [settings.container_binary, "--help"],
+                    help_command(settings.container_binary, parent),
                     container=settings.container_name,
                     workdir=settings.container_workspace,
                     engine=args.engine,

@@ -1,0 +1,13 @@
+Tools for developing and debugging the caller
+
+Usage: pvc dev [OPTIONS] <COMMAND>
+
+Commands:
+  inspect-psp             What one psp stored over a BED, as a table
+  type-regions            How the reference is divided into repeat and non-repeat ground, as a table
+  estimate-contamination  Contamination estimated on its own, for comparing methods
+  help                    Print this message or the help of the given subcommand(s)
+
+Options:
+      --quiet  Print only warnings and errors. The run's log, where a subcommand keeps one, is complete either way
+  -h, --help   Print help

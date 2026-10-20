@@ -1,4 +1,4 @@
-# SSR benchmark: length genotypes of the SSR loci pvc type-regions types,
+# SSR benchmark: length genotypes of the SSR loci pvc dev type-regions types,
 # by HipSTR and by the small-variant callers, against a
 # small-variant truth set; and the callers' own hap.py accuracy inside the loci
 # regions, split by the typed-regions stratum a variant falls in. Tables for
@@ -27,7 +27,7 @@ results_layout: coverage_benchmark.example.yaml
 study:
   id: giab_trio_ssr_benchmark
   description: >-
-    Length genotypes of the GIAB trio's SSR loci (pvc type-regions ssr_locus
+    Length genotypes of the GIAB trio's SSR loci (pvc dev type-regions ssr_locus
     rows inside each sample's loci regions) by HipSTR and
     four small-variant callers, against GIAB v4.2.1, at full coverage and
     downsampled.

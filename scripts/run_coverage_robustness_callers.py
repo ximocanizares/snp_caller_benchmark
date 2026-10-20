@@ -271,10 +271,11 @@ def build_manifest(
             "reference_fasta": str(reference.fasta),
             "reference_fasta_fai": str(reference.fai),
             # pop_var_caller segments against the reference's repeat catalog,
-            # which it is always handed by name; no other caller reads one.
+            # which it is handed by name, unless its walk is given
+            # --generic-path-only, which reads none; no other caller reads one.
             **(
                 {"repeat_catalog": str(reference.catalog)}
-                if caller in caller_interface.REPEAT_CATALOG_CALLERS
+                if caller_interface.reads_repeat_catalog(caller, list(settings["caller_args"]))
                 else {}
             ),
             # The common caller manifest retains its historical reads_bam field
@@ -714,8 +715,14 @@ def check_caller_alignment_headers(
 
 
 def require_repeat_catalogs(selection: Selection, machine: MachineConfig) -> None:
-    """A selection that runs pop_var_caller needs its reference's catalog built."""
-    if not caller_interface.REPEAT_CATALOG_CALLERS & set(selection.callers):
+    """A selection that runs pop_var_caller needs its reference's catalog built,
+    unless every such run's walk is given --generic-path-only, which reads none."""
+    if not any(
+        caller_interface.reads_repeat_catalog(
+            caller, list(selection.caller_settings[caller]["caller_args"])
+        )
+        for caller in selection.callers
+    ):
         return
     reference = machine.reference(machine.dataset(selection.dataset).reference)
     require_catalog(

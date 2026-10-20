@@ -1,19 +1,38 @@
-Top-level CLI for the `pvc` binary
+Call SNPs, indels and short tandem repeats (STRs) from aligned reads, for one sample or a cohort, and write one VCF.
 
-Usage: pvc <COMMAND>
+Two ways to run it:
+
+  Direct mode — from alignments straight to a VCF, with the model's built-in numbers:
+    pvc repeat-catalog --reference genome.fa
+    pvc call-from-alignments --reference genome.fa --alignment s1.bam --alignment s2.bam \
+        --output calls.vcf.gz --defaults
+
+  psp mode — store each sample's evidence once, fit the cohort's parameters, then call:
+    pvc repeat-catalog --reference genome.fa
+    pvc generate-psps --reference genome.fa --alignment s1.bam --output-dir psps/
+    pvc estimate-parameters --reference genome.fa --psp psps/ --output cohort.parameters.toml
+    pvc call-from-psps --reference genome.fa --psp psps/ --parameters cohort.parameters.toml \
+        --output calls.vcf.gz
+
+A psp file holds what one sample's reads showed at every position walked, in the form the caller reads, so a cohort can be fitted and called — and a sample added later — without reading the alignments again.
+
+Usage: pvc [OPTIONS] <COMMAND>
 
 Commands:
-  type-regions            Run step 3's walk over a reference and write the typed-region partition to a file (contig, span, kind, and STR detail per region)
-  repeat-catalog          Scan a reference for tandem repeats once and write the catalog beside it, so that every later run reads the file instead of re-scanning the genome (doc/devel/ng/spec/repeat_catalog.md)
-  call-from-alignments    Call a cohort of alignment files and write a VCF, in one process
-  generate-psps           Walk each sample's alignment files once and store what they showed as a psp, one file per sample, calling nothing
-  regenerate-census       Rebuild each psp's census from the records it already holds, without re-reading a single alignment file
-  estimate-parameters     Fit a cohort's parameters from its psps and write them as a parameters file
-  call-from-psps          Call a cohort of stored psps and write a VCF — psp mode's second stage
-  estimate-contamination  Estimate, for each sample in a panel of alignments, what share of its reads came from another individual, and write the answers as JSON
-  inspect-psp             Dump what one psp file stored over the regions of a BED, as a TSV with one row per locus and observation
-  help                    Print this message or the help of the given subcommand(s)
+  repeat-catalog        Build the reference's repeat catalogue, once per reference
+  call-from-alignments  Call samples from their BAM/CRAM files and write a VCF
+  generate-psps         Store each sample's evidence as a psp file
+  estimate-parameters   Fit the model's parameters from psp files
+  call-from-psps        Call samples from their psp files and write a VCF
+  dev                   Tools for developing and debugging the caller
+  help                  Print this message or the help of the given subcommand(s)
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --quiet
+          Print only warnings and errors. The run's log, where a subcommand keeps one, is complete either way
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+  -V, --version
+          Print version

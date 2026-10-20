@@ -13,10 +13,13 @@ from snp_pipeline.caller_interface import (
     build_caller_command,
     caller_input_files,
     ensure_output_bundle,
+    pop_var_caller_stage_options,
+    reads_repeat_catalog,
     validate_manifest,
     with_pop_var_caller_parameters,
     write_exit_status,
 )
+from snp_pipeline.pop_var_caller_cli import FIT_THREADS
 from snp_pipeline.errors import (
     InputValidationError,
     NormalizationError,
@@ -45,15 +48,19 @@ from snp_pipeline.run_caller import (
 )
 
 
-# What pvc --help lists, as far as the toolkit asks.
+# Each run stage's --help, captured from the binary the toolkit follows, and
+# from a87ce7b6, which has the subcommands but not their current options.
+PVC_HELP_FIXTURES = Path(__file__).parent / "fixtures" / "pvc_help"
+A87CE7B6_HELP_FIXTURES = Path(__file__).parent / "fixtures" / "pvc_help_a87ce7b6"
+
+# What pvc --help lists (04077a95), as far as the toolkit asks.
 PVC_SUBCOMMANDS = (
-    "type-regions",
     "repeat-catalog",
     "call-from-alignments",
     "generate-psps",
     "estimate-parameters",
     "call-from-psps",
-    "inspect-psp",
+    "dev",
 )
 
 
@@ -752,7 +759,7 @@ class CallerInterfaceTests(unittest.TestCase):
         manifest = self._pop_var_caller_manifest()
         manifest["params"]["parameters"] = "fit"
         manifest["caller_args"] = [
-            "--walk-arg", "--max-reads-per-position", "--walk-arg", "500",
+            "--walk-arg", "--max-depth", "--walk-arg", "500",
             "--fit-arg", "--skip-contamination",
             "--min-site-quality", "0",
         ]
@@ -784,7 +791,7 @@ class CallerInterfaceTests(unittest.TestCase):
         dangling one is refused, and so is a value that restates what the
         wrapper hands that stage."""
         cases = {
-            ("--walk-arg=--max-reads-per-position", "500"): "POP_VAR_CALLER_CALLER_ARG_INVALID",
+            ("--walk-arg=--max-depth", "500"): "POP_VAR_CALLER_CALLER_ARG_INVALID",
             ("--fit-arg=--skip-contamination",): "POP_VAR_CALLER_CALLER_ARG_INVALID",
             ("--min-site-quality", "0", "--walk-arg"): "POP_VAR_CALLER_CALLER_ARG_INVALID",
             ("--fit-arg",): "POP_VAR_CALLER_CALLER_ARG_INVALID",
@@ -796,6 +803,17 @@ class CallerInterfaceTests(unittest.TestCase):
             ("--output", "x.vcf.gz"): "POP_VAR_CALLER_CALLER_ARG_RESERVED",
             ("--output=x.vcf.gz",): "POP_VAR_CALLER_CALLER_ARG_RESERVED",
             ("--fai", "x.fai"): "POP_VAR_CALLER_CALLER_ARG_RESERVED",
+            # Each stage's log is the wrapper's to place, and it removes an
+            # earlier attempt's call itself.
+            ("--log", "x.log"): "POP_VAR_CALLER_CALLER_ARG_RESERVED",
+            ("--force",): "POP_VAR_CALLER_CALLER_ARG_RESERVED",
+            ("--fit-arg", "--log=x.log"): "POP_VAR_CALLER_CALLER_ARG_RESERVED",
+            # The call's scratch stays beside its VCF, where a killed call's is found.
+            ("--tmp-dir", "/tmp"): "POP_VAR_CALLER_CALLER_ARG_RESERVED",
+            ("--tmp-dir=/tmp",): "POP_VAR_CALLER_CALLER_ARG_RESERVED",
+            # Walk-only options are the walk's: the fit takes none either.
+            ("--fit-arg", "--min-copies=9,6,6,6,5,4"): "POP_VAR_CALLER_WALK_OPTION_IN_FIT_ARGS",
+            ("--fit-arg", "--generic-path-only"): "POP_VAR_CALLER_WALK_OPTION_IN_FIT_ARGS",
         }
         for arguments, code in cases.items():
             with self.subTest(arguments=arguments):
@@ -808,6 +826,25 @@ class CallerInterfaceTests(unittest.TestCase):
 
                 self.assertEqual(raised.exception.code, code)
 
+    def test_a_reserved_argument_s_refusal_says_whose_it_is(self) -> None:
+        """What the manifest decides is set there; what the wrapper decides
+        (--log, --force, --tmp-dir) is not configurable, and says so."""
+        for argument, says in (
+            ("--threads", "(resources.threads)"),
+            ("--log", "each stage's log stays in intermediate/ (--log)"),
+            ("--force", "removed before a stage replaces them (--force)"),
+            ("--tmp-dir", "scratch stays beside its VCF (--tmp-dir)"),
+        ):
+            with self.subTest(argument=argument):
+                manifest = self._pop_var_caller_manifest()
+                manifest["caller_args"] = [argument, "x"]
+                with self.assertRaises(InputValidationError) as raised:
+                    validate_manifest(manifest)
+                self.assertEqual(raised.exception.code, "POP_VAR_CALLER_CALLER_ARG_RESERVED")
+                self.assertIn(f"caller_args {argument} names an option", str(raised.exception))
+                self.assertIn(says, str(raised.exception))
+                self.assertIn("not configurable", str(raised.exception))
+
     def test_fit_arguments_without_a_fit_are_refused(self) -> None:
         manifest = self._pop_var_caller_manifest()
         manifest["caller_args"] = ["--fit-arg", "--skip-contamination"]
@@ -817,34 +854,138 @@ class CallerInterfaceTests(unittest.TestCase):
 
         self.assertEqual(raised.exception.code, "POP_VAR_CALLER_FIT_ARGS_WITHOUT_FIT")
 
-    def test_a_walk_and_a_call_cut_alike_or_the_run_is_refused_before_the_walk(self) -> None:
+    def test_what_a_repeat_is_is_the_walk_s_alone(self) -> None:
+        """call-from-psps reads the criteria from the psps (04077a95) and takes none."""
         manifest = self._pop_var_caller_manifest()
         manifest["caller_args"] = [
             "--walk-arg", "--min-copies", "--walk-arg", "9,6,6,6,5,4",
-            "--min-copies", "9,6,6,6,5,4",
+            "--walk-arg", "--max-str-bundle-len=0", "--walk-arg", "--call-satellites",
         ]
         validate_manifest(manifest)
 
-        manifest["caller_args"] = ["--walk-arg", "--min-copies", "--walk-arg", "9,6,6,6,5,4"]
-        with self.assertRaises(InputValidationError) as raised:
-            validate_manifest(manifest)
-        self.assertEqual(raised.exception.code, "POP_VAR_CALLER_REPEAT_CRITERIA_MISMATCH")
+        for call in (["--min-copies", "9,6,6,6,5,4"], ["--max-str-len=90"],
+                     ["--max-str-bundle-len", "0"], ["--call-satellites"],
+                     ["--generic-path-only"]):
+            with self.subTest(call=call):
+                manifest["caller_args"] = call
+                with self.assertRaises(InputValidationError) as raised:
+                    validate_manifest(manifest)
+                self.assertEqual(raised.exception.code, "POP_VAR_CALLER_WALK_OPTION_IN_CALL_ARGS")
+                self.assertIn("generate-psps option", str(raised.exception))
 
-        manifest["caller_args"] = ["--max-str-len=90"]
-        with self.assertRaises(InputValidationError) as raised:
-            validate_manifest(manifest)
-        self.assertEqual(raised.exception.code, "POP_VAR_CALLER_REPEAT_CRITERIA_MISMATCH")
-
-    def test_a_fit_may_not_run_more_strata_at_once_than_the_run_has_threads(self) -> None:
+    def test_an_option_of_an_earlier_pvc_command_line_is_refused_naming_its_replacement(
+        self,
+    ) -> None:
+        cases = {
+            ("--paralog-fdr", "0"): "--hidden-dup-fdr",
+            ("--paralog-filter-tag",): "--hidden-dup-tag",
+            ("--max-cohort-locus-span=150",): "--max-locus-span",
+            ("--max-read-group-depth", "800"): "--max-depth",
+            ("--cohort-locus-builder-regions-len", "1"): "--locus-builder-regions-len",
+            ("--max-candidate-alleles", "4"): "--max-generic-alleles",
+            ("--walk-arg", "--max-reads-per-position"): "--max-depth",
+            ("--fit-arg", "--str-param-estimates-at-once", "--fit-arg", "2"): "--threads",
+        }
+        for arguments, replacement in cases.items():
+            with self.subTest(arguments=arguments):
+                manifest = self._pop_var_caller_manifest()
+                manifest["params"]["parameters"] = "fit"
+                manifest["caller_args"] = list(arguments)
+                with self.assertRaises(InputValidationError) as raised:
+                    validate_manifest(manifest)
+                self.assertEqual(raised.exception.code, "POP_VAR_CALLER_CALLER_ARG_RETIRED")
+                self.assertIn(replacement, str(raised.exception))
+        # The call keeps --max-reads-per-position, as a Developer option.
         manifest = self._pop_var_caller_manifest()
-        manifest["params"]["parameters"] = "fit"
-        manifest["caller_args"] = ["--fit-arg", "--str-param-estimates-at-once", "--fit-arg", "8"]
+        manifest["caller_args"] = ["--max-reads-per-position", "500"]
         validate_manifest(manifest)
 
-        manifest["caller_args"][-1] = "9"
+    def test_a_fit_may_not_run_on_more_threads_than_the_run_has(self) -> None:
+        manifest = self._pop_var_caller_manifest()
+        manifest["params"]["parameters"] = "fit"
+        manifest["caller_args"] = ["--fit-arg", "--threads", "--fit-arg", "8"]
+        validate_manifest(manifest)
+
+        for value in ("9", "0"):
+            manifest["caller_args"][-1] = value
+            with self.assertRaises(InputValidationError) as raised:
+                validate_manifest(manifest)
+            self.assertEqual(raised.exception.code, "POP_VAR_CALLER_FIT_THREADS_INVALID")
+
+    def test_a_fitting_run_hands_the_wrapper_fit_and_its_fit_arguments(self) -> None:
+        manifest = self._pop_var_caller_manifest()
+        manifest["params"]["parameters"] = "fit"
+        manifest["caller_args"] = ["--fit-arg", "--skip-contamination"]
+
+        command = build_caller_command(manifest, Path("results/run/pop_var_caller/NA12878"))
+
+        self.assertIn("--fit", command)
+        self.assertNotIn("--defaults", command)
+        self.assertEqual(command[command.index("--threads") + 1], "8")
+        self.assertEqual(command[-2:], ["--fit-arg", "--skip-contamination"])
+
+    def test_a_generic_path_only_run_needs_names_and_is_handed_no_catalog(self) -> None:
+        """One rule: a run that reads no catalog names none, so none is recorded,
+        hashed or fingerprinted."""
+        output_dir = Path("results/run/pop_var_caller/NA12878")
+        manifest = self._pop_var_caller_manifest()
+        manifest["caller_args"] = ["--walk-arg", "--generic-path-only"]
+        self.assertIn("--catalog", build_caller_command(self._pop_var_caller_manifest(), output_dir))
         with self.assertRaises(InputValidationError) as raised:
             validate_manifest(manifest)
-        self.assertEqual(raised.exception.code, "POP_VAR_CALLER_FIT_CONCURRENCY_INVALID")
+        self.assertEqual(raised.exception.code, "POP_VAR_CALLER_GENERIC_PATH_ONLY_CATALOG")
+        self.assertIn("leave inputs.repeat_catalog out", str(raised.exception))
+
+        manifest["inputs"].pop("repeat_catalog")
+        validate_manifest(manifest)
+        self.assertNotIn("--catalog", build_caller_command(manifest, output_dir))
+
+        manifest["caller_args"] = []
+        with self.assertRaises(InputValidationError) as raised:
+            validate_manifest(manifest)
+        self.assertEqual(raised.exception.code, "POP_VAR_CALLER_CATALOG_MISSING")
+
+    def test_whether_a_run_reads_the_repeat_catalog_is_one_rule(self) -> None:
+        self.assertTrue(reads_repeat_catalog("pop_var_caller", []))
+        self.assertTrue(reads_repeat_catalog("pop_var_caller", ["--walk-arg", "--call-satellites"]))
+        self.assertFalse(
+            reads_repeat_catalog("pop_var_caller", ["--walk-arg", "--generic-path-only"])
+        )
+        # Not the call's: only the walk's --generic-path-only decides (and the
+        # call's is refused).
+        with self.assertRaises(InputValidationError):
+            reads_repeat_catalog("pop_var_caller", ["--generic-path-only"])
+        for caller in ("freebayes", "gatk", "deepvariant"):
+            self.assertFalse(reads_repeat_catalog(caller, ["--walk-arg", "--x"]))
+
+    def test_a_flag_of_the_walk_given_a_value_is_refused(self) -> None:
+        """pvc takes --generic-path-only and --call-satellites with no value:
+        ``=false`` would read as the flag here and be refused by pvc."""
+        for argument in ("--generic-path-only=false", "--generic-path-only=true",
+                         "--call-satellites=false"):
+            with self.subTest(argument=argument):
+                manifest = self._pop_var_caller_manifest()
+                manifest["inputs"].pop("repeat_catalog")
+                manifest["caller_args"] = ["--walk-arg", argument]
+                with self.assertRaises(InputValidationError) as raised:
+                    validate_manifest(manifest)
+                self.assertEqual(raised.exception.code, "POP_VAR_CALLER_WALK_FLAG_WITH_VALUE")
+                self.assertIn(argument, str(raised.exception))
+
+    def test_generic_path_only_with_what_pvc_refuses_beside_it_is_refused(self) -> None:
+        for other in (["--call-satellites"], ["--min-copies", "8,6,6,6,5,4"],
+                      ["--max-str-bundle-len=100"]):
+            with self.subTest(other=other):
+                manifest = self._pop_var_caller_manifest()
+                manifest["caller_args"] = [
+                    word for argument in ("--generic-path-only", *other)
+                    for word in ("--walk-arg", argument)
+                ]
+                with self.assertRaises(InputValidationError) as raised:
+                    validate_manifest(manifest)
+                self.assertEqual(
+                    raised.exception.code, "POP_VAR_CALLER_GENERIC_PATH_ONLY_CONFLICT"
+                )
 
     def test_an_unknown_params_key_is_refused(self) -> None:
         """A misspelt parameters must not leave the run on its defaults."""
@@ -1675,8 +1816,15 @@ class CallerInterfaceTests(unittest.TestCase):
             "CONTAINER_IMAGE_PROVENANCE_UNAVAILABLE",
         )
 
-    def _stub_pvc(self, root: Path, *, subcommands: tuple[str, ...] = PVC_SUBCOMMANDS) -> Path:
-        """A checkout whose target/release/pvc answers --help and --version as pvc does."""
+    def _stub_pvc(
+        self,
+        root: Path,
+        *,
+        subcommands: tuple[str, ...] = PVC_SUBCOMMANDS,
+        stage_help: Path = PVC_HELP_FIXTURES,
+    ) -> Path:
+        """A checkout whose target/release/pvc answers --help, --version and each
+        stage's --help (from ``stage_help``, a help fixture directory) as pvc does."""
         checkout = root / "pop_var_caller"
         binary = checkout / "target" / "release" / "pvc"
         binary.parent.mkdir(parents=True)
@@ -1686,6 +1834,7 @@ class CallerInterfaceTests(unittest.TestCase):
             'case "$1" in\n'
             f'  --help) printf "Usage: pvc <COMMAND>\\n\\nCommands:\\n{commands}\\n" ;;\n'
             '  --version) echo "pvc 0.1.0" ;;\n'
+            f'  *) [[ "${{2:-}}" == --help ]] && cat "{stage_help}/$1.txt" ;;\n'
             "esac\n",
             encoding="utf-8",
         )
@@ -2552,7 +2701,8 @@ class CallerInterfaceTests(unittest.TestCase):
             output_dir = Path(temp_dir)
             intermediate = output_dir / "intermediate"
             (intermediate / "psp").mkdir(parents=True)
-            for name in ("parameters.toml", "call.parameters.toml", "psp/S1.psp"):
+            for name in ("parameters.toml", "pvc_call_parameters.log", "pvc_calls.log",
+                         "psp/S1.psp", "psp/S1.psp.log"):
                 (intermediate / name).write_text(f"{name}\n", encoding="utf-8")
 
             outputs = collect_output_metadata(output_dir, calculate_checksums=False)
@@ -2560,8 +2710,11 @@ class CallerInterfaceTests(unittest.TestCase):
             self.assertTrue(
                 {
                     "intermediate/parameters.toml",
-                    "intermediate/call.parameters.toml",
+                    # pvc's logs: the call's records the parameters it scored with.
+                    "intermediate/pvc_call_parameters.log",
+                    "intermediate/pvc_calls.log",
                     "intermediate/psp/S1.psp",
+                    "intermediate/psp/S1.psp.log",
                 }
                 <= set(outputs)
             )
@@ -2600,6 +2753,63 @@ class CallerInterfaceTests(unittest.TestCase):
 
                 recorded = payload["run_metadata"]["caller_parameters"]
                 self.assertEqual({key: recorded[key] for key in expected}, expected)
+
+    def test_a_pvc_whose_stages_lack_the_options_a_run_hands_them_is_refused(self) -> None:
+        """a87ce7b6 has every subcommand a fitting run runs, but not --log nor the
+        fit's --threads: refused before the walk, naming each stage."""
+        manifest = self._pop_var_caller_manifest()
+        manifest["params"]["parameters"] = "fit"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            checkout = self._stub_pvc(
+                Path(temp_dir),
+                subcommands=("generate-psps", "estimate-parameters", "call-from-psps"),
+                stage_help=A87CE7B6_HELP_FIXTURES,
+            )
+            with patch.dict(os.environ, self._pop_var_caller_environment(checkout)):
+                with self.assertRaises(InputValidationError) as raised:
+                    collect_caller_provenance("pop_var_caller", manifest=manifest)
+
+        self.assertEqual(raised.exception.code, "POP_VAR_CALLER_STAGE_OPTION_UNKNOWN")
+        self.assertEqual(
+            raised.exception.context["unknown"],
+            {"estimate-parameters": ["--log", FIT_THREADS], "call-from-psps": ["--log"]},
+        )
+        self.assertIn("pvc estimate-parameters: --log, --threads", str(raised.exception))
+        self.assertIn("cargo build --release", str(raised.exception))
+
+    def test_pass_through_options_are_checked_against_their_stage_s_help(self) -> None:
+        """What the static checks cannot know -- an option a stage does not have --
+        is refused before the walk too, naming the stage and any replacement."""
+        cases = (
+            # generate-psps keeps its log beside each psp and has no --log.
+            (["--walk-arg", "--log", "--walk-arg", "x.log"], {"generate-psps": ["--log"]}),
+            # A walk option given to the call is refused statically; one the
+            # call never had is refused here.
+            (["--min-site-qual", "0"], {"call-from-psps": ["--min-site-qual"]}),
+        )
+        for caller_args, unknown in cases:
+            with self.subTest(caller_args=caller_args):
+                manifest = self._pop_var_caller_manifest()
+                manifest["caller_args"] = caller_args
+                validate_manifest(manifest)
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    checkout = self._stub_pvc(Path(temp_dir))
+                    with patch.dict(os.environ, self._pop_var_caller_environment(checkout)):
+                        with self.assertRaises(InputValidationError) as raised:
+                            collect_caller_provenance("pop_var_caller", manifest=manifest)
+                self.assertEqual(raised.exception.code, "POP_VAR_CALLER_STAGE_OPTION_UNKNOWN")
+                self.assertEqual(raised.exception.context["unknown"], unknown)
+
+    def test_a_generic_path_only_run_s_stages_are_checked_without_a_catalog(self) -> None:
+        manifest = self._pop_var_caller_manifest()
+        manifest["inputs"].pop("repeat_catalog")
+        manifest["caller_args"] = ["--walk-arg", "--generic-path-only"]
+
+        options = pop_var_caller_stage_options(manifest)
+
+        self.assertEqual(list(options), [("generate-psps",), ("call-from-psps",)])
+        self.assertTrue(all("--catalog" not in stage for stage in options.values()))
+        self.assertIn("--generic-path-only", options[("generate-psps",)])
 
     def test_a_run_with_defaults_does_not_need_estimate_parameters(self) -> None:
         manifest = self._pop_var_caller_manifest()

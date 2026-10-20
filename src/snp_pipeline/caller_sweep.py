@@ -70,6 +70,7 @@ import yaml
 
 from snp_pipeline.errors import InputValidationError, PipelineError
 from snp_pipeline.caller_slots import output_directory_quiet
+from snp_pipeline.caller_interface import reads_repeat_catalog
 
 REQUIRED_COLUMNS = ("caller", "sample_id", "manifest", "output_dir", "log")
 LABEL_COLUMN = "cell"
@@ -371,10 +372,22 @@ def validate_run(run: PlannedRun, project_root: Path) -> None:
         if not _manifest_value(manifest, "params.model_type"):
             fail(f"{run.manifest} names no params.model_type; DeepVariant requires one")
     elif run.caller == "pop_var_caller":
-        if not inputs.get("repeat_catalog"):
+        caller_args = _manifest_value(manifest, "caller_args") or []
+        reads_catalog = True
+        try:
+            reads_catalog = reads_repeat_catalog(run.caller, [str(a) for a in caller_args])
+        except InputValidationError as exc:
+            fail(f"{run.manifest} caller_args: {exc}")
+        # A walk with --generic-path-only reads no catalog, and names none.
+        if reads_catalog and not inputs.get("repeat_catalog"):
             fail(
                 f"{run.manifest} names no repeat_catalog; pop_var_caller requires one (build it "
                 "with: uv run python -m snp_pipeline.repeat_catalog --reference <name>)"
+            )
+        if not reads_catalog and inputs.get("repeat_catalog"):
+            fail(
+                f"{run.manifest} names a repeat_catalog, and its walk is given "
+                "--generic-path-only, which reads none: leave repeat_catalog out"
             )
         # A parameters file is named in params, not inputs: fit and defaults
         # name none.

@@ -208,6 +208,45 @@ def test_a_pop_var_caller_manifest_names_the_reference_s_repeat_catalog(machine)
     assert manifest["inputs"]["repeat_catalog"] == f"{machine.data_root}/ref.repeats.parquet"
 
 
+GENERIC_PATH_ONLY_SETTINGS = {
+    "params": {"parameters": "defaults"},
+    "caller_args": ["--walk-arg", "--generic-path-only"],
+}
+
+
+def test_a_generic_path_only_pop_var_caller_manifest_names_no_catalog(machine) -> None:
+    """Its walk reads none, and a run records only what it read."""
+    manifest = RUNNER.build_manifest(
+        machine=machine,
+        dataset="giab_trio",
+        sample_id="HG003",
+        caller="pop_var_caller",
+        coverage=30,
+        seed=43,
+        force=False,
+        threads=2,
+        settings=GENERIC_PATH_ONLY_SETTINGS,
+        calling_bed=confident_bed(machine, "HG003"),
+    )
+
+    assert "repeat_catalog" not in manifest["inputs"]
+
+
+def test_a_generic_path_only_matrix_needs_no_catalog_built(tmp_path: Path, machine) -> None:
+    (machine.data_root / "ref.repeats.parquet").unlink()
+    config = run_config(
+        tmp_path,
+        samples=["HG003"],
+        callers=["pop_var_caller"],
+        caller_settings={"pop_var_caller": GENERIC_PATH_ONLY_SETTINGS},
+    )
+
+    assert run_main(config, machine) == 0
+    manifests = written_manifests(machine)
+    assert manifests
+    assert all("repeat_catalog" not in manifest["inputs"] for manifest in manifests.values())
+
+
 def test_a_pop_var_caller_matrix_without_its_catalog_is_refused_before_anything_is_written(
     tmp_path: Path, machine, capsys
 ) -> None:

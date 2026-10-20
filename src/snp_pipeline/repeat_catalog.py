@@ -17,14 +17,15 @@ How it is built. ``python -m snp_pipeline.repeat_catalog --reference
 development container and writes, beside the catalog:
 
 * ``<catalog>.build.json``, the build record: the catalog's sha256 and size,
-  the reference it describes, the command, and the pvc binary that built it
-  (sha256, version, the checkout's commit and dirtiness). A rebuild is never
+  the reference it describes, the command, the pvc binary that built it
+  (sha256, version, the checkout's commit and dirtiness) and the log pvc wrote
+  beside the catalog, ``<catalog>.log`` (its path and sha256). A rebuild is never
   silent: an existing catalog with a matching record, for the same reference
   FASTA, is reused, and one without is refused unless ``--force`` (which also
   replaces a record that cannot be read).
 * the reference view, when the catalog is not beside the FASTA:
   ``<catalog without .repeats.parquet>`` and its ``.fai``, symbolic links to the
-  FASTA and its index. ``pvc type-regions`` takes no ``--catalog``; it reads the
+  FASTA and its index. ``pvc dev type-regions`` takes no ``--catalog``; it reads the
   catalog beside the reference it is given, so it is given the view.
 
 A study's sources are read-only: a catalog (and its view) is never built under
@@ -37,9 +38,9 @@ Adopting. A catalog built elsewhere -- by hand with ``pvc repeat-catalog``, say
   reference's contigs in order with their lengths and per-contig MD5s (the SAM
   ``M5``, over the uppercased bases), and the toolkit compares those with the
   FASTA's own, read whole. This is the digest check pvc makes when a subcommand
-  reads the FASTA; ``pvc type-regions`` reads only the ``.fai``, which carries
+  reads the FASTA; ``pvc dev type-regions`` reads only the ``.fai``, which carries
   no digests, so it cannot make it;
-* ``pvc type-regions``, run over one base through the reference view, opens the
+* ``pvc dev type-regions``, run over one base through the reference view, opens the
   catalog: it refuses a file written by another pvc build or in another layout,
   and a contig table (names, order, lengths) other than the ``.fai``'s.
 
@@ -72,8 +73,13 @@ from snp_pipeline.project_config import REPEAT_CATALOG_SUFFIX, sibling_repeat_ca
 CATALOG_SUFFIX = REPEAT_CATALOG_SUFFIX
 BUILD_RECORD_SUFFIX = ".build.json"
 # v1, with origin: built (pvc repeat-catalog run by the toolkit) or adopted
-# (built elsewhere, verified by pvc type-regions; its builder unknown).
+# (built elsewhere, verified by pvc dev type-regions; its builder unknown). A
+# built record names pvc's log too (log: path and sha256, as of 04077a95); a
+# reader takes a record without it, which an earlier build wrote.
 BUILD_RECORD_SCHEMA_VERSION = "pvc-repeat-catalog-build-v1"
+# pvc repeat-catalog's log, beside the catalog (its --log default as of
+# pop_var_caller 04077a95). pvc refuses to write over one without --force.
+CATALOG_LOG_SUFFIX = ".log"
 ORIGIN_BUILT = "built"
 ORIGIN_ADOPTED = "adopted"
 CONTAINER_WORKSPACE = "/workspace"
@@ -85,7 +91,7 @@ ADOPT_VERIFY_TIMEOUT_SECONDS = 3600
 ADOPT_VERIFICATION = (
     "the catalog header's contigs (names, order, lengths, per-contig MD5 over the "
     "uppercased bases, as SAM M5) and reference MD5 compared by the toolkit with the "
-    "FASTA's own, read whole; then pvc type-regions over one base through the reference "
+    "FASTA's own, read whole; then pvc dev type-regions over one base through the reference "
     "view, which opens the catalog only if this pvc build wrote it and its contig table "
     "matches the reference's .fai (type-regions reads the .fai only, so it checks no "
     "digest itself)"
@@ -99,6 +105,11 @@ CATALOG_HEADER_KEY = b"ng_repeat_catalog"
 def catalog_path(fasta: Path, declared: Path | None) -> Path:
     """The catalog a reference's runs read: the declared one, else pvc's default."""
     return Path(declared) if declared is not None else sibling_repeat_catalog(fasta)
+
+
+def catalog_log_path(catalog: Path) -> Path:
+    """Where pvc repeat-catalog writes its log: beside the catalog."""
+    return Path(f"{catalog}{CATALOG_LOG_SUFFIX}")
 
 
 def build_record_path(catalog: Path) -> Path:
@@ -128,7 +139,7 @@ def require_catalog(catalog: Path, *, reference_name: str | None = None) -> Path
 
 
 def reference_view_path(catalog: Path, fasta: Path) -> Path:
-    """The reference ``pvc type-regions`` is given so that it finds ``catalog``.
+    """The reference ``pvc dev type-regions`` is given so that it finds ``catalog``.
 
     type-regions reads ``<reference>.repeats.parquet`` and has no --catalog.
     The FASTA itself when the catalog sits beside it; otherwise the catalog's
@@ -164,7 +175,7 @@ def require_reference_view(
     if problems:
         raise InputValidationError(
             f"The repeat catalog {catalog} has no reference view beside it: "
-            f"{'; '.join(problems)}. pvc type-regions reads the catalog beside the reference "
+            f"{'; '.join(problems)}. pvc dev type-regions reads the catalog beside the reference "
             f"it is given, so it is given <catalog without {CATALOG_SUFFIX}>, a link to the "
             f"FASTA, with its .fai. The toolkit's build makes both. {_build_hint(reference_name)}",
             code="REPEAT_CATALOG_REFERENCE_VIEW_INVALID",
@@ -431,6 +442,12 @@ def build_catalog(
     )
     command = pvc_command(arguments, environ=environ)
     Path(catalog).parent.mkdir(parents=True, exist_ok=True)
+    log = catalog_log_path(catalog)
+    if not force:
+        # The catalog is absent here (an existing one was reused or refused
+        # above), so a log beside it is a failed or removed build's: pvc would
+        # refuse to write over it without --force. --force replaces it.
+        log.unlink(missing_ok=True)
     started = time.monotonic()
     output = dev_container.run_podman(
         command, what="build the repeat catalog with pvc repeat-catalog", timeout=BUILD_TIMEOUT_SECONDS
@@ -449,6 +466,10 @@ def build_catalog(
         "sha256": sha256_of(catalog),
         "size_bytes": Path(catalog).stat().st_size,
         "reference_view": None if view is None else str(view),
+        # pvc's own log of the build; null if it wrote none.
+        "log": (
+            {"path": str(log), "sha256": sha256_of(log)} if log.is_file() else None
+        ),
         "threads": threads,
         "command": [*arguments],
         "executed_command": command,
@@ -545,10 +566,10 @@ def require_catalog_of_reference(catalog: Path, *, fasta: Path) -> dict[str, obj
 
 
 def verification_command(*, view: Path, regions: Path, output: Path, workspace: Path) -> list[str]:
-    """``pvc type-regions`` over ``regions`` through the view: it opens the view's catalog
+    """``pvc dev type-regions`` over ``regions`` through the view: it opens the view's catalog
     against the reference's digests, or refuses."""
     return [
-        TYPE_REGIONS_SUBCOMMAND,
+        *TYPE_REGIONS_SUBCOMMAND,
         "--reference",
         container_path(view, workspace),
         "--regions",
@@ -584,7 +605,7 @@ def adopt_catalog(
     """Record a catalog built elsewhere, once it is verified; never rebuild it.
 
     Verified twice: its header's contigs and digests against the FASTA's own
-    (``require_catalog_of_reference``), then by pvc type-regions opening it
+    (``require_catalog_of_reference``), then by pvc dev type-regions opening it
     through the reference view (this build wrote it; its contig table is the
     ``.fai``'s).
 
@@ -623,7 +644,7 @@ def adopt_catalog(
         f"{fasta}.fai"
     ).is_file():
         raise InputValidationError(
-            f"{catalog} sits beside the FASTA, so pvc type-regions is handed {fasta} and reads "
+            f"{catalog} sits beside the FASTA, so pvc dev type-regions is handed {fasta} and reads "
             f"{fasta}.fai, which does not exist (it would write one). Index the FASTA where it "
             "is, or keep the catalog away from it.",
             code="REPEAT_CATALOG_REFERENCE_MISSING",
@@ -647,7 +668,7 @@ def adopt_catalog(
         try:
             dev_container.run_podman(
                 command,
-                what=f"verify {catalog} with pvc type-regions",
+                what=f"verify {catalog} with pvc dev type-regions",
                 timeout=ADOPT_VERIFY_TIMEOUT_SECONDS,
             )
         except InputValidationError as exc:
@@ -725,7 +746,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--adopt",
         action="store_true",
         help="Do not build: verify the existing catalog (its header's contig digests against "
-        "the FASTA's, then pvc type-regions through the reference view) and record it as "
+        "the FASTA's, then pvc dev type-regions through the reference view) and record it as "
         "adopted, with its reference view. The catalog itself is not touched.",
     )
     args = parser.parse_args(argv)
@@ -753,12 +774,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if record["reused"]:
         state = "reused"
     elif record.get("origin") == ORIGIN_ADOPTED:
-        state = "adopted, its digests and pvc type-regions verified"
+        state = "adopted, its digests and pvc dev type-regions verified"
     else:
         state = f"built in {record['duration_seconds']} s"
     print(f"{catalog}: {state}; sha256 {record['sha256']}")
     if record.get("reference_view"):
-        print(f"reference view for pvc type-regions: {record['reference_view']}")
+        print(f"reference view for pvc dev type-regions: {record['reference_view']}")
     return 0
 
 

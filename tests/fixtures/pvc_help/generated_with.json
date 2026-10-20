@@ -1,8 +1,8 @@
 {
-  "what": "pvc <subcommand> --help (root.txt: pvc --help), stdout, with COLUMNS and LINES unset and stdout not a terminal",
-  "command": "env -u COLUMNS -u LINES <pvc> [<subcommand>] --help > <subcommand or root>.txt",
+  "what": "pvc <subcommand...> --help (root.txt: pvc --help; a subcommand under a parent joins its words with '-', as dev-type-regions.txt: pvc dev type-regions --help), stdout, with COLUMNS and LINES unset and stdout not a terminal",
+  "command": "env -u COLUMNS -u LINES <pvc> [<subcommand...>] --help > <subcommand words joined with '-', or root>.txt",
   "pvc_version": "pvc 0.1.0",
-  "pvc_sha256": "b4febe6bb44ce96fd847d33ac222c0b418259d2381d8d7c0c38da5c5971b32db",
-  "pop_var_caller_commit": "a87ce7b6ce1362ac9c45663f86cc15f922a6bace",
-  "captured": "2026-10-11"
+  "pvc_sha256": "a6c74dd6b0596c8570d1ea8e38e1024af21f162c0260eee88b38bd6e56f0ee4b",
+  "pop_var_caller_commit": "04077a95c46fdec272f18c3929cf4b3fa8e2eb4d",
+  "captured": "2026-10-18"
 }

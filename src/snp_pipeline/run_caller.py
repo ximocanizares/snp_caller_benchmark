@@ -26,6 +26,7 @@ from snp_pipeline.caller_interface import (
     caller_input_files,
     ensure_output_bundle,
     pop_var_caller_parameters,
+    pop_var_caller_stage_options,
     validate_manifest,
     write_exit_status,
 )
@@ -49,6 +50,10 @@ from snp_pipeline.errors import (
     PipelineError,
 )
 from snp_pipeline.pop_var_caller_cli import (
+    CALL_LOG_NAME,
+    FIT_LOG_NAME,
+    WALK_LOG_SUFFIX,
+    SubcommandPath,
     binary_in_checkout,
     measure_binary,
     require_pinned_binary,
@@ -78,6 +83,9 @@ SHA256_NAMED_INPUTS = frozenset({"repeat_catalog", "parameters_file"})
 # where a fit writes the parameters the call scores with.
 POP_VAR_CALLER_STAGE_TIMINGS = Path("intermediate") / "stage_timings.tsv"
 POP_VAR_CALLER_FITTED_PARAMETERS = Path("intermediate") / "parameters.toml"
+# The logs run_pop_var_caller.sh run-pipeline has the fit and the call keep in
+# intermediate/.
+POP_VAR_CALLER_STAGE_LOGS = (FIT_LOG_NAME, CALL_LOG_NAME)
 
 
 def _utc_now_iso() -> str:
@@ -225,7 +233,11 @@ def collect_output_metadata(
     ]
     paths.extend(sorted((output_dir / "intermediate" / "psp").glob("*.psp")))
     paths.append(output_dir / "intermediate" / "parameters.toml")
-    paths.append(output_dir / "intermediate" / "call.parameters.toml")
+    # pvc's own logs (pop_var_caller 04077a95): the walk's beside each psp, the
+    # fit's, and the call's, which records the parameters the call scored with
+    # (pvc no longer writes them beside the VCF).
+    paths.extend(sorted((output_dir / "intermediate" / "psp").glob(f"*.psp{WALK_LOG_SUFFIX}")))
+    paths.extend(output_dir / "intermediate" / name for name in POP_VAR_CALLER_STAGE_LOGS)
     for path in paths:
         if not path.is_file():
             continue
@@ -310,7 +322,9 @@ def collect_caller_provenance(caller: str, *, manifest: dict | None = None) -> d
     """Return mandatory caller version and immutable container identity.
 
     For pop_var_caller, ``manifest`` says whether the run fits its parameters,
-    and so whether the binary must have estimate-parameters.
+    and so whether the binary must have estimate-parameters, and which options
+    each stage will be handed, which the binary's help of that stage must
+    document.
     """
     if caller == "deepvariant":
         return {
@@ -325,7 +339,12 @@ def collect_caller_provenance(caller: str, *, manifest: dict | None = None) -> d
             == POP_VAR_CALLER_PARAMETERS_FIT
         )
         return {
-            **_pop_var_caller_provenance(workflow=run_workflow(fits=fits)),
+            **_pop_var_caller_provenance(
+                workflow=run_workflow(fits=fits),
+                stage_options=(
+                    None if manifest is None else pop_var_caller_stage_options(manifest)
+                ),
+            ),
             **_development_container_provenance(),
         }
 
@@ -335,13 +354,15 @@ def collect_caller_provenance(caller: str, *, manifest: dict | None = None) -> d
     }
 
 
-def _pop_var_caller_provenance(*, workflow: str) -> dict[str, object]:
+def _pop_var_caller_provenance(
+    *, workflow: str, stage_options: dict[SubcommandPath, list[str]] | None = None
+) -> dict[str, object]:
     """The checkout's commit and dirtiness, and the pvc binary built in it.
 
     run_caller.sh reads the commit and the dirtiness where git can, on the
     host, and hands them in; the binary is measured here, where it runs: it
-    must exist and have the subcommands ``workflow`` runs, and is named by its
-    sha256. Started without run_caller.sh, nothing hands in the dirtiness, and
+    must exist, have the subcommands ``workflow`` runs, and document every
+    option in ``stage_options`` for its stage, and is named by its sha256. Started without run_caller.sh, nothing hands in the dirtiness, and
     ``caller_tree_dirty`` is recorded as unknown (null) rather than left out.
     """
     checkout = os.environ.get("SNP_PIPELINE_POP_VAR_CALLER_REPO_DIR", DEFAULT_POP_VAR_CALLER_REPO_DIR)
@@ -371,6 +392,7 @@ def _pop_var_caller_provenance(*, workflow: str) -> dict[str, object]:
         run=run_here,
         workflow=workflow,
         checkout=checkout,
+        stage_options=stage_options,
     )
     return {**provenance, **measured.to_metadata()}
 

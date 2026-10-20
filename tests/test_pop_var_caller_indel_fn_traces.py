@@ -267,7 +267,7 @@ class StubRunner:
             self.rerun_vcfs.add(argv[argv.index("--output") + 1])
             self.files[argv[-1]] = fx.explain_text(_explain_rows(), version=self.explain_version)
             return self.report
-        if argv[1] == "inspect-psp":
+        if argv[1:3] == ["dev", "inspect-psp"]:
             self.files[argv[argv.index("--output") + 1]] = fx.inspect_text(
                 fx.psp_everywhere(), version=self.inspect_version, sample=self.psp_sample
             )
@@ -713,15 +713,17 @@ def test_a_loci_directory_outside_the_data_root_is_refused_before_the_container(
 
 
 class _HelpRunner:
-    """A container whose pop_var_caller answers --help with ``text``."""
+    """A container whose pop_var_caller answers --help with ``text``, and dev --help
+    with ``dev``."""
 
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, dev: str = "") -> None:
         self.text = text
+        self.dev = dev
         self.calls: list[list[str]] = []
 
     def run(self, argv, *, what: str) -> str:  # noqa: ARG002 - the runner's signature
         self.calls.append(list(argv))
-        return self.text
+        return self.dev if list(argv[1:]) == ["dev", "--help"] else self.text
 
 
 def test_the_trace_is_parked_until_it_re_runs_what_a_pvc_run_ran() -> None:
@@ -738,6 +740,7 @@ def test_the_trace_is_parked_until_it_re_runs_what_a_pvc_run_ran() -> None:
 
     assert raised.value.code == "TRACE_PARKED"
     assert "--explain-loci" in str(raised.value)
+    assert "dev inspect-psp" in str(raised.value)
     assert runner.calls == []
     assert read == []
 
@@ -754,12 +757,13 @@ def test_a_caller_without_call_from_psps_and_inspect_psp_is_refused() -> None:
 
     assert runner.calls == [[jt.CONTAINER_BINARY, "--help"]]
     assert raised.value.code == "TRACE_CALLER_CLI_UNSUPPORTED"
-    assert "call-from-psps, inspect-psp" in str(raised.value)
+    assert "call-from-psps, dev inspect-psp" in str(raised.value)
 
 
 def test_a_caller_with_both_subcommands_is_traced() -> None:
     runner = _HelpRunner(
-        "Commands:\n  generate-psps   Walk\n  call-from-psps  Call\n  inspect-psp     Read\n"
+        "Commands:\n  generate-psps   Walk\n  call-from-psps  Call\n  dev             Tools\n",
+        dev="Commands:\n  inspect-psp   Read\n  type-regions  Type\n",
     )
 
     jt.require_trace_subcommands(runner)

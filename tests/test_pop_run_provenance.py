@@ -27,6 +27,7 @@ from typing import Any, Callable
 import pytest
 
 from conftest import (
+    A87CE7B6_STAGE_HELP,
     FAKE_COMMIT,
     FAKE_GLNEXUS_RELEASE,
     FAKE_IMAGE,
@@ -274,6 +275,11 @@ def test_a_deepvariant_run_whose_image_cannot_be_named_calls_nothing(
     [
         (lambda podman: podman.binary.unlink(), "POP_VAR_CALLER_BINARY_MISSING"),
         (lambda podman: setattr(podman, "pvc_help", OLD_CLI_HELP), "POP_VAR_CALLER_CLI_OUTDATED"),
+        # a87ce7b6: every subcommand, but the call has no --log.
+        (
+            lambda podman: setattr(podman, "pvc_stage_help", dict(A87CE7B6_STAGE_HELP)),
+            "POP_VAR_CALLER_STAGE_OPTION_UNKNOWN",
+        ),
     ],
 )
 def test_a_pop_var_caller_run_without_a_current_pvc_calls_nothing(

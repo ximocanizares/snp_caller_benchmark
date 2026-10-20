@@ -1,58 +1,66 @@
-Scan a reference for tandem repeats once and write the catalog beside it, so that every later run reads the file instead of re-scanning the genome (doc/devel/ng/spec/repeat_catalog.md)
+Build the reference's repeat catalogue, once per reference.
+
+Scans the reference for tandem repeats and writes the catalogue beside it, as `<reference>.repeats.parquet`. Every other command reads it from there.
 
 Usage: pvc repeat-catalog [OPTIONS] --reference <REFERENCE>
 
 Options:
       --reference <REFERENCE>
-          Reference FASTA. Read from byte zero — the digests and the scan come from the same pass
+          The reference FASTA to scan
 
       --output <OUTPUT>
-          Where to write the catalog. Defaults to `<reference>.repeats.parquet`
+          Where to write the catalogue. Defaults to `<reference>.repeats.parquet`, where every other command looks for it
 
       --threads <THREADS>
-          How many contigs to scan at once. The file is byte-identical at every value.
+          How many contigs to scan at once. The catalogue is the same at any number.
           
-          **It buys speed with memory, and a whole contig is the unit.** Each thread holds the contig it is scanning, so the peak is set by the largest contigs in flight rather than by the genome: six threads on GRCh38 in a 16 GB container is killed by the kernel, while the default of one builds the same catalog in 103 seconds. Raise it on a machine with room, and expect the first few chromosomes to be the expensive ones.
+          Each thread holds a whole contig in memory, so memory grows with the largest contigs scanned together: six threads on the human genome need more than 16 GB, while one builds its catalogue in under two minutes. Raise it on a machine with memory to spare.
           
           [default: 1]
 
       --force
-          Overwrite an existing catalog.
+          Replace a catalogue, and its log, that are already there.
           
-          Without it an existing file is left alone: a run reading a catalog while another rebuilds it in place fails with no error message, so replacing one is said out loud.
+          Without it, an existing catalogue is left alone: a run reading a catalogue while another rebuilds it fails without a clear message.
 
-      --min-period <MIN_PERIOD>
-          Smallest motif length scanned, in bases
-          
-          [default: 1]
+      --log <LOG>
+          Where to write the run's log. Defaults to `<catalogue>.log` beside the catalogue
 
-      --max-period <MAX_PERIOD>
-          Largest motif length scanned, in bases
-          
-          [default: 6]
-
-      --min-copies <MIN_COPIES>
-          The fewest motif copies a tract needs to be written down, one per period 1..=6.
-          
-          Measured on the span the scanner reports, as classification's own pre-screen measures it. Below every floor a caller routes on, so a caller can move its floor by filtering this file rather than re-scanning the genome.
-          
-          [default: 5,5,4,4,4,3]
-
-      --min-flank-bp <MIN_FLANK_BP>
-          Sequence required on each side of a tract, to the contig's own end, in bases. A tract with less than this beside it cannot be anchored by a read
-          
-          [default: 15]
+      --quiet
+          Print only warnings and errors. The run's log, where a subcommand keeps one, is complete either way
 
   -h, --help
           Print help (see a summary with '-h')
 
-Scoring:
+Advanced:
+      --min-period <MIN_PERIOD>
+          The shortest repeat unit scanned, in bases
+          
+          [default: 1]
+
+      --max-period <MAX_PERIOD>
+          The longest repeat unit scanned, in bases
+          
+          [default: 6]
+
+      --min-copies <MIN_COPIES>
+          The fewest repeat-unit copies a repeat needs to be written down: six comma-separated numbers, for repeat units of 1 to 6 bases.
+          
+          Deliberately below the calling commands' own `--min-copies`, so those can choose among the catalogue's repeats without scanning the genome again.
+          
+          [default: 5,5,4,4,4,3]
+
+      --min-flank-bp <MIN_FLANK_BP>
+          The sequence needed on each side of a repeat, in bases. A repeat with less beside it before the contig's end cannot be anchored by a read and is not written down
+          
+          [default: 15]
+
       --match-reward <MATCH_REWARD>
-          Score added when two bases one period apart agree
+          The scan's score for two bases one repeat unit apart that agree
           
           [default: 2]
 
       --mismatch-penalty <MISMATCH_PENALTY>
-          Score subtracted when they disagree
+          The scan's penalty for two bases one repeat unit apart that disagree
           
           [default: 7]

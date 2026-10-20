@@ -4,7 +4,7 @@ Most fixtures here are synthetic and written by the test: the conversion is pure
 text in, text out, and the parts that touch a file (the reference digests, the
 reference view beside the repeat catalog) are exercised on files of a few
 bytes. One is not: tests/fixtures/pvc_type_regions/ holds what the real
-``pvc type-regions`` wrote over a tiny synthetic reference (its generate.py
+``pvc dev type-regions`` wrote over a tiny synthetic reference (its generate.py
 says how, and with which binary), parsed and checked here by the real code.
 The tests that run pvc itself skip when there is none (set
 SNP_PIPELINE_TEST_PVC to a pvc binary, or put one on PATH).
@@ -35,6 +35,7 @@ THRESHOLDS = {
     "min_period": 1,
     "max_period": 6,
     "max_str_len": 100,
+    "max_str_bundle_len": 100,
     "flank_bp": 15,
     "min_purity": 0.8,
     "min_score": 0,
@@ -44,16 +45,17 @@ THRESHOLDS = {
     "scan_min_copies": 2,
 }
 
-# What `pvc type-regions` writes (src/cli/typed_regions.rs write_header): the
+# What `pvc dev type-regions` writes (src/cli/typed_regions.rs write_header): the
 # tool, its version, the reference it was given, then every knob. The fixture
 # test below checks it against the real binary's header.
 HEADER = """\
-## tool: pvc type-regions
+## tool: pvc dev type-regions
 ## version: 0.1.0
 ## reference: data/ref/ref.fa
 ## min_period: 1
 ## max_period: 6
 ## max_str_len: 100
+## max_str_bundle_len: 100
 ## flank_bp: 15
 ## min_purity: 0.8
 ## min_score: 0
@@ -245,8 +247,9 @@ def test_type_regions_is_given_every_threshold_explicitly() -> None:
         thresholds=THRESHOLDS,
     )
 
-    assert command[:8] == [
+    assert command[:9] == [
         PVC_BINARY,
+        "dev",
         "type-regions",
         "--reference",
         "data/catalogs/ref.fa",
@@ -255,11 +258,12 @@ def test_type_regions_is_given_every_threshold_explicitly() -> None:
         "--output",
         "data/loci/sampleA/sampleA.typed_regions.tsv",
     ]
-    flags = dict(zip(command[8::2], command[9::2], strict=True))
+    flags = dict(zip(command[9::2], command[10::2], strict=True))
     assert flags == {
         "--min-period": "1",
         "--max-period": "6",
         "--max-str-len": "100",
+        "--max-str-bundle-len": "100",
         "--flank-bp": "15",
         "--min-purity": "0.8",
         "--min-score": "0",
@@ -273,7 +277,7 @@ def test_type_regions_is_given_every_threshold_explicitly() -> None:
 def test_type_regions_is_never_told_to_trust_the_reference_index() -> None:
     """--trust-reference-index skips proving the FASTA matches its .fai, and
     the tool's own help says not to use it for output anyone will believe.
-    Nor is it handed a catalog or a window: pvc type-regions has neither
+    Nor is it handed a catalog or a window: pvc dev type-regions has neither
     option, and reads the catalog beside the reference it is given."""
     command = loci.build_type_regions_command(
         binary=PVC_BINARY,
@@ -338,18 +342,24 @@ def test_a_file_whose_header_echoes_a_window_is_refused() -> None:
 def test_a_type_regions_header_is_accepted_whatever_the_binary_is_called(tool: str) -> None:
     """The binary is identified by its pinned sha256, not its file name: a
     versioned copy may write its own name into the header."""
-    header = HEADER.replace("pvc type-regions", f"{tool} type-regions")
+    header = HEADER.replace("pvc dev type-regions", f"{tool} dev type-regions")
     table = loci.parse_typed_regions(typed_regions_text(header=header), source="fixture.tsv")
 
-    assert loci.verify_typed_regions_tool(table) == f"{tool} type-regions"
+    assert loci.verify_typed_regions_tool(table) == f"{tool} dev type-regions"
 
 
 @pytest.mark.parametrize(
     "tool_line",
-    ["## tool: ssr-catalog\n", "## tool: pvc type-regions-v2\n", ""],
+    [
+        "## tool: ssr-catalog\n",
+        "## tool: pvc dev type-regions-v2\n",
+        # What type-regions wrote before it moved under `pvc dev` (a87ce7b6).
+        "## tool: pvc type-regions\n",
+        "",
+    ],
 )
 def test_a_file_another_tool_wrote_is_refused(tool_line: str) -> None:
-    header = HEADER.replace("## tool: pvc type-regions\n", tool_line)
+    header = HEADER.replace("## tool: pvc dev type-regions\n", tool_line)
     table = loci.parse_typed_regions(typed_regions_text(header=header), source="fixture.tsv")
 
     with pytest.raises(InputValidationError) as raised:
@@ -380,6 +390,7 @@ OTHER_HEADER_VALUES = {
     "min_period": "2",
     "max_period": "5",
     "max_str_len": "90",
+    "max_str_bundle_len": "0",
     "flank_bp": "10",
     "min_purity": "0.9",
     "min_score": "1",
@@ -572,8 +583,8 @@ def test_the_loci_manifest_records_counts_exclusions_command_and_thresholds() ->
         selection=selection,
         table=table,
         thresholds=THRESHOLDS,
-        type_regions_command=["pvc", "type-regions"],
-        executed_command=["podman", "exec", "dev", "pvc", "type-regions"],
+        type_regions_command=["pvc", "dev", "type-regions"],
+        executed_command=["podman", "exec", "dev", "pvc", "dev", "type-regions"],
         type_regions_summary={"counts": {"ssr_loci": 3}, "rejected_bp": {}},
         repeat_catalog=CATALOG_RECORD,
         loci_regions={"sample_field": "confident_bed"},
@@ -584,7 +595,7 @@ def test_the_loci_manifest_records_counts_exclusions_command_and_thresholds() ->
         reference_check={"loci_checked": 3},
     )
 
-    assert manifest["schema_version"] == loci.LOCI_SCHEMA_VERSION == "hipstr-loci-v4"
+    assert manifest["schema_version"] == loci.LOCI_SCHEMA_VERSION == "hipstr-loci-v5"
     assert manifest["sample_id"] == "HG002"
     assert manifest["kept"] == {
         "kind": "ssr_locus",
@@ -594,12 +605,12 @@ def test_the_loci_manifest_records_counts_exclusions_command_and_thresholds() ->
     }
     assert manifest["excluded"]["ssr_bundle"]["reason"] == loci.EXCLUSION_REASONS["ssr_bundle"]
     assert manifest["rows_by_kind"]["generic"] == 2
-    assert manifest["type_regions"]["command"] == ["pvc", "type-regions"]
+    assert manifest["type_regions"]["command"] == ["pvc", "dev", "type-regions"]
     assert manifest["type_regions"]["executed_command"][0] == "podman"
     assert manifest["type_regions"]["thresholds"] == THRESHOLDS
     assert manifest["type_regions"]["header"]["flank_bp"] == "15"
-    assert manifest["type_regions"]["header"]["tool"] == "pvc type-regions"
-    assert manifest["type_regions"]["tool"] == "pvc type-regions"
+    assert manifest["type_regions"]["header"]["tool"] == "pvc dev type-regions"
+    assert manifest["type_regions"]["tool"] == "pvc dev type-regions"
     # pvc has no window; what decides detection is the catalog, recorded whole.
     assert "window_bp" not in manifest["type_regions"]
     assert "catalog" in manifest["type_regions"]["scan_thresholds"]
@@ -678,6 +689,7 @@ def test_the_build_plan_takes_every_path_from_the_machine_configuration(
     # is handed the reference view, beside which the catalog is, not the FASTA.
     assert list(hg002.command) == [
         "/opt/pop_var_caller/target/release/pvc",
+        "dev",
         "type-regions",
         "--reference",
         "data/ref",
@@ -710,7 +722,7 @@ def test_a_catalog_beside_the_fasta_is_read_through_the_fasta_itself(
 
     assert plan.repeat_catalog == Path(f"{reference.fasta}.repeats.parquet")
     assert plan.reference_view == reference.fasta
-    assert plan.samples[0].command[2:4] == ("--reference", "src/ref.fa")
+    assert plan.samples[0].command[3:5] == ("--reference", "src/ref.fa")
 
 
 def test_a_reference_without_its_catalog_is_refused(machine, tmp_path: Path) -> None:
@@ -756,7 +768,7 @@ def test_the_loci_regions_may_be_one_interval_for_every_sample(machine, tmp_path
     assert {sample.regions_bed for sample in plan.samples} == {
         machine.interval("fixture_regions")
     }
-    assert plan.samples[0].command[5] == "data/intervals/fixture.bed"
+    assert plan.samples[0].command[6] == "data/intervals/fixture.bed"
 
 
 def test_a_path_outside_the_container_workspace_is_refused(machine, tmp_path: Path) -> None:
@@ -830,12 +842,19 @@ def test_a_fai_declared_away_from_the_fasta_is_read_through_the_view(
 
 
 @pytest.mark.parametrize(
-    "schema_version", ["hipstr-ssr-genotyping-config-v2", "hipstr-ssr-genotyping-config-v3"]
+    "schema_version",
+    [
+        "hipstr-ssr-genotyping-config-v2",
+        "hipstr-ssr-genotyping-config-v3",
+        # pvc type-regions before 04077a95, which had no bundle cap.
+        "hipstr-ssr-genotyping-config-v4",
+    ],
 )
 def test_an_older_run_config_cannot_build_loci(machine, tmp_path: Path, schema_version) -> None:
-    """v2 and v3 configs still load, for the HipSTR runs over loci built
+    """v2, v3 and v4 configs still load, for the HipSTR runs over loci built
     before, but they describe other builds: what refuses them is their
-    version, not one missing key, so one given a catalog pin is refused too."""
+    version, not one missing key, so one given a catalog pin (and every
+    current threshold) is refused too."""
     import dataclasses
 
     config = dataclasses.replace(study_config(tmp_path), schema_version=schema_version)
@@ -847,8 +866,9 @@ def test_an_older_run_config_cannot_build_loci(machine, tmp_path: Path, schema_v
         loci.plan_loci_build(config, machine, workspace=tmp_path)
 
     assert raised.value.code == "HIPSTR_LOCI_CONFIG_OUTDATED"
-    assert "hipstr-ssr-genotyping-config-v4" in str(raised.value)
+    assert "needs hipstr-ssr-genotyping-config-v5" in str(raised.value)
     assert "loci.repeat_catalog_sha256" in str(raised.value)
+    assert "max_str_bundle_len" in str(raised.value)
 
 
 def test_a_fasta_symlink_whose_fai_sits_only_beside_its_target_is_refused(
@@ -1291,7 +1311,7 @@ if args[:1] == ["exec"]:
         print(hashlib.sha256(binary.read_bytes()).hexdigest() + "  " + command[1])
         sys.exit(0)
     if behaviour.get("execute"):
-        if command[1] == "type-regions":
+        if command[1:3] == ["dev", "type-regions"]:
             Path(behaviour["arguments_file"]).write_text(json.dumps(command))
         sys.exit(subprocess.run([str(host_path(command[0])), *command[1:]]).returncode)
     if command[1:] == ["--version"]:
@@ -1300,7 +1320,10 @@ if args[:1] == ["exec"]:
     if command[1:] == ["--help"]:
         print(behaviour.get("help", PVC_HELP))
         sys.exit(0)
-    if command[1] == "type-regions":
+    if command[1:] == ["dev", "--help"]:
+        print(behaviour.get("dev_help", PVC_DEV_HELP))
+        sys.exit(0)
+    if command[1:3] == ["dev", "type-regions"]:
         Path(behaviour["arguments_file"]).write_text(json.dumps(command))
         reference = command[command.index("--reference") + 1]
         for needed in (reference + ".repeats.parquet", reference + ".fai"):
@@ -1322,21 +1345,30 @@ if args[:1] == ["exec"]:
 sys.exit(2)
 '''
 
-# What `pvc --help` lists (pop_var_caller a87ce7b6).
+# What `pvc --help` and `pvc dev --help` list (pop_var_caller 04077a95).
 PVC_HELP = (
-    "Top-level CLI for the `pvc` binary\n\n"
-    "Usage: pvc <COMMAND>\n\nCommands:\n"
-    "  type-regions            Run step 3's walk over a reference and write the typed-region "
-    "partition to a file\n"
-    "  repeat-catalog          Scan a reference for tandem repeats once\n"
-    "  call-from-alignments    Call a cohort of alignment files and write a VCF\n"
-    "  generate-psps           Walk each sample's alignment files once\n"
-    "  estimate-parameters     Fit a cohort's parameters from its psps\n"
-    "  call-from-psps          Call a cohort of stored psps and write a VCF\n"
-    "  help                    Print this message or the help of the given subcommand(s)\n\n"
+    "Call SNPs, indels and short tandem repeats.\n\n"
+    "Usage: pvc [OPTIONS] <COMMAND>\n\nCommands:\n"
+    "  repeat-catalog        Build the reference's repeat catalogue, once per reference\n"
+    "  call-from-alignments  Call samples from their BAM/CRAM files and write a VCF\n"
+    "  generate-psps         Store each sample's evidence as a psp file\n"
+    "  estimate-parameters   Fit the model's parameters from psp files\n"
+    "  call-from-psps        Call samples from their psp files and write a VCF\n"
+    "  dev                   Tools for developing and debugging the caller\n"
+    "  help                  Print this message or the help of the given subcommand(s)\n\n"
     "Options:\n  -h, --help     Print help\n  -V, --version  Print version\n"
 )
-LOCI_FAKE_ENGINE = LOCI_FAKE_ENGINE.replace("PVC_HELP", repr(PVC_HELP))
+PVC_DEV_HELP = (
+    "Tools for developing and debugging the caller\n\n"
+    "Usage: pvc dev [OPTIONS] <COMMAND>\n\nCommands:\n"
+    "  inspect-psp             What one psp stored over a BED, as a table\n"
+    "  type-regions            How the reference is divided into repeat ground, as a table\n"
+    "  help                    Print this message or the help of the given subcommand(s)\n\n"
+    "Options:\n  -h, --help  Print help\n"
+)
+LOCI_FAKE_ENGINE = LOCI_FAKE_ENGINE.replace("PVC_DEV_HELP", repr(PVC_DEV_HELP)).replace(
+    "PVC_HELP", repr(PVC_HELP)
+)
 
 FAKE_BINARY = b"\x7fELF fake"
 FAKE_CATALOG = b"PAR1 a fake repeat catalog"
@@ -1596,7 +1628,7 @@ def test_the_build_records_the_binary_the_catalog_and_the_reference_it_typed(
     assert run_loci_main(project) == 0
 
     manifest = read_loci_manifest(project)
-    assert manifest["schema_version"] == "hipstr-loci-v4"
+    assert manifest["schema_version"] == "hipstr-loci-v5"
 
     binary_sha256 = hashlib.sha256(project["binary"].read_bytes()).hexdigest()
     pop_var_caller = manifest["provenance"]["pop_var_caller"]
@@ -1637,7 +1669,7 @@ def test_the_build_records_the_binary_the_catalog_and_the_reference_it_typed(
     type_regions = manifest["type_regions"]
     assert type_regions["thresholds"] == THRESHOLDS
     assert "window_bp" not in type_regions
-    assert type_regions["tool"] == "pvc type-regions"
+    assert type_regions["tool"] == "pvc dev type-regions"
     assert manifest["loci_regions"] == {"sample_field": "confident_bed"}
     assert type_regions["summary"]["rejected_bp"]["no_clean_trim"] == 0
     executed = json.loads(project["arguments_file"].read_text())
@@ -1810,7 +1842,7 @@ def test_a_binary_rebuilt_during_the_build_is_refused_and_nothing_is_published(
 @pytest.mark.parametrize(
     ("old", "new", "code"),
     [
-        ("## tool: pvc type-regions", "## tool: ssr-catalog", "TYPED_REGIONS_TOOL_MISMATCH"),
+        ("## tool: pvc dev type-regions", "## tool: ssr-catalog", "TYPED_REGIONS_TOOL_MISMATCH"),
         ("## flank_bp: 15", "## flank_bp: 15\n## bundle_radius: 15",
          "TYPED_REGIONS_HEADER_KEY_UNKNOWN"),
         # What the retired experimental binary wrote.
@@ -1863,7 +1895,7 @@ def test_each_sample_is_typed_over_its_own_loci_regions(tmp_path: Path, monkeypa
         assert manifest["provenance"]["regions_bed"]["sha256"] == hashlib.sha256(
             (study / bed).read_bytes()
         ).hexdigest()
-        assert manifest["type_regions"]["command"][5] == bed
+        assert manifest["type_regions"]["command"][6] == bed
     assert read_loci_manifest(project, "HG003")["bed_coverage"]["bed_bases"] == 240
 
 
@@ -2135,7 +2167,7 @@ def test_the_build_does_not_take_the_checkout_from_the_variable_alone(
     assert not (project["study"] / "data" / "hipstr_loci").exists()
 
 
-# -- what the real pvc type-regions writes ----------------------------------------------
+# -- what the real pvc dev type-regions writes ----------------------------------------------
 #
 # tests/fixtures/pvc_type_regions/ holds the real binary's output over a tiny
 # synthetic reference (generate.py there says how, and with which binary).
@@ -2177,7 +2209,7 @@ def test_the_fixture_was_typed_under_the_thresholds_the_build_pins() -> None:
 def test_what_pvc_writes_passes_every_header_check(name: str) -> None:
     table = fixture_table(name)
 
-    assert loci.verify_typed_regions_tool(table) == "pvc type-regions"
+    assert loci.verify_typed_regions_tool(table) == "pvc dev type-regions"
     loci.verify_typed_regions_header_keys(table)
     loci.verify_typed_regions_thresholds(table, THRESHOLDS)
 
@@ -2334,7 +2366,7 @@ def test_the_generator_reproduces_the_fixture(tmp_path: Path) -> None:
 @needs_git
 def test_the_build_runs_the_real_pvc_end_to_end(tmp_path: Path, monkeypatch) -> None:
     """The fake container runs the real binary: the catalog is built by pvc
-    repeat-catalog, read by pvc type-regions through the reference view, and
+    repeat-catalog, read by pvc dev type-regions through the reference view, and
     the loci are those of the fixture."""
     pvc = real_pvc()
     project = build_loci_project(tmp_path, from_fixture=True)

@@ -7,10 +7,26 @@ from typing import Any
 
 from snp_pipeline.errors import InputValidationError, PipelineError
 from snp_pipeline.pop_var_caller_cli import (
-    fit_concurrency_args,
+    CALL_RESERVED_OPTIONS,
+    CALL_SUBCOMMAND,
+    FIT_RESERVED_OPTIONS,
+    FIT_SUBCOMMAND,
+    GROUND_OPTIONS,
+    RETIRED_CALL_OPTIONS,
+    RETIRED_FIT_OPTIONS,
+    RETIRED_WALK_OPTIONS,
+    WALK_RESERVED_OPTIONS,
+    WALK_SUBCOMMAND,
+    SubcommandPath,
+    fit_threads_args,
     option_name,
-    require_matching_repeat_criteria,
+    refuse_flag_values,
+    refuse_retired_options,
+    refuse_walk_options,
+    require_coherent_walk_ground,
+    run_stage_options,
     validate_binary_pin,
+    walks_generic_path_only,
 )
 from snp_pipeline.resources import is_memory_gb, is_thread_count
 from snp_pipeline.toolkit_scripts import caller_wrapper
@@ -20,7 +36,11 @@ SUPPORTED_CALLERS = {"freebayes", "gatk", "deepvariant", "pop_var_caller"}
 MD5_PATTERN = re.compile(r"^[0-9a-fA-F]{32}$")
 
 # The callers whose manifests name the reference's tandem-repeat catalog
-# (inputs.repeat_catalog): pvc segments every walk and call against it.
+# (inputs.repeat_catalog): pvc segments every walk and call against it --
+# except a run whose walk is given --generic-path-only, which sorts no repeats
+# and reads no catalog (reads_repeat_catalog). Such a manifest names none: it
+# is refused if it does, as pvc refuses a --catalog there, so no run records,
+# hashes or fingerprints a catalog it did not read.
 REPEAT_CATALOG_CALLERS = frozenset({"pop_var_caller"})
 
 # The callers that refuse an alignment whose header does not say @HD
@@ -54,9 +74,9 @@ POP_VAR_CALLER_PARAMS_KEYS = frozenset({"parameters", "keep_psp", "binary_sha256
 COMMON_PARAMS_KEYS = frozenset(
     {"model_type", "emit_gvcf", "min_base_quality", "min_mapping_quality"}
 )
-# The wrapper's own options, which the manifest decides: a caller_arg may not
-# restate one. --psp is call-from-psps', which the wrapper hands it.
-_POP_VAR_CALLER_RESERVED_ARGS = frozenset(
+# run_pop_var_caller.sh run-pipeline's own options, which the manifest decides
+# (--walk-arg and --fit-arg aside, which carry pass-through arguments).
+RUN_PIPELINE_OPTIONS = frozenset(
     {
         "--reference",
         "--fai",
@@ -70,16 +90,16 @@ _POP_VAR_CALLER_RESERVED_ARGS = frozenset(
         "--defaults",
         "--parameters",
         "--discard-psp",
-        "--output",
     }
 )
+# What a call argument may not name: the wrapper's own options, and what the
+# wrapper hands call-from-psps or decides for it (pop_var_caller_cli).
+_POP_VAR_CALLER_RESERVED_ARGS = RUN_PIPELINE_OPTIONS | CALL_RESERVED_OPTIONS
 # What the wrapper hands each pass-through stage itself: a --walk-arg or
 # --fit-arg may not restate it.
 _POP_VAR_CALLER_STAGE_RESERVED_ARGS = {
-    "--walk-arg": frozenset(
-        {"--reference", "--catalog", "--alignment", "--output-dir", "--regions", "--force"}
-    ),
-    "--fit-arg": frozenset({"--reference", "--catalog", "--psp", "--output", "--force"}),
+    "--walk-arg": WALK_RESERVED_OPTIONS,
+    "--fit-arg": FIT_RESERVED_OPTIONS,
 }
 # The previous command line's wrapper options, and what replaced them.
 _PSP_PATH = "nothing: the psp is <output_dir>/intermediate/psp/<the alignment's @RG SM>.psp"
@@ -307,10 +327,28 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
 
 def _validate_pop_var_caller(manifest: dict[str, Any]) -> None:
     """pop_var_caller's catalog, params and caller_args."""
-    if not manifest["inputs"].get("repeat_catalog"):
+    walk_args, fit_args, call_args = split_pop_var_caller_caller_args(
+        manifest.get("caller_args") or []
+    )
+    generic_path_only = require_coherent_walk_ground(
+        walk_args,
+        field="caller_args --walk-arg",
+        code="POP_VAR_CALLER_GENERIC_PATH_ONLY_CONFLICT",
+    )
+    if generic_path_only and manifest["inputs"].get("repeat_catalog"):
+        raise InputValidationError(
+            "caller_args --walk-arg --generic-path-only reads no repeat catalog, and "
+            f"inputs.repeat_catalog names one ({manifest['inputs']['repeat_catalog']}). pvc "
+            "refuses a catalog named to any stage of such a run, and a run records, hashes "
+            "and fingerprints only what it read: leave inputs.repeat_catalog out.",
+            code="POP_VAR_CALLER_GENERIC_PATH_ONLY_CATALOG",
+            context={"caller": "pop_var_caller", "field": "inputs.repeat_catalog"},
+        )
+    if not generic_path_only and not manifest["inputs"].get("repeat_catalog"):
         raise InputValidationError(
             "pop_var_caller requires inputs.repeat_catalog: pvc segments every walk and call "
-            "against the reference's tandem-repeat catalog. Name the machine configuration's "
+            "against the reference's tandem-repeat catalog (unless the walk is given "
+            "--generic-path-only, which reads none). Name the machine configuration's "
             "references.<name>.repeat_catalog (else <fasta>.repeats.parquet), built from the "
             "study root with: uv run python -m snp_pipeline.repeat_catalog --reference "
             "<name>",
@@ -341,9 +379,6 @@ def _validate_pop_var_caller(manifest: dict[str, Any]) -> None:
         field="params.binary_sha256",
         code="POP_VAR_CALLER_BINARY_PIN_INVALID",
     )
-    walk_args, fit_args, call_args = split_pop_var_caller_caller_args(
-        manifest.get("caller_args") or []
-    )
     if fit_args and source != POP_VAR_CALLER_PARAMETERS_FIT:
         raise InputValidationError(
             f"caller_args --fit-arg passes arguments to estimate-parameters, and "
@@ -351,20 +386,51 @@ def _validate_pop_var_caller(manifest: dict[str, Any]) -> None:
             code="POP_VAR_CALLER_FIT_ARGS_WITHOUT_FIT",
             context={"parameters": source, "fit_args": fit_args},
         )
-    require_matching_repeat_criteria(
-        walk_args,
-        call_args,
-        walk_field="caller_args --walk-arg",
-        call_field="the call's caller_args",
-        code="POP_VAR_CALLER_REPEAT_CRITERIA_MISMATCH",
-    )
     if source == POP_VAR_CALLER_PARAMETERS_FIT:
-        fit_concurrency_args(
+        fit_threads_args(
             fit_args,
             threads=manifest["resources"]["threads"],
             field="caller_args --fit-arg",
-            code="POP_VAR_CALLER_FIT_CONCURRENCY_INVALID",
+            code="POP_VAR_CALLER_FIT_THREADS_INVALID",
         )
+
+
+def reads_repeat_catalog(caller: str, caller_args: list[str] | None) -> bool:
+    """Whether a run of ``caller`` with these caller_args reads the reference's repeat catalog.
+
+    pop_var_caller does, unless its walk is given --generic-path-only. The one
+    rule for every manifest writer, launcher and validator: a run that reads
+    none names none.
+    """
+    if caller not in REPEAT_CATALOG_CALLERS:
+        return False
+    walk_args, _, _ = split_pop_var_caller_caller_args(list(caller_args or []))
+    return not walks_generic_path_only(walk_args)
+
+
+def pop_var_caller_walks_generic_path_only(manifest: dict[str, Any]) -> bool:
+    """Whether a pop_var_caller manifest's walk reads no repeat catalog (--generic-path-only)."""
+    return not reads_repeat_catalog("pop_var_caller", manifest.get("caller_args"))
+
+
+def pop_var_caller_stage_options(manifest: dict[str, Any]) -> dict[SubcommandPath, list[str]]:
+    """Every option the managed run of this manifest hands each pvc stage.
+
+    What the wrapper passes each stage itself and what caller_args pass
+    through, for the binary's --help to be checked against before the run
+    (pop_var_caller_cli.require_stage_options).
+    """
+    walk_args, fit_args, call_args = split_pop_var_caller_caller_args(
+        list(manifest.get("caller_args") or [])
+    )
+    return run_stage_options(
+        walk_args=walk_args,
+        fit_args=fit_args,
+        call_args=call_args,
+        fits=pop_var_caller_parameters(manifest.get("params") or {})
+        == POP_VAR_CALLER_PARAMETERS_FIT,
+        generic_path_only=walks_generic_path_only(walk_args),
+    )
 
 
 def split_pop_var_caller_caller_args(
@@ -377,6 +443,8 @@ def split_pop_var_caller_caller_args(
     The wrapper reads each as two words, so ``--walk-arg=<arg>`` and a
     trailing ``--walk-arg`` with no argument are refused, as is any argument
     restating what the manifest decides or what the wrapper hands the stage.
+    So is an option an earlier pvc command line had (named with its
+    replacement), and an option only the walk takes among the call's.
     """
     stages: dict[str, list[str]] = {"--walk-arg": [], "--fit-arg": []}
     call: list[str] = []
@@ -416,14 +484,46 @@ def split_pop_var_caller_caller_args(
             _reserved_caller_arg(argument)
         call.append(argument)
         index += 1
+    for field, arguments, retired, stage in (
+        ("caller_args --walk-arg", stages["--walk-arg"], RETIRED_WALK_OPTIONS, WALK_SUBCOMMAND),
+        ("caller_args --fit-arg", stages["--fit-arg"], RETIRED_FIT_OPTIONS, FIT_SUBCOMMAND),
+        ("the call's caller_args", call, RETIRED_CALL_OPTIONS, CALL_SUBCOMMAND),
+    ):
+        refuse_retired_options(
+            arguments, retired, field=field, stage=stage, code="POP_VAR_CALLER_CALLER_ARG_RETIRED"
+        )
+    refuse_flag_values(
+        stages["--walk-arg"],
+        GROUND_OPTIONS,
+        field="caller_args --walk-arg",
+        code="POP_VAR_CALLER_WALK_FLAG_WITH_VALUE",
+    )
+    for field, arguments, stage, code in (
+        ("caller_args --fit-arg", stages["--fit-arg"], FIT_SUBCOMMAND,
+         "POP_VAR_CALLER_WALK_OPTION_IN_FIT_ARGS"),
+        ("the call's caller_args", call, CALL_SUBCOMMAND,
+         "POP_VAR_CALLER_WALK_OPTION_IN_CALL_ARGS"),
+    ):
+        refuse_walk_options(
+            arguments,
+            stage=stage,
+            field=field,
+            walk_field="caller_args --walk-arg <option>",
+            code=code,
+        )
     return stages["--walk-arg"], stages["--fit-arg"], call
 
 
 def _reserved_caller_arg(argument: str) -> None:
     raise InputValidationError(
-        f"caller_args {argument} restates what the manifest decides for pop_var_caller: the "
-        "reference, catalog, alignment and output paths, resources.threads, "
-        "inputs.intervals_bed, params.parameters and params.keep_psp. Set it there.",
+        f"caller_args {argument} names an option the toolkit sets for pop_var_caller itself. "
+        "The manifest decides the reference, catalog, alignment and output paths "
+        "(inputs), the threads (resources.threads), the regions (inputs.intervals_bed), "
+        "the model's numbers (params.parameters) and keeping the psp (params.keep_psp): set "
+        "those there. The wrapper decides the rest: each stage's log stays in intermediate/ "
+        "(--log), an earlier attempt's outputs are removed before a stage replaces them "
+        "(--force), and the call's scratch stays beside its VCF (--tmp-dir); those are not "
+        "configurable.",
         code="POP_VAR_CALLER_CALLER_ARG_RESERVED",
         context={"argument": argument},
     )
@@ -628,7 +728,8 @@ def build_caller_command(manifest: dict[str, Any], output_dir: Path) -> list[str
         # model from it only when params.parameters is fit, and call-from-psps
         # calls it (with pvc's defaults unless a fit or a file says otherwise). With intervals_bed, the walk covers the
         # contigs it names whole and the VCF keeps the records starting inside
-        # it. The psp, the fit and the stage timings stay under intermediate/.
+        # it. The psp, the fit, each stage's pvc log and the stage timings stay
+        # under intermediate/.
         command = [
             str(caller_wrapper("pop_var_caller").path),
             "run-pipeline",
@@ -638,8 +739,12 @@ def build_caller_command(manifest: dict[str, Any], output_dir: Path) -> list[str
             # FASTA: the walk's BED is built from its contig lengths.
             "--fai",
             _workspace_path(inputs["reference_fasta_fai"]),
-            "--catalog",
-            _workspace_path(inputs["repeat_catalog"]),
+        ]
+        # A walk with --generic-path-only reads no catalog, and pvc refuses
+        # one named to any stage of such a run.
+        if not pop_var_caller_walks_generic_path_only(manifest):
+            command.extend(["--catalog", _workspace_path(inputs["repeat_catalog"])])
+        command += [
             "--alignment",
             bam_path,
             "--work-dir",

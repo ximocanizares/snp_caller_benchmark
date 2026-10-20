@@ -1,0 +1,134 @@
+Call a cohort of stored psps and write a VCF — psp mode's second stage.
+
+Same cohort, same parameters, same VCF as `call-from-alignments`: what differs is that the evidence is read from files a `generate-psps` run already wrote, so no alignment file is opened and no read is decoded again.
+
+There is no --regions here. A psp records the ground its walk covered, the cohort is refused unless every file agrees about it, and that agreed ground is what this run calls over. To call over less, walk less.
+
+What it can say about each sample is narrower than direct mode's, and for a reason no flag can fix: a psp carries no count of the reads its walk kept or dropped. So the report says how many stored loci this run read out of each file and how deep they were — and it names any file whose walk applied different read filters from the rest, which nothing else in the pipeline checks.
+
+Usage: pvc-a87ce7b6 call-from-psps [OPTIONS] --reference <REFERENCE> --psp <PSPS>... --output <OUTPUT> <--parameters <PARAMETERS>|--defaults>
+
+Options:
+      --reference <REFERENCE>
+          Reference FASTA — the one every psp's samples were aligned to. A `.fai` is built beside it if there is none
+
+      --catalog <CATALOG>
+          The tandem-repeat catalog the psps were walked against. Defaults to `<reference>.repeats.parquet`.
+          
+          **A cohort walked under another catalog is refused**, naming the field that differs: every psp records the catalog its segmentation came from, and calling over a different one would score stored loci against a routing that never produced them.
+
+      --psp <PSPS>...
+          One psp per sample, or a directory holding them. Repeat the flag.
+          
+          A directory contributes every `.psp` file directly inside it, in name order. **The order makes no difference to the calls**: samples are matched to their parameters by name, and the VCF's sample columns follow the order given here.
+
+      --output <OUTPUT>
+          Where to write the VCF. `.vcf.gz` or `.vcf.bgz` writes bgzf; anything else is plain text.
+          
+          The named file appears whole or not at all: the bytes go to `<output>.tmp` and are renamed into place only once the last record is on disk. A run that stops leaves that `.tmp` behind.
+
+      --parameters <PARAMETERS>
+          The model's numbers, as a parameters file. It is refused if it was fitted against another reference or does not name this cohort's samples and read groups
+
+      --defaults
+          Call with the defaults compiled into this binary instead of a parameters file.
+          
+          Not the same claim as a fit. A defaults run assumes no base-quality calibration, no contamination and no inbreeding; its genotypes are what the stored reads alone say under those assumptions.
+
+      --ploidy <PLOIDY>
+          How many copies of each chromosome every sample carries. Two when nothing says otherwise; where a parameters file is given this flag may only agree with it
+
+      --threads <THREADS>
+          How many threads to use. Zero means every core.
+          
+          **The output does not depend on this number.** What the threads parallelise is the reading of each sample's stored records, and then the building and calling of a round of regions at once; the records fold back into genome order before anything is written, so the VCF is the same at one thread and at every core.
+          
+          It also sets how many regions a round holds, and so the run's memory: the ground a round covers is divided between them rather than multiplied by them, so a wider pool costs narrower regions and not more resident memory.
+          
+          [default: 0]
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Advanced:
+      --max-cohort-locus-span <MAX_COHORT_LOCUS_SPAN>
+          The widest a locus may be, in reference bases, before the caller declines to assemble it
+          
+          [default: 100]
+
+      --max-candidate-alleles <MAX_CANDIDATE_ALLELES>
+          The most alleles a locus may be called over, the reference counted among them
+          
+          [default: 6]
+
+      --min-site-quality <MIN_SITE_QUALITY>
+          The site quality below which a called locus is not written: the `QUAL` the record would carry, after the artifact correction. **Zero writes every called locus.** The default, 1, drops the sites whose artifact penalties outweigh their evidence — most of the false calls measured on GIAB from 5× to 300× and on 63 tomato accessions at about 3× — and costs few true ones; GATK's 30 costs more than a hundred true calls at 5× and 10× on GIAB
+          
+          [default: 1]
+
+      --paralog-fdr <PARALOG_FDR>
+          Target false-discovery rate among the records the hidden-duplication filter removes — calls better explained by two reference-collapsed copies piling their reads onto one position than by a real variant. **Zero turns the filter off**, and a run with it off writes byte for byte what it wrote before the filter existed.
+          
+          **Above zero, the run needs scratch space beside the output.** It parks every called record in `<output>.paralog-spill.tmp` and reads it twice, because no record's fate is known until every record has been scored — so it needs free space on the output's own filesystem of several times a compressed VCF's size. The file is removed when the run ends, however it ends.
+          
+          [default: 0.01]
+
+      --paralog-filter-tag
+          Keep the records the hidden-duplication filter removes, on the `hiddenParalog` filter, instead of dropping them.
+          
+          **What it is for**: a run that drops can be audited against one that tags, since the two files differ by exactly the tagged lines.
+
+      --cohort-locus-builder-regions-len <COHORT_LOCUS_BUILDER_REGIONS_LEN>
+          How much reference one round of locus building covers, in bases. Chosen from the cohort's size when it is not given
+
+      --psp-prefetch-bytes <PSP_PREFETCH_BYTES>
+          How much of the operating system's file cache to fill ahead of the calling, in bytes. Zero turns it off.
+          
+          A background thread reads each psp a stretch of genome ahead of where the calling is, so the disk works while the cores compute rather than in turn with them. **The output does not depend on it**: the calling reads the same bytes either way, from memory rather than from the disk. The memory is the kernel's file cache, which it takes back under pressure, not this process's own. On a spinning disk with thousands of psps, more is faster — each refill of a file is half its share of this, read in one go.
+          
+          [default: 8589934592]
+
+      --max-reads-per-position <MAX_READS_PER_POSITION>
+          The most reads of one read group used at one position. A psp written under a looser cap — every psp written before this option existed was capped at 8,000 reads a sample — has its records thinned to it as they are read: where a read group has more reads at a position, each allele keeps the same share of its reads, chosen by a hash of each read's number in the file so the same reads are kept at neighbouring positions. A psp written at this cap or a tighter one is read as it is.
+          
+          Thinning a stored file is close to, but not the same as, capping when the psps are written: a psp stores each allele's error and mapping quality as totals, so the reads removed take their share of the totals rather than their own values. The run report says, per sample, how many positions and reads it thinned.
+          
+          [default: 1000]
+
+      --max-read-group-depth <MAX_READ_GROUP_DEPTH>
+          The most reads one read group may have at a locus before the locus is dropped.
+          
+          Where any sample has a read group deeper than this, **no variant is called there for any sample**, and none of that ground's evidence is held in memory. Such depth, far above a sample's usual coverage, is almost always a collapsed repeat: many copies of a sequence mapped onto one. Reads the read cap (`--max-reads-per-position`) discarded and reads that showed nothing are counted with the deepest read group. The run report says, per sample, how many loci were dropped this way.
+          
+          [default: 1000]
+
+      --explain-loci <REGIONS_BED> <OUTPUT_TSV>
+          Explain, at every locus overlapping the regions of a BED, why the run decided what it did — candidates kept and dropped, samples set aside, genotype likelihoods, GT and GQ, how partial reads were weighed, QUAL with its penalties, and what became of the record — and write it as a TSV. The first value is the BED, the second the TSV. **It changes nothing that is called**, and costs nothing when not given (doc/devel/ng/spec/explain_loci.md)
+
+What counts as a repeat:
+      --min-copies <MIN_COPIES>
+          The fewest motif copies a tract needs before this run treats it as a repeat: six comma-separated numbers, one per period 1 to 6.
+          
+          **These must be what the psps were walked with**, or the cohort is refused: a run's segmentation has to be the one that produced the stored loci.
+          
+          [default: 8,6,6,6,5,4]
+
+      --min-period <MIN_PERIOD>
+          The shortest repeat unit this run treats as a repeat. 1 puts homopolymers on the repeat path
+          
+          [default: 1]
+
+      --max-period <MAX_PERIOD>
+          The longest repeat unit this run treats as a repeat
+          
+          [default: 6]
+
+      --max-str-len <MAX_STR_LEN>
+          A tract longer than this many bases is a satellite: neither caller speaks for it
+          
+          [default: 100]
+
+      --min-purity <MIN_PURITY>
+          How much of a tract must match a perfect tiling of its motif, from 0 to 1
+          
+          [default: 0.8]

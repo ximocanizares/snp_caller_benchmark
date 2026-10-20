@@ -34,6 +34,7 @@ from snp_pipeline.pop_var_caller_cli import (
     PVC_BINARY_IN_CHECKOUT,
     RUN_WORKFLOW,
     PvcBinary,
+    SubcommandPath,
     binary_in_checkout,
     measure_binary,
     require_unchanged_binary,
@@ -169,13 +170,17 @@ def measure_caller_provenance(
     environ: Mapping[str, str] | None = None,
     run: dev_container.Reader | None = None,
     pvc_workflow: str = RUN_WORKFLOW,
+    pvc_stage_options: Mapping[SubcommandPath, Sequence[str]] | None = None,
 ) -> CallerProvenance:
     """Name the ``tool`` a population run's stages will execute, or refuse.
 
     ``workspace`` is the study root the stages run in, which the container must
     mount at /workspace. ``run`` replaces dev_container's reader for podman and
     git, as it does there. ``pvc_workflow`` says which subcommands the pvc
-    binary must have (pop_var_caller_cli.REQUIRED_SUBCOMMANDS).
+    binary must have (pop_var_caller_cli.REQUIRED_SUBCOMMANDS), and
+    ``pvc_stage_options`` which options each of its stages will be handed,
+    which the stage's --help must document
+    (pop_var_caller_cli.require_stage_options).
     """
     if tool not in TOOLS:
         raise ValueError(f"Unknown population caller tool {tool!r}; expected one of {TOOLS}.")
@@ -205,7 +210,12 @@ def measure_caller_provenance(
             caller_checkout=str(checkout),
             caller_tree_dirty=not state["tracked_files_clean"],
             binary=_measure_pvc(
-                container, checkout=checkout, environ=environment, run=run, workflow=pvc_workflow
+                container,
+                checkout=checkout,
+                environ=environment,
+                run=run,
+                workflow=pvc_workflow,
+                stage_options=pvc_stage_options,
             ),
             **image,
         )
@@ -256,6 +266,7 @@ def _measure_pvc(
     environ: Mapping[str, str],
     run: dev_container.Reader | None,
     workflow: str,
+    stage_options: Mapping[SubcommandPath, Sequence[str]] | None = None,
 ) -> PvcBinary:
     """The pvc the stages will run: built, with the subcommands ``workflow`` runs, by its
     sha256."""
@@ -274,6 +285,7 @@ def _measure_pvc(
         run=where_the_stages_run,
         workflow=workflow,
         checkout=checkout,
+        stage_options=stage_options,
     )
 
 

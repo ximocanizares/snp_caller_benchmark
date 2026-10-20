@@ -1849,7 +1849,7 @@ def test_each_sample_counts_inside_its_own_loci_regions(tmp_path: Path) -> None:
     )
 
 
-def test_loci_manifests_of_v2_v3_and_v4_are_all_read(tmp_path: Path) -> None:
+def test_loci_manifests_of_v2_v3_v4_and_v5_are_all_read(tmp_path: Path) -> None:
     """Loci built before pvc keep their v2 or v3 manifest, each read as written."""
     from snp_pipeline.ssr_benchmark import InputLedger, read_sample_loci
 
@@ -1875,6 +1875,20 @@ def test_loci_manifests_of_v2_v3_and_v4_are_all_read(tmp_path: Path) -> None:
     assert v4.provenance["repeat_catalog"]["sha256"] == V4_CATALOG["sha256"]
     assert v4.provenance["type_regions_tool"] == "pvc type-regions"
     assert "type_regions_window_bp" not in v4.provenance
+
+    # v5: pvc dev type-regions (04077a95), with the bundle cap among its thresholds.
+    def to_v5(payload: dict) -> None:
+        payload["schema_version"] = "hipstr-loci-v5"
+        payload["type_regions"] = {
+            "tool": "pvc dev type-regions",
+            "header": {"tool": "pvc dev type-regions", "max_str_bundle_len": "100"},
+        }
+
+    edit_json(study.loci_dir / f"{SAMPLE}.loci_manifest.json", to_v5)
+    v5 = read_sample_loci(SAMPLE, ledger=InputLedger(), **arguments)
+    assert [locus.locus_id for locus in v5.loci] == [locus.locus_id for locus in v2.loci]
+    assert v5.provenance["repeat_catalog"]["sha256"] == V4_CATALOG["sha256"]
+    assert v5.provenance["type_regions_tool"] == "pvc dev type-regions"
 
     edit_json(
         study.loci_dir / f"{SAMPLE}.loci_manifest.json",

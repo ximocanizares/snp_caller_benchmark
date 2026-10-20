@@ -1,58 +1,53 @@
-Fit a cohort's parameters from its psps and write them as a parameters file.
+Fit the model's parameters from psp files.
 
-This is the file a calling run scores with. Without one a run has two choices and neither is a fit: the constants compiled into the binary, or a file somebody hands it.
-
-It reads each psp's census — the small object in the file's tail — and none of its records. From each header it takes the ground the walk covered and the repeat criteria it cut that ground with, so there is no flag here that says what a repeat is: the psps do. A cohort whose files disagree about either is refused.
-
-The reference and the catalog are needed because a census stores a repeat tract by its index within its stratum and nothing else, so the selection has to be rebuilt — and the rebuild is checked against a digest every census carries.
-
-The inbreeding coefficient is declared rather than fitted here; --inbreeding states one for the cohort and the file records it as supplied.
+Writes the parameters file `call-from-psps` scores with: base-quality calibration, contamination, inbreeding, population diversity and repeat stutter, fitted from the cohort itself.
 
 Usage: pvc estimate-parameters [OPTIONS] --reference <REFERENCE> --psp <PSPS>... --output <OUTPUT>
 
 Options:
       --reference <REFERENCE>
-          Reference FASTA — the one every census's samples were aligned to
+          The reference FASTA the psps' samples were aligned to
 
       --catalog <CATALOG>
-          The tandem-repeat catalog the psps were walked against. Defaults to `<reference>.repeats.parquet`
+          The repeat catalogue the psps were written with. Defaults to `<reference>.repeats.parquet`
 
       --psp <PSPS>...
-          One psp per sample, or a directory holding them. Repeat the flag.
+          A psp file, or a directory whose `.psp` files are all read. Repeat the option.
           
-          **Its records are not read.** What the fit reads is the census in each file's trailer, and what it reads from each header is the ground the walk covered and the criteria it cut that ground with (`psp_census_pair.md` §5, §6).
+          Only the fitting data stored at the end of each psp is read, not its records, so a fit is much quicker than a call.
 
       --output <OUTPUT>
-          Where to write the parameters file
+          Where to write the parameters file, which `call-from-psps --parameters` reads
 
       --force
-          Overwrite the output if it is already there
+          Replace the parameters file and the log if they are already there
+
+      --log <LOG>
+          Where to write the run's log. Defaults to `pvc_call_parameters.log` beside the parameters file
 
       --ploidy <PLOIDY>
-          How many copies of each chromosome every sample carries
+          Copies of each chromosome in every sample
           
           [default: 2]
 
+      --quiet
+          Print only warnings and errors. The run's log, where a subcommand keeps one, is complete either way
+
       --inbreeding <INBREEDING>
-          The inbreeding coefficient to record for every sample, **overriding the fitted one**.
+          The inbreeding coefficient of every sample, from 0 to 1, instead of fitting each sample's.
           
-          **Omit it and the fit's own number is written**: each sample's homozygote excess, how much less heterozygous it is than the allele frequencies this cohort's own fit predicts. The file marks that `fitted_here`, and marks what is stated here `supplied`, so a reader can tell them apart.
-          
-          **A stated coefficient wins, and that is a ruling** (owner, 2026-08-27): a user who knows how their material was bred knows it whatever the cohort size. **It is also why this is an option and not a default of zero** — `--inbreeding 0` is *these plants are not inbred*, which is a claim, and saying nothing is *use what you measured*, which is a different one.
+          Without it, each sample's coefficient is fitted from how much less heterozygous it is than the cohort's allele frequencies predict. Give it when you know how the material was bred: `--inbreeding 0` states that no sample is inbred, which is a claim, where leaving it out asks for the measured value. The file marks which it holds.
 
-      --str-param-estimates-at-once <N>
-          How many repeat-tract strata the fit works on at once; 1 uses the least memory.
+      --threads <THREADS>
+          Threads to use; 0 uses every core. The fitted numbers are the same at any number
           
-          A stratum is every repeat tract with one motif length and one reference copy number, and the fit estimates each stratum's slippage on its own. **This decides how much memory that step needs.** Fitting one stratum holds one table, with a row for each tract and each sample with reads there, 91 numbers wide (one for each pair of allele lengths a sample can carry): for a 5,000-tract stratum, about 0.34 GiB at 100 samples and 7.4 GiB at 2,169. N strata at once hold up to N of those tables.
-          
-          At 1, the default, the fit works on one stratum at a time with every thread on its tracts. Above 1, N threads each fit a stratum of their own, and the other cores are idle during this step when N is below the core count. The step's first progress line prints the largest stratum's table, so a run can choose N from that number. No value changes a fitted number.
-          
-          [default: 1]
-
-      --skip-contamination
-          Do not estimate contamination: every read group is taken as uncontaminated.
-          
-          Contamination is the share of a library's reads that came from another individual. Estimating it holds, at each position where the cohort varies, an expected allele count for every sample and four read counts for every read group; a run that estimates it prints what that takes on its `contamination:` progress line. With this option the parameters file carries no contamination table, which a calling run reads as "no read group is contaminated" — the same model it uses when nothing was found, not a fraction measured at zero. Use it when the samples are known to be clean or when contamination would not change the calls you need.
+          [default: 0]
 
   -h, --help
           Print help (see a summary with '-h')
+
+Advanced:
+      --skip-contamination
+          Do not estimate contamination: every read group is taken as uncontaminated.
+          
+          Contamination is the share of a library's reads that came from another individual. Use this when the samples are known to be clean, or when contamination would not change the calls you need; the parameters file then holds no contamination table.

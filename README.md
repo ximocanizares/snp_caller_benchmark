@@ -21,7 +21,7 @@ own project and imports this one.
 - **Canonical tables**, versioned and with machine-readable sidecars.
   Dashboards read those tables and nothing else.
 - **SSR genotyping with HipSTR** (`snp_pipeline.hipstr_loci`, `.hipstr`,
-  `.hipstr_matrix`) over the loci `pvc type-regions` types, from
+  `.hipstr_matrix`) over the loci `pvc dev type-regions` types, from
   HipSTR's own image pinned by digest, for a locus-by-locus SSR comparison. HipSTR is
   not a SNP caller: it stays out of the caller interface and the SNP tables.
   `config/hipstr_ssr_genotyping.example.yaml` documents every setting.

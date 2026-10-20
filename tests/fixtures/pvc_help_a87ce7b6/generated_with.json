@@ -1,0 +1,8 @@
+{
+  "what": "pvc <subcommand> --help of the run stages (root.txt: pvc --help), stdout, with COLUMNS and LINES unset and stdout not a terminal, from a build of pop_var_caller a87ce7b6: the subcommands the toolkit runs, without their current options (no --log, no estimate-parameters --threads). Kept to show the stage-option check refusing such a build; never regenerated.",
+  "command": "env -u COLUMNS -u LINES <pvc> [<subcommand>] --help > <subcommand, or root>.txt",
+  "pvc_version": "pvc 0.1.0",
+  "pvc_sha256": "b4febe6bb44ce96fd847d33ac222c0b418259d2381d8d7c0c38da5c5971b32db",
+  "pop_var_caller_commit": "a87ce7b6ce1362ac9c45663f86cc15f922a6bace",
+  "captured": "2026-10-18"
+}

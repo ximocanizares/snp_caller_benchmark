@@ -122,8 +122,10 @@ def test_a_view_that_is_another_file_is_refused_and_a_link_replaced_only_by_forc
 
 
 class _Pvc:
-    """pvc in the container, as podman runs it: repeat-catalog writes --output;
-    type-regions verifies (or, with ``refuse``, refuses) the catalog it reads."""
+    """pvc in the container, as podman runs it: repeat-catalog writes --output
+    and its log beside it, refusing (as pvc does, 04077a95) a log already there
+    without --force; type-regions verifies (or, with ``refuse``, refuses) the
+    catalog it reads."""
 
     def __init__(self, podman: FakePodman, workspace: Path) -> None:
         self.podman = podman
@@ -141,7 +143,14 @@ class _Pvc:
         if "repeat-catalog" in command:
             self.builds.append(command)
             output = command[command.index("--output") + 1]
+            log = Path(f"{self.host(output)}.log")
+            if log.exists() and "--force" not in command:
+                raise InputValidationError(
+                    f"Unable to {what}: a log is already at {log}; pass --force",
+                    code="DEVELOPMENT_CONTAINER_UNAVAILABLE",
+                )
             self.host(output).write_text(f"catalog {len(self.builds)}\n", encoding="ascii")
+            log.write_text(f"log of build {len(self.builds)}\n", encoding="ascii")
             if self.during_build is not None:
                 self.during_build()
             return "period_6\t0\n"
@@ -197,8 +206,27 @@ def test_a_build_runs_pvc_in_the_container_and_records_what_built_it(
     assert written["reference"] == "ref_x"
     assert written["caller"]["caller_binary_sha256"] == sha256_of(fake_podman.binary)
     assert written["reference_view"] == str(tmp_path / "data" / "catalogs" / "ref.fa")
+    log = Path(f"{catalog}.log")
+    assert written["log"] == {"path": str(log), "sha256": sha256_of(log)}
     assert record["reused"] is False
     assert catalog_identity(catalog)["build_record"]["matches"] is True
+
+
+def test_a_failed_build_s_log_does_not_block_the_next_build(
+    tmp_path: Path, monkeypatch, fake_podman: FakePodman
+) -> None:
+    """pvc writes <catalog>.log and will not write over one without --force: a
+    log beside a catalog that is not there is a failed or removed build's, and
+    is removed before building, not handed to pvc to refuse."""
+    catalog = tmp_path / "data" / "catalogs" / "ref.fa.repeats.parquet"
+    catalog.parent.mkdir(parents=True)
+    Path(f"{catalog}.log").write_text("an earlier build's log\n", encoding="ascii")
+
+    record, catalog, pvc = _build(tmp_path, monkeypatch, fake_podman)
+
+    assert "--force" not in pvc.builds[0]
+    assert Path(f"{catalog}.log").read_text(encoding="ascii") == "log of build 1\n"
+    assert record["log"]["sha256"] == sha256_of(Path(f"{catalog}.log"))
 
 
 def test_a_recorded_catalog_is_reused_and_an_unrecorded_one_refused(
@@ -287,7 +315,7 @@ def test_the_command_line_builds_the_machine_configuration_s_catalog(
     out = capsys.readouterr().out
     catalog = tmp_path / "data" / "catalogs" / "ref.fa.repeats.parquet"
     assert f"sha256 {sha256_of(catalog)}" in out
-    assert "reference view for pvc type-regions" in out
+    assert "reference view for pvc dev type-regions" in out
 
 
 def _rebuild(tmp_path: Path, catalog: Path, **options):
@@ -486,7 +514,8 @@ def test_a_catalog_is_adopted_once_pvc_has_verified_it(
 
     view = tmp_path / "data" / "pvc" / "ref.fa"
     [verification] = pvc.verifications
-    assert verification[-7:] == [
+    assert verification[-8:] == [
+        "dev",
         "type-regions",
         "--reference", "/workspace/data/pvc/ref.fa",
         "--regions", verification[-3],
@@ -533,7 +562,7 @@ def test_a_catalog_is_adopted_once_pvc_has_verified_it(
 def test_a_catalog_of_other_bases_is_refused_before_pvc_runs(
     tmp_path: Path, monkeypatch, fake_podman: FakePodman, contigs, reference_md5
 ) -> None:
-    """pvc type-regions reads only the .fai, so it would take a catalog of other
+    """pvc dev type-regions reads only the .fai, so it would take a catalog of other
     bases with the same contigs: the toolkit compares the digests itself."""
     catalog, pvc = _hand_built(tmp_path, monkeypatch, fake_podman)
     write_catalog(catalog, contigs, reference_md5)
@@ -637,7 +666,7 @@ def test_the_command_line_adopts_the_machine_configuration_s_catalog(
 
     assert repeat_catalog.main(["--reference", "ref_x", "--adopt"]) == 0
 
-    assert "adopted, its digests and pvc type-regions verified" in capsys.readouterr().out
+    assert "adopted, its digests and pvc dev type-regions verified" in capsys.readouterr().out
     assert pvc.builds == [] and len(pvc.verifications) == 1
     assert json.loads(Path(f"{catalog}.build.json").read_text())["origin"] == "adopted"
 
@@ -686,7 +715,7 @@ def test_the_real_pvc_verifies_an_adopted_catalog_and_refuses_another_reference_
             return fake_podman(command, what=what, timeout=timeout)
         argv = [str(pvc)] + [
             argument.replace("/workspace", str(tmp_path))
-            for argument in command[command.index("type-regions") :]
+            for argument in command[command.index("type-regions") - 1 :]
         ]
         ran = subprocess.run(argv, capture_output=True, text=True, timeout=120)
         if ran.returncode != 0:
@@ -698,7 +727,9 @@ def test_the_real_pvc_verifies_an_adopted_catalog_and_refuses_another_reference_
     monkeypatch.setattr(dev_container, "run_podman", in_the_container)
 
     def build_for(fasta: Path) -> None:
+        # pvc refuses to write over the earlier build's log without --force.
         catalog.unlink(missing_ok=True)
+        Path(f"{catalog}.log").unlink(missing_ok=True)
         subprocess.run(
             [str(pvc), "repeat-catalog", "--reference", str(fasta), "--output", str(catalog)],
             check=True, capture_output=True, timeout=120,

@@ -54,6 +54,8 @@ S1 = "/workspace/results/callers/pop_var_caller/intermediate/psp/S1.psp"
 S2 = "/workspace/results/callers/pop_var_caller/intermediate/psp/S2.psp"
 PARAMETERS = "/workspace/results/callers/pop_var_caller/intermediate/parameters.toml"
 CALL_VCF = "/workspace/results/callers/pop_var_caller/intermediate/call.vcf.gz"
+FIT_LOG = "/workspace/results/callers/pop_var_caller/intermediate/pvc_call_parameters.log"
+CALL_LOG = "/workspace/results/callers/pop_var_caller/intermediate/pvc_calls.log"
 FIT = "    parameters: fit\n"
 
 
@@ -76,8 +78,12 @@ def test_pop_var_caller_dry_run_plans_walks_a_cohort_fit_and_a_cohort_call(
     assert _values(fit, "--psp") == [S1, S2]
     assert fit[fit.index("--output") + 1] == PARAMETERS
     assert fit[fit.index("--catalog") + 1] == catalog
-    # As many strata at once as the run has threads: its pool ignores RAYON_NUM_THREADS.
-    assert fit[-2:] == ["--str-param-estimates-at-once", "2"]
+    # The run's threads (estimate-parameters' own default would take every core),
+    # and its log kept in intermediate/; --force replaces an earlier attempt's.
+    assert fit[-2:] == ["--threads", "2"]
+    assert fit[fit.index("--log") + 1] == FIT_LOG
+    assert "--force" in fit
+    assert "--str-param-estimates-at-once" not in fit
     call = _line(lines, "call-from-psps")
     assert _values(call, "--psp") == [S1, S2]
     assert call[call.index("--parameters") + 1] == PARAMETERS
@@ -86,6 +92,8 @@ def test_pop_var_caller_dry_run_plans_walks_a_cohort_fit_and_a_cohort_call(
     # call-from-psps has no --regions: it calls over the psps' recorded ground.
     assert "--regions" not in call and "--defaults" not in call
     assert call[call.index("--output") + 1] == CALL_VCF
+    assert call[call.index("--log") + 1] == CALL_LOG
+    assert "--force" not in call
     # The call's VCF, restricted to the records whose POS lies in the regions.
     restrict = shlex.split(lines[-1])
     assert restrict[:9] == [
@@ -129,7 +137,7 @@ def test_each_stage_takes_its_own_arguments(tmp_path: Path) -> None:
     output_dir, lines = _dry_run(
         tmp_path,
         caller_fields=(
-            FIT + "    walk_args: [--max-reads-per-position, '500']\n"
+            FIT + "    walk_args: [--max-depth, '500', --call-satellites]\n"
             "    fit_args: [--skip-contamination]\n"
             "    call_args: [--min-site-quality, '0']\n"
         ),
@@ -137,11 +145,11 @@ def test_each_stage_takes_its_own_arguments(tmp_path: Path) -> None:
 
     for line in lines:
         words = shlex.split(line)
-        assert ("--max-reads-per-position" in words) == (words[1] == "generate-psps")
+        assert ("--call-satellites" in words) == (words[1] == "generate-psps")
         assert ("--skip-contamination" in words) == (words[1] == "estimate-parameters")
         assert ("--min-site-quality" in words) == (words[1] == "call-from-psps")
     manifest = json.loads((output_dir / "run_manifest.json").read_text(encoding="utf-8"))
-    assert manifest["walk_args"] == ["--max-reads-per-position", "500"]
+    assert manifest["walk_args"] == ["--max-depth", "500", "--call-satellites"]
     assert manifest["fit_args"] == ["--skip-contamination"]
     assert manifest["call_args"] == ["--min-site-quality", "0"]
 
@@ -687,6 +695,11 @@ def test_the_failing_walk_is_what_the_run_reports_whatever_order_walks_finish_in
         ("call_args", "[--regions, x.bed]"),
         ("call_args", "[--reference, x.fa]"),
         ("call_args", "[--catalog, x.parquet]"),
+        # The runner removes an earlier attempt's call before the call runs.
+        ("call_args", "[--force]"),
+        # The call's scratch stays beside its VCF, where a killed call's is found.
+        ("call_args", "[--tmp-dir, /tmp]"),
+        ("call_args", "[--tmp-dir=/tmp]"),
     ],
 )
 def test_stage_arguments_may_not_restate_what_the_run_config_decides(
@@ -702,48 +715,177 @@ def test_stage_arguments_may_not_restate_what_the_run_config_decides(
 @pytest.mark.parametrize(
     "fields",
     [
-        "    walk_args: [--min-copies, '9,6,6,6,5,4']\n",
+        "    call_args: [--min-copies, '9,6,6,6,5,4']\n",
         "    call_args: [--max-str-len=90]\n",
-        "    walk_args: [--min-purity, '0.9']\n    call_args: [--min-purity, '0.85']\n",
+        "    walk_args: [--min-purity, '0.9']\n    call_args: [--min-purity, '0.9']\n",
+        "    call_args: [--max-str-bundle-len, '0']\n",
+        "    call_args: [--call-satellites]\n",
     ],
 )
-def test_a_walk_and_a_call_cut_alike_or_nothing_is_walked(tmp_path: Path, fields: str) -> None:
+def test_a_walk_option_in_the_call_s_arguments_is_refused_before_anything_is_walked(
+    tmp_path: Path, fields: str
+) -> None:
+    """call-from-psps reads what a repeat is from the psps (04077a95), and takes none."""
     with pytest.raises(InputValidationError) as raised:
         _dry_run(tmp_path, caller_fields=fields)
 
-    assert raised.value.code == "IBS_POP_VAR_CALLER_REPEAT_CRITERIA_MISMATCH"
+    assert raised.value.code == "IBS_POP_VAR_CALLER_WALK_OPTION_IN_CALL_ARGS"
+    assert "walk_args" in str(raised.value)
 
 
-def test_the_same_criteria_given_to_both_are_run(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "fit_args", ["[--min-copies, '9,6,6,6,5,4']", "[--call-satellites]", "[--generic-path-only]"]
+)
+def test_a_walk_option_in_the_fit_s_arguments_is_refused_before_anything_is_walked(
+    tmp_path: Path, fit_args: str
+) -> None:
+    """estimate-parameters reads them from the psps too, and takes none."""
+    with pytest.raises(InputValidationError) as raised:
+        _dry_run(tmp_path, caller_fields=f"{FIT}    fit_args: {fit_args}\n")
+
+    assert raised.value.code == "IBS_POP_VAR_CALLER_WALK_OPTION_IN_FIT_ARGS"
+    assert "pop_var_caller fit_args" in str(raised.value) and "walk_args" in str(raised.value)
+
+
+@pytest.mark.parametrize("argument", ["--generic-path-only=false", "--call-satellites=true"])
+def test_a_walk_flag_given_a_value_is_refused(tmp_path: Path, argument: str) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        _dry_run(tmp_path, caller_fields=f"    walk_args: [{argument}]\n")
+
+    assert raised.value.code == "IBS_POP_VAR_CALLER_WALK_FLAG_WITH_VALUE"
+    assert argument in str(raised.value)
+
+
+def test_repeat_criteria_given_to_the_walk_are_the_walk_s_alone(tmp_path: Path) -> None:
     _, lines = _dry_run(
         tmp_path,
-        caller_fields=(
-            "    walk_args: [--min-copies, '9,6,6,6,5,4']\n"
-            "    call_args: ['--min-copies=9,6,6,6,5,4']\n"
-        ),
+        caller_fields=FIT + "    walk_args: [--min-copies, '9,6,6,6,5,4', --max-str-bundle-len=0]\n",
     )
 
     assert "--min-copies" in shlex.split(lines[0])
+    for subcommand in ("estimate-parameters", "call-from-psps"):
+        assert "--min-copies" not in _line(lines, subcommand)
+
+
+@pytest.mark.parametrize(
+    ("field", "arguments", "replacement"),
+    [
+        ("call_args", "[--paralog-fdr, '0']", "--hidden-dup-fdr"),
+        ("call_args", "[--paralog-filter-tag]", "--hidden-dup-tag"),
+        ("call_args", "[--max-cohort-locus-span=150]", "--max-locus-span"),
+        ("call_args", "[--max-read-group-depth, '800']", "--max-depth"),
+        ("call_args", "[--cohort-locus-builder-regions-len, '1']", "--locus-builder-regions-len"),
+        ("call_args", "[--max-candidate-alleles, '4']", "--max-generic-alleles"),
+        ("walk_args", "[--max-reads-per-position, '500']", "--max-depth"),
+        ("fit_args", "[--str-param-estimates-at-once, '2']", "--threads"),
+    ],
+)
+def test_an_option_of_an_earlier_pvc_command_line_is_refused_naming_its_replacement(
+    tmp_path: Path, field: str, arguments: str, replacement: str
+) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        _dry_run(tmp_path, caller_fields=f"{FIT}    {field}: {arguments}\n")
+
+    assert raised.value.code == "IBS_POP_VAR_CALLER_STAGE_OPTION_RETIRED"
+    assert replacement in str(raised.value) and field in str(raised.value)
 
 
 @pytest.mark.parametrize("value", ["3", "0", "x"])
 def test_a_fit_wider_than_the_run_s_threads_is_refused(tmp_path: Path, value: str) -> None:
     with pytest.raises(InputValidationError) as raised:
-        _dry_run(
-            tmp_path,
-            caller_fields=f"{FIT}    fit_args: [--str-param-estimates-at-once, '{value}']\n",
-        )
+        _dry_run(tmp_path, caller_fields=f"{FIT}    fit_args: [--threads, '{value}']\n")
 
-    assert raised.value.code == "IBS_POP_VAR_CALLER_FIT_CONCURRENCY_INVALID"
+    assert raised.value.code == "IBS_POP_VAR_CALLER_FIT_THREADS_INVALID"
 
 
-def test_a_fit_that_sets_its_strata_at_once_keeps_them(tmp_path: Path) -> None:
-    _, lines = _dry_run(
-        tmp_path, caller_fields=f"{FIT}    fit_args: [--str-param-estimates-at-once, '1']\n"
-    )
+@pytest.mark.parametrize("fit_args", ["[--threads, '1', --threads, '1']", "[--threads=1, --threads=2]"])
+def test_the_fit_s_threads_given_twice_are_refused(tmp_path: Path, fit_args: str) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        _dry_run(tmp_path, caller_fields=f"{FIT}    fit_args: {fit_args}\n")
+
+    assert raised.value.code == "IBS_POP_VAR_CALLER_FIT_THREADS_INVALID"
+    assert "set it once" in str(raised.value)
+
+
+@pytest.mark.parametrize("fit_args", ["[--threads, '2']", "[--threads=2]"])
+def test_a_fit_given_the_run_s_own_threads_keeps_them(tmp_path: Path, fit_args: str) -> None:
+    _, lines = _dry_run(tmp_path, caller_fields=f"{FIT}    fit_args: {fit_args}\n")
 
     fit = _line(lines, "estimate-parameters")
-    assert _values(fit, "--str-param-estimates-at-once") == ["1"]
+    assert [word for word in fit if word.startswith("--threads")] == [fit_args[1:-1].split(",")[0]]
+
+
+def test_a_fit_that_sets_fewer_threads_keeps_them(tmp_path: Path) -> None:
+    _, lines = _dry_run(tmp_path, caller_fields=f"{FIT}    fit_args: [--threads, '1']\n")
+
+    fit = _line(lines, "estimate-parameters")
+    assert _values(fit, "--threads") == ["1"]
+
+
+@pytest.mark.parametrize("field", ["fit_args", "call_args"])
+def test_the_cohort_stages_logs_are_the_runner_s_to_place(tmp_path: Path, field: str) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        _dry_run(tmp_path, caller_fields=f"{FIT}    {field}: [--log, x.log]\n")
+
+    assert raised.value.code == "IBS_POP_VAR_CALLER_ARG_RESERVED"
+
+
+@pytest.mark.parametrize("fields", ["", FIT])
+def test_a_generic_path_only_walk_reads_no_catalog_at_any_stage(
+    tmp_path: Path, fields: str
+) -> None:
+    output_dir, lines = _dry_run(
+        tmp_path, caller_fields=fields + "    walk_args: [--generic-path-only]\n"
+    )
+
+    assert all("--catalog" not in shlex.split(line) for line in lines)
+    assert "--generic-path-only" in shlex.split(lines[0])
+    assert all("--generic-path-only" not in shlex.split(line) for line in lines[2:])
+    manifest = json.loads((output_dir / "run_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["repeat_catalog"] is None
+
+
+@pytest.mark.parametrize("fields", ["", FIT])
+def test_the_run_manifest_names_pvc_s_logs(tmp_path: Path, fields: str) -> None:
+    output_dir, _ = _dry_run(tmp_path, caller_fields=fields)
+
+    outputs = json.loads((output_dir / "run_manifest.json").read_text(encoding="utf-8"))["outputs"]
+    intermediate = "results/callers/pop_var_caller/intermediate"
+    assert outputs["walk_logs"] == [f"{intermediate}/psp/S1.psp.log", f"{intermediate}/psp/S2.psp.log"]
+    assert outputs["fit_log"] == (f"{intermediate}/pvc_call_parameters.log" if fields else None)
+    assert outputs["call_log"] == f"{intermediate}/pvc_calls.log"
+
+
+def test_a_generic_path_only_walk_needs_no_catalog_built(tmp_path: Path) -> None:
+    config_path = _write_population_config(
+        tmp_path, caller_fields="    walk_args: [--generic-path-only]\n"
+    )
+    (tmp_path / "ref.repeats.parquet").unlink()
+    # Neither declared nor beside the FASTA.
+    text = Path(config_path).read_text(encoding="utf-8")
+    Path(config_path).write_text(
+        "".join(line for line in text.splitlines(keepends=True) if "repeat_catalog" not in line),
+        encoding="utf-8",
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+    assert config.repeat_catalog is None
+
+    run_pop_var_caller_population(
+        config, caller_key="pop_var_caller", output_dir=tmp_path / "out", dry_run=True,
+        validate_inputs=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "others", ["--call-satellites", "--min-copies, '8,6,6,6,5,4'", "--max-str-bundle-len=0"]
+)
+def test_generic_path_only_with_what_pvc_refuses_beside_it_is_refused(
+    tmp_path: Path, others: str
+) -> None:
+    with pytest.raises(InputValidationError) as raised:
+        _dry_run(tmp_path, caller_fields=f"    walk_args: [--generic-path-only, {others}]\n")
+
+    assert raised.value.code == "IBS_POP_VAR_CALLER_GENERIC_PATH_ONLY_CONFLICT"
 
 
 def test_the_fit_stage_is_held_to_the_run_s_threads(tmp_path: Path) -> None:
@@ -789,8 +931,9 @@ def test_what_killed_walks_and_calls_left_is_removed_before_the_stage_runs(
     tmp_path: Path, monkeypatch
 ) -> None:
     """A killed walk leaves <SM>.psp.<pid>.partial (10-14 GB); a killed call
-    leaves <output>.tmp and <output>.paralog-spill.tmp, which pvc refuses to
-    reuse. Exact names only: another sample's partial, or any other file, stays."""
+    leaves <output>.tmp and a pvc_tmp_<random> scratch directory, and an earlier
+    call its log, which pvc refuses to write over. Exact names only: another
+    sample's partial, or any other file, stays."""
     from snp_pipeline.population import PopCommandTelemetryResult, PopResourceTelemetry
 
     config, by_stage = _stages(tmp_path)
@@ -800,7 +943,10 @@ def test_what_killed_walks_and_calls_left_is_removed_before_the_stage_runs(
     kept = [psp_dir / "S2.psp.4242.partial", psp_dir / "S10.psp.1.partial",
             psp_dir / "S1.psp.x.partial", psp_dir / "S1.psp"]
     call_vcf = tmp_path / "out" / "intermediate" / "call.vcf.gz"
-    spills = [Path(f"{call_vcf}.tmp"), Path(f"{call_vcf}.paralog-spill.tmp")]
+    scratch = call_vcf.parent / "pvc_tmp_Ab12Cd"
+    scratch.mkdir()
+    spills = [Path(f"{call_vcf}.tmp"), call_vcf.parent / "pvc_calls.log", scratch / "spill"]
+    kept.append(call_vcf.parent / "pvc_tmp_note.txt")
     for path in (*removed, *kept, *spills):
         path.write_text("left\n", encoding="ascii")
     seen: list[list[str]] = []
@@ -835,4 +981,30 @@ def test_what_killed_walks_and_calls_left_is_removed_before_the_stage_runs(
     assert not {path.name for path in removed} & set(walk_saw)
     assert {path.name for path in kept} - {"S1.psp"} <= set(walk_saw)
     assert not {path.name for path in spills} & set(call_saw)
+    assert not scratch.exists()
     assert all(path.exists() for path in kept if path.name != "S1.psp")
+
+
+def test_only_pvc_s_scratch_directories_beside_the_call_s_vcf_are_the_call_s_to_remove(
+    tmp_path: Path,
+) -> None:
+    """pvc_tmp_<random> directories, for the call alone: not a link to one (whose
+    target is not the call's), not pvc_tmpX, and nothing for another stage."""
+    _, by_stage = _stages(tmp_path)
+    call = by_stage[("call-from-psps", None)]
+    directory = call.output_path.parent
+    directory.mkdir(parents=True)
+    scratch = directory / "pvc_tmp_Ab12Cd"
+    scratch.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (directory / "pvc_tmp_link").symlink_to(elsewhere, target_is_directory=True)
+    (directory / "pvc_tmpX").mkdir()
+    (directory / "pvc_tmp_file").write_text("x\n", encoding="ascii")
+
+    assert pop_pop_var_caller._call_scratch_directories(call) == [scratch]
+    for key, stage in by_stage.items():
+        if key[0] != "call-from-psps":
+            stage.output_path.parent.mkdir(parents=True, exist_ok=True)
+            (stage.output_path.parent / "pvc_tmp_Zz9").mkdir(exist_ok=True)
+            assert pop_pop_var_caller._call_scratch_directories(stage) == [], key
