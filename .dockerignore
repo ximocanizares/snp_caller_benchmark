@@ -3,6 +3,9 @@
 .pytest_cache
 __pycache__
 *.py[cod]
+# The patterns above match at the context's root only; the image copies src/.
+**/__pycache__
+**/*.py[cod]
 
 source
 data

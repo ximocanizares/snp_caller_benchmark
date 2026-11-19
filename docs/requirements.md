@@ -8,20 +8,22 @@ comes from, where it runs, and how it is pinned.
 | Requirement | Source | Runs on | Pin |
 | --- | --- | --- | --- |
 | podman | host package | host | none |
-| Python 3.13.12 | host (the study's `.venv`); the image's base, `python:3.13.12-slim` | both | `requires-python = "==3.13.12"` |
-| uv | host; in the image, `pip install uv` | both | unpinned |
-| git | host; image apt | both | none |
-| Development image `localhost/snp-pipeline:py3.13.12` | this repository's `Containerfile` ([container.md](container.md)) | -- | base image by tag; labelled with the toolkit commit it was built from |
-| bcftools, samtools, tabix | image apt; host `PATH` | both | the image's Debian packages (1.21 when last checked); the host's own (1.24 on the reference machine) |
-| freebayes | image apt | container | 1.3.8 (Debian package) |
-| GATK | image, from the GATK GitHub release | container | 4.6.2.0 (`GATK_VERSION`), no checksum |
-| GLnexus | image, `glnexus_cli` from the GLnexus GitHub release | container | 1.4.1 (`GLNEXUS_VERSION`), no checksum |
-| OpenJDK | image apt | container | 21 (for GATK) |
-| Rust toolchain | image, rustup | container | the join_per_sample_vcfs checkout's `rust-toolchain.toml` (1.98.0), installed on first use |
+| Python 3.13.12 | host (the study's `.venv`); the image's base, `python:3.13.12-slim` | both | `requires-python = "==3.13.12"`; the base image by digest |
+| uv | host; in the image, `pip install uv` | both | host: unpinned; image: 0.13.7, by wheel hash |
+| git | host; image apt | both | host: none; image: its Debian package |
+| Development image `localhost/snp-pipeline:py3.13.12` | this repository's `Containerfile` ([container.md](container.md)) | -- | base images by digest, Debian packages from a dated snapshot at exact versions ([what is pinned](container.md#what-is-pinned)); labelled with the toolkit commit it was built from and the pop_var_caller commit it compiled |
+| bcftools, samtools, tabix | image apt; host `PATH` | both | the image's Debian packages (1.21); the host's own (1.24 on the reference machine) |
+| freebayes | image apt | container | Debian package 1.3.9-1 (its `--version` says v1.3.8) |
+| minimap2 | image apt | container | 2.27 (Debian package) |
+| GATK | image, from the GATK GitHub release | container | 4.6.2.0 (`GATK_VERSION`), SHA-256 checked |
+| GLnexus | image, `glnexus_cli` from the GLnexus GitHub release | container | 1.4.1 (`GLNEXUS_VERSION`), SHA-256 checked |
+| OpenJDK | image apt | container | 21 (for GATK; Debian package) |
+| Rust toolchain | image, rustup | container | 1.98.0 with rustfmt and clippy (`RUST_TOOLCHAIN`), what the join_per_sample_vcfs checkout's `rust-toolchain.toml` names; another version is installed on first use |
 | hap.py and RTG vcfeval | `docker.io/jmcdani20/hap.py:v0.3.12` | host podman | tag only |
 | DeepVariant | `docker.io/google/deepvariant:1.10.0` | host podman | tag; pull it first: `podman pull docker.io/google/deepvariant:1.10.0` |
 | HipSTR | `quay.io/biocontainers/hipstr:0.7--hcf09f9e_1` | host podman | digest, in the HipSTR run config ([ssr_hipstr.md](ssr_hipstr.md)) |
 | pop_var_caller (join_per_sample) | a checkout of `github.com/JoseBlanca/pop_var_caller` (the `join_per_sample_vcfs` repository), declared as `container.join_repo` | container, `cargo run --release` | the checkout's commit, recorded by every run; needs an x86-64-v3 CPU |
+| `pvc` (pop_var_caller binary) | the image, compiled from `PVC_COMMIT` ([container.md](container.md#pop_var_caller)) | container; not yet used by the join_per_sample adapter | the commit, in the image label `snp-caller-benchmark.pvc-commit`; needs an x86-64-v3 CPU |
 | Repeat catalog | `pop_var_caller repeat-catalog` ([callers.md](callers.md#the-repeat-catalog)) | container | bound to its exact reference; not portable |
 | wget | host | host | `download_ftp_files.sh` and `download_1000_genomes_ibs` (the image has none) |
 | md5sum | host | host | `download_ftp_files.sh` |

@@ -159,7 +159,9 @@ UV_CACHE_DIR=/tmp/giab-uv-cache uv run --extra dev ruff check .
 ```
 
 Real caller runs go inside the Podman dev container (`snp-pipeline-dev`),
-which bundles samtools, bcftools, freebayes, GATK, GLnexus and Rust. It
+which bundles samtools, bcftools, freebayes, minimap2, GATK, GLnexus,
+pop_var_caller (`pvc`, built from one commit) and Rust, each pinned
+(`docs/container.md`). It
 mounts a study, not this repository, at /workspace, and is started from that
 study's root:
 
@@ -183,7 +185,9 @@ The image is built from this repository, whatever the workspace: its
 image is missing). A study cannot be the context, because its lock names this
 toolkit as `../snp_caller_benchmark`, outside it; the study's lock is applied
 when the container starts, by the entrypoint's `uv sync --frozen` in
-/workspace. The image is labelled `org.opencontainers.image.revision` with
+/workspace, unless the container is started with `UV_NO_SYNC` set: then the
+image's own environment, the toolkit's lock, is used as built, with no
+network. The image is labelled `org.opencontainers.image.revision` with
 this checkout's HEAD and `snp-caller-benchmark.tree-dirty` with whether
 tracked files differed from it (`not-a-git-checkout` for both outside a
 checkout), so the image id a run record measures leads back to a commit.

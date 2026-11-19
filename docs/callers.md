@@ -128,6 +128,10 @@ machine configuration, with no default. The first run compiles it in release
 mode, and a source change in the checkout is picked up by the next run. The
 commit recorded as each run's `caller_version` is the checkout's.
 
+The image also carries a `pvc` binary compiled from a fixed pop_var_caller
+commit ([container.md](container.md#pop_var_caller)); the wrapper does not use
+it yet.
+
 ```bash
 ../snp_caller_benchmark/scripts/run_join_per_sample.sh --help
 ```

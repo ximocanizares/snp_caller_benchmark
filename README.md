@@ -212,5 +212,6 @@ naming file and line, if a machine's path (`/home/...`, `/media/...`,
 from required arguments; none has a machine's path as its default.
 
 Real caller runs need the Podman image, which carries samtools, bcftools,
-freebayes, GATK, GLnexus and Rust, and is started from the study that owns the
-run; see [docs/container.md](docs/container.md).
+freebayes, minimap2, GATK, GLnexus, pop_var_caller (`pvc`) and Rust, each at a
+pinned version, and is started from the study that owns the run; see
+[docs/container.md](docs/container.md).
