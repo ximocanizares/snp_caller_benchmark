@@ -12,8 +12,9 @@
 #
 #   uv run python <toolkit>/scripts/run_pop_freebayes_population.py --config config/<this file>
 #   (likewise run_pop_gatk_population.py, run_pop_deepvariant_glnexus_population.py,
-#    run_pop_join_per_sample_population.py, then the reference, comparison,
-#    structure and bundle stages, which all take the same --config)
+#    run_pop_join_per_sample_population.py, run_pop_hipstr_population.py, then
+#    the reference, comparison, SSR, structure and bundle stages, which all take
+#    the same --config)
 #
 # Required: benchmark.id, reference.fasta, reference.fai, regions.bed,
 # inputs.sample_table and outputs.root (any runner), runtime and the block of
@@ -36,7 +37,7 @@ reference:
   # <fasta>.dict for a name not ending in .fa or .fasta).
   fasta: source/genomes/reference.fa
   fai: source/genomes/reference.fa.fai
-  # Required by join_per_sample alone: the tandem-repeat catalog built from
+  # Required by join_per_sample and hipstr: the tandem-repeat catalog built from
   # THIS fasta (`pvc repeat-catalog`). Not portable between
   # references or machines.
   repeat_catalog: data/repeat_catalogs/reference.repeats.parquet
@@ -109,10 +110,44 @@ callers:
       # sample count).
       enabled: true
       jobs: 2
+  hipstr:
+    # The STR genotyper, run once over the whole cohort
+    # (run_pop_hipstr_population.py) on the loci of reference.repeat_catalog,
+    # which it therefore requires. Its container's memory cap is
+    # runtime.memory_per_job_gb. Not a SNP caller: its genotypes are read only
+    # as SSR length genotypes (build_pop_ssr_genotypes.py).
+    label: hipstr
+    image:
+      repository: quay.io/biocontainers/hipstr
+      tag: 0.7--hcf09f9e_1
+      # Required. The run refuses an image whose digest, measured on the host,
+      # differs. HipSTR's peak resident memory is measured with the image's
+      # /usr/bin/time, BusyBox's or GNU's (this one: BusyBox 1.36.1, whose %M
+      # is page-scaled and is converted); with neither it is not measured.
+      digest: sha256:bda9297d1bd56e653964cb460643acbd1199f46dfa6591e85212b32f75375407
+      expected_version: v0.7
+    # Required, every one: each HipSTR option that can change a genotype. These
+    # are HipSTR v0.7's defaults except output_filters, which records why a
+    # genotype was filtered and changes no call.
+    params:
+      def_stutter_model: false
+      min_reads: 100
+      max_reads: 1000000
+      # Also the longest catalog tract handed to HipSTR.
+      max_str_len: 100
+      max_flank_indel: 0.15
+      max_haps: 1000
+      max_hap_flanks: 4
+      min_flank_freq: 0.01
+      max_mate_dist: 1000
+      no_rmdup: false
+      use_unpaired: false
+      output_filters: true
+      haploid_chrs: []
 
 outputs:
   # Required. Root of everything the population stages write:
-  # callers/<caller>/, truth/, comparisons/<caller>/, tables/,
+  # callers/<caller>/, truth/, comparisons/<caller>/, ssr/, tables/,
   # population_structure/, cnv_context/, config/effective_config.yaml and the
   # bundle's run_manifest.json. The population dashboard reads
   # <roots.results>/ibs_population_benchmark unless IBS_DASHBOARD_ROOT names

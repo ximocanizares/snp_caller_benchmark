@@ -19,7 +19,9 @@ callset) and across callers. The `pop_*` modules are this machinery.
 6. Summarize the comparisons.
 7. Build the population-structure tables, once per allele universe.
 8. Optionally: the CNV context; the block-decomposition audit, for VCFs that
-   predate atomization.
+   predate atomization; the microsatellites -- HipSTR over the cohort and the
+   SSR length genotypes of the truth and every caller
+   ([Microsatellites](#microsatellites-hipstr-and-the-ssr-length-genotypes)).
 9. Build the bundle, then serve the dashboard ([dashboards.md](dashboards.md)).
 
 Every stage but the block-decomposition audit takes the run config with
@@ -262,6 +264,106 @@ podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build
 It writes `block_decomposition_audit.tsv`, `block_decomposition_atoms.tsv` and
 `block_decomposition_manifest.json` into `--output-dir`. It reads the
 comparison's `ploidy_quarantine.tsv`, so rebuild it after the comparisons.
+
+## Microsatellites: HipSTR and the SSR length genotypes
+
+Each sample's genotype at each microsatellite (SSR) locus, as the length of
+its two alleles, for the truth and for every caller run of the cohort,
+compared locus by locus. It applies the toolkit's one length rule
+(`snp_pipeline.ssr_genotypes`, the per-sample SSR benchmark's:
+[ssr_hipstr.md](ssr_hipstr.md)) to each sample of the cohort: an allele is read
+as its events against the reference, and an indel counts for a locus when any
+place it can be written overlaps it, so how a VCF wrote it does not matter.
+
+### HipSTR over the cohort
+
+From the study root, on the host (HipSTR runs from its own image with `podman
+run`, like DeepVariant), after the catalog exists:
+
+```bash
+uv run python ../snp_caller_benchmark/scripts/run_pop_hipstr_population.py --config config/<population>.yaml
+```
+
+It reads `callers.hipstr` (the image pinned by digest, every HipSTR option:
+see the example config) and `reference.repeat_catalog`, and genotypes every
+sample of the table in one HipSTR run (`--bams` in table order). Its loci are
+the catalog's own: every row with a trimmed span, whose `trimmed_start` and
+`trimmed_end` are **1-based inclusive** and go to HipSTR unchanged. Rows with
+no trimmed span, not wholly inside one interval of `regions.bed`, or longer
+than `params.max_str_len` are left out and counted in the manifest. Before
+running it checks the catalog's contig table against the reference, and reads
+every locus back from the reference at HipSTR's coordinates (it must begin
+with its motif and have the row's purity), the alignments' read groups (SM is
+the sample; LB must be present -- HipSTR refuses a read group without one, and
+the runner does not invent it), the image's digest and HipSTR's version. After,
+the VCF must hold exactly the table's samples and every record must be one of
+the regions given, with INFO START, END and PERIOD equal to its region's.
+
+It writes `<outputs.root>/callers/hipstr/`: `hipstr_regions.tsv` (HipSTR's
+region file), `catalog_loci.tsv` (the same loci as a loci list, 0-based
+half-open, below), `raw.vcf.gz` and its index, `hipstr.log`, `command.sh`, the
+stage's logs and `HipSTR.resource_usage.jsonl`, `runtime.tsv` and
+`run_manifest.json` (written last, `caller_engine: hipstr`). It holds the
+caller-execution lock of `outputs.root` from before it runs HipSTR until the
+manifest is written. `--output-dir` overrides the run directory; there is no
+dry run and no reuse: each run replaces the last.
+
+HipSTR's memory is measured as the other callers': the caller memory is the
+larger of the peak resident memory the image's `/usr/bin/time` reports for
+HipSTR and the container's anonymous memory sampled every second; the ceiling
+is the container's `memory.peak`, read while it runs
+(`container_cgroup_memory_peak_sampled`), as for DeepVariant. Which `time` the
+image has is asked first (`/usr/bin/time --version`), because the two give
+`%M` in different units. GNU time's is KiB. BusyBox's -- the pinned image's,
+1.36.1 -- is the peak multiplied by the page size over 1 KiB (four times the
+KiB on 4 KiB pages), so the runner has it write the page size beside it
+(`-f "page_scaled_kib %M %Z"`) and converts. With neither, HipSTR runs without
+one and its peak resident memory is not measured (`memory_tool` in the
+manifest says which was used). The container is started with `--init` and
+capped at `runtime.memory_per_job_gb`; if the runner stops while HipSTR runs
+(an error, or SIGTERM), it removes the container before it goes.
+
+### The SSR length genotypes
+
+```bash
+podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build_pop_ssr_genotypes.py \
+  --config config/<population>.yaml --loci <loci list> \
+  --caller hipstr --caller freebayes --caller gatk_combinegvcfs_by_chrom \
+  --caller deepvariant_glnexus --caller join_per_sample
+```
+
+The **loci list** is the study's: a tab-separated file with a header holding
+`locus_id`, `chrom`, `start`, `end`, `motif` and `period`, 0-based half-open
+(other columns are ignored). Ids and spans are unique, `period` is the motif's
+length (1 to 6), and every locus lies wholly inside one interval of
+`regions.bed`. `callers/hipstr/catalog_loci.tsv` is one; a study may add loci
+of its own (those of a simulated truth, say) or leave some out.
+
+Each `--caller` is a finished run under `<outputs.root>/callers/<caller>/`
+whose `run_manifest.json` is not a dry run. Its `raw.vcf.gz` (the manifest's
+`outputs.raw_vcf`) is read, not its normalized VCF: splitting a multiallelic
+record loses which haplotype each allele is on, and the rule reads alleles
+against the reference itself. Records whose FILTER is not `PASS` or `.`
+contribute nothing, as in the normalization the comparisons read; a lone `.`
+genotype is a missing one. The truth is each sample's `truth_vcf`. A VCF's
+samples are paired by its header, in whatever order, and phased records by
+their `PS`. A record near a locus whose REF is not the reference's bases stops
+the build (`SSR_RECORD_REF_MISMATCH`); one record written twice at a locus
+makes it `ambiguous` (`duplicate_records`). A run with
+`caller_engine: hipstr` is read as HipSTR's: a HipSTR record answers for the
+locus whose span is its region's (1-based START = `start + 1`, END = `end`);
+a locus with no such region is a no-call `not_a_hipstr_region`, a region
+HipSTR wrote nothing for a no-call `not_emitted`.
+
+It writes `<outputs.root>/ssr/` (`--output-dir` to write elsewhere):
+
+| File | What it holds |
+| --- | --- |
+| `ssr_length_genotypes.tsv` | one row per locus and sample for the truth (`caller` = `truth`) and one per locus, sample and caller: `schema_version`, the locus (`locus_id`, `chrom`, `start`, `end`, `motif`, `period`), `sample_id`, `caller`, the length genotype (`status`: `called`, `no_call` or `ambiguous`; `alleles`, the two length differences from the reference tract in bp, smallest first, e.g. `-2,0`, blank unless called; `reason`; `extends_beyond_locus`; `placement_crosses_boundary`) and the comparison with the truth (`exact`, `alleles_matched`, `abs_length_error_bp`, `error_type`), filled only when both are `called` |
+| `ssr_manifest.json` | the rule and its version, the HipSTR matching, every input with its SHA-256, and per caller how many rows had each status and how many were exact |
+
+A tract's length is `end - start`: take it from this table, not from a VCF
+(`bcftools merge`, for one, trims long alleles).
 
 ## Normalizing a caller run again
 

@@ -30,6 +30,11 @@ own project and imports this one.
   caller, by one stated overlap rule (`snp_pipeline.ssr_genotypes`), against
   the truth, across coverages and between tools, plus hap.py accuracy split
   by typed-region stratum. `config/ssr_benchmark.example.yaml` documents it.
+- **SSR length genotypes of a cohort** (`snp_pipeline.pop_hipstr`,
+  `.pop_ssr_genotypes`): HipSTR run once over a population run config's
+  cohort, on the loci of its repeat catalog, and the same length rule applied
+  per sample to the truth and to every cohort caller, over a loci list the
+  study gives ([population.md](docs/population.md#microsatellites-hipstr-and-the-ssr-length-genotypes)).
 
 ## Starting a study
 

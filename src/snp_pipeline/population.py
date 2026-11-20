@@ -1687,6 +1687,36 @@ def _validated_runtime_seconds(value: float) -> float:
 # Where a caller wrapper is told to have snp_pipeline.measure_command write
 # the peak resident memory of the tool it runs (see the wrappers under scripts/).
 MEMORY_REPORT_ENV = "SNP_PIPELINE_MEMORY_REPORT"
+# The tag of a report line BusyBox's time writes with -f "page_scaled_kib %M %Z".
+# BusyBox (1.36, miscutils/time.c) prints %M as ru_maxrss multiplied by the page
+# size over 1 KiB (its ptok() takes ru_maxrss for a count of pages), so the
+# peak in KiB is %M * 1024 / %Z, %Z being the page size in bytes. GNU time's %M
+# is KiB already, and is written alone on its line.
+PAGE_SCALED_KIB_TAG = "page_scaled_kib"
+
+
+def memory_report_kib(text: str) -> list[int]:
+    """Each command's peak resident memory, in KiB, from a time report's lines.
+
+    A line holding one integer is GNU time's ``%M``; a line
+    ``page_scaled_kib <%M> <%Z>`` is BusyBox's, converted. Status lines (a
+    command that failed or was killed) and anything else are skipped.
+    """
+    figures: list[int] = []
+    for line in text.splitlines():
+        words = line.split()
+        if len(words) == 1 and words[0].isdigit():
+            figures.append(int(words[0]))
+        elif (
+            len(words) == 3
+            and words[0] == PAGE_SCALED_KIB_TAG
+            and words[1].isdigit()
+            and words[2].isdigit()
+            and int(words[2]) >= 1024
+            and int(words[2]) % 1024 == 0
+        ):
+            figures.append(int(words[1]) * 1024 // int(words[2]))
+    return figures
 # What the samples of a stage whose work runs in a container are: CPU and
 # process count of the host-side podman client, memory of the container.
 CONTAINER_TELEMETRY_SOURCE = "host_client_cpu_container_cgroup_memory"
@@ -1806,7 +1836,7 @@ class _StageMemory:
                 return None, f"{self.report} reports no memory: {recorded.get('error') or kib!r}", False
             bound = isinstance(floor, int) and not isinstance(floor, bool) and kib <= floor
             return round(kib / 1024.0, 3), None, bound
-        figures = [int(line) for line in text.splitlines() if line.strip().isdigit()]
+        figures = memory_report_kib(text)
         if not figures or max(figures) <= 0:
             return None, f"{self.report} reports no memory: {text.strip()[:200]!r}", False
         return round(max(figures) / 1024.0, 3), None, False

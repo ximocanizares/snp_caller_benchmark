@@ -5,6 +5,12 @@ and at each downsampled coverage, so its length genotypes can be compared locus
 by locus with those of the small-variant callers and with the truth. HipSTR is
 not a SNP caller: it stays out of the caller interface and the SNP tables.
 
+This page is the per-sample benchmark tied to a truth set with confident
+regions (the GIAB trio). For a cohort -- HipSTR over every sample of a
+population run config at once, and the same length rule applied per sample
+to the truth and to every cohort caller -- see
+[population.md](population.md#microsatellites-hipstr-and-the-ssr-length-genotypes).
+
 ## Order of the steps
 
 1. The GIAB coverage benchmark's runs and its coverage run config
