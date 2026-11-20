@@ -6,14 +6,15 @@ both through run_caller; these hold the population runners to the same, for
 each of the four callers:
 
 * the run manifest -- and, where a run has partitions, each partition's
-  run_metadata.json -- names the caller version and the image it ran in, and
-  for join_per_sample the checkout it was built from and whether it was dirty;
+  run_metadata.json -- names the caller version and the image it ran in; for
+  join_per_sample the version is the commit the image's pvc was compiled from,
+  read from the image, never from a checkout;
 * a run whose caller cannot be named fails before any stage is called;
 * a stage made by another caller is not reused as if this one had made it.
 
 The callers themselves are stubbed at the one function every stage goes
-through, and podman and git by the ``fake_podman`` fixture; nothing here needs
-either, or data.
+through, and podman by the ``fake_podman`` fixture, which answers git for no
+tree at all; nothing here needs either, or data.
 """
 
 from __future__ import annotations
@@ -28,23 +29,19 @@ import pytest
 
 from conftest import (
     FAKE_CONTAINER,
-    FAKE_COMMIT,
     FAKE_GLNEXUS_RELEASE,
     FAKE_IMAGE,
     FAKE_IMAGE_DIGEST,
     FAKE_IMAGE_ID,
-    JOIN_CHECKOUT_MOUNT,
     FakePodman,
-    is_join_preparation,
 )
 from snp_pipeline import (
-    dev_container,
     pop_deepvariant_glnexus,
     pop_freebayes,
     pop_gatk,
     pop_join_per_sample,
 )
-from snp_pipeline.errors import PipelineError
+from snp_pipeline.errors import CallerExecutionError, PipelineError
 from snp_pipeline.population import (
     CanonicalVcfNormalizationResult,
     PopCommandTelemetryResult,
@@ -64,15 +61,17 @@ MODULES = {
 # reused: a reader has to be able to tell a manifest that names no caller
 # because it predates the field from one that lost it.
 PREVIOUS_RUN_SCHEMAS = {
-    "join_per_sample": "ibs-join-per-sample-population-run-v2",
-    "freebayes": "ibs-freebayes-population-run-v1",
-    "gatk": "ibs-gatk-population-run-v1",
-    "deepvariant_glnexus": "ibs-deepvariant-glnexus-population-run-v1",
+    # v3 named the mounted checkout the caller was built from.
+    "join_per_sample": "ibs-join-per-sample-population-run-v3",
+    # v2 recorded the host-side process tree's memory for container stages.
+    "freebayes": "ibs-freebayes-population-run-v2",
+    "gatk": "ibs-gatk-population-run-v2",
+    "deepvariant_glnexus": "ibs-deepvariant-glnexus-population-run-v2",
 }
 PREVIOUS_PARTITION_SCHEMAS = {
-    "freebayes": "ibs-freebayes-partition-v1",
-    "gatk": "ibs-gatk-partition-v1",
-    "deepvariant_glnexus": "ibs-deepvariant-glnexus-partition-v1",
+    "freebayes": "ibs-freebayes-partition-v2",
+    "gatk": "ibs-gatk-partition-v2",
+    "deepvariant_glnexus": "ibs-deepvariant-glnexus-partition-v2",
 }
 DEVELOPMENT_IMAGE = {
     "container_image": FAKE_IMAGE,
@@ -118,7 +117,8 @@ def _one_worker_config(tmp_path: Path) -> Path:
     return path
 
 
-LOCK = Path("results") / ".caller_execution.lock"
+# The lock of the run config's outputs.root (_write_population_config's).
+LOCK = Path("results") / "ibs_population_benchmark" / ".caller_execution.lock"
 
 
 def lock_is_held(project_root: Path) -> bool:
@@ -137,12 +137,7 @@ def lock_is_held(project_root: Path) -> bool:
 
 def _expected_provenance(caller: str, podman: FakePodman) -> dict[str, Any]:
     if caller == "join_per_sample":
-        return {
-            "caller_version": podman.commit,
-            "caller_tree_dirty": podman.dirty,
-            "caller_checkout": str(podman.checkout),
-            **DEVELOPMENT_IMAGE,
-        }
+        return {"caller_version": podman.pvc_commit, **DEVELOPMENT_IMAGE}
     if caller == "deepvariant_glnexus":
         return {
             **podman.deepvariant,
@@ -186,22 +181,6 @@ def test_a_population_run_records_the_caller_it_ran(
         assert metadata["schema_version"] != PREVIOUS_PARTITION_SCHEMAS[caller]
 
 
-def test_a_dirty_checkout_is_recorded_as_dirty(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
-) -> None:
-    """`cargo run` builds whatever the checkout holds, committed or not."""
-    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
-    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
-    _install_fake_callers(monkeypatch, pop_join_per_sample)
-    fake_podman.dirty = True
-
-    _run("join_per_sample", config, output_dir)
-
-    manifest = json.loads((output_dir / "run_manifest.json").read_text(encoding="utf-8"))
-    assert manifest["caller_version"] == FAKE_COMMIT
-    assert manifest["caller_tree_dirty"] is True
-
-
 @pytest.mark.parametrize("caller", CALLERS)
 def test_a_dry_run_asks_nothing_and_names_no_caller(
     caller: str, tmp_path: Path, fake_podman: FakePodman
@@ -218,6 +197,46 @@ def test_a_dry_run_asks_nothing_and_names_no_caller(
     assert manifest["caller_version"] is None
     assert manifest["container_image_id"] is None
     assert not fake_podman.asked_the_container()
+
+
+def test_a_join_per_sample_run_names_the_images_pvc_and_builds_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
+) -> None:
+    """The container mounts no join_per_sample_vcfs checkout here (the fake
+    declares none), and the run neither asks git about one, nor builds one,
+    nor names one: the caller is the image's pvc, and its commit the one the
+    image recorded when it compiled it."""
+    assert "/opt/join_per_sample_vcfs" not in fake_podman.mounts
+    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
+    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
+    executed = _install_fake_callers(monkeypatch, pop_join_per_sample)
+
+    _run("join_per_sample", config, output_dir)
+
+    manifest = json.loads((output_dir / "run_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["caller_version"] == fake_podman.pvc_commit
+    assert "caller_checkout" not in manifest
+    assert "caller_tree_dirty" not in manifest
+    asked = [" ".join(call) for call in fake_podman.calls]
+    assert not [call for call in asked if "cargo" in call or call.startswith("git ")], asked
+    assert executed and all(
+        stage["command"][0].endswith("run_join_per_sample.sh") for stage in executed
+    )
+
+
+def test_a_join_per_sample_dry_run_records_no_checkout_fields(
+    tmp_path: Path, fake_podman: FakePodman
+) -> None:
+    """The keys a real run writes, null: none of them a checkout's."""
+    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
+    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
+
+    _run("join_per_sample", config, output_dir, dry_run=True)
+
+    manifest = json.loads((output_dir / "run_manifest.json").read_text(encoding="utf-8"))
+    assert "caller_checkout" not in manifest
+    assert "caller_tree_dirty" not in manifest
+    assert manifest["caller_version"] is None
 
 
 # --- A run that cannot name its caller runs nothing --------------------------------
@@ -240,20 +259,19 @@ def test_a_run_in_a_container_that_is_not_running_calls_nothing(
     assert not (output_dir / "run_manifest.json").exists()
 
 
-def test_a_join_per_sample_run_with_no_checkout_mounted_calls_nothing(
+def test_a_join_per_sample_run_whose_image_names_no_pvc_commit_calls_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
 ) -> None:
-    """There is nothing for `cargo run` to build, and no commit to record."""
+    """An image built before pvc was baked in has no commit file to read."""
     config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
     output_dir = tmp_path / "results" / "callers" / "join_per_sample"
     executed = _install_fake_callers(monkeypatch, pop_join_per_sample)
-    del fake_podman.mounts["/opt/join_per_sample_vcfs"]
+    fake_podman.pvc_commit = None
 
     with pytest.raises(PipelineError) as raised:
         _run("join_per_sample", config, output_dir)
 
-    assert raised.value.code == "JOIN_CHECKOUT_NOT_MOUNTED"
-    assert "container.join_repo" in str(raised.value)
+    assert raised.value.code == "CALLER_VERSION_UNAVAILABLE"
     assert executed == []
     assert not (output_dir / "run_manifest.json").exists()
 
@@ -273,184 +291,11 @@ def test_a_deepvariant_run_whose_image_cannot_be_named_calls_nothing(
     assert executed == []
 
 
-def test_a_checkout_that_moves_during_the_run_is_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
-) -> None:
-    """Every stage runs `cargo run`, which rebuilds from the checkout as it is
-    then. A commit made mid-run would have the later stages run another
-    caller than the one the manifest names."""
-    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
-    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
-
-    def commit_during_the_first_stage(command: tuple[str, ...]) -> None:
-        fake_podman.commit = "b" * 40
-
-    _install_fake_callers(monkeypatch, pop_join_per_sample, on_stage=commit_during_the_first_stage)
-
-    with pytest.raises(PipelineError) as raised:
-        _run("join_per_sample", config, output_dir)
-
-    assert raised.value.code == "JOIN_CHECKOUT_CHANGED_DURING_RUN"
-    assert FAKE_COMMIT in str(raised.value)
-    assert not (output_dir / "run_manifest.json").exists()
-
-
-def _stage_names(executed: list[dict[str, Any]]) -> list[str]:
-    """Each join_per_sample stage executed, with the sample a walk was for."""
-    names = []
-    for stage in executed:
-        command = stage["command"]
-        name = next(word for word in command if word in JOIN_STAGES)
-        if name == "generate-psps":
-            name = f"{name}:{Path(command[command.index('--alignment') + 1]).stem}"
-        names.append(name)
-    return names
-
-
-JOIN_STAGES = ("generate-psps", "estimate-parameters", "call-from-psps")
-
-
-def test_a_stage_built_after_the_checkout_changed_is_never_reused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
-) -> None:
-    """The scenario a review reproduced: a tracked edit during the first walk.
-
-    The run is refused, the edit reverted and the run started again. Every
-    stage built after the edit was built from a dirty tree, so none of it may
-    be reused under the clean commit the next run names. When the checkout was
-    checked only at the end, all four stages had already stamped their
-    sidecars with the clean state the run started from, and the rerun reused
-    them and recorded caller_tree_dirty false.
-    """
-    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
-    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
-
-    edits: list[tuple[str, ...]] = []
-
-    def edit_during_the_first_walk(command: tuple[str, ...]) -> None:
-        if not edits and "generate-psps" in command and "/workspace/S1.bam" in command:
-            edits.append(command)
-            fake_podman.dirty = True
-
-    executed = _install_fake_callers(
-        monkeypatch, pop_join_per_sample, on_stage=edit_during_the_first_walk
-    )
-    with pytest.raises(PipelineError) as raised:
-        _run("join_per_sample", config, output_dir)
-    assert raised.value.code == "JOIN_CHECKOUT_CHANGED_DURING_RUN"
-
-    fake_podman.dirty = False  # the edit is reverted
-    executed.clear()
-    _run("join_per_sample", config, output_dir)
-
-    rerun = _stage_names(executed)
-    for stage in ("generate-psps:S1", "estimate-parameters", "call-from-psps"):
-        assert stage in rerun, f"{stage} was reused although it was built from a dirty tree"
-    manifest = json.loads((output_dir / "run_manifest.json").read_text(encoding="utf-8"))
-    assert manifest["caller_tree_dirty"] is False
-
-
-def test_a_checkout_that_moves_and_moves_back_is_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
-) -> None:
-    """A to B during the fit, back to A during the call: the end of the run
-    sees the commit it started from, but the fit was built from B."""
-    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
-    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
-
-    def move_and_move_back(command: tuple[str, ...]) -> None:
-        if "estimate-parameters" in command:
-            fake_podman.commit = "b" * 40
-        if "call-from-psps" in command:
-            fake_podman.commit = FAKE_COMMIT
-
-    executed = _install_fake_callers(monkeypatch, pop_join_per_sample, on_stage=move_and_move_back)
-
-    with pytest.raises(PipelineError) as raised:
-        _run("join_per_sample", config, output_dir)
-
-    assert raised.value.code == "JOIN_CHECKOUT_CHANGED_DURING_RUN"
-    # Refused after the fit, so the call never ran on what B fitted.
-    assert "call-from-psps" not in _stage_names(executed)
-    assert not (output_dir / "run_manifest.json").exists()
-
-
-# --- Round three: what the per-stage checks still let through -------------------------
-
-
-def test_a_walk_refused_by_the_check_leaves_no_sidecar_from_an_earlier_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
-) -> None:
-    """A review's probe. Run 0 at A stamps every sidecar for A. Run 1 starts
-    at B; its first walk compiles B and the checkout goes back to A while it
-    walks, so the walk is refused -- but its output was already replaced by
-    B's and run 0's sidecar for A still lay beside it. Run 2 at A then reused
-    B's walk as A's."""
-    config = load_population_config(_one_worker_config(tmp_path), project_root=tmp_path)
-    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
-    armed: list[bool] = []
-
-    def back_to_a_during_the_first_walk(command: tuple[str, ...]) -> None:
-        if armed and "generate-psps" in command and "/workspace/S1.bam" in command:
-            armed.clear()
-            fake_podman.commit = FAKE_COMMIT
-
-    executed = _install_fake_callers(
-        monkeypatch, pop_join_per_sample, on_stage=back_to_a_during_the_first_walk
-    )
-    _run("join_per_sample", config, output_dir)
-
-    fake_podman.commit = "b" * 40
-    armed.append(True)
-    with pytest.raises(PipelineError) as raised:
-        _run("join_per_sample", config, output_dir)
-    assert raised.value.code == "JOIN_CHECKOUT_CHANGED_DURING_RUN"
-
-    executed.clear()
-    _run("join_per_sample", config, output_dir)
-    assert "generate-psps:S1" in _stage_names(executed), (
-        "S1, built from B, was reused under run 0's sidecar for A"
-    )
-
-
-def test_a_stage_started_on_a_changed_checkout_is_refused_before_it_runs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
-) -> None:
-    """Checked only after a stage, an edit made between two stages and reverted
-    while the second ran would pass: the second compiles the edit, and when it
-    ends the tree is clean again. So each stage is checked before it runs too."""
-    config = load_population_config(_one_worker_config(tmp_path), project_root=tmp_path)
-    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
-    real_write = pop_join_per_sample.write_dependency_fingerprint
-
-    def edit_once_the_first_walk_is_recorded(path: Path, *args: Any, **kwargs: Any) -> None:
-        real_write(path, *args, **kwargs)
-        if path.name == "S1.psp.fingerprint.json":
-            fake_podman.dirty = True
-
-    def revert_while_the_second_walk_runs(command: tuple[str, ...]) -> None:
-        if "/workspace/S2.bam" in command:
-            fake_podman.dirty = False
-
-    executed = _install_fake_callers(
-        monkeypatch, pop_join_per_sample, on_stage=revert_while_the_second_walk_runs
-    )
-    monkeypatch.setattr(
-        pop_join_per_sample, "write_dependency_fingerprint", edit_once_the_first_walk_is_recorded
-    )
-
-    with pytest.raises(PipelineError) as raised:
-        _run("join_per_sample", config, output_dir)
-
-    assert raised.value.code == "JOIN_CHECKOUT_CHANGED_DURING_RUN"
-    assert _stage_names(executed) == ["generate-psps:S1"], "S2 ran on the edited tree"
-
-
 def test_queued_walks_are_not_started_once_one_walk_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
 ) -> None:
-    """A whole cohort of walks may be queued behind a refused one; none of
-    them is started, rather than each being started only to be refused."""
+    """A whole cohort of walks may be queued behind a failed one; none of
+    them is started once it has failed."""
     config = load_population_config(_one_worker_config(tmp_path), project_root=tmp_path)
     output_dir = tmp_path / "results" / "callers" / "join_per_sample"
     entered: list[str | None] = []
@@ -460,11 +305,11 @@ def test_queued_walks_are_not_started_once_one_walk_fails(
         entered.append(kwargs["stage"].sample_id)
         return real_run_stage(**kwargs)
 
-    def edit_during_the_first_walk(command: tuple[str, ...]) -> None:
+    def fail_the_first_walk(command: tuple[str, ...]) -> None:
         if "/workspace/S1.bam" in command:
-            fake_podman.dirty = True
+            raise CallerExecutionError("the walk was killed")
 
-    _install_fake_callers(monkeypatch, pop_join_per_sample, on_stage=edit_during_the_first_walk)
+    _install_fake_callers(monkeypatch, pop_join_per_sample, on_stage=fail_the_first_walk)
     monkeypatch.setattr(pop_join_per_sample, "_run_stage", record_entry)
 
     with pytest.raises(PipelineError):
@@ -473,89 +318,14 @@ def test_queued_walks_are_not_started_once_one_walk_fails(
     assert entered == ["S1"]
 
 
-def test_a_preparation_that_changes_the_checkout_runs_no_stage(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
-) -> None:
-    """A review's probe: the build rewriting a tracked file, Cargo.lock say.
-    Without a check right after it, the walks ran and were refused one by one."""
-    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
-    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
-    executed = _install_fake_callers(monkeypatch, pop_join_per_sample)
-    real_podman = dev_container.run_podman
-
-    def the_build_rewrites_a_tracked_file(command, *, what, timeout=None):
-        output = real_podman(command, what=what)
-        if is_join_preparation(command):
-            fake_podman.dirty = True
-        return output
-
-    monkeypatch.setattr(dev_container, "run_podman", the_build_rewrites_a_tracked_file)
-
-    with pytest.raises(PipelineError) as raised:
-        _run("join_per_sample", config, output_dir)
-
-    assert raised.value.code == "JOIN_TOOLCHAIN_PREPARATION_CHANGED_CHECKOUT"
-    assert "preparation" in str(raised.value)
-    assert executed == []
-
-
-def test_the_build_may_not_rewrite_the_lockfile(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
-) -> None:
-    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
-    _install_fake_callers(monkeypatch, pop_join_per_sample)
-
-    _run("join_per_sample", config, tmp_path / "results" / "callers" / "join_per_sample")
-
-    (preparation,) = [call for call in fake_podman.calls if is_join_preparation(call)]
-    assert "cargo build --release --locked" in preparation[-1]
-
-
-def test_a_run_whose_stages_were_all_reused_still_checks_its_checkout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
-) -> None:
-    """No stage ran, so no stage checked: the end of the run is the only
-    check between the measurement and the manifest that names the checkout."""
-    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
-    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
-    executed = _install_fake_callers(monkeypatch, pop_join_per_sample)
-    _run("join_per_sample", config, output_dir)
-    manifest = output_dir / "run_manifest.json"
-    first = manifest.read_text(encoding="utf-8")
-    real_build_stages = pop_join_per_sample._build_stages
-
-    def commit_while_planning(**kwargs: Any):
-        fake_podman.commit = "b" * 40
-        return real_build_stages(**kwargs)
-
-    monkeypatch.setattr(pop_join_per_sample, "_build_stages", commit_while_planning)
-    executed.clear()
-
-    with pytest.raises(PipelineError) as raised:
-        _run("join_per_sample", config, output_dir)
-
-    assert raised.value.code == "JOIN_CHECKOUT_CHANGED_DURING_RUN"
-    assert executed == []
-    assert manifest.read_text(encoding="utf-8") == first
-
-
 @pytest.mark.parametrize("caller", CALLERS)
 def test_a_run_holds_the_caller_lock_from_start_to_end(
     caller: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
 ) -> None:
-    """The lock every GIAB run takes in run_caller: a second run, a dry run or
-    a GIAB run's `cargo run` cannot interleave with this one."""
+    """The lock of the run's outputs.root: a second run or a dry run on the
+    same results directory cannot interleave with this one."""
     config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
     held_by_stage: list[bool] = []
-    held_by_preparation: list[bool] = []
-    real_podman = dev_container.run_podman
-
-    def probe(command, *, what, timeout=None):
-        if is_join_preparation(command):
-            held_by_preparation.append(lock_is_held(tmp_path))
-        return real_podman(command, what=what)
-
-    monkeypatch.setattr(dev_container, "run_podman", probe)
     _install_fake_callers(
         monkeypatch, MODULES[caller], on_stage=lambda _: held_by_stage.append(lock_is_held(tmp_path))
     )
@@ -563,92 +333,95 @@ def test_a_run_holds_the_caller_lock_from_start_to_end(
     _run(caller, config, tmp_path / "results" / "callers" / caller)
 
     assert held_by_stage and all(held_by_stage)
-    if caller == "join_per_sample":
-        assert held_by_preparation == [True]
     assert not lock_is_held(tmp_path), "the lock outlived the run"
 
 
-# --- The toolchain is installed and the caller built once, before the stages ------
-#
-# Every stage runs `cargo run`, and the walks run in parallel. In a container
-# that lacks the toolchain the checkout's rust-toolchain.toml pins, each of them
-# set rustup installing it at the same moment, and the installs corrupted one
-# another. One step installs it and builds the binary first, so the stages find
-# both in place.
-
-PREPARATION_SCRIPT = (
-    "rustup show active-toolchain && cargo build --release --locked --quiet --bin pop_var_caller"
-)
+# --- Each stage's memory is its container's -----------------------------------------
 
 
-def test_the_join_toolchain_is_prepared_once_before_any_stage(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
+@pytest.mark.parametrize("caller", CALLERS)
+def test_each_caller_stage_is_measured_in_the_container_its_work_runs_in(
+    caller: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
 ) -> None:
+    """The wrappers exec freebayes, GATK, pvc and GLnexus into
+    $SNP_PIPELINE_CONTAINER_NAME; run_deepvariant.sh starts a container of its
+    own and writes its id to <output dir>/deepvariant.cid. The memory of each
+    is that container's, not the host-side podman client's."""
+    monkeypatch.setenv("SNP_PIPELINE_CONTAINER_NAME", FAKE_CONTAINER)
     config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
-    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
-    preparations_seen_by_stage: list[int] = []
+    executed = _install_fake_callers(monkeypatch, MODULES[caller])
 
-    def count_preparations(command: tuple[str, ...]) -> None:
-        preparations_seen_by_stage.append(
-            sum(1 for call in fake_podman.calls if is_join_preparation(call))
+    _run(caller, config, tmp_path / "results" / "callers" / caller)
+
+    assert executed
+    for stage in executed:
+        program = stage["command"][0] if stage["command"][0] != "bash" else stage["command"][-1]
+        if "run_deepvariant.sh" in program:
+            output_dir = tmp_path / stage["command"][2]
+            assert stage["container_cidfile"] == output_dir / "deepvariant.cid", stage
+            assert stage["container"] is None
+            # Inside the one directory its container mounts writable.
+            assert stage["memory_report"] == output_dir / "deepvariant.memory.json", stage
+        else:
+            assert stage["container"] == FAKE_CONTAINER, stage
+            assert stage["container_cidfile"] is None
+
+
+# Run by the runner's parallel jobs (2 here, _write_population_config's), side
+# by side in one container: pvc's walks, freebayes's and GATK's partitions.
+# pvc's fit and call run alone; DeepVariant/GLnexus runs its partitions in turn.
+CONCURRENT_STAGES = {
+    "join_per_sample": {"generate-psps"},
+    "freebayes": {"freebayes"},
+    "gatk": {"HaplotypeCaller", "CombineGVCFs", "GenomicsDBImport", "GenotypeGVCFs"},
+    "deepvariant_glnexus": set(),
+}
+
+
+@pytest.mark.parametrize("caller", CALLERS)
+def test_a_stage_beside_others_in_its_container_says_so(
+    caller: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
+) -> None:
+    """Their container's peak and anonymous memory are theirs together."""
+    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
+    executed = _install_fake_callers(monkeypatch, MODULES[caller])
+
+    _run(caller, config, tmp_path / "results" / "callers" / caller)
+
+    concurrent = CONCURRENT_STAGES[caller]
+    assert executed
+    for stage in executed:
+        words = " ".join(stage["command"])
+        expected = any(name in words for name in concurrent) or (
+            caller == "freebayes" and "run_freebayes.sh" in words
         )
-
-    executed = _install_fake_callers(monkeypatch, pop_join_per_sample, on_stage=count_preparations)
-
-    _run("join_per_sample", config, output_dir)
-
-    preparations = [call for call in fake_podman.calls if is_join_preparation(call)]
-    assert preparations == [
-        [
-            "podman", "exec", "--workdir", JOIN_CHECKOUT_MOUNT, FAKE_CONTAINER,
-            "bash", "-lc", f"cd {JOIN_CHECKOUT_MOUNT} && {PREPARATION_SCRIPT}",
-        ]
-    ]
-    assert len(executed) == len(preparations_seen_by_stage) > 0
-    assert set(preparations_seen_by_stage) == {1}, "a stage ran before the toolchain was prepared"
+        assert stage["concurrent_stages"] is expected, (expected, words[:160])
 
 
-def test_a_failed_toolchain_preparation_stops_the_run_before_any_stage(
+def test_a_stale_deepvariant_cidfile_is_removed_before_the_stage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
 ) -> None:
+    """podman run --cidfile refuses an existing file, and the stage would
+    otherwise follow the container a killed run left named there."""
     config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
-    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
-    executed = _install_fake_callers(monkeypatch, pop_join_per_sample)
-    fake_podman.join_preparation_error = (
-        "error: could not rename component file from '/root/.rustup/tmp/x' to "
-        "'/root/.rustup/toolchains/1.98.0-x86_64-unknown-linux-gnu/bin/cargo': "
-        "Directory not empty"
-    )
+    seen: list[bool] = []
 
-    with pytest.raises(PipelineError) as raised:
-        _run("join_per_sample", config, output_dir)
+    def cidfile_present(command: tuple[str, ...]) -> None:
+        if command[0].endswith("run_deepvariant.sh"):
+            seen.append((tmp_path / command[2] / "deepvariant.cid").exists())
 
-    assert raised.value.code == "JOIN_TOOLCHAIN_PREPARATION_FAILED"
-    assert "Directory not empty" in str(raised.value)
-    assert "rust-toolchain.toml" in str(raised.value)
-    assert executed == []
-    # Before any output is written, or any sidecar.
-    assert not output_dir.exists()
+    _install_fake_callers(monkeypatch, pop_deepvariant_glnexus, on_stage=cidfile_present)
+    output_dir = tmp_path / "results" / "callers" / "deepvariant_glnexus"
+    # The one partition a single-BED run has, as its output directories name it.
+    for sample in ("S1", "S2"):
+        stale = output_dir / "intermediate" / "deepvariant" / "0001_all_regions" / sample
+        stale.mkdir(parents=True)
+        (stale / "deepvariant.cid").write_text("0123abcd\n", encoding="ascii")
 
+    _run("deepvariant_glnexus", config, output_dir)
 
-def test_inside_the_container_the_toolchain_is_prepared_in_the_mounted_checkout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
-) -> None:
-    """Where there is no podman to exec through, the step runs where it is."""
-    monkeypatch.setenv("SNP_PIPELINE_IN_CONTAINER", "1")
-    monkeypatch.setenv("SNP_PIPELINE_CONTAINER_IMAGE", "localhost/snp-pipeline:handed-in")
-    monkeypatch.setenv("SNP_PIPELINE_CONTAINER_IMAGE_ID", "1" * 64)
-    monkeypatch.setenv("SNP_PIPELINE_CONTAINER_IMAGE_DIGEST", "sha256:" + "2" * 64)
-    fake_podman.checkout = Path(JOIN_CHECKOUT_MOUNT)
-    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
-    _install_fake_callers(monkeypatch, pop_join_per_sample)
-
-    _run("join_per_sample", config, tmp_path / "results" / "callers" / "join_per_sample")
-
-    preparations = [call for call in fake_podman.calls if is_join_preparation(call)]
-    assert preparations == [
-        ["bash", "-lc", f"cd {JOIN_CHECKOUT_MOUNT} && {PREPARATION_SCRIPT}"]
-    ]
+    # One DeepVariant stage per sample, each of which found a stale file.
+    assert seen == [False, False], seen
 
 
 # --- A stage made by another caller is not reused -----------------------------------
@@ -661,7 +434,7 @@ def test_inside_the_container_the_toolchain_is_prepared_in_the_mounted_checkout(
 
 def _change_the_caller(caller: str, podman: FakePodman) -> None:
     if caller == "join_per_sample":
-        podman.commit = "b" * 40
+        podman.pvc_commit = "b" * 40
     else:
         podman.versions[caller] = podman.versions[caller] + "-next"
 
@@ -684,43 +457,6 @@ def test_a_stage_made_by_another_caller_is_made_again(
 
     _change_the_caller(caller, fake_podman)
     _run(caller, config, output_dir)
-    assert len(executed) == planned
-
-
-def test_nothing_built_from_a_dirty_checkout_is_reused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
-) -> None:
-    """A dirty flag names no source: two runs of a dirty checkout may have
-    built different trees, and nothing on record tells them apart."""
-    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
-    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
-    executed = _install_fake_callers(monkeypatch, pop_join_per_sample)
-    fake_podman.dirty = True
-
-    _run("join_per_sample", config, output_dir)
-    planned = len(executed)
-    executed.clear()
-    _run("join_per_sample", config, output_dir)
-
-    assert len(executed) == planned
-
-
-def test_a_clean_run_rebuilds_what_a_dirty_run_built_at_the_same_commit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_podman: FakePodman
-) -> None:
-    """Same commit, same image: only the dirty flag tells the two apart, so it
-    has to be in the fingerprint, or the clean run claims the dirty tree's work."""
-    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
-    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
-    executed = _install_fake_callers(monkeypatch, pop_join_per_sample)
-    fake_podman.dirty = True
-
-    _run("join_per_sample", config, output_dir)
-    planned = len(executed)
-    executed.clear()
-    fake_podman.dirty = False
-    _run("join_per_sample", config, output_dir)
-
     assert len(executed) == planned
 
 
@@ -803,8 +539,21 @@ def _install_fake_callers(
         resource_usage_path: Path,
         sampling_interval_seconds: float,
         env: dict[str, str] | None = None,
+        container: str | None = None,
+        container_cidfile: Path | None = None,
+        memory_report: Path | None = None,
+        concurrent_stages: bool = False,
     ) -> PopCommandTelemetryResult:
-        executed.append({"command": tuple(command), "env": dict(env) if env is not None else None})
+        executed.append(
+            {
+                "concurrent_stages": concurrent_stages,
+                "command": tuple(command),
+                "env": dict(env) if env is not None else None,
+                "container": container,
+                "container_cidfile": container_cidfile,
+                "memory_report": memory_report,
+            }
+        )
         if on_stage is not None:
             on_stage(tuple(command))
         for output in _outputs_of(tuple(command), Path(cwd)):

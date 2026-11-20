@@ -300,12 +300,13 @@ def _records_naming(root: Path, removed: Sequence[Path]) -> Iterator[tuple[Path,
 #
 # A population runner runs on the host and execs every stage into the
 # development container, so what it records as its caller is what podman says
-# that container runs and mounts. These stand in for podman and git without
-# either being installed, the way every podman call already goes through
-# dev_container's replaceable reader.
+# that container runs and holds. These stand in for podman without it being
+# installed, the way every podman call already goes through dev_container's
+# replaceable reader.
 
-JOIN_CHECKOUT_MOUNT = "/opt/join_per_sample_vcfs"
 FAKE_CONTAINER = "snp-pipeline-dev"
+# Where the image keeps the commit its pvc was compiled from (Containerfile).
+PVC_COMMIT_FILE = "/usr/local/share/snp-caller-benchmark/pvc-commit"
 FAKE_COMMIT = "a" * 40
 FAKE_IMAGE = "localhost/snp-pipeline:py3.13.12"
 FAKE_IMAGE_ID = "0123456789abcdef" * 4
@@ -332,31 +333,23 @@ PROVENANCE_ENVIRONMENT = (
 )
 
 
-def is_join_preparation(command: Sequence[str]) -> bool:
-    """The one-off toolchain install and build a join_per_sample run starts with."""
-    return (
-        len(command) >= 3
-        and list(command[-3:-1]) == ["bash", "-lc"]
-        and "cargo build --release" in command[-1]
-    )
-
-
 class FakePodman:
-    """podman and git as a host-side population run sees them, with neither.
+    """podman as a host-side population run sees it, without it.
 
-    ``calls`` records every command, so a test can say nothing was asked. git
-    answers for the checkout the container mounts and for no other tree: a run
-    that read another one would otherwise record that tree's commit.
+    ``calls`` records every command, so a test can say nothing was asked. It
+    answers git for no tree: no caller is built from a checkout any more, and a
+    run that asked git about one fails here as an unexpected command.
     """
 
-    def __init__(self, *, workspace: Path, checkout: Path) -> None:
+    def __init__(self, *, workspace: Path) -> None:
         self.workspace = workspace
-        self.checkout = checkout
         self.name = FAKE_CONTAINER
         self.running = True
-        self.commit = FAKE_COMMIT
-        self.dirty = False
-        self.mounts = {"/workspace": str(workspace), JOIN_CHECKOUT_MOUNT: str(checkout)}
+        # What the image's commit file holds; None for an image without one.
+        self.pvc_commit: str | None = FAKE_COMMIT
+        # The image's pvc-commit label; None: the same as the file.
+        self.pvc_label: str | None = None
+        self.mounts = {"/workspace": str(workspace)}
         self.glnexus_help = FAKE_GLNEXUS_HELP
         self.versions = {
             "freebayes": "version:  v1.3.6",
@@ -370,8 +363,6 @@ class FakePodman:
             "container_image_digest": "sha256:" + "e" * 64,
         }
         self.calls: list[list[str]] = []
-        # What the join toolchain preparation fails with, as podman reports it.
-        self.join_preparation_error: str | None = None
 
     def __call__(self, command: Sequence[str], *, what: str, timeout: float | None = None) -> str:
         command = list(command)
@@ -392,28 +383,25 @@ class FakePodman:
             )
         if command == ["podman", "image", "inspect", "--format", "{{.Digest}}", FAKE_IMAGE_ID]:
             return FAKE_IMAGE_DIGEST + "\n"
-        if command[:2] == ["git", "-C"]:
-            assert command[2] == str(self.checkout), (
-                f"git read {command[2]}, not the checkout the container mounts ({self.checkout})"
-            )
-            question = command[3:]
-            if question == ["rev-parse", "HEAD"]:
-                return self.commit + "\n"
-            if question == ["status", "--porcelain", "--untracked-files=no"]:
-                return " M src/main.rs\n" if self.dirty else ""
-            if question == ["log", "-1", "--format=%cI"]:
-                return "2026-10-01T10:00:00+02:00\n"
         if command[-3:] == ["bash", "-c", "glnexus_cli --help 2>&1"]:
             return self.glnexus_help
-        if is_join_preparation(command):
-            if self.join_preparation_error is not None:
+        if command == [
+            "podman", "image", "inspect", "--format",
+            '{{ index .Labels "snp-caller-benchmark.pvc-commit" }}', FAKE_IMAGE_ID,
+        ]:
+            label = self.pvc_commit if self.pvc_label is None else self.pvc_label
+            return (label or "") + "\n"
+        if command == [
+            "podman", "exec", "--workdir", "/workspace", self.name, "cat", PVC_COMMIT_FILE
+        ]:
+            if self.pvc_commit is None:
                 from snp_pipeline.errors import InputValidationError
 
                 raise InputValidationError(
-                    f"Unable to {what}: {self.join_preparation_error}",
+                    f"Unable to {what}: cat: {PVC_COMMIT_FILE}: No such file or directory",
                     code="DEVELOPMENT_CONTAINER_UNAVAILABLE",
                 )
-            return ""
+            return self.pvc_commit + "\n"
         raise AssertionError(f"unexpected command {command}")
 
     def read_caller_version(self, caller: str, *, cwd: Path | None = None) -> str:
@@ -433,9 +421,7 @@ def fake_podman(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakePodman:
     """A running development container that mounts ``tmp_path`` as its workspace."""
     for variable in PROVENANCE_ENVIRONMENT:
         monkeypatch.delenv(variable, raising=False)
-    checkout = tmp_path / "pop_var_caller"
-    checkout.mkdir()
-    fake = FakePodman(workspace=tmp_path, checkout=checkout)
+    fake = FakePodman(workspace=tmp_path)
     monkeypatch.setattr(dev_container, "run_podman", fake)
     # raising=False: on a toolkit without it the test fails at its assertion,
     # which says what is missing, rather than here.

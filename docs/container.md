@@ -4,8 +4,8 @@ Real caller runs go inside one Podman container, `snp-pipeline-dev`, built
 from this repository's `Containerfile`. It carries Python 3.13.12 with the
 toolkit's locked environment, samtools, bcftools, tabix, freebayes, minimap2,
 GATK (with OpenJDK 21), GLnexus, `pvc` (pop_var_caller, compiled from one
-commit) and the Rust toolchain join_per_sample's adapter still compiles its
-checkout with. DeepVariant, hap.py and
+commit), which join_per_sample runs, and a Rust toolchain no adapter uses any
+more. DeepVariant, hap.py and
 HipSTR are not in it: they run from their own images, started on the host (see
 [requirements.md](requirements.md)). Every version in it is pinned; see
 [The image](#the-image).
@@ -25,7 +25,7 @@ container. It mounts:
 | --- | --- | --- |
 | the study (`SNP_PIPELINE_WORKSPACE_ROOT`) | `/workspace` | callers are handed `/workspace/<path>` for every input a manifest names |
 | this toolkit | `/snp_caller_benchmark` (`/` + the toolkit directory's name) | the study's lock names the toolkit as `../snp_caller_benchmark`, which must resolve from `/workspace` |
-| `container.join_repo` | `/opt/join_per_sample_vcfs` | the join_per_sample_vcfs checkout `cargo run` builds and runs |
+| `container.join_repo` | `/opt/join_per_sample_vcfs` | a join_per_sample_vcfs checkout; join_per_sample runs the image's `pvc` instead, but the indel-error trace and the HipSTR locus panel still run that checkout's build |
 | each `container.data_mounts.<name>.root` | the same path, read-only | data disks the study's paths point into |
 | each `container.data_mounts.<name>.writable` entry | the same path, read-write | outputs carved out of a data disk; created on `up` |
 
@@ -133,17 +133,17 @@ podman image inspect <image> --format '{{ index .Labels "snp-caller-benchmark.pv
 pop_var_caller is compiled for x86-64-v3 (its `.cargo/config.toml`), so the
 binary needs an x86-64-v3 CPU.
 
-The join_per_sample adapter does not run this binary yet: it still builds and
-runs the checkout mounted at `/opt/join_per_sample_vcfs` with `cargo run` (see
-[join_per_sample in the container](#join_per_sample-in-the-container)). Until
-it does, the image keeps the Rust toolchain and the build packages that needs.
+The join_per_sample adapter runs this binary (see
+[join_per_sample in the container](#join_per_sample-in-the-container)). The
+image still carries the Rust toolchain and the build packages the adapter
+used to compile a mounted checkout with; nothing in the toolkit's
+join_per_sample path needs them now.
 
 The toolchain lives where the Rust image keeps it, `RUSTUP_HOME=/usr/local/rustup`
 and `CARGO_HOME=/usr/local/cargo` (it was under `/root/.cargo` before), with
-`/usr/local/cargo/bin` on `PATH`. The adapter starts cargo through `bash -lc`,
-and Debian's `/etc/profile` resets `PATH` in a login shell, so
-`/etc/profile.d/cargo.sh` puts it back; the build checks that a login shell
-finds cargo.
+`/usr/local/cargo/bin` on `PATH`. Debian's `/etc/profile` resets `PATH` in a
+login shell, so `/etc/profile.d/cargo.sh` puts it back; the build checks that
+a login shell finds cargo.
 
 ### Checked on every build
 
@@ -216,9 +216,11 @@ are refused, naming the `container` key that replaced each.
 
 ## join_per_sample in the container
 
-The adapter does not use the image's `pvc` yet. The checkout at `/opt/join_per_sample_vcfs` is built with `cargo run
---release` the first time it is used and again whenever its source changes, so
-the first run after `up` or after a checkout change compiles first. The commit
-each run records as `caller_version` is the commit of the checkout the
-container mounts, as podman reports it; `SNP_PIPELINE_JOIN_REPO`, if set, must
-name that same checkout.
+The adapter, `scripts/run_join_per_sample.sh`, runs the image's `pvc`: through
+`podman exec` on the host, directly inside the container. Nothing is compiled
+when a run starts, and no checkout needs to be mounted. The commit each run
+records as `caller_version` is the one the image recorded when it compiled
+`pvc`, read from `/usr/local/share/snp-caller-benchmark/pvc-commit` in the
+container the run uses; a run in an image without that file is refused
+(`CALLER_VERSION_UNAVAILABLE`). Another pvc is another image: build it with
+`--build-arg PVC_COMMIT=<commit>` ([pop_var_caller](#pop_var_caller)).

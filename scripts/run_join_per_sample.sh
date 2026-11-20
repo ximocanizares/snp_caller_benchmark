@@ -5,35 +5,32 @@ CONTAINER_NAME="${SNP_PIPELINE_CONTAINER_NAME:-snp-pipeline-dev}"
 # Siblings are found beside this script, through any symlink to it, never in the
 # working directory: that is a study's root, which has no run_caller.sh.
 script_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
-JOIN_REPO_DIR="${SNP_PIPELINE_JOIN_REPO_DIR:-/opt/join_per_sample_vcfs}"
 
 print_usage() {
   echo "Usage (managed, with telemetry): $0 --manifest <manifest.yaml> --output-dir <dir> [--caller-arg <arg> ...]"
-  echo "Usage (pipeline): $0 run-pipeline --reference <ref.fa> --alignment <sample.cram|bam> --psp-dir <dir> --output-vcf <raw.vcf.gz> --catalog <ref.repeats.parquet> (--parameters <fit.json>|--defaults) [--threads N] [--regions regions.bed] [extra call-from-psps args...]"
-  echo "Usage (cohort fit): $0 cohort-fit --reference <ref.fa> --catalog <ref.repeats.parquet> --alignment <a.bam> --alignment <b.bam> [...] --psp-dir <dir> --output <fit.json> [--regions regions.bed]"
-  echo "Usage (raw): $0 <pop_var_caller_args...>"
+  echo "Usage (pipeline): $0 run-pipeline --reference <ref.fa> --alignment <sample.cram|bam> --psp-dir <dir> --output-vcf <raw.vcf.gz> --catalog <ref.repeats.parquet> (--parameters <parameters.toml>|--defaults) [--threads N] [--regions regions.bed] [extra call-from-psps args...]"
+  echo "Usage (cohort fit): $0 cohort-fit --reference <ref.fa> --catalog <ref.repeats.parquet> --alignment <a.bam> --alignment <b.bam> [...] --psp-dir <dir> --output <parameters.toml> [--regions regions.bed]"
+  echo "Usage (raw): $0 <pvc_args...>"
 }
 
-run_pop_var_caller() {
+# A population stage that wants its caller's peak resident memory names a
+# report file, relative to the study root (the container's working directory):
+# the tool then runs under GNU time, which appends its peak resident set in KiB
+# (%M; one line per command, the largest program of each). GNU time is C, so
+# no interpreter's memory is inherited by the tool, as it would be under a
+# Python wrapper.
+measure=()
+if [[ -n "${SNP_PIPELINE_MEMORY_REPORT:-}" ]]; then
+  measure=(/usr/bin/time -a -f %M -o "${SNP_PIPELINE_MEMORY_REPORT}")
+fi
+
+# The image's pvc, compiled from the commit it records
+# (/usr/local/share/snp-caller-benchmark/pvc-commit; docs/container.md).
+run_pvc() {
   if [[ "${SNP_PIPELINE_IN_CONTAINER:-0}" != "1" ]] && command -v podman >/dev/null 2>&1; then
-    podman exec "${CONTAINER_NAME}" bash -lc '
-      set -euo pipefail
-      if [[ ! -d "'"${JOIN_REPO_DIR}"'" ]]; then
-        echo "Missing mounted directory: '"${JOIN_REPO_DIR}"'" >&2
-        exit 1
-      fi
-
-      cd "'"${JOIN_REPO_DIR}"'"
-      cargo run --release --bin pop_var_caller -- "$@"
-    ' _ "$@"
+    podman exec "${CONTAINER_NAME}" ${measure[@]+"${measure[@]}"} pvc "$@"
   else
-    if [[ ! -d "${JOIN_REPO_DIR}" ]]; then
-      echo "Missing mounted directory: ${JOIN_REPO_DIR}" >&2
-      exit 1
-    fi
-
-    cd "${JOIN_REPO_DIR}"
-    cargo run --release --bin pop_var_caller -- "$@"
+    pvc "$@"
   fi
 }
 
@@ -150,8 +147,8 @@ if [[ "$1" == "cohort-fit" ]]; then
   fit_cmd=("estimate-parameters" "--reference" "$reference" "--catalog" "$catalog"
            "--psp" "$psp_dir" "--output" "$parameters" "--force")
 
-  run_pop_var_caller "${psp_cmd[@]}"
-  run_pop_var_caller "${fit_cmd[@]}"
+  run_pvc "${psp_cmd[@]}"
+  run_pvc "${fit_cmd[@]}"
   exit 0
 fi
 
@@ -264,9 +261,9 @@ if [[ "$1" == "run-pipeline" ]]; then
   fi
   call_cmd+=(${call_args[@]+"${call_args[@]}"})
 
-  run_pop_var_caller "${psp_cmd[@]}"
-  run_pop_var_caller "${call_cmd[@]}"
+  run_pvc "${psp_cmd[@]}"
+  run_pvc "${call_cmd[@]}"
   exit 0
 fi
 
-run_pop_var_caller "$@"
+run_pvc "$@"

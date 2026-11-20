@@ -471,7 +471,8 @@ def test_the_caller_execution_lock_is_held_while_it_normalizes(tmp_path: Path) -
 
     config_path = _write_study(tmp_path)
     _write_caller_run(config_path, "freebayes")
-    lock_path = tmp_path / "results" / ".caller_execution.lock"
+    # The lock of the run config's outputs.root, which caller runs on it take.
+    lock_path = tmp_path / "results" / "ibs_population_benchmark" / ".caller_execution.lock"
     held: list[bool] = []
     real = pop_renormalize.write_canonical_normalized_vcf
 

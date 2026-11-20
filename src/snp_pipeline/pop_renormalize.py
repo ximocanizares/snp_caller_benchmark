@@ -130,7 +130,7 @@ def renormalize_pop_caller_run(
     """
     canonical = validate_canonical_pop_caller_label(caller)
     run_directory = caller_run_directory(config, run_dir or _default_run_dir(config, canonical))
-    with caller_execution_lock(config.project_root):
+    with caller_execution_lock(config):
         return _renormalize(config, caller=canonical, run_dir=run_directory, bcftools=bcftools)
 
 

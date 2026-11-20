@@ -19,6 +19,7 @@ from snp_pipeline.pop_caller_provenance import (
     CallerProvenance,
     measure_caller_provenance,
     provenance_metadata,
+    stage_container,
 )
 from snp_pipeline.population import (
     configured_outputs_root,
@@ -57,8 +58,15 @@ from snp_pipeline.toolkit_scripts import caller_wrapper, recorded_command
 # v2, both: the run and each partition record the caller they ran --
 # caller_version, as FreeBayes reports it inside the development container --
 # and the container_image, _id and _digest. A v1 record names neither.
-PARTITION_SCHEMA_VERSION = "ibs-freebayes-partition-v2"
-RUN_SCHEMA_VERSION = "ibs-freebayes-population-run-v2"
+# v3, both: a stage whose work runs in a container records that container's
+# memory -- max_rss_mb (peak_rss_mb in runtime.tsv) is the caller's own, the
+# larger of its largest program's peak resident memory (GNU time in the
+# container) and its container's anonymous memory sampled each second, no
+# longer the host-side podman client's -- and the ceiling beside it
+# (memory_ceiling_mb, the cgroup's peak with the file cache), each with its
+# source or why it is not measured. runtime.tsv gains memory_ceiling_mb.
+PARTITION_SCHEMA_VERSION = "ibs-freebayes-partition-v3"
+RUN_SCHEMA_VERSION = "ibs-freebayes-population-run-v3"
 
 
 @dataclass(frozen=True)
@@ -159,7 +167,7 @@ def run_freebayes_population(
     Under the lock every managed caller run takes, from before the caller is
     measured until the manifest is written; a dry run takes it too.
     """
-    with caller_execution_lock(config.project_root):
+    with caller_execution_lock(config):
         return _run_freebayes_population(
             config,
             output_dir=output_dir,
@@ -458,6 +466,11 @@ def _run_partition(
         stderr_path=stderr_path,
         resource_usage_path=resource_usage_path,
         sampling_interval_seconds=telemetry_interval,
+        # freebayes runs in the container its wrapper execs into (bgzip, on
+        # the host, is not counted): its memory is that container's.
+        container=stage_container(),
+        # Partitions run budget.jobs at a time in one container.
+        concurrent_stages=budget.jobs > 1,
     )
     runtime_seconds = completed.telemetry.duration_seconds
     if completed.exit_code != 0:
@@ -787,6 +800,7 @@ def _write_runtime_tsv(
         "runtime_seconds",
         "wall_seconds",
         "peak_rss_mb",
+        "memory_ceiling_mb",
         "mean_cpu_percent",
         "max_cpu_percent",
         "resource_samples_count",
@@ -812,6 +826,9 @@ def _write_runtime_tsv(
                     "runtime_seconds": result.runtime_seconds,
                     "wall_seconds": result.telemetry.duration_seconds if result.telemetry else "",
                     "peak_rss_mb": result.telemetry.max_rss_mb if result.telemetry else "",
+                    "memory_ceiling_mb": (
+                        result.telemetry.memory_ceiling_mb if result.telemetry else ""
+                    ),
                     "mean_cpu_percent": result.telemetry.mean_cpu_percent if result.telemetry else "",
                     "max_cpu_percent": result.telemetry.max_cpu_percent if result.telemetry else "",
                     "resource_samples_count": result.telemetry.resource_samples_count if result.telemetry else "",

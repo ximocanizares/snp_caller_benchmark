@@ -3,42 +3,37 @@
 A population runner runs on the host, from the study root, and hands every
 stage to a wrapper under scripts/ that execs it into the development container
 (DeepVariant alone is started with `podman run` of its own image). So the
-caller a run executes is whatever that container holds -- and, for
-join_per_sample, whatever checkout it mounts at /opt/join_per_sample_vcfs,
-which `cargo run` rebuilds at every stage. The run records both, measured here
-through the same helpers a GIAB run uses: dev_container for the container and
-its mounts, run_caller for the wrappers' versions and DeepVariant's image. A
-run whose caller cannot be named is refused before anything is called; it is
-never recorded as unknown.
+caller a run executes is whatever that container holds; for join_per_sample,
+the image's `pvc`, whose version is the commit the image recorded when it
+compiled it. The run records both, measured here through the same helpers a
+GIAB run uses: dev_container for the container and its mounts, run_caller for
+the wrappers' versions, pvc's commit and DeepVariant's image. A run whose
+caller cannot be named is refused before anything is called; it is never
+recorded as unknown.
 
 Inside the container podman is absent, so the image cannot be measured there.
 A runner started inside it needs the host to have measured the image and passed
 SNP_PIPELINE_CONTAINER_IMAGE, SNP_PIPELINE_CONTAINER_IMAGE_ID and
 SNP_PIPELINE_CONTAINER_IMAGE_DIGEST, as scripts/run_caller.sh and the
-repeatability runner do; the checkout is then read where it is mounted.
+repeatability runner do; pvc's commit is then read where the image keeps it.
 """
 
 from __future__ import annotations
 
 import os
 import re
-import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from snp_pipeline import dev_container, run_caller
-from snp_pipeline.errors import CallerExecutionError, InputValidationError
-from snp_pipeline.project_config import JOIN_REPO_CONTAINER_PATH
+from snp_pipeline.errors import InputValidationError
 
 # What the wrappers read, with the defaults they fall back to.
 CONTAINER_NAME_ENV = "SNP_PIPELINE_CONTAINER_NAME"
 DEFAULT_CONTAINER_NAME = "snp-pipeline-dev"
 IN_CONTAINER_ENV = "SNP_PIPELINE_IN_CONTAINER"
-JOIN_REPO_DIR_ENV = "SNP_PIPELINE_JOIN_REPO_DIR"
-# Checked against the mounted checkout, never used in its place.
-JOIN_REPO_ENV = "SNP_PIPELINE_JOIN_REPO"
 IMAGE_ENV = (
     "SNP_PIPELINE_CONTAINER_IMAGE",
     "SNP_PIPELINE_CONTAINER_IMAGE_ID",
@@ -58,8 +53,10 @@ _CHECKOUT_FIELDS = ("caller_tree_dirty", "caller_checkout")
 class CallerProvenance:
     """One tool's version and the image it ran in, as a run records them.
 
-    ``caller_checkout`` and ``caller_tree_dirty`` are set for join_per_sample
-    alone, the one caller built from a checkout at run time.
+    ``caller_checkout`` and ``caller_tree_dirty`` described a caller built
+    from a checkout at run time, which join_per_sample was until it became the
+    image's `pvc`. No caller sets them now; a manifest that names a checkout
+    predates that.
     """
 
     caller_version: str
@@ -106,6 +103,18 @@ class CallerProvenance:
         may have built different trees, and nothing on record tells them apart.
         """
         return not self.caller_tree_dirty
+
+
+def stage_container(environ: Mapping[str, str] | None = None) -> str | None:
+    """The container a wrapper execs a stage into, or None when it runs here.
+
+    The wrappers' own rule: $SNP_PIPELINE_CONTAINER_NAME, or the development
+    container, unless this already runs inside the container.
+    """
+    environment = os.environ if environ is None else environ
+    if environment.get(IN_CONTAINER_ENV) == "1":
+        return None
+    return environment.get(CONTAINER_NAME_ENV) or DEFAULT_CONTAINER_NAME
 
 
 def provenance_metadata(
@@ -168,72 +177,11 @@ def measure_caller_provenance(
         "container_image_digest": container.image_digest,
     }
     if tool == "join_per_sample":
-        checkout = _join_checkout(container, environ=environment)
-        state = dev_container.checkout_state(checkout, run=_version_reader(run, tool))
-        return CallerProvenance(
-            caller_version=str(state["commit"]),
-            caller_checkout=str(checkout),
-            caller_tree_dirty=not state["tracked_files_clean"],
-            **image,
-        )
+        return CallerProvenance(caller_version=_pvc_commit(container, run=run), **image)
     if tool == "glnexus":
         return CallerProvenance(caller_version=_glnexus_version(container, run=run), **image)
     return CallerProvenance(
         caller_version=run_caller.read_caller_version(tool, cwd=workspace), **image
-    )
-
-
-def join_checkout_command(
-    script: str, *, environ: Mapping[str, str] | None = None
-) -> list[str]:
-    """``script`` run where run_join_per_sample.sh runs cargo.
-
-    That is a login shell, which puts rustup and cargo on the PATH, in the
-    checkout the wrapper cds into ($SNP_PIPELINE_JOIN_REPO_DIR, or the mount
-    point of container.join_repo), inside the development container the
-    wrappers exec into -- or where it is, when this already runs inside it.
-    """
-    environment = os.environ if environ is None else environ
-    checkout = environment.get(JOIN_REPO_DIR_ENV) or JOIN_REPO_CONTAINER_PATH
-    command = ["bash", "-lc", f"cd {shlex.quote(checkout)} && {script}"]
-    if environment.get(IN_CONTAINER_ENV) == "1":
-        return command
-    name = environment.get(CONTAINER_NAME_ENV) or DEFAULT_CONTAINER_NAME
-    return dev_container.in_container(command, container=name, workdir=checkout)
-
-
-def require_unchanged_checkout(
-    provenance: CallerProvenance, *, run: dev_container.Reader | None = None
-) -> None:
-    """Refuse a run whose checkout moved while its stages were built from it.
-
-    Every join_per_sample stage runs `cargo run`, which rebuilds from the
-    checkout as it is at that moment. A commit made, or a tree dirtied, during
-    the run would have the later stages run another caller than the one the
-    manifest names.
-    """
-    if provenance.caller_checkout is None:
-        return
-    checkout = Path(provenance.caller_checkout)
-    state = dev_container.checkout_state(checkout, run=_version_reader(run, "join_per_sample"))
-    commit = str(state["commit"])
-    dirty = not state["tracked_files_clean"]
-    if commit == provenance.caller_version and dirty == provenance.caller_tree_dirty:
-        return
-    raise CallerExecutionError(
-        f"The join_per_sample checkout {checkout} was at {provenance.caller_version} "
-        f"(dirty: {str(provenance.caller_tree_dirty).lower()}) when the run started and is at "
-        f"{commit} (dirty: {str(dirty).lower()}) now. Its stages may have been built from "
-        "different trees, so the run names no one caller. Leave the checkout alone while a "
-        "run uses it, and run again.",
-        code="JOIN_CHECKOUT_CHANGED_DURING_RUN",
-        context={
-            "checkout": str(checkout),
-            "commit_at_start": provenance.caller_version,
-            "commit_at_end": commit,
-            "dirty_at_start": provenance.caller_tree_dirty,
-            "dirty_at_end": dirty,
-        },
     )
 
 
@@ -295,36 +243,42 @@ def _development_container(
     )
 
 
-def _join_checkout(container: _Container, *, environ: Mapping[str, str]) -> Path:
-    """The checkout `cargo run` builds join_per_sample from, as the wrapper finds it.
+def _pvc_commit(container: _Container, *, run: dev_container.Reader | None) -> str:
+    """The commit the image's pvc was compiled from, as the image recorded it.
 
-    run_join_per_sample.sh cds into $SNP_PIPELINE_JOIN_REPO_DIR, defaulting to
-    the mount point the machine configuration's container.join_repo is mounted
-    at; run_caller.sh reads the same mount. On the host its source is what
-    podman reports there; inside the container it is the mount itself.
+    Read in the container the stages exec into, so it is that image's, and
+    checked against the image's label; inside the container, where there is
+    no podman to read the label with, read where the image keeps it.
     """
-    container_path = environ.get(JOIN_REPO_DIR_ENV) or JOIN_REPO_CONTAINER_PATH
-    if container.mounts is None:
-        return Path(container_path)
-    mounted = dev_container.mount_source(container.mounts, container_path)
-    if not mounted:
+    if container.name is None:
+        return run_caller.read_pvc_commit()
+    path = str(run_caller.PVC_COMMIT_PATH)
+    command = dev_container.in_container(
+        ["cat", path], container=container.name, workdir=CONTAINER_WORKSPACE
+    )
+    read = _version_reader(run, "join_per_sample")
+    recorded = read(command, what=f"read {path}, the commit the image's pvc was compiled from")
+    commit = run_caller.parse_pvc_commit(recorded, source=f"{path} in container {container.name}")
+    # The label is what the image says it carries; the file, what the build
+    # compiled. The build checks they agree; an image whose two do not -- or
+    # that has no label -- was not built by it, and names no one caller.
+    labelled = read(
+        [
+            "podman", "image", "inspect", "--format",
+            '{{ index .Labels "snp-caller-benchmark.pvc-commit" }}', container.image_id,
+        ],
+        what=f"read the pvc-commit label of image {container.image_id}",
+    ).strip()
+    if labelled != commit:
         raise InputValidationError(
-            f"Container {container.name} mounts nothing at {container_path}, so "
-            "join_per_sample has no checkout to run or to record. Declare "
-            "container.join_repo in the workspace's config/machine.local.yaml and recreate "
-            "the container (the toolkit's scripts/container.sh down, then up).",
-            code="JOIN_CHECKOUT_NOT_MOUNTED",
-            context={"container": container.name, "container_path": container_path},
+            f"The image container {container.name} runs ({container.image}) was compiled "
+            f"from pvc {commit} ({path}) but its snp-caller-benchmark.pvc-commit label says "
+            f"{labelled or '(no label)'}. Rebuild it from the toolkit's Containerfile "
+            "(docs/container.md).",
+            code="CALLER_VERSION_UNAVAILABLE",
+            context={"caller": "join_per_sample", "file": commit, "label": labelled},
         )
-    declared = environ.get(JOIN_REPO_ENV)
-    if declared and os.path.realpath(declared) != os.path.realpath(mounted):
-        raise InputValidationError(
-            f"{JOIN_REPO_ENV} ({declared}) is not the checkout container {container.name} "
-            f"mounts at {container_path} ({mounted}). Make them agree, or unset the variable.",
-            code="JOIN_CHECKOUT_MISMATCH",
-            context={JOIN_REPO_ENV: declared, "mounted": mounted},
-        )
-    return Path(mounted)
+    return commit
 
 
 def _glnexus_version(container: _Container, *, run: dev_container.Reader | None) -> str:

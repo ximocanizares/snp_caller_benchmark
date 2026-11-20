@@ -27,8 +27,8 @@ Every stage but the block-decomposition audit takes the run config with
 its required `--output-dir` explicitly. The caller runners run on the host,
 from the study root: they hand each *caller* stage to a wrapper that execs it
 into the development container (DeepVariant alone is started with `podman
-run` of its own image), and record which container image and join_per_sample
-checkout ran. Everything else a runner does runs with the **host's** tools:
+run` of its own image), and record which container image and caller version
+ran -- for join_per_sample, the commit the image's `pvc` was compiled from. Everything else a runner does runs with the **host's** tools:
 input validation (`samtools view -H`), concatenating, reordering and indexing
 the partitions, output validation (bcftools, tabix) and the canonical
 normalization. So the host needs samtools, bcftools and tabix on its `PATH`.
@@ -114,6 +114,54 @@ stage whose inputs and parameters are unchanged and reruns one whose are not;
 same way: freebayes, GATK and DeepVariant + GLnexus concatenate the partitions
 and normalize again on every run that is not a dry run, while join_per_sample
 reuses them when its last stage was reused. `--output-dir` overrides the run directory.
+
+Each runner holds `<outputs.root>/.caller_execution.lock` from before it
+measures its caller until its manifest is written: run configs with different
+`outputs.root` -- one per cohort or scenario -- call at once, and a second run
+on the same `outputs.root` says it is waiting and starts when the first ends.
+An `outputs.root` of `results` shares the lock managed GIAB runs take
+([callers.md](callers.md#one-managed-run)).
+
+Each caller stage records two memory figures, measured where its work runs:
+the development container a wrapper execs freebayes, GATK, pvc and GLnexus
+into, or the container `run_deepvariant.sh` starts for DeepVariant (followed
+through the `deepvariant.cid` it writes).
+
+| Field | `runtime.tsv` column | What it is |
+| --- | --- | --- |
+| `max_rss_mb` | `peak_rss_mb` | the **caller's memory**: the larger of the peak resident memory of the largest program the stage ran (`memory_ru_maxrss_mb`, exact however short the stage) and the most anonymous memory (`anon` in the cgroup's `memory.stat`, no file cache) the container held at a sample taken at least every second (`memory_anon_sampled_mb`; at least two samples), which adds up programs running at once. `memory_source` says which: `ru_maxrss`, `ru_maxrss_upper_bound` or `cgroup_anon_sampled` |
+| `memory_ceiling_mb` | `memory_ceiling_mb` | the **ceiling**: the cgroup's exact peak (`memory.peak`), file cache included. In the development container the file cache earlier stages left is reclaimed (`memory.reclaim`) and the peak reset before the stage, which needs Linux 6.12 or later (source `container_cgroup_memory_peak`; `container_cgroup_memory_peak_with_prior_cache` when the cache could not be reclaimed). DeepVariant's container is new and gone when the stage ends, so its peak is the last read while it ran (`container_cgroup_memory_peak_sampled`) |
+
+The peak resident memory is measured inside the container by GNU time
+(`/usr/bin/time -a -f %M`), which each wrapper runs its tool under when the
+stage sets `SNP_PIPELINE_MEMORY_REPORT`; the report lands beside the stage's
+logs as `<stage>.memory`, one line in KiB per command (pvc's `run-pipeline`
+and `cohort-fit` modes run two, and the larger counts). DeepVariant's image
+has no GNU time: `snp_pipeline.measure_command` is mounted into it and run
+with its python3, and its report, in DeepVariant's output directory, states
+the wrapper's own peak, which a program started from Python inherits until
+it execs: a figure not above it is only an upper bound
+(`ru_maxrss_upper_bound`). Both need an image built with them.
+
+A reset of `memory.peak`, through any descriptor, moves the peak every other
+descriptor reads down to the usage of that moment (Linux 6.18): a stage
+whose peak has passed loses it when another stage in the same container
+resets. So a stage run beside others in one container -- a runner's parallel
+jobs (`pileup_parallelism.jobs`, `partitioning.jobs` above 1) -- reads
+neither the container's anonymous memory nor its ceiling, and resets and
+reclaims nothing: its caller memory is its program's own peak, and its
+ceiling `not_measured`, with that reason. A ceiling read below a usage
+(`memory.current`) sampled during the stage -- which only such a reset, from
+a run the stage cannot see (another cohort in the same container), can cause
+-- is `not_measured` too ("reset by a concurrent stage"); a stage too short
+to be sampled cannot tell. The ceiling can be a few MiB below the caller
+memory without any reset: a resident set counts pages of shared files that
+another cgroup was charged for. A figure that
+cannot be read is `not_measured` with the reason
+(`memory_not_measured_reason`, `memory_ceiling_not_measured_reason`), and no
+number; so is a run's `observed_parallel_peak_rss_mb` when no stage sampled
+its process tree. A stage on the host, or a runner started inside the
+development container, records the process tree it runs as.
 
 `--dry-run` plans without calling: it writes a placeholder for every output
 and a run manifest that says `dry_run`, which the dashboard skips. It takes

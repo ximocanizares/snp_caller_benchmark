@@ -470,3 +470,37 @@ def test_image_login_shell_finds_the_rust_toolchain() -> None:
 
     assert out.splitlines()[0] == "/usr/local/cargo/bin/cargo"
     assert out.splitlines()[1].startswith(f"{arguments['RUST_TOOLCHAIN']}-")
+
+
+def test_gnu_time_is_installed_to_measure_each_caller() -> None:
+    """The caller wrappers run each tool under /usr/bin/time -f %M: the peak
+    resident memory of the largest program it ran, with no interpreter of its
+    own under it (a Python wrapper's memory is inherited by what it runs, and
+    sets a floor of 11-15 MiB under every figure)."""
+    packages = {package.split("=")[0]: package for package in _apt_installs()}
+
+    assert packages.get("time") == "time=1.9-0.2"
+    final = _stages()[-1]
+    assert any("/usr/bin/time" in run for run in final.runs()), (
+        "the build does not check that /usr/bin/time measures"
+    )
+
+
+@needs_image
+def test_image_gnu_time_reports_resident_memory_in_kib() -> None:
+    """%M in KiB, as GNU time 1.9 reports it (1.7 reported four times too much),
+    and small for a small program: no wrapper's memory under it."""
+
+    def peak_kib(*command: str) -> int:
+        out = _in_image(
+            "sh", "-c", '/usr/bin/time -f %M -o /tmp/m "$@" && tail -n 1 /tmp/m', "sh", *command,
+            entrypoint="",
+        )
+        return int(out.strip().splitlines()[-1])
+
+    assert peak_kib("true") < 5 * 1024
+    assert peak_kib("sleep", "0.3") < 5 * 1024
+    allocated = peak_kib(
+        "python3", "-c", "b = bytearray(100 * 2**20); b[::4096] = bytes(len(b[::4096]))"
+    )
+    assert 100 * 1024 <= allocated <= 115 * 1024, allocated

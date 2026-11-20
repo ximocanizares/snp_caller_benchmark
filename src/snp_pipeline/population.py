@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -16,6 +17,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
+from dataclasses import replace as dataclass_replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterable
@@ -29,8 +31,16 @@ from snp_pipeline.pop_atomize import (
     isolated_atomize_command,
     run_isolated_atomize,
 )
-from snp_pipeline.run_caller import acquire_caller_execution_lock
+from snp_pipeline.run_caller import acquire_results_directory_lock
+from snp_pipeline import dev_container
 from snp_pipeline.process_telemetry import (
+    ANON_SOURCE,
+    NOT_MEASURED,
+    RU_MAXRSS_BOUND_SOURCE,
+    RU_MAXRSS_SOURCE,
+    ContainerMemory,
+    ContainerMemoryNotMeasured,
+    container_cgroup_dir,
     read_process_tree_usage as _read_process_tree_usage,
 )
 from snp_pipeline.resources import resolve_thread_ceiling
@@ -398,6 +408,33 @@ class PopResourceTelemetry:
     max_process_count: int
     resource_samples_count: int
     resource_usage_path: Path
+    # Where max_rss_mb, the stage's memory, came from: the host process tree
+    # the stage ran as, or for a stage whose work runs in a container the
+    # caller's own memory there (process_telemetry.RU_MAXRSS_SOURCE,
+    # RU_MAXRSS_BOUND_SOURCE or ANON_SOURCE, whichever gave the larger), or
+    # "not_measured" with the reason. The ceiling -- the container's exact
+    # peak, file cache included -- is recorded beside it for container stages
+    # only; for a host stage both its fields are None.
+    memory_source: str = "process_tree"
+    memory_container: str | None = None
+    memory_not_measured_reason: str | None = None
+    memory_ceiling_mb: float | None = None
+    memory_ceiling_source: str | None = None
+    memory_ceiling_not_measured_reason: str | None = None
+    # The two figures the caller memory of a container stage is the larger
+    # of: the largest program's exact peak (ru_maxrss) and the sampled anon.
+    memory_ru_maxrss_mb: float | None = None
+    memory_ru_maxrss_not_measured_reason: str | None = None
+    memory_anon_sampled_mb: float | None = None
+
+    @property
+    def telemetry_source(self) -> str:
+        """What the samples are: a host stage's own process tree, or, for a
+        stage whose work runs in a container, the host-side podman client's
+        CPU and processes beside the container cgroup's memory."""
+        if self.memory_ceiling_source is not None:
+            return CONTAINER_TELEMETRY_SOURCE
+        return "process_tree"
 
     def to_metadata(self, *, project_root: Path) -> dict[str, Any]:
         return {
@@ -412,7 +449,16 @@ class PopResourceTelemetry:
             "max_process_count": self.max_process_count,
             "resource_samples_count": self.resource_samples_count,
             "resource_usage_path": _relative_or_absolute(project_root, self.resource_usage_path),
-            "telemetry_source": "process_tree",
+            "telemetry_source": self.telemetry_source,
+            "memory_source": self.memory_source,
+            "memory_container": self.memory_container,
+            "memory_not_measured_reason": self.memory_not_measured_reason,
+            "memory_ceiling_mb": self.memory_ceiling_mb,
+            "memory_ceiling_source": self.memory_ceiling_source,
+            "memory_ceiling_not_measured_reason": self.memory_ceiling_not_measured_reason,
+            "memory_ru_maxrss_mb": self.memory_ru_maxrss_mb,
+            "memory_ru_maxrss_not_measured_reason": self.memory_ru_maxrss_not_measured_reason,
+            "memory_anon_sampled_mb": self.memory_anon_sampled_mb,
         }
 
 
@@ -1308,18 +1354,20 @@ def caller_run_directory(config: PopulationConfig, output_dir: Path) -> Path:
 
 
 @contextmanager
-def caller_execution_lock(project_root: Path) -> Iterator[None]:
-    """Hold the lock every managed caller run on this machine takes.
+def caller_execution_lock(config: PopulationConfig) -> Iterator[None]:
+    """Hold the caller-execution lock of the run config's outputs.root.
 
-    run_caller's own: GIAB runs hold it for their whole duration, and the
-    coverage sweep waits on it. A population run holds it from before it
-    measures its caller until its manifest is written, and a dry run while it
-    plans, so neither interleaves with another run's window before it writes,
-    and join_per_sample's toolchain preparation never races a GIAB run's
-    `cargo run` in the same container. A run started while another holds it
-    says so and waits.
+    One lock per results directory, `<outputs.root>/.caller_execution.lock`:
+    cohorts with different outputs.root -- one per simulated scenario, say --
+    call at once, and two runs on the same one take turns. A population run
+    holds it from before it measures its caller until its manifest is written,
+    and a dry run while it plans, so neither interleaves with another run's
+    window on that directory before it writes. A run started while another
+    holds it says so and waits. An outputs.root of `results` shares the lock
+    GIAB runs and the coverage sweep take (run_caller's).
     """
-    handle, _, _ = acquire_caller_execution_lock(project_root)
+    results_dir = _runtime_path(config.project_root, configured_outputs_root(config.raw))
+    handle, _, _ = acquire_results_directory_lock(results_dir)
     try:
         yield
     finally:
@@ -1636,6 +1684,194 @@ def _validated_runtime_seconds(value: float) -> float:
 
 
 
+# Where a caller wrapper is told to have snp_pipeline.measure_command write
+# the peak resident memory of the tool it runs (see the wrappers under scripts/).
+MEMORY_REPORT_ENV = "SNP_PIPELINE_MEMORY_REPORT"
+# What the samples of a stage whose work runs in a container are: CPU and
+# process count of the host-side podman client, memory of the container.
+CONTAINER_TELEMETRY_SOURCE = "host_client_cpu_container_cgroup_memory"
+# The longest a container stage goes between two samples of its memory,
+# whatever runtime.telemetry_sampling_interval_seconds says.
+CONTAINER_MEMORY_SAMPLING_SECONDS = 1.0
+
+
+def container_cgroup(container: str) -> Path:
+    """The cgroup directory of ``container`` (a name or an id), as podman reports it."""
+    try:
+        cgroup_path = dev_container.run_podman(
+            ["podman", "inspect", "--format", "{{.State.CgroupPath}}", container],
+            what=f"find the cgroup of container {container}",
+        ).strip()
+    except InputValidationError as exc:
+        raise ContainerMemoryNotMeasured(str(exc)) from exc
+    return container_cgroup_dir(cgroup_path)
+
+
+def attach_container_memory(container: str, *, reset_peak: bool) -> ContainerMemory:
+    """``container``'s memory, followed from now (see ContainerMemory)."""
+    return ContainerMemory(container_cgroup(container), reset_peak=reset_peak)
+
+
+class _StageMemory:
+    """The container memory of one stage, or why there is none.
+
+    ``container`` is a running container the command execs into: attached, and
+    its peak reset, before the command starts -- unless ``concurrent_stages``
+    says other stages run in it at the same time, whose memory its cgroup
+    counts too and whose peak a reset would disturb: then neither the
+    container's anonymous memory nor its ceiling is read, and the caller
+    memory is the program's own peak alone. ``container_cidfile`` is where the
+    command writes the id of the container it starts itself (`podman run
+    --cidfile`): attached at the first sample after the id appears.
+    """
+
+    def __init__(
+        self,
+        *,
+        container: str | None,
+        container_cidfile: Path | None,
+        memory_report: Path | None,
+        concurrent_stages: bool = False,
+    ) -> None:
+        self.container = container
+        self.cidfile = container_cidfile
+        self.report = memory_report
+        self.memory: ContainerMemory | None = None
+        self.reason: str | None = None
+        self.concurrent = concurrent_stages and container is not None
+        if self.report is not None:
+            # A report left by an earlier run would pass for this stage's.
+            self.report.unlink(missing_ok=True)
+        if self.concurrent:
+            self.reason = (
+                f"other stages ran in container {container} at the same time (parallel "
+                "jobs), so its cgroup's anonymous memory and peak were theirs together; "
+                "neither was read, and the peak was not reset"
+            )
+        elif container is not None:
+            try:
+                self.memory = attach_container_memory(container, reset_peak=True)
+            except ContainerMemoryNotMeasured as exc:
+                self.reason = str(exc)
+
+    @property
+    def measured(self) -> bool:
+        return self.container is not None or self.cidfile is not None
+
+    def sample(self) -> float | None:
+        if self.memory is None and self.cidfile is not None and self.reason is None:
+            self._attach_started_container()
+        return self.memory.sample() if self.memory is not None else None
+
+    def _attach_started_container(self) -> None:
+        assert self.cidfile is not None
+        try:
+            container_id = self.cidfile.read_text(encoding="utf-8").strip()
+        except OSError:
+            return
+        if not container_id:
+            return
+        self.container = container_id
+        try:
+            self.memory = attach_container_memory(container_id, reset_peak=False)
+        except ContainerMemoryNotMeasured as exc:
+            self.reason = str(exc)
+
+    def _ru_maxrss(self) -> tuple[float | None, str | None, bool]:
+        """The largest program's peak, why there is none, and whether it is a bound.
+
+        The report is GNU time's (`-f %M`, appended: one line in KiB per
+        command, after a status line for one that failed or was killed) or,
+        from DeepVariant's container, snp_pipeline.measure_command's JSON,
+        whose figure is only an upper bound when it does not exceed the Python
+        wrapper's own peak.
+        """
+        if self.report is None:
+            return None, "no report was asked for", False
+        try:
+            text = self.report.read_text(encoding="utf-8")
+        except OSError as exc:
+            return None, (
+                f"no memory report could be read at {self.report} ({exc}); an image "
+                "without GNU time (/usr/bin/time) writes none"
+            ), False
+        if text.lstrip().startswith("{"):
+            try:
+                recorded = json.loads(text)
+                kib = recorded.get("ru_maxrss_kib")
+                floor = recorded.get("wrapper_floor_kib")
+            except (ValueError, AttributeError) as exc:
+                return None, f"{self.report} is not a memory report: {exc}", False
+            if isinstance(kib, bool) or not isinstance(kib, int) or kib <= 0:
+                return None, f"{self.report} reports no memory: {recorded.get('error') or kib!r}", False
+            bound = isinstance(floor, int) and not isinstance(floor, bool) and kib <= floor
+            return round(kib / 1024.0, 3), None, bound
+        figures = [int(line) for line in text.splitlines() if line.strip().isdigit()]
+        if not figures or max(figures) <= 0:
+            return None, f"{self.report} reports no memory: {text.strip()[:200]!r}", False
+        return round(max(figures) / 1024.0, 3), None, False
+
+    def finish(self) -> dict[str, Any]:
+        """The stage's memory fields: both figures with their source or reason."""
+        ru_maxrss_mb, ru_maxrss_reason, ru_maxrss_bound = self._ru_maxrss()
+        if self.memory is not None:
+            self.memory.finish()
+        anon_mb = self.memory.anon_mb if self.memory is not None else None
+        anon_reason = (
+            self.memory.anon_reason
+            if self.memory is not None
+            else self.reason
+            or (
+                f"{self.cidfile} named no container while the stage ran"
+                if self.cidfile is not None
+                else "no container memory was read"
+            )
+        )
+        figures = [
+            (value, source)
+            for value, source in (
+                (ru_maxrss_mb, RU_MAXRSS_BOUND_SOURCE if ru_maxrss_bound else RU_MAXRSS_SOURCE),
+                (anon_mb, ANON_SOURCE),
+            )
+            if value is not None
+        ]
+        caller_mb, caller_source = (
+            max(figures, key=lambda figure: figure[0]) if figures else (None, NOT_MEASURED)
+        )
+        caller_reason = (
+            None if figures else f"ru_maxrss: {ru_maxrss_reason}; anon: {anon_reason}"
+        )
+        if self.memory is None:
+            ceiling_mb, ceiling_source, ceiling_reason = None, NOT_MEASURED, anon_reason
+        else:
+            ceiling_mb = self.memory.ceiling_mb
+            ceiling_source = self.memory.ceiling_source
+            ceiling_reason = None if ceiling_mb is not None else self.memory.ceiling_reason
+        for missing in (caller_reason, ceiling_reason):
+            if missing is not None:
+                print(
+                    f"WARNING a memory figure of this stage is not measured: {missing}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        return {
+            "max_rss_mb": caller_mb,
+            "memory_source": caller_source,
+            "memory_container": self.container,
+            "memory_not_measured_reason": caller_reason,
+            "memory_ceiling_mb": ceiling_mb,
+            "memory_ceiling_source": ceiling_source,
+            "memory_ceiling_not_measured_reason": ceiling_reason,
+            "memory_ru_maxrss_mb": ru_maxrss_mb,
+            "memory_ru_maxrss_not_measured_reason": ru_maxrss_reason,
+            "memory_anon_sampled_mb": anon_mb,
+        }
+
+    def close(self) -> None:
+        if self.memory is not None:
+            self.memory.finish()
+
+
 def run_command_with_resource_telemetry(
     command: tuple[str, ...] | list[str],
     *,
@@ -1645,6 +1881,89 @@ def run_command_with_resource_telemetry(
     resource_usage_path: Path,
     sampling_interval_seconds: float,
     env: dict[str, str] | None = None,
+    container: str | None = None,
+    container_cidfile: Path | None = None,
+    memory_report: Path | None = None,
+    concurrent_stages: bool = False,
+) -> PopCommandTelemetryResult:
+    """Run ``command``, sampling its process tree, and record what it used.
+
+    When the command's work runs in a container -- one it execs into,
+    ``container``, or one it starts and names in ``container_cidfile`` -- its
+    memory is measured there, in two figures:
+
+    * the caller memory (max_rss_mb): the larger of the largest program's
+      exact peak resident memory, which the caller wrapper has GNU time write
+      to ``memory_report`` when SNP_PIPELINE_MEMORY_REPORT names it
+      (snp_pipeline.measure_command in DeepVariant's image), and the
+      container's anonymous memory sampled at least every second
+      (process_telemetry.ContainerMemory); memory_source says which;
+    * the ceiling (memory_ceiling_mb): the container cgroup's peak, file cache
+      included, after the cache earlier stages left is reclaimed; not
+      measured when it reads below a usage sampled during the stage, which
+      only a reset by another stage in the same container can cause.
+
+    ``concurrent_stages`` says other stages run in ``container`` at the same
+    time (a runner's parallel jobs): the container's anonymous memory and peak
+    are then theirs together, so neither is read nor reset, and the caller
+    memory is the program's own peak alone.
+
+    ``memory_report`` defaults to ``<stage>.memory`` beside the resource
+    record; it is handed over relative to ``cwd``, the study root, which the
+    development container mounts as its working directory. The samples carry
+    the container's anonymous memory and no process-tree memory, which would
+    be the podman client's. A figure that cannot be read is recorded as not
+    measured, with the reason, never as another figure.
+    """
+    if container is not None and container_cidfile is not None:
+        raise ValueError("a stage runs in one container: give container or container_cidfile")
+    if container is None and container_cidfile is None:
+        memory_report = None
+    elif memory_report is None:
+        memory_report = resource_usage_path.with_name(
+            resource_usage_path.name.removesuffix(".resource_usage.jsonl").removesuffix(".jsonl")
+            + ".memory"
+        )
+    if memory_report is not None:
+        env = {
+            **(os.environ if env is None else env),
+            MEMORY_REPORT_ENV: _relative_or_absolute(cwd, memory_report),
+        }
+    stage_memory = _StageMemory(
+        container=container,
+        container_cidfile=container_cidfile,
+        memory_report=memory_report,
+        concurrent_stages=concurrent_stages,
+    )
+    try:
+        return _run_command_with_resource_telemetry(
+            command,
+            cwd=cwd,
+            stdout_path=stdout_path,
+            stderr_path=stderr_path,
+            resource_usage_path=resource_usage_path,
+            sampling_interval_seconds=(
+                min(sampling_interval_seconds, CONTAINER_MEMORY_SAMPLING_SECONDS)
+                if stage_memory.measured
+                else sampling_interval_seconds
+            ),
+            env=env,
+            stage_memory=stage_memory,
+        )
+    finally:
+        stage_memory.close()
+
+
+def _run_command_with_resource_telemetry(
+    command: tuple[str, ...] | list[str],
+    *,
+    cwd: Path,
+    stdout_path: Path,
+    stderr_path: Path,
+    resource_usage_path: Path,
+    sampling_interval_seconds: float,
+    env: dict[str, str] | None,
+    stage_memory: _StageMemory,
 ) -> PopCommandTelemetryResult:
     stdout_path.parent.mkdir(parents=True, exist_ok=True)
     stderr_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1691,17 +2010,49 @@ def run_command_with_resource_telemetry(
             sample = {
                 "timestamp_utc": _utc_now_iso(),
                 "elapsed_seconds": elapsed_seconds,
-                "rss_mb": rss_mb,
+                # In a container stage the tree is the podman client's.
+                "rss_mb": rss_mb if not stage_memory.measured else None,
                 "cpu_percent": cpu_percent,
                 "process_count": len(cpu_seconds_by_pid),
-                "telemetry_source": "process_tree",
+                "telemetry_source": (
+                    CONTAINER_TELEMETRY_SOURCE if stage_memory.measured else "process_tree"
+                ),
             }
+            if stage_memory.measured:
+                sample["anon_mb"] = stage_memory.sample()
             usage_samples.append(sample)
             usage_handle.write(json.dumps(sample) + "\n")
             usage_handle.flush()
 
             if _wait_for_process(proc, timeout_seconds=sampling_interval_seconds):
                 break
+
+        memory_fields: dict[str, Any] | None = None
+        if stage_memory.measured:
+            memory_fields = stage_memory.finish()
+            usage_handle.write(
+                json.dumps(
+                    {
+                        "timestamp_utc": _utc_now_iso(),
+                        "elapsed_seconds": round(time.monotonic() - start_monotonic, 3),
+                        "caller_memory_mb": memory_fields["max_rss_mb"],
+                        "caller_memory_source": memory_fields["memory_source"],
+                        "caller_memory_not_measured_reason": memory_fields[
+                            "memory_not_measured_reason"
+                        ],
+                        "memory_ceiling_mb": memory_fields["memory_ceiling_mb"],
+                        "memory_ceiling_source": memory_fields["memory_ceiling_source"],
+                        "memory_ceiling_not_measured_reason": memory_fields[
+                            "memory_ceiling_not_measured_reason"
+                        ],
+                        "memory_container": memory_fields["memory_container"],
+                        "memory_ru_maxrss_mb": memory_fields["memory_ru_maxrss_mb"],
+                        "memory_anon_sampled_mb": memory_fields["memory_anon_sampled_mb"],
+                        "telemetry_source": "container_cgroup",
+                    }
+                )
+                + "\n"
+            )
 
     end_time_utc = _utc_now_iso()
     duration_seconds = round(time.monotonic() - start_monotonic, 3)
@@ -1713,6 +2064,8 @@ def run_command_with_resource_telemetry(
         sampling_interval_seconds=sampling_interval_seconds,
         resource_usage_path=resource_usage_path,
     )
+    if memory_fields is not None:
+        telemetry = dataclass_replace(telemetry, **memory_fields)
     return PopCommandTelemetryResult(exit_code=int(proc.returncode or 0), telemetry=telemetry)
 
 
@@ -1777,8 +2130,29 @@ def summarize_pop_resource_telemetry(
             _relative_or_absolute(project_root, record.resource_usage_path)
             for record in records
         ],
-        "telemetry_source": "process_tree",
+        # One kind of sample for every stage, or "mixed".
+        "telemetry_source": _one_or_mixed({record.telemetry_source for record in records}),
+        # Where the stages' max_rss_mb came from; a stage not measured adds
+        # nothing to max_rss_mb, and is counted here instead.
+        "memory_sources": sorted({record.memory_source for record in records}),
+        "stage_count_memory_not_measured": sum(
+            1 for record in records if record.memory_source == NOT_MEASURED
+        ),
+        # The highest container ceiling of any stage (file cache included).
+        "memory_ceiling_mb": max(
+            (r.memory_ceiling_mb for r in records if r.memory_ceiling_mb is not None),
+            default=None,
+        ),
+        "memory_ceiling_sources": sorted(
+            {r.memory_ceiling_source for r in records if r.memory_ceiling_source is not None}
+        ),
     }
+
+
+def _one_or_mixed(sources: set[str]) -> str:
+    if not sources:
+        return "process_tree"
+    return sources.pop() if len(sources) == 1 else "mixed"
 
 
 def _summarize_parallel_resource_usage(
@@ -1828,6 +2202,10 @@ def _summarize_parallel_resource_usage(
         if peak_rss_mb is None or current_total > peak_rss_mb:
             peak_rss_mb = current_total
 
+    # No stage sampled its process tree's memory -- container stages carry
+    # none -- so there is no parallel peak to give: not measured, never 0.
+    if sample_count == 0:
+        peak_rss_mb = None
     rounded_peak = round(peak_rss_mb, 3) if peak_rss_mb is not None else None
     return {
         "observed_parallel_peak_rss_mb": rounded_peak,

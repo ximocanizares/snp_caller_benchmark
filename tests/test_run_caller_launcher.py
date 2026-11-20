@@ -1,12 +1,10 @@
-"""Which join_per_sample_vcfs checkout `scripts/run_caller.sh` records.
+"""What `scripts/run_caller.sh` measures on the host before a managed run.
 
-For join_per_sample the caller version is that checkout's commit, read on the
-host and handed to the run inside the development container. It used to be
-read from `$SNP_PIPELINE_JOIN_REPO`, falling back to `~/devel/join_per_sample_vcfs`
--- a guess, and not necessarily the checkout the container mounts, so a run
-could record one tree's commit while running another's. The checkout is now
-the one the container mounts at /opt/join_per_sample_vcfs, as podman reports
-it.
+For join_per_sample the caller version used to be the commit of a
+join_per_sample_vcfs checkout -- first guessed in the user's home directory,
+then the one the container mounted at /opt/join_per_sample_vcfs. The caller is
+now the image's `pvc`, whose commit the run reads from the image inside the
+container, so the launcher reads no checkout and needs none mounted.
 
 The script runs with stub `podman` and `git` first on PATH, which record what
 they were asked. Nothing here needs podman, git history or data: it passes on
@@ -71,10 +69,11 @@ class Outcome:
     def executed(self) -> bool:
         return any(line.startswith("podman exec") for line in self.log)
 
-    def caller_version(self) -> str:
-        prefix = "exec-arg SNP_PIPELINE_CALLER_VERSION="
-        (value,) = [line[len(prefix) :] for line in self.log if line.startswith(prefix)]
-        return value
+    def handed_a_caller_version(self) -> bool:
+        """Whether the run was handed a version measured on the host."""
+        return any(
+            line.startswith("exec-arg SNP_PIPELINE_CALLER_VERSION") for line in self.log
+        )
 
     def git_calls(self) -> list[str]:
         return [line for line in self.log if line.startswith("git ")]
@@ -142,73 +141,18 @@ def _run(
     )
 
 
-def test_join_per_sample_records_the_checkout_the_container_mounts(
+def test_join_per_sample_needs_no_checkout_and_asks_git_nothing(
     tmp_path: Path, home: Path
 ) -> None:
-    mounted = tmp_path / "join_per_sample_vcfs"
-    mounted.mkdir()
-
-    outcome = _run(tmp_path, home, "join_per_sample", {"STUB_JOIN_SOURCE": str(mounted)})
-
-    assert outcome.returncode == 0, outcome.stderr
-    assert outcome.caller_version() == f"commit-of:{mounted}"
-    assert outcome.git_calls() == [f"git -C {mounted} rev-parse HEAD"]
-
-
-def test_join_per_sample_without_a_mounted_checkout_is_refused(
-    tmp_path: Path, home: Path
-) -> None:
-    """No guess: the home checkout is not what the container would run."""
+    """The container mounts no checkout (the stub reports none) and the run
+    goes ahead: run_caller reads pvc's commit from the image, inside it."""
     outcome = _run(tmp_path, home, "join_per_sample", {"STUB_JOIN_SOURCE": ""})
 
-    assert outcome.returncode != 0
-    assert not outcome.executed()
+    assert outcome.returncode == 0, outcome.stderr
+    assert outcome.executed()
     assert outcome.git_calls() == []
-    assert JOIN_REPO_DESTINATION in outcome.stderr
-    assert "container.join_repo" in outcome.stderr
-
-
-def test_the_variable_must_name_the_mounted_checkout(tmp_path: Path, home: Path) -> None:
-    mounted = tmp_path / "join_per_sample_vcfs"
-    mounted.mkdir()
-    other = tmp_path / "other_checkout"
-    other.mkdir()
-
-    outcome = _run(
-        tmp_path,
-        home,
-        "join_per_sample",
-        {"STUB_JOIN_SOURCE": str(mounted), "SNP_PIPELINE_JOIN_REPO": str(other)},
-    )
-
-    assert outcome.returncode != 0
-    assert not outcome.executed()
-    assert str(mounted) in outcome.stderr and str(other) in outcome.stderr
-
-    agreeing = _run(
-        tmp_path,
-        home,
-        "join_per_sample",
-        {"STUB_JOIN_SOURCE": str(mounted), "SNP_PIPELINE_JOIN_REPO": str(mounted)},
-    )
-    assert agreeing.returncode == 0, agreeing.stderr
-    assert agreeing.caller_version() == f"commit-of:{mounted}"
-
-
-def test_an_unreadable_commit_is_refused(tmp_path: Path, home: Path) -> None:
-    mounted = tmp_path / "join_per_sample_vcfs"
-    mounted.mkdir()
-
-    outcome = _run(
-        tmp_path,
-        home,
-        "join_per_sample",
-        {"STUB_JOIN_SOURCE": str(mounted), "STUB_GIT_FAILS": "1"},
-    )
-
-    assert outcome.returncode != 0
-    assert not outcome.executed()
-    assert str(mounted) in outcome.stderr
+    assert not [line for line in outcome.log if JOIN_REPO_DESTINATION in line]
+    assert not outcome.handed_a_caller_version()
 
 
 def test_other_callers_need_no_join_checkout(tmp_path: Path, home: Path) -> None:
@@ -217,7 +161,7 @@ def test_other_callers_need_no_join_checkout(tmp_path: Path, home: Path) -> None
     assert outcome.returncode == 0, outcome.stderr
     assert outcome.executed()
     assert outcome.git_calls() == []
-    assert outcome.caller_version() == ""
+    assert not outcome.handed_a_caller_version()
 
 
 def test_no_home_checkout_is_written_into_the_script() -> None:

@@ -18,6 +18,7 @@ from snp_pipeline.pop_caller_provenance import (
     CallerProvenance,
     measure_caller_provenance,
     provenance_metadata,
+    stage_container,
 )
 from snp_pipeline.pop_freebayes import FreeBayesPartition, build_chromosome_partitions
 from snp_pipeline.population import (
@@ -58,8 +59,15 @@ from snp_pipeline.toolkit_scripts import ToolkitScript, caller_wrapper, recorded
 # v2, both: the run and each partition record the caller they ran --
 # caller_version, as GATK reports it inside the development container -- and
 # the container_image, _id and _digest. A v1 record names neither.
-PARTITION_SCHEMA_VERSION = "ibs-gatk-partition-v2"
-RUN_SCHEMA_VERSION = "ibs-gatk-population-run-v2"
+# v3, both: a stage whose work runs in a container records that container's
+# memory -- max_rss_mb (peak_rss_mb in runtime.tsv) is the caller's own, the
+# larger of its largest program's peak resident memory (GNU time in the
+# container) and its container's anonymous memory sampled each second, no
+# longer the host-side podman client's -- and the ceiling beside it
+# (memory_ceiling_mb, the cgroup's peak with the file cache), each with its
+# source or why it is not measured. runtime.tsv gains memory_ceiling_mb.
+PARTITION_SCHEMA_VERSION = "ibs-gatk-partition-v3"
+RUN_SCHEMA_VERSION = "ibs-gatk-population-run-v3"
 
 
 @dataclass(frozen=True)
@@ -118,7 +126,7 @@ def run_gatk_population(
     Under the lock every managed caller run takes, from before the caller is
     measured until the manifest is written; a dry run takes it too.
     """
-    with caller_execution_lock(config.project_root):
+    with caller_execution_lock(config):
         return _run_gatk_population(
             config,
             output_dir=output_dir,
@@ -428,6 +436,8 @@ def _run_partition(
                 force=force,
                 telemetry_interval=telemetry_interval,
                 provenance=provenance,
+                # Partitions run budget.jobs at a time in one container.
+                concurrent_stages=budget.jobs > 1,
             )
             stage_results.append(result)
     except CallerExecutionError:
@@ -688,6 +698,7 @@ def _run_stage(
     force: bool,
     telemetry_interval: float,
     provenance: CallerProvenance,
+    concurrent_stages: bool = False,
 ) -> GatkStageResult:
     output_index = Path(f"{stage.output_path}.tbi")
     output_paths = (
@@ -752,6 +763,9 @@ def _run_stage(
         stderr_path=stderr_path,
         resource_usage_path=resource_usage_path,
         sampling_interval_seconds=telemetry_interval,
+        # Every GATK stage runs in the container its wrapper execs into.
+        container=stage_container(),
+        concurrent_stages=concurrent_stages,
     )
     runtime_seconds = completed.telemetry.duration_seconds
     if completed.exit_code != 0:
@@ -1055,6 +1069,7 @@ def _write_runtime_tsv(
         "runtime_seconds",
         "wall_seconds",
         "peak_rss_mb",
+        "memory_ceiling_mb",
         "mean_cpu_percent",
         "max_cpu_percent",
         "resource_samples_count",
@@ -1081,6 +1096,9 @@ def _write_runtime_tsv(
                         "runtime_seconds": stage.runtime_seconds,
                         "wall_seconds": stage.telemetry.duration_seconds if stage.telemetry else "",
                         "peak_rss_mb": stage.telemetry.max_rss_mb if stage.telemetry else "",
+                        "memory_ceiling_mb": (
+                            stage.telemetry.memory_ceiling_mb if stage.telemetry else ""
+                        ),
                         "mean_cpu_percent": stage.telemetry.mean_cpu_percent if stage.telemetry else "",
                         "max_cpu_percent": stage.telemetry.max_cpu_percent if stage.telemetry else "",
                         "resource_samples_count": stage.telemetry.resource_samples_count if stage.telemetry else "",

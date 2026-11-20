@@ -18,13 +18,14 @@ comes from, where it runs, and how it is pinned.
 | GATK | image, from the GATK GitHub release | container | 4.6.2.0 (`GATK_VERSION`), SHA-256 checked |
 | GLnexus | image, `glnexus_cli` from the GLnexus GitHub release | container | 1.4.1 (`GLNEXUS_VERSION`), SHA-256 checked |
 | OpenJDK | image apt | container | 21 (for GATK; Debian package) |
-| Rust toolchain | image, rustup | container | 1.98.0 with rustfmt and clippy (`RUST_TOOLCHAIN`), what the join_per_sample_vcfs checkout's `rust-toolchain.toml` names; another version is installed on first use |
+| Rust toolchain | image, rustup | container | 1.98.0 with rustfmt and clippy (`RUST_TOOLCHAIN`), what pop_var_caller's `rust-toolchain.toml` names; join_per_sample no longer compiles with it |
 | hap.py and RTG vcfeval | `docker.io/jmcdani20/hap.py:v0.3.12` | host podman | tag only |
 | DeepVariant | `docker.io/google/deepvariant:1.10.0` | host podman | tag; pull it first: `podman pull docker.io/google/deepvariant:1.10.0` |
 | HipSTR | `quay.io/biocontainers/hipstr:0.7--hcf09f9e_1` | host podman | digest, in the HipSTR run config ([ssr_hipstr.md](ssr_hipstr.md)) |
-| pop_var_caller (join_per_sample) | a checkout of `github.com/JoseBlanca/pop_var_caller` (the `join_per_sample_vcfs` repository), declared as `container.join_repo` | container, `cargo run --release` | the checkout's commit, recorded by every run; needs an x86-64-v3 CPU |
-| `pvc` (pop_var_caller binary) | the image, compiled from `PVC_COMMIT` ([container.md](container.md#pop_var_caller)) | container; not yet used by the join_per_sample adapter | the commit, in the image label `snp-caller-benchmark.pvc-commit`; needs an x86-64-v3 CPU |
-| Repeat catalog | `pop_var_caller repeat-catalog` ([callers.md](callers.md#the-repeat-catalog)) | container | bound to its exact reference; not portable |
+| `pvc` (pop_var_caller, join_per_sample) | the image, compiled from `PVC_COMMIT` ([container.md](container.md#pop_var_caller)) | container, run by `run_join_per_sample.sh` | the commit, in `/usr/local/share/snp-caller-benchmark/pvc-commit` and the image label `snp-caller-benchmark.pvc-commit`, which a run checks agree and records; needs an x86-64-v3 CPU |
+| A pop_var_caller checkout, `container.join_repo` | the `join_per_sample_vcfs` repository | container | used only by the indel-error trace and the HipSTR locus panel, which run its own build |
+| GNU time | image apt (`time`) | container | 1.9 (Debian package); measures each caller's peak resident memory ([population.md](population.md#run-the-callers)) |
+| Repeat catalog | `pvc repeat-catalog` ([callers.md](callers.md#the-repeat-catalog)) | container | bound to its exact reference; not portable |
 | wget | host | host | `download_ftp_files.sh` and `download_1000_genomes_ibs` (the image has none) |
 | md5sum | host | host | `download_ftp_files.sh` |
 

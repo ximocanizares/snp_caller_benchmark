@@ -19,8 +19,6 @@ CALLER = CallerProvenance(
     container_image="localhost/snp-pipeline:test",
     container_image_id="0" * 64,
     container_image_digest="sha256:" + "d" * 64,
-    caller_checkout="/path/to/join_per_sample_vcfs",
-    caller_tree_dirty=False,
 )
 
 
@@ -87,6 +85,123 @@ def test_call_from_psps_carries_no_regions(tmp_path: Path) -> None:
         if "call-from-psps" in line
     )
     assert "--regions" not in call_line
+
+
+def _planned_lines(output_dir: Path) -> dict[str, list[str]]:
+    """command.sh's lines, each split into words, by the pvc command it runs."""
+    import shlex
+
+    lines: dict[str, list[str]] = {}
+    for line in (output_dir / "command.sh").read_text(encoding="utf-8").splitlines():
+        words = shlex.split(line)
+        lines.setdefault(words[1], []).append(words)
+    return lines
+
+
+def test_call_args_reach_the_call_alone_refine_genotypes_among_them(tmp_path: Path) -> None:
+    """A study turns pvc's genotype refinement off with call_args. It is an
+    option of call-from-psps only: generate-psps and estimate-parameters
+    refuse it, so it must not reach them."""
+    config_path = _write_population_config(tmp_path)
+    text = config_path.read_text(encoding="utf-8")
+    config_path.write_text(
+        text.replace("    call_args: []\n", '    call_args: ["--refine-genotypes", "off"]\n'),
+        encoding="utf-8",
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
+
+    run_join_per_sample_population(
+        config,
+        caller_key="join_per_sample",
+        output_dir=output_dir,
+        dry_run=True,
+        validate_inputs=False,
+    )
+
+    lines = _planned_lines(output_dir)
+    (call,) = lines["call-from-psps"]
+    assert call[-2:] == ["--refine-genotypes", "off"]
+    for other in ("generate-psps", "estimate-parameters"):
+        for words in lines[other]:
+            assert "--refine-genotypes" not in words, words
+    manifest = json.loads((output_dir / "run_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["call_args"] == ["--refine-genotypes", "off"]
+
+
+def test_each_step_gets_its_own_options_and_no_others(tmp_path: Path) -> None:
+    """psp_args go to generate-psps, fit_args to estimate-parameters, call_args
+    to call-from-psps: each is refused by the other two steps."""
+    config_path = _write_population_config(tmp_path)
+    text = config_path.read_text(encoding="utf-8")
+    for field, value in (
+        ("psp_args", '["--max-depth", "500"]'),
+        ("fit_args", '["--skip-contamination"]'),
+        ("call_args", '["--min-site-quality", "0"]'),
+    ):
+        text = text.replace(f"    {field}: []\n", f"    {field}: {value}\n")
+    config_path.write_text(text, encoding="utf-8")
+    config = load_population_config(config_path, project_root=tmp_path)
+    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
+
+    run_join_per_sample_population(
+        config, caller_key="join_per_sample", output_dir=output_dir, dry_run=True,
+        validate_inputs=False,
+    )
+
+    own = {
+        "generate-psps": "--max-depth",
+        "estimate-parameters": "--skip-contamination",
+        "call-from-psps": "--min-site-quality",
+    }
+    lines = _planned_lines(output_dir)
+    assert set(lines) == set(own)
+    for step, commands in lines.items():
+        for words in commands:
+            for option_step, option in own.items():
+                assert (option in words) is (option_step == step), (step, option, words)
+
+
+def test_the_fit_is_held_to_the_runs_thread_budget(tmp_path: Path) -> None:
+    """estimate-parameters uses every core unless told otherwise (pvc's
+    `--threads 0`), which a machine running several cohorts at once cannot
+    afford; it gets the threads each job is budgeted, as the call does."""
+    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
+    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
+
+    run_join_per_sample_population(
+        config,
+        caller_key="join_per_sample",
+        output_dir=output_dir,
+        dry_run=True,
+        validate_inputs=False,
+    )
+
+    lines = _planned_lines(output_dir)
+    for stage in ("estimate-parameters", "call-from-psps"):
+        (words,) = lines[stage]
+        assert words[words.index("--threads") + 1] == "2", (stage, words)
+
+
+def test_every_stage_may_replace_what_an_earlier_run_left(tmp_path: Path) -> None:
+    """pvc refuses to write over an existing output or log without --force,
+    and the call's log, pvc_calls.log, stays beside raw.vcf.gz after a run: a
+    rerun that is not reusing the call (--force, or a changed input) failed
+    on it. The stage has already removed the output it replaces."""
+    config = load_population_config(_write_population_config(tmp_path), project_root=tmp_path)
+    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
+
+    run_join_per_sample_population(
+        config,
+        caller_key="join_per_sample",
+        output_dir=output_dir,
+        dry_run=True,
+        validate_inputs=False,
+    )
+
+    for stage, commands in _planned_lines(output_dir).items():
+        for words in commands:
+            assert "--force" in words, (stage, words)
 
 
 def test_join_per_sample_requires_a_repeat_catalog(tmp_path: Path) -> None:
@@ -273,7 +388,7 @@ def test_every_cohort_stage_is_executed(monkeypatch) -> None:
     ]
     executed: list[str] = []
 
-    def record(*, config, output_dir, stage, force, telemetry_interval, provenance):
+    def record(*, config, output_dir, stage, force, telemetry_interval, provenance, **_):
         executed.append(stage.stage)
         return pop_join_per_sample.JoinPerSampleStageResult(
             stage=stage.stage,
@@ -333,7 +448,7 @@ def test_a_reused_stage_reports_what_it_cost_when_it_ran(tmp_path: Path, monkeyp
         stage="generate-psps",
         sample_id="S1",
         output_path=output_path,
-        command=("pop_var_caller", "generate-psps"),
+        command=("pvc", "generate-psps"),
     )
     config = SimpleNamespace(project_root=tmp_path)
     monkeypatch.setattr(pop_join_per_sample, "_stage_input_paths", lambda **_: ())
@@ -378,7 +493,7 @@ def test_an_unknown_runtime_is_written_as_a_blank_cell(tmp_path: Path) -> None:
         output_path=tmp_path / "s1.psp",
         runtime_seconds=None,
         exit_code=0,
-        command=("pop_var_caller",),
+        command=("pvc",),
         telemetry=None,
         skipped=True,
     )
@@ -445,3 +560,92 @@ def test_the_failing_walk_is_what_the_run_reports_whatever_order_walks_finish_in
             budget=budget,
             provenance=CALLER,
         )
+
+
+@pytest.mark.parametrize(
+    ("environment", "measured"),
+    [
+        ({}, "snp-pipeline-dev"),
+        ({"SNP_PIPELINE_CONTAINER_NAME": "scenario-3"}, "scenario-3"),
+        # Inside the container the stage's processes are the runner's own
+        # children, which the process tree sees.
+        ({"SNP_PIPELINE_IN_CONTAINER": "1"}, None),
+    ],
+)
+def test_each_stage_is_measured_in_the_container_its_wrapper_execs_into(
+    environment: dict[str, str],
+    measured: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The wrapper execs pvc into $SNP_PIPELINE_CONTAINER_NAME; its memory is
+    that container's, not the host-side podman client's."""
+    for variable in ("SNP_PIPELINE_CONTAINER_NAME", "SNP_PIPELINE_IN_CONTAINER"):
+        monkeypatch.delenv(variable, raising=False)
+    for variable, value in environment.items():
+        monkeypatch.setenv(variable, value)
+    output_path = tmp_path / "s1.psp"
+    stage = pop_join_per_sample._PlannedStage(
+        stage="generate-psps", sample_id="S1", output_path=output_path, command=("pvc",)
+    )
+    seen: list[str | None] = []
+
+    def run(command, *, container=None, **_):
+        seen.append(container)
+        output_path.write_text("psp\n", encoding="ascii")
+        return SimpleNamespace(
+            exit_code=0, telemetry=SimpleNamespace(duration_seconds=1.0)
+        )
+
+    monkeypatch.setattr(pop_join_per_sample, "_stage_input_paths", lambda **_: ())
+    monkeypatch.setattr(pop_join_per_sample, "run_command_with_resource_telemetry", run)
+
+    pop_join_per_sample._run_stage(
+        config=SimpleNamespace(project_root=tmp_path),
+        output_dir=tmp_path,
+        stage=stage,
+        force=True,
+        telemetry_interval=1.0,
+        provenance=CALLER,
+    )
+
+    assert seen == [measured]
+
+
+def test_a_memory_not_measured_is_a_blank_cell(tmp_path: Path) -> None:
+    """Blank, not "None" and not zero."""
+    from snp_pipeline.population import PopResourceTelemetry
+
+    result = pop_join_per_sample.JoinPerSampleStageResult(
+        stage="call-from-psps",
+        sample_id=None,
+        output_path=tmp_path / "raw.vcf.gz",
+        runtime_seconds=1.0,
+        exit_code=0,
+        command=("pvc",),
+        telemetry=PopResourceTelemetry(
+            start_time_utc="2026-11-19T10:00:00Z",
+            end_time_utc="2026-11-19T10:00:01Z",
+            duration_seconds=1.0,
+            sampling_interval_seconds=1.0,
+            max_rss_mb=None,
+            mean_cpu_percent=None,
+            max_cpu_percent=None,
+            max_process_count=1,
+            resource_samples_count=1,
+            resource_usage_path=tmp_path / "usage.jsonl",
+            memory_source="not_measured",
+            memory_not_measured_reason="no cgroup",
+        ),
+    )
+    runtime_tsv = tmp_path / "runtime.tsv"
+
+    pop_join_per_sample._write_runtime_tsv(
+        runtime_tsv, [result], caller_key="join_per_sample",
+        config=SimpleNamespace(project_root=tmp_path),
+    )
+
+    header, row = runtime_tsv.read_text(encoding="utf-8").splitlines()
+    cells = dict(zip(header.split("\t"), row.split("\t")))
+    assert cells["peak_rss_mb"] == ""
+    assert cells["mean_cpu_percent"] == ""

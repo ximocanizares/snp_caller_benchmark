@@ -705,9 +705,16 @@ def _(caller_manifests, folded_table, mo, short_label):
                 "caller_dir": manifest.get("dashboard_caller_dir", ""),
                 "raw_vcf": outputs.get("raw_vcf", ""),
                 "normalized_vcf": outputs.get("normalized_vcf", ""),
-                "max_rss_mb": resources.get("max_rss_mb", ""),
-                "parallel_peak_rss_mb": resources.get("observed_parallel_peak_rss_mb", ""),
-                "parallel_peak_memory_gb": resources.get("observed_parallel_peak_memory_gb", ""),
+                # A figure not measured is null in the manifest: an empty
+                # cell, never "None", and never 0.
+                **{
+                    column: "" if resources.get(field) is None else resources.get(field)
+                    for column, field in (
+                        ("max_rss_mb", "max_rss_mb"),
+                        ("parallel_peak_rss_mb", "observed_parallel_peak_rss_mb"),
+                        ("parallel_peak_memory_gb", "observed_parallel_peak_memory_gb"),
+                    )
+                },
                 "memory_limit_enforced": resources.get("memory_limit_enforced", ""),
             }
         )

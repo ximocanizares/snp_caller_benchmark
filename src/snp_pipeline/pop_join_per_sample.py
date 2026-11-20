@@ -12,14 +12,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterable
 
-from snp_pipeline import dev_container
 from snp_pipeline.errors import CallerExecutionError, InputValidationError
 from snp_pipeline.pop_caller_provenance import (
     CallerProvenance,
-    join_checkout_command,
     measure_caller_provenance,
     provenance_metadata,
-    require_unchanged_checkout,
+    stage_container,
 )
 from snp_pipeline.population import (
     configured_outputs_root,
@@ -60,22 +58,13 @@ from snp_pipeline.toolkit_scripts import ToolkitScript, caller_wrapper, recorded
 # v3: the run records the caller it ran -- caller_version, the commit of the
 # checkout the container mounts; caller_tree_dirty; caller_checkout -- and the
 # container_image, _id and _digest it ran in. A v2 manifest names neither.
-RUN_SCHEMA_VERSION = "ibs-join-per-sample-population-run-v3"
-# Run once, in the checkout, before any stage. `rustup show active-toolchain`
-# names, and on the rustups that do so installs, the toolchain
-# rust-toolchain.toml pins; where it does not, the build installs it through
-# cargo's proxy -- either way once, here, rather than in every stage at once.
-# The build leaves the binary every stage's `cargo run --release --bin
-# pop_var_caller` then finds up to date. --locked forbids it to rewrite
-# Cargo.lock, a tracked file: it fails saying the lock file needs updating
-# rather than dirtying the checkout the run is about to name. --quiet keeps
-# cargo's progress lines out of the error a failure carries.
-JOIN_TOOLCHAIN_PREPARATION = (
-    "rustup show active-toolchain && cargo build --release --locked --quiet --bin pop_var_caller"
-)
-# A toolchain download and a release build from scratch take minutes; an hour
-# says something is stuck rather than slow.
-JOIN_TOOLCHAIN_PREPARATION_TIMEOUT_SECONDS = 3600
+# v4: the caller is the image's `pvc`, and caller_version the commit the image
+# recorded when it compiled it; caller_tree_dirty and caller_checkout are gone,
+# since nothing is built from a checkout. The fit runs at the job's threads.
+# A stage's memory is the container's it runs in: max_rss_mb (peak_rss_mb in
+# runtime.tsv) the caller's own, memory_ceiling_mb the cgroup's peak with the
+# file cache, which runtime.tsv gains.
+RUN_SCHEMA_VERSION = "ibs-join-per-sample-population-run-v4"
 # One arm. The fidelity pair named configurations of the previous caller —
 # `low` being its no-BAQ/no-complexity-filter ablation — and the rewritten
 # caller expresses neither.
@@ -146,7 +135,7 @@ def run_join_per_sample_population(
     Under the lock every managed caller run takes, from before the caller is
     measured until the manifest is written; a dry run takes it too.
     """
-    with caller_execution_lock(config.project_root):
+    with caller_execution_lock(config):
         return _run_join_per_sample_population(
             config,
             caller_key=caller_key,
@@ -197,10 +186,8 @@ def _run_join_per_sample_population(
         validate_truth_vcf_genotype_states(config)
 
     if provenance is not None:
-        _prepare_join_toolchain()
-        _require_the_preparation_left_the_checkout(provenance)
-        # Validated and prepared, about to write: only now is the dry run's
-        # manifest no longer the directory's.
+        # Validated, about to write: only now is the dry run's manifest no
+        # longer the directory's.
         discard_dry_run_manifest(run_output_dir)
     run_output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -247,10 +234,6 @@ def _run_join_per_sample_population(
     )
     if not dry_run:
         validate_pop_multisample_vcf_output(config, normalization.output_vcf)
-    if provenance is not None:
-        # Again at the end, just before the manifest names the checkout: a run
-        # whose every stage was reused ran no stage's check at all.
-        require_unchanged_checkout(provenance)
     _write_run_manifest(
         config=config,
         caller_key=caller_key,
@@ -279,66 +262,6 @@ def _run_join_per_sample_population(
         stages=tuple(results),
         dry_run=dry_run,
     )
-
-
-def _require_the_preparation_left_the_checkout(provenance: CallerProvenance) -> None:
-    """Refuse a run whose toolchain preparation changed the checkout it names.
-
-    The caller was measured before the preparation, and the build runs in the
-    checkout: a build script writing into the tree, or a rustup or cargo that
-    rewrites a tracked file, leaves it in another state than the one the run
-    would record. Caught here, no stage has run; otherwise every walk would be
-    started and refused in turn.
-    """
-    try:
-        require_unchanged_checkout(provenance)
-    except CallerExecutionError as exc:
-        if exc.code != "JOIN_CHECKOUT_CHANGED_DURING_RUN":
-            raise
-        raise CallerExecutionError(
-            "The toolchain preparation itself changed the join_per_sample checkout, so no "
-            f"stage was run. {exc} Find what the preparation (`{JOIN_TOOLCHAIN_PREPARATION}`) "
-            "writes into tracked files -- git status in the checkout shows it -- and fix it "
-            "there.",
-            code="JOIN_TOOLCHAIN_PREPARATION_CHANGED_CHECKOUT",
-            context=exc.context,
-        ) from exc
-
-
-def _prepare_join_toolchain() -> None:
-    """Install the pinned toolchain and build pop_var_caller once, before any stage.
-
-    Every stage runs `cargo run`, and the walks run in parallel. In a container
-    that lacks the toolchain the checkout pins -- a recreated one, say -- each
-    of them set rustup installing it at the same moment, and the installs
-    corrupted one another ("could not rename component file ... Directory not
-    empty", "detected conflict: bin/cargo", "missing manifest in toolchain").
-    Done once here, sequentially, the stages find the toolchain installed and
-    the binary built. It runs before anything is written or fingerprinted, so a
-    failure leaves the output directory as it was.
-    """
-    command = join_checkout_command(JOIN_TOOLCHAIN_PREPARATION)
-    print(
-        "Preparing join_per_sample: installing the pinned toolchain and building "
-        "pop_var_caller once, before the stages.",
-        file=sys.stderr,
-        flush=True,
-    )
-    try:
-        dev_container.run_podman(
-            command,
-            what="install join_per_sample's toolchain and build pop_var_caller",
-            timeout=JOIN_TOOLCHAIN_PREPARATION_TIMEOUT_SECONDS,
-        )
-    except InputValidationError as exc:
-        raise CallerExecutionError(
-            f"Preparing join_per_sample failed, so no stage was run. Installing the "
-            f"toolchain the checkout's rust-toolchain.toml pins (`rustup show "
-            f"active-toolchain`) or building pop_var_caller (`cargo build --release "
-            f"--bin pop_var_caller`) did not succeed: {exc}",
-            code="JOIN_TOOLCHAIN_PREPARATION_FAILED",
-            context={"command": command},
-        ) from exc
 
 
 def _build_stages(
@@ -390,6 +313,7 @@ def _build_stages(
                     config=config,
                     psp_dir=psp_dir,
                     parameters_path=parameters_path,
+                    threads=threads,
                     args=fit_args,
                 )
             ),
@@ -434,7 +358,7 @@ def _require_catalog(config: PopulationConfig) -> Path:
     if config.repeat_catalog is None:
         raise InputValidationError(
             "join_per_sample requires reference.repeat_catalog. Build it with "
-            "`pop_var_caller repeat-catalog --reference <reference>`; a catalog "
+            "`pvc repeat-catalog --reference <reference>`; a catalog "
             "built under different repeat criteria changes every call.",
             code="CALLER_INPUT_MISSING",
             context={"caller": "join_per_sample", "field": "reference.repeat_catalog"},
@@ -477,13 +401,16 @@ def _build_estimate_parameters_command(
     config: PopulationConfig,
     psp_dir: Path,
     parameters_path: Path,
+    threads: int,
     args: list[str],
 ) -> list[str]:
     """Fit the cohort's parameters from the census in each psp's trailer.
 
     This is a real cohort fit: allele frequencies and homozygote excess are
     estimated across the panel, which is what makes the numbers mean something
-    here and not in a single-sample run.
+    here and not in a single-sample run. pvc fits on every core unless told
+    otherwise; it gets the job's threads, as the call does, and the fitted
+    numbers are the same at any count.
     """
     command = [
         str(caller_wrapper("join_per_sample").path),
@@ -496,6 +423,8 @@ def _build_estimate_parameters_command(
         _container_path(config, psp_dir),
         "--output",
         _container_path(config, parameters_path),
+        "--threads",
+        str(threads),
         "--force",
     ]
     return [*command, *args]
@@ -529,6 +458,9 @@ def _build_call_from_psps_command(
         _container_path(config, output_vcf),
         "--threads",
         str(threads),
+        # The stage removed the VCF it replaces; pvc_calls.log, beside it,
+        # is still there from an earlier run, and pvc refuses to overwrite it.
+        "--force",
     ]
     for path in psp_paths:
         command.extend(["--psp", _container_path(config, path)])
@@ -560,11 +492,10 @@ def _run_stages(
         )
 
     results_by_sample: dict[str | None, JoinPerSampleStageResult] = {}
-    # Set by the first walk that fails -- a refused checkout above all -- in
-    # its own worker, before that worker takes the next walk, so no walk queued
-    # behind it is started. A cohort can queue hours of walks; each would only
-    # be refused in turn, or worse run to the end on a tree the run does not
-    # name. Walks already running finish, under their own checks.
+    # Set by the first walk that fails, in its own worker, before that worker
+    # takes the next walk, so no walk queued behind it is started. A cohort can
+    # queue hours of walks, and the run fails anyway. Walks already running
+    # finish.
     stopped = threading.Event()
 
     def walk(stage: _PlannedStage) -> JoinPerSampleStageResult | None:
@@ -578,6 +509,8 @@ def _run_stages(
                 force=force,
                 telemetry_interval=telemetry_interval,
                 provenance=provenance,
+                # The walks run budget.jobs at a time in one container.
+                concurrent_stages=budget.jobs > 1,
             )
         except BaseException:
             stopped.set()
@@ -625,6 +558,7 @@ def _run_stage(
     force: bool,
     telemetry_interval: float,
     provenance: CallerProvenance,
+    concurrent_stages: bool = False,
 ) -> JoinPerSampleStageResult:
     output_index = Path(f"{stage.output_path}.tbi")
     output_paths = (
@@ -660,14 +594,6 @@ def _run_stage(
             stage, runtime_seconds=reusable.runtime_seconds, exit_code=0, skipped=True
         )
 
-    # The checkout is asked before the stage runs and again after it, before
-    # its sidecar is written. Before: an edit made since the last stage would
-    # otherwise be compiled by this stage's `cargo run` and, if reverted while
-    # it ran, pass the check after. After: an edit made while it ran is what
-    # a later stage of this run would compile. What neither can see is a change
-    # made after the check before, while `cargo run` compiles, and reverted
-    # before the check after: git is asked between stages, never during one.
-    require_unchanged_checkout(provenance)
     stage.output_path.unlink(missing_ok=True)
     if stage.index_output:
         output_index.unlink(missing_ok=True)
@@ -688,6 +614,10 @@ def _run_stage(
         stderr_path=stderr_path,
         resource_usage_path=resource_usage_path,
         sampling_interval_seconds=telemetry_interval,
+        # pvc runs in the container the wrapper execs into: its peak memory
+        # is that container's cgroup's, not the host-side podman client's.
+        container=stage_container(),
+        concurrent_stages=concurrent_stages,
     )
     runtime_seconds = completed.telemetry.duration_seconds
     if completed.exit_code != 0:
@@ -708,10 +638,6 @@ def _run_stage(
             code="IBS_JOIN_PER_SAMPLE_INDEX_FAILED",
             context={"output_vcf": str(stage.output_path)},
         )
-    # Before the sidecar, which claims the output for the caller measured at the
-    # start: a stage built after the checkout moved must not be reused under
-    # that claim, even once the checkout is put back.
-    require_unchanged_checkout(provenance)
     write_dependency_fingerprint(
         fingerprint_path,
         fingerprint,
@@ -983,7 +909,7 @@ def _write_run_manifest(
         "mode": "population_psp_cohort",
         "dry_run": dry_run,
         # Null in a dry run, which calls no caller.
-        **provenance_metadata(provenance, checkout=True),
+        **provenance_metadata(provenance, checkout=False),
         "reference_fasta": _project_path(config, config.reference_fasta),
         "regions_bed": _project_path(config, config.regions_bed),
         "sample_table": _project_path(config, config.sample_table),
@@ -1074,7 +1000,7 @@ def _write_runtime_tsv(
 ) -> None:
     rows = [
         "schema_version\tcaller\tcaller_engine\tstage\tsample_id\truntime_seconds\twall_seconds\t"
-        "peak_rss_mb\tmean_cpu_percent\tmax_cpu_percent\tresource_samples_count\t"
+        "peak_rss_mb\tmemory_ceiling_mb\tmean_cpu_percent\tmax_cpu_percent\tresource_samples_count\t"
         "max_process_count\tresource_usage_path\texit_code\tskipped\toutput_path\n"
     ]
     for stage in stages:
@@ -1088,9 +1014,10 @@ def _write_runtime_tsv(
                     stage.sample_id or "",
                     "" if stage.runtime_seconds is None else str(stage.runtime_seconds),
                     str(stage.telemetry.duration_seconds) if stage.telemetry else "",
-                    str(stage.telemetry.max_rss_mb) if stage.telemetry else "",
-                    str(stage.telemetry.mean_cpu_percent) if stage.telemetry else "",
-                    str(stage.telemetry.max_cpu_percent) if stage.telemetry else "",
+                    _cell(stage.telemetry.max_rss_mb if stage.telemetry else None),
+                    _cell(stage.telemetry.memory_ceiling_mb if stage.telemetry else None),
+                    _cell(stage.telemetry.mean_cpu_percent if stage.telemetry else None),
+                    _cell(stage.telemetry.max_cpu_percent if stage.telemetry else None),
                     str(stage.telemetry.resource_samples_count) if stage.telemetry else "",
                     str(stage.telemetry.max_process_count) if stage.telemetry else "",
                     (
@@ -1106,6 +1033,11 @@ def _write_runtime_tsv(
             + "\n"
         )
     _write_text(path, "".join(rows))
+
+
+def _cell(value: float | None) -> str:
+    """A measurement as a TSV cell: blank when there is none, never "None"."""
+    return "" if value is None else str(value)
 
 
 def _container_path(config: PopulationConfig, path: Path) -> str:

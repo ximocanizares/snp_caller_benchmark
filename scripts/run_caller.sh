@@ -2,59 +2,23 @@
 set -euo pipefail
 
 CONTAINER_NAME="${SNP_PIPELINE_CONTAINER_NAME:-snp-pipeline-dev}"
-CONTAINER_JOIN_REPO_DIR="${SNP_PIPELINE_JOIN_REPO_DIR:-/opt/join_per_sample_vcfs}"
-
-fail() { printf 'ERROR %s\n' "$*" >&2; exit 1; }
 
 if [[ $# -eq 0 ]]; then
   echo "Usage: $0 --caller <caller> --manifest <manifest.yaml> --output-dir <dir> [--caller-arg ...]"
   exit 1
 fi
 
-caller=""
-arguments=("$@")
-for index in "${!arguments[@]}"; do
-  case "${arguments[$index]}" in
-    --caller) caller="${arguments[$((index + 1))]:-}" ;;
-    --caller=*) caller="${arguments[$index]#--caller=}" ;;
-  esac
-done
-
 container_image="$(podman container inspect --format '{{.ImageName}}' "${CONTAINER_NAME}")"
 container_image_id="$(podman container inspect --format '{{.Image}}' "${CONTAINER_NAME}")"
 container_image_digest="$(podman image inspect --format '{{.Digest}}' "${container_image_id}")"
 
-# join_per_sample's version is the commit of the checkout it runs from: the one
-# the container mounts, as podman reports it. This used to be read from a
-# checkout in the user's home directory unless SNP_PIPELINE_JOIN_REPO said
-# otherwise, a guess that could record one tree's commit for a run of another's.
-caller_version=""
-if [[ "$caller" == join_per_sample ]]; then
-  join_repo="$(podman container inspect \
-    --format "{{range .Mounts}}{{if eq .Destination \"${CONTAINER_JOIN_REPO_DIR}\"}}{{.Source}}{{end}}{{end}}" \
-    "${CONTAINER_NAME}")"
-  [[ -n "$join_repo" ]] \
-    || fail "Container ${CONTAINER_NAME} mounts nothing at ${CONTAINER_JOIN_REPO_DIR},
-       so join_per_sample has no checkout to run or to record. Declare
-       container.join_repo in the workspace's config/machine.local.yaml and
-       recreate the container (scripts/container.sh down, then up)."
-  if [[ -n "${SNP_PIPELINE_JOIN_REPO:-}" ]] \
-    && [[ "$(realpath -m "$SNP_PIPELINE_JOIN_REPO")" != "$(realpath -m "$join_repo")" ]]; then
-    fail "SNP_PIPELINE_JOIN_REPO (${SNP_PIPELINE_JOIN_REPO}) is not the checkout
-       container ${CONTAINER_NAME} mounts at ${CONTAINER_JOIN_REPO_DIR}
-       (${join_repo}). Make them agree, or unset the variable."
-  fi
-  caller_version="$(git -C "$join_repo" rev-parse HEAD)" \
-    || fail "Unable to read the commit of ${join_repo}, the join_per_sample_vcfs
-       checkout container ${CONTAINER_NAME} mounts; it is the caller version
-       this run records."
-fi
+# Every caller's version is read inside the container, where it runs:
+# join_per_sample's is the commit the image's pvc was compiled from, which the
+# image records (snp_pipeline.run_caller.read_pvc_commit).
 
 podman exec \
   --env "SNP_PIPELINE_CONTAINER_IMAGE=${container_image}" \
   --env "SNP_PIPELINE_CONTAINER_IMAGE_ID=${container_image_id}" \
   --env "SNP_PIPELINE_CONTAINER_IMAGE_DIGEST=${container_image_digest}" \
-  --env "SNP_PIPELINE_CALLER_VERSION=${caller_version}" \
-  --env "SNP_PIPELINE_JOIN_REPO_DIR=${CONTAINER_JOIN_REPO_DIR}" \
   "${CONTAINER_NAME}" \
   bash -lc 'cd /workspace && uv run python -m snp_pipeline.run_caller "$@"' _ "$@"

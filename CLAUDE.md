@@ -91,11 +91,12 @@ one-off download or extraction writes, say -- from a required argument, and
 leaving it out fails naming what to pass. A default relative to the workspace,
 such as `results/<experiment>/...` or `data/...`, is fine: it resolves inside
 the study that runs it (`SNP_PIPELINE_WORKSPACE_ROOT`, or the working
-directory), never against the toolkit's own tree. The join_per_sample_vcfs
-checkout is `container.join_repo`; host-side stages that record its commit
-take it from what the container mounts at /opt/join_per_sample_vcfs, refuse
-to run when it mounts nothing there, and only check `SNP_PIPELINE_JOIN_REPO`
-against it.
+directory), never against the toolkit's own tree. join_per_sample runs the
+image's `pvc` and records the commit the image compiled it from. A
+join_per_sample_vcfs checkout, `container.join_repo`, is still read by the
+indel-error trace and the HipSTR locus panel: they take it from what the
+container mounts at /opt/join_per_sample_vcfs, refuse to run when it mounts
+nothing there, and only check `SNP_PIPELINE_JOIN_REPO` against it.
 
 `test_no_machine_paths.py` guards the rule across the tracked source (`src/`,
 `scripts/`, `marimo/`, `config/*.example.yaml`; a walk of the same paths
@@ -203,7 +204,7 @@ Known environment drift, worth checking before a real run:
 - A fresh machine needs the dev container built
   (`SNP_PIPELINE_WORKSPACE_ROOT=<study> ./scripts/container.sh up`,
   Python 3.13.12 + OpenJDK 21 + Rust) and a repeat catalog per reference
-  (`pop_var_caller repeat-catalog`, ~6 min each). The catalog binds to its
+  (`pvc repeat-catalog`, ~6 min each). The catalog binds to its
   exact reference and is **not** portable between machines with different
   ones, so it is built locally and lives under `data/`.
 - `tests/test_happy_integration.py` is skipped unless `HAPPY_BIN` points at a

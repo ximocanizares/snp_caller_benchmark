@@ -91,10 +91,22 @@ run_pipeline() {
   tabix -f -p vcf "$output_vcf"
 }
 
+# A population stage that wants its caller's peak resident memory names a
+# report file, relative to the study root (the container's working directory):
+# the tool then runs under GNU time, which appends its peak resident set in KiB
+# (%M; one line per command, the largest program of each). GNU time is C, so
+# no interpreter's memory is inherited by the tool, as it would be under a
+# Python wrapper.
+measure=()
+if [[ -n "${SNP_PIPELINE_MEMORY_REPORT:-}" ]]; then
+  measure=(/usr/bin/time -a -f %M -o "${SNP_PIPELINE_MEMORY_REPORT}")
+fi
+
 if [[ "${SNP_PIPELINE_IN_CONTAINER:-0}" != "1" ]] && command -v podman >/dev/null 2>&1; then
   podman exec \
     --env SNP_PIPELINE_IN_CONTAINER=1 \
     "${CONTAINER_NAME}" \
+    ${measure[@]+"${measure[@]}"} \
     bash -lc "cd /workspace && $(declare -f run_pipeline) && config=$(printf '%q' "$config") bed=$(printf '%q' "$bed") list=$(printf '%q' "$list") output_bcf=$(printf '%q' "$output_bcf") output_vcf=$(printf '%q' "$output_vcf") threads=$(printf '%q' "$threads") mem_gbytes=$(printf '%q' "$mem_gbytes") run_pipeline"
 else
   run_pipeline

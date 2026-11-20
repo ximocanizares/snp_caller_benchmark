@@ -1454,23 +1454,46 @@ class CallerInterfaceTests(unittest.TestCase):
             "CONTAINER_IMAGE_PROVENANCE_UNAVAILABLE",
         )
 
-    def test_collect_join_per_sample_provenance_accepts_host_git_revision(
+    def test_collect_join_per_sample_provenance_reads_the_images_pvc_commit(
         self,
     ) -> None:
-        revision = "a" * 40
-        with patch.dict(
-            os.environ,
-            {
-                "SNP_PIPELINE_CALLER_VERSION": revision,
-                "SNP_PIPELINE_CONTAINER_IMAGE": "image:tag",
-                "SNP_PIPELINE_CONTAINER_IMAGE_ID": "sha256:id",
-                "SNP_PIPELINE_CONTAINER_IMAGE_DIGEST": "sha256:digest",
-            },
-        ):
-            provenance = collect_caller_provenance("join_per_sample")
+        """The commit the image recorded when it compiled pvc, not a version a
+        host-side launcher measured on a checkout and handed in."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            commit_file = Path(temp_dir) / "pvc-commit"
+            commit_file.write_text("a" * 40 + "\n", encoding="ascii")
+            with patch.dict(
+                os.environ,
+                {
+                    "SNP_PIPELINE_CALLER_VERSION": "b" * 40,
+                    "SNP_PIPELINE_CONTAINER_IMAGE": "image:tag",
+                    "SNP_PIPELINE_CONTAINER_IMAGE_ID": "sha256:id",
+                    "SNP_PIPELINE_CONTAINER_IMAGE_DIGEST": "sha256:digest",
+                },
+            ), patch("snp_pipeline.run_caller.PVC_COMMIT_PATH", commit_file):
+                provenance = collect_caller_provenance("join_per_sample")
 
-        self.assertEqual(provenance["caller_version"], revision)
+        self.assertEqual(provenance["caller_version"], "a" * 40)
         self.assertEqual(provenance["container_image_id"], "sha256:id")
+
+    def test_collect_join_per_sample_provenance_refuses_an_image_without_pvc(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with patch.dict(
+                os.environ,
+                {
+                    "SNP_PIPELINE_CONTAINER_IMAGE": "image:tag",
+                    "SNP_PIPELINE_CONTAINER_IMAGE_ID": "sha256:id",
+                    "SNP_PIPELINE_CONTAINER_IMAGE_DIGEST": "sha256:digest",
+                },
+            ), patch(
+                "snp_pipeline.run_caller.PVC_COMMIT_PATH", Path(temp_dir) / "absent"
+            ):
+                with self.assertRaises(InputValidationError) as raised:
+                    collect_caller_provenance("join_per_sample")
+
+        self.assertEqual(raised.exception.code, "CALLER_VERSION_UNAVAILABLE")
 
     def test_validate_input_files_reports_missing_and_empty_inputs(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

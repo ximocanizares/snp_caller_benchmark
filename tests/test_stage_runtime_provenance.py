@@ -108,8 +108,6 @@ CALLER = CallerProvenance(
     container_image="localhost/snp-pipeline:test",
     container_image_id="0" * 64,
     container_image_digest="sha256:" + "d" * 64,
-    caller_checkout="/path/to/join_per_sample_vcfs",
-    caller_tree_dirty=False,
 )
 ANOTHER_CALLER = replace(CALLER, caller_version="b" * 40)
 
@@ -207,12 +205,10 @@ def _join_per_sample_stage(tmp_path: Path, monkeypatch):
         stage="generate-psps",
         sample_id="S1",
         output_path=output_path,
-        command=("pop_var_caller", "generate-psps"),
+        command=("pvc", "generate-psps"),
     )
     monkeypatch.setattr(pop_join_per_sample, "_stage_input_paths", lambda **_: ())
     monkeypatch.setattr(pop_join_per_sample, "_run_checked", lambda *a, **k: None)
-    # These are about cost and reuse; the checkout check is tested with a run.
-    monkeypatch.setattr(pop_join_per_sample, "require_unchanged_checkout", lambda *a, **k: None)
     monkeypatch.setattr(
         pop_join_per_sample,
         "run_command_with_resource_telemetry",

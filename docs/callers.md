@@ -27,9 +27,9 @@ $EDITOR config/manifests/manifest.local.yaml   # caller, inputs, run identifiers
 ```
 
 Run it on the host, from the study root, with the development container up
-([container.md](container.md)): `run_caller.sh` measures the container's image
-and the join_per_sample checkout it mounts, then runs
-`python -m snp_pipeline.run_caller` inside it. `--caller` is `freebayes`,
+([container.md](container.md)): `run_caller.sh` measures the container's image,
+then runs `python -m snp_pipeline.run_caller` inside it, which reads each
+caller's version there. `--caller` is `freebayes`,
 `gatk` or `join_per_sample`; `--caller-arg` (repeatable) adds a
 caller-specific argument. DeepVariant is the exception: it is started with
 `podman run`, which the container cannot do, so its managed mode runs the
@@ -46,7 +46,7 @@ What each caller needs beyond the example's inputs:
 | --- | --- |
 | freebayes, gatk | none; `inputs.intervals_bed` restricts the regions |
 | deepvariant | `params.model_type` (e.g. `WGS`); the example's `null` is refused (`CALLER_PARAMETER_MISSING`) |
-| join_per_sample | `inputs.repeat_catalog` (`CALLER_INPUT_MISSING` without it), and optionally `inputs.parameters_file`, a cohort fit; without one the binary's defaults are used |
+| join_per_sample | `inputs.repeat_catalog` (`CALLER_INPUT_MISSING` without it), and optionally `inputs.parameters_file`, a cohort fit; without one the binary's defaults are used. `--caller-arg` options go to `call-from-psps` (e.g. `--refine-genotypes off`) |
 
 The output directory receives the bundle: `raw.vcf.gz`, `normalized.vcf.gz`,
 `run_metadata.json`, `effective_config.yaml`, `command.sh`, `stdout.log`,
@@ -78,7 +78,9 @@ Each wrapper's managed mode is the same call:
 
 Managed runs started from the same study root are serialized by
 `results/.caller_execution.lock`, relative to the working directory; runs from
-another study, or another working directory, do not wait on it.
+another study, or another working directory, do not wait on it. Population runs
+take the lock of their own `outputs.root` instead
+([population.md](population.md#run-the-callers)).
 
 ## The callers one by one
 
@@ -122,24 +124,29 @@ container is capped at `DEEPVARIANT_MEMORY_GB` (default 8) and `DEEPVARIANT_CPUS
 
 ### join_per_sample (pop_var_caller)
 
-Built and run from the join_per_sample_vcfs checkout the container mounts at
-`/opt/join_per_sample_vcfs`; its host location is `container.join_repo` in the
-machine configuration, with no default. The first run compiles it in release
-mode, and a source change in the checkout is picked up by the next run. The
-commit recorded as each run's `caller_version` is the checkout's.
-
-The image also carries a `pvc` binary compiled from a fixed pop_var_caller
-commit ([container.md](container.md#pop_var_caller)); the wrapper does not use
-it yet.
+The image's `pvc`, compiled from one pop_var_caller commit
+([container.md](container.md#pop_var_caller)). The commit recorded as each
+run's `caller_version` is the one the image recorded when it compiled it; no
+checkout is mounted or built.
 
 ```bash
 ../snp_caller_benchmark/scripts/run_join_per_sample.sh --help
 ```
 
 Besides managed mode the wrapper has a `run-pipeline` mode (one sample:
-psps, then `call-from-psps`) and a `cohort-fit` mode, and passes anything else
-to `pop_var_caller` unchanged (raw mode, run in the checkout's directory, so
-give it `/workspace/...` paths).
+`generate-psps`, then `call-from-psps`, with `--parameters` or `--defaults`;
+options it does not know go to `call-from-psps`), a `cohort-fit` mode
+(`generate-psps` for every alignment, then `estimate-parameters`), and passes
+anything else to `pvc` unchanged (raw mode, run in the container's
+`/workspace`, so give it `/workspace/...` paths).
+
+A population run calls pvc in three steps, its psp mode: `generate-psps` per
+sample, `estimate-parameters` once for the cohort, and `call-from-psps` with
+the fitted parameters ([population.md](population.md#run-the-callers)). The run
+config's `callers.join_per_sample.call_args` go to `call-from-psps` alone;
+`["--refine-genotypes", "off"]` there turns off pvc's neighbour-evidence
+pass, which the VCF header's `##neighbourEvidence=` line then reports as not
+run.
 
 The no-DUST and no-BAQ ablations (`join_per_sample_no_dust`,
 `join_per_sample_no_dust_no_baq`) were retired on 2026-09-15: the rewritten
@@ -159,8 +166,7 @@ Used by the population DeepVariant + GLnexus runner, inside the container:
 
 join_per_sample segments the genome against a tandem-repeat catalog built from
 the exact reference it calls against. Build one per reference, once (under two
-minutes for GRCh38 at the default `--threads 1`, plus the first release build
-of pop_var_caller), and declare it as `references.<name>.repeat_catalog` in
+minutes for GRCh38 at the default `--threads 1`), and declare it as `references.<name>.repeat_catalog` in
 the machine configuration. It binds to that reference's contig digests and is
 not portable between machines with different references; keep it under the
 study's `data/`.
@@ -172,7 +178,7 @@ mkdir -p data/repeat_catalogs    # create the output directory first
   --output /workspace/data/repeat_catalogs/<reference>.repeats.parquet
 ```
 
-Raw mode runs in the checkout's directory, hence the `/workspace/` paths.
+The paths are the container's, as in every raw-mode call.
 `--threads` scans several contigs at once at the cost of memory (one whole
 contig per thread); `--force` replaces an existing catalog.
 

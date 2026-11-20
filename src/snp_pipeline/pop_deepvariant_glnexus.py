@@ -18,6 +18,7 @@ from snp_pipeline.pop_caller_provenance import (
     CallerProvenance,
     measure_caller_provenance,
     provenance_metadata,
+    stage_container,
 )
 from snp_pipeline.pop_freebayes import FreeBayesPartition, build_chromosome_partitions
 from snp_pipeline.population import (
@@ -58,8 +59,22 @@ from snp_pipeline.toolkit_scripts import ToolkitScript, caller_wrapper, recorded
 # caller_version and container_image, _id and _digest for DeepVariant, which
 # runs in its own image, and the same under "glnexus" for GLnexus, which runs
 # in the development container. A v1 record names neither.
-PARTITION_SCHEMA_VERSION = "ibs-deepvariant-glnexus-partition-v2"
-RUN_SCHEMA_VERSION = "ibs-deepvariant-glnexus-population-run-v2"
+# v3, both: a stage whose work runs in a container records that container's
+# memory (DeepVariant's own container, GLnexus's the development one) --
+# max_rss_mb (peak_rss_mb in runtime.tsv) is the caller's own, the larger of
+# its largest program's peak resident memory (GNU time for GLnexus, a Python
+# wrapper for DeepVariant, whose own peak bounds what it can report) and its
+# container's anonymous memory sampled each second, no longer the host-side
+# podman client's -- and the ceiling beside it (memory_ceiling_mb, the
+# cgroup's peak with the file cache), each with its source or why it is not
+# measured. runtime.tsv gains memory_ceiling_mb.
+PARTITION_SCHEMA_VERSION = "ibs-deepvariant-glnexus-partition-v3"
+# Where run_deepvariant.sh writes the id of the container it starts.
+DEEPVARIANT_CIDFILE = "deepvariant.cid"
+# Where snp_pipeline.measure_command, mounted into DeepVariant's container,
+# reports its peak resident memory: beside the cidfile, in the output directory.
+DEEPVARIANT_MEMORY_REPORT = "deepvariant.memory.json"
+RUN_SCHEMA_VERSION = "ibs-deepvariant-glnexus-population-run-v3"
 # The cohort stage, the one stage GLnexus runs; every other stage is DeepVariant's.
 GLNEXUS_STAGE = "GLnexus"
 
@@ -165,7 +180,7 @@ def run_deepvariant_glnexus_population(
     Under the lock every managed caller run takes, from before the caller is
     measured until the manifest is written; a dry run takes it too.
     """
-    with caller_execution_lock(config.project_root):
+    with caller_execution_lock(config):
         return _run_deepvariant_glnexus_population(
             config,
             output_dir=output_dir,
@@ -681,6 +696,21 @@ def _run_stage(
     stdout_path = part_dir / f"{label}.stdout.log"
     stderr_path = part_dir / f"{label}.stderr.log"
     resource_usage_path = part_dir / f"{label}.resource_usage.jsonl"
+    # DeepVariant runs in a container run_deepvariant.sh starts, and names in
+    # deepvariant.cid beside its outputs; GLnexus in the one its wrapper execs
+    # into. A cidfile left by a killed run would make podman refuse to start
+    # and the stage follow a container that is not its own.
+    # Its memory report goes beside them too: the output directory is the
+    # only one its container mounts writable.
+    container: str | None = None
+    container_cidfile: Path | None = None
+    memory_report: Path | None = None
+    if stage.stage == "DeepVariant":
+        container_cidfile = stage.output_path.parent / DEEPVARIANT_CIDFILE
+        container_cidfile.unlink(missing_ok=True)
+        memory_report = stage.output_path.parent / DEEPVARIANT_MEMORY_REPORT
+    else:
+        container = stage_container()
     completed = run_command_with_resource_telemetry(
         stage.command,
         cwd=config.project_root,
@@ -691,6 +721,9 @@ def _run_stage(
         env=_stage_environment(
             budget, deepvariant_image_id=provenance.deepvariant.container_image_id
         ),
+        container=container,
+        container_cidfile=container_cidfile,
+        memory_report=memory_report,
     )
     runtime_seconds = completed.telemetry.duration_seconds
     if completed.exit_code != 0:
@@ -1007,6 +1040,7 @@ def _write_runtime_tsv(
         "runtime_seconds",
         "wall_seconds",
         "peak_rss_mb",
+        "memory_ceiling_mb",
         "mean_cpu_percent",
         "max_cpu_percent",
         "resource_samples_count",
@@ -1034,6 +1068,9 @@ def _write_runtime_tsv(
                         "runtime_seconds": stage.runtime_seconds,
                         "wall_seconds": stage.telemetry.duration_seconds if stage.telemetry else "",
                         "peak_rss_mb": stage.telemetry.max_rss_mb if stage.telemetry else "",
+                        "memory_ceiling_mb": (
+                            stage.telemetry.memory_ceiling_mb if stage.telemetry else ""
+                        ),
                         "mean_cpu_percent": stage.telemetry.mean_cpu_percent if stage.telemetry else "",
                         "max_cpu_percent": stage.telemetry.max_cpu_percent if stage.telemetry else "",
                         "resource_samples_count": stage.telemetry.resource_samples_count if stage.telemetry else "",

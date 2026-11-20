@@ -48,7 +48,11 @@ from snp_pipeline.toolkit_scripts import caller_wrapper, recorded_command
 CALLER_INTERFACE_VERSION = "v4"
 DEVELOPMENT_CONTAINER_IMAGE = "localhost/snp-pipeline:py3.13.12"
 DEEPVARIANT_CONTAINER_IMAGE = "docker.io/google/deepvariant:1.10.0"
-DEFAULT_JOIN_REPO_DIR = "/opt/join_per_sample_vcfs"
+# Where the image keeps the commit its `pvc` (join_per_sample) was compiled
+# from, as git reported it in the build (Containerfile). It is the version a
+# join_per_sample run records.
+PVC_COMMIT_PATH = Path("/usr/local/share/snp-caller-benchmark/pvc-commit")
+_FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
 # The callers whose version their own wrapper reports.
 WRAPPER_VERSION_CALLERS = ("freebayes", "gatk")
 MD5_PATTERN = re.compile(r"^[0-9a-fA-F]{32}$")
@@ -58,20 +62,33 @@ def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
+CALLER_EXECUTION_LOCK_NAME = ".caller_execution.lock"
+
+
 def caller_execution_lock_path(project_root: Path) -> Path:
     """The lock every managed caller run in ``project_root`` takes.
 
-    A sweep that clears a leftover output directory waits on it first
+    The lock of the study's results/, the directory every managed run writes
+    under. A sweep that clears a leftover output directory waits on it first
     (``snp_pipeline.caller_sweep``), so the two name it in one place.
     """
-    return project_root / "results" / ".caller_execution.lock"
+    return project_root / "results" / CALLER_EXECUTION_LOCK_NAME
 
 
 def acquire_caller_execution_lock(
     project_root: Path,
 ) -> tuple[TextIO, Path, float]:
-    """Serialize managed caller executions across processes."""
-    lock_path = caller_execution_lock_path(project_root)
+    """Serialize the managed caller executions of one study across processes."""
+    return acquire_results_directory_lock(project_root / "results")
+
+
+def acquire_results_directory_lock(results_dir: Path) -> tuple[TextIO, Path, float]:
+    """Serialize the caller executions that write under ``results_dir``.
+
+    One lock per results directory: runs writing under different ones run at
+    once, and a second run under the same one says so and waits for the first.
+    """
+    lock_path = results_dir / CALLER_EXECUTION_LOCK_NAME
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     lock_file = lock_path.open("a+", encoding="utf-8")
     wait_started = time.monotonic()
@@ -313,6 +330,37 @@ def _development_container_provenance() -> dict[str, str]:
     return _inspect_container_image(DEVELOPMENT_CONTAINER_IMAGE)
 
 
+def parse_pvc_commit(text: str, *, source: str) -> str:
+    """The one full commit id ``text`` holds, or a refusal naming ``source``.
+
+    A short id, a branch name or two lines name no one caller.
+    """
+    commit = text.strip()
+    if _FULL_COMMIT.fullmatch(commit) is None:
+        raise InputValidationError(
+            f"{source} should hold the full commit pvc was compiled from, and holds "
+            f"{commit[:100]!r}. Rebuild the development image (docs/container.md).",
+            code="CALLER_VERSION_UNAVAILABLE",
+            context={"caller": "join_per_sample", "source": source},
+        )
+    return commit
+
+
+def read_pvc_commit() -> str:
+    """The commit this container's pvc was compiled from, read where it runs."""
+    try:
+        text = PVC_COMMIT_PATH.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise InputValidationError(
+            f"Unable to read {PVC_COMMIT_PATH}, the commit the image's pvc was compiled "
+            f"from: {exc}. An image built before pvc was compiled into it has none; "
+            "rebuild it (docs/container.md).",
+            code="CALLER_VERSION_UNAVAILABLE",
+            context={"caller": "join_per_sample", "source": str(PVC_COMMIT_PATH)},
+        ) from exc
+    return parse_pvc_commit(text, source=str(PVC_COMMIT_PATH))
+
+
 def collect_caller_provenance(caller: str) -> dict[str, str]:
     """Return mandatory caller version and immutable container identity."""
     if caller == "deepvariant":
@@ -322,12 +370,10 @@ def collect_caller_provenance(caller: str) -> dict[str, str]:
         }
 
     if caller == "join_per_sample":
-        caller_version = os.environ.get("SNP_PIPELINE_CALLER_VERSION", "").strip()
-        if caller_version:
-            return {
-                "caller_version": caller_version,
-                **_development_container_provenance(),
-            }
+        return {
+            "caller_version": read_pvc_commit(),
+            **_development_container_provenance(),
+        }
 
     return {
         "caller_version": read_caller_version(caller),
@@ -342,17 +388,12 @@ def read_caller_version(caller: str, *, cwd: Path | None = None) -> str:
     development container the way a run does, so the version is that of the
     binary the run uses. The wrappers are the running toolkit's, wherever the
     command runs from; ``cwd`` is the workspace, or the current directory when
-    it is None.
+    it is None. join_per_sample is the commit the image's pvc was compiled
+    from, read inside the container (`read_pvc_commit`).
     """
     if caller == "join_per_sample":
-        command = [
-            "git",
-            "-C",
-            os.environ.get("SNP_PIPELINE_JOIN_REPO_DIR", DEFAULT_JOIN_REPO_DIR),
-            "rev-parse",
-            "HEAD",
-        ]
-    elif caller in WRAPPER_VERSION_CALLERS:
+        return read_pvc_commit()
+    if caller in WRAPPER_VERSION_CALLERS:
         command = [str(caller_wrapper(caller).path), "--version"]
     else:
         raise ValueError(f"No version command for caller {caller!r}.")

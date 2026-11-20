@@ -12,9 +12,20 @@ print_usage() {
   echo "Usage (raw): $0 <freebayes_args...>"
 }
 
+# A population stage that wants its caller's peak resident memory names a
+# report file, relative to the study root (the container's working directory):
+# the tool then runs under GNU time, which appends its peak resident set in KiB
+# (%M; one line per command, the largest program of each). GNU time is C, so
+# no interpreter's memory is inherited by the tool, as it would be under a
+# Python wrapper.
+measure=()
+if [[ -n "${SNP_PIPELINE_MEMORY_REPORT:-}" ]]; then
+  measure=(/usr/bin/time -a -f %M -o "${SNP_PIPELINE_MEMORY_REPORT}")
+fi
+
 run_freebayes() {
   if [[ "${SNP_PIPELINE_IN_CONTAINER:-0}" != "1" ]] && command -v podman >/dev/null 2>&1; then
-    podman exec "${CONTAINER_NAME}" freebayes "$@"
+    podman exec "${CONTAINER_NAME}" ${measure[@]+"${measure[@]}"} freebayes "$@"
   else
     freebayes "$@"
   fi

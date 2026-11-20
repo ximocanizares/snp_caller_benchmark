@@ -371,7 +371,7 @@ def build_caller_command(manifest: dict[str, Any], output_dir: Path) -> list[str
         if not isinstance(repeat_catalog, str) or not repeat_catalog.strip():
             raise InputValidationError(
                 "join_per_sample requires inputs.repeat_catalog. Build it with "
-                "`pop_var_caller repeat-catalog --reference <reference>`; a catalog "
+                "`pvc repeat-catalog --reference <reference>`; a catalog "
                 "built under different repeat criteria changes every call.",
                 code="CALLER_INPUT_MISSING",
                 context={"caller": "join_per_sample", "field": "inputs.repeat_catalog"},

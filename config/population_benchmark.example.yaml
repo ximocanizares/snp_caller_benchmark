@@ -37,7 +37,7 @@ reference:
   fasta: source/genomes/reference.fa
   fai: source/genomes/reference.fa.fai
   # Required by join_per_sample alone: the tandem-repeat catalog built from
-  # THIS fasta (`pop_var_caller repeat-catalog`). Not portable between
+  # THIS fasta (`pvc repeat-catalog`). Not portable between
   # references or machines.
   repeat_catalog: data/repeat_catalogs/reference.repeats.parquet
 
@@ -95,8 +95,11 @@ callers:
       jobs: 1
   join_per_sample:
     label: join_per_sample
-    # Per-stage passthrough arguments (default []): per-sample pileup, cohort
-    # fit, and call. The previous caller's pileup_args/var_calling_args and its
+    # Per-stage passthrough arguments (default []) to pvc's three steps:
+    # generate-psps (per sample), estimate-parameters (the cohort fit) and
+    # call-from-psps. E.g. call_args: ["--refine-genotypes", "off"] turns off
+    # the neighbour-evidence pass. The previous caller's
+    # pileup_args/var_calling_args and its
     # join_per_sample_high_fidelity/low_fidelity blocks are retired.
     psp_args: []
     fit_args: []

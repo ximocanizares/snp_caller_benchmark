@@ -82,6 +82,23 @@ if [[ -n "${SNP_PIPELINE_DEEPVARIANT_EXTRA_VOLUME:-}" ]]; then
   done
 fi
 
+# A population stage that wants DeepVariant's peak resident memory names a
+# report file inside the output directory, relative to the working directory.
+# The image knows nothing of this toolkit: snp_pipeline.measure_command, which
+# needs the standard library alone, is mounted into it and run with its python3.
+measure=()
+if [[ -n "${SNP_PIPELINE_MEMORY_REPORT:-}" ]]; then
+  report="$(realpath -m "${SNP_PIPELINE_MEMORY_REPORT}")"
+  output_root="$(realpath "$OUTPUT_DIR")"
+  if [[ "$report" != "$output_root"/* ]]; then
+    echo "SNP_PIPELINE_MEMORY_REPORT (${SNP_PIPELINE_MEMORY_REPORT}) must be inside the output directory ${OUTPUT_DIR}, the one the container mounts writable." >&2
+    exit 2
+  fi
+  measure_module="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../src/snp_pipeline/measure_command.py"
+  podman_volumes+=(-v "$(realpath "$measure_module")":/opt/snp-pipeline-measure/measure_command.py:ro)
+  measure=(python3 /opt/snp-pipeline-measure/measure_command.py "/output/${report#"$output_root"/}" --)
+fi
+
 # Capped so that concurrent jobs cannot each take the whole machine.
 podman run --rm \
   --memory="${DEEPVARIANT_MEMORY_GB:-8}g" \
@@ -89,6 +106,7 @@ podman run --rm \
   --cidfile="$OUTPUT_DIR/deepvariant.cid" \
   "${podman_volumes[@]}" \
   "$DEEPVARIANT_IMAGE" \
+  ${measure[@]+"${measure[@]}"} \
   /opt/deepvariant/bin/run_deepvariant \
   --model_type="$MODEL_TYPE" \
   --ref="/input/$REF_FILENAME" \

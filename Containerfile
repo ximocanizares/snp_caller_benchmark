@@ -107,6 +107,7 @@ RUN printf '%s\n' \
         pkg-config=1.8.1-4 \
         samtools=1.21-1 \
         tabix=1.21+ds-1 \
+        time=1.9-0.2 \
         unzip=6.0-29 \
     && rm -rf /var/lib/apt/lists/*
 
@@ -170,8 +171,10 @@ RUN cd /snp_caller_benchmark \
 COPY scripts/container-entrypoint.sh /usr/local/bin/snp-pipeline-entrypoint
 
 # What the image must hold, checked on every build: the pop_var_caller it
-# labels is the one it compiled; a login shell finds the tools; the toolkit
-# imports; and the entrypoint starts a container that does not sync.
+# labels is the one it compiled; a login shell finds the tools; GNU time, which
+# measures each caller's memory, reports a small program as small (under 5 MiB,
+# in KiB); the toolkit imports; and the entrypoint starts a container that does
+# not sync.
 RUN recorded="$(cat /usr/local/share/snp-caller-benchmark/pvc-commit)" \
     && { [ "${recorded}" = "${PVC_COMMIT}" ] \
          || { echo "pvc was compiled from ${recorded}, but the label says '${PVC_COMMIT}'" >&2; \
@@ -179,6 +182,9 @@ RUN recorded="$(cat /usr/local/share/snp-caller-benchmark/pvc-commit)" \
     && bash -lc 'command -v cargo && command -v pvc && command -v minimap2 && command -v gatk' \
     && pvc --version \
     && minimap2 --version \
+    && /usr/bin/time -f %M -o /tmp/time-check true \
+    && [ "$(tail -n 1 /tmp/time-check)" -lt 5120 ] \
+    && rm -f /tmp/time-check \
     && /opt/snp-pipeline-venv/bin/python -c 'import snp_pipeline' \
     && UV_NO_SYNC=1 snp-pipeline-entrypoint true
 
