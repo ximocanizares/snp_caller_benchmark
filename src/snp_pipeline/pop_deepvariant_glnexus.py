@@ -22,6 +22,7 @@ from snp_pipeline.pop_caller_provenance import (
 )
 from snp_pipeline.pop_freebayes import FreeBayesPartition, build_chromosome_partitions
 from snp_pipeline.population import (
+    require_bgzf_eof_block,
     configured_outputs_root,
     caller_execution_lock,
     caller_run_directory,
@@ -851,6 +852,12 @@ def _concat_partitions(
     project_root: Path,
 ) -> None:
     inputs = [result.output_vcf for result in partition_results]
+    # bcftools concat only warns about a partition cut short; cut after its
+    # header, it would join the cohort as a partition with no variant.
+    for path in inputs:
+        require_bgzf_eof_block(
+            path if path.is_absolute() else project_root / path, what="DeepVariant/GLnexus partition VCF"
+        )
     _run_checked(
         [
             "bcftools",

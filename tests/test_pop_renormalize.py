@@ -137,13 +137,13 @@ def _write_study(tmp_path: Path) -> Path:
     return config
 
 
-def _bgzip_vcf(path: Path, rows: str) -> None:
+def _bgzip_vcf(path: Path, rows: str, samples: tuple[str, ...] = _SAMPLES) -> None:
     plain = path.with_name(path.name + ".plain.vcf")
     plain.write_text(
         "##fileformat=VCFv4.2\n"
         f"##contig=<ID={_CONTIG},length={len(_SEQUENCE)}>\n"
         '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
-        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + "\t".join(_SAMPLES) + "\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + "\t".join(samples) + "\n"
         + rows,
         encoding="ascii",
     )
@@ -191,6 +191,7 @@ def _write_caller_run(
     dry_run: bool = False,
     manifest_caller: str | None = None,
     raw_rows: str = _RAW_ROWS,
+    raw_samples: tuple[str, ...] = _SAMPLES,
 ) -> Path:
     """A finished caller run: raw output, the stream-normalized VCF, manifest, sidecar."""
     root = config_path.parent.parent
@@ -198,7 +199,7 @@ def _write_caller_run(
     run_dir.mkdir(parents=True)
     raw = run_dir / "raw.vcf.gz"
     normalized = run_dir / "normalized.vcf.gz"
-    _bgzip_vcf(raw, raw_rows)
+    _bgzip_vcf(raw, raw_rows, raw_samples)
     _stale_normalized(raw, normalized, root / "ref.fa")
     extra_input = run_dir / "inputs" / "bams.list"
     extra_input.parent.mkdir()
@@ -425,10 +426,23 @@ def test_a_raw_vcf_that_does_not_validate_is_refused(tmp_path: Path) -> None:
     """
 
     def setup(config_path: Path) -> Path:
-        return _write_caller_run(config_path, "freebayes", raw_rows="")
+        return _write_caller_run(config_path, "freebayes", raw_samples=tuple(reversed(_SAMPLES)))
 
     error, _ = _refusal(tmp_path, "freebayes", setup=setup)
-    assert error.code == "IBS_OUTPUT_VCF_EMPTY"
+    assert error.code == "IBS_OUTPUT_VCF_SAMPLE_ORDER_MISMATCH"
+
+
+@needs_bcftools
+def test_a_raw_vcf_without_records_is_normalized_again(tmp_path: Path) -> None:
+    """A caller that found nothing wrote a valid run, and it renormalizes as one."""
+    config_path = _write_study(tmp_path)
+    run_dir = _write_caller_run(config_path, "freebayes", raw_rows="")
+
+    _renormalize(config_path, "freebayes")
+
+    assert _records(run_dir / "normalized.vcf.gz") == []
+    manifest = json.loads((run_dir / "run_manifest.json").read_text(encoding="utf-8"))
+    assert len(manifest["superseded_normalizations"]) == 1
 
 
 @needs_bcftools

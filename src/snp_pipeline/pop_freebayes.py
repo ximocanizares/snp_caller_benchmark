@@ -22,6 +22,7 @@ from snp_pipeline.pop_caller_provenance import (
     stage_container,
 )
 from snp_pipeline.population import (
+    require_bgzf_eof_block,
     configured_outputs_root,
     caller_execution_lock,
     caller_run_directory,
@@ -473,7 +474,8 @@ def _run_partition(
         concurrent_stages=budget.jobs > 1,
     )
     runtime_seconds = completed.telemetry.duration_seconds
-    if completed.exit_code != 0:
+    reported_error = _freebayes_reported_error(stderr_path)
+    if completed.exit_code != 0 or reported_error is not None:
         _write_partition_metadata(
             config=config,
             partition=partition,
@@ -494,6 +496,7 @@ def _run_partition(
                 "partition_id": partition.partition_id,
                 "chrom": partition.chrom,
                 "exit_code": completed.exit_code,
+                "reported_error": reported_error,
                 "stderr": str(stderr_path),
             },
         )
@@ -534,6 +537,28 @@ def _run_partition(
     )
 
 
+FREEBAYES_ERROR_TAG = "ERROR(freebayes)"
+
+
+def _freebayes_reported_error(stderr_path: Path) -> str | None:
+    """The first error line FreeBayes wrote, if it wrote one.
+
+    FreeBayes can fail and exit 0: when it cannot load an alignment's index,
+    or the alignments' contigs are not the reference's, it says
+    ``ERROR(freebayes): Could not SetRegion to ...``, writes its header and
+    no record, and exits 0. Its exit status cannot tell that from a cohort
+    with no variant, so its stderr does; a sound run leaves it empty.
+    """
+    try:
+        text = stderr_path.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return None
+    for line in text.splitlines():
+        if FREEBAYES_ERROR_TAG in line:
+            return line.strip()
+    return None
+
+
 def _build_freebayes_command(
     *,
     config: PopulationConfig,
@@ -566,6 +591,12 @@ def _concat_partitions(
     project_root = config.project_root
     output_vcf.parent.mkdir(parents=True, exist_ok=True)
     inputs = [result.output_vcf for result in partition_results]
+    # bcftools concat only warns about a partition cut short; cut after its
+    # header, it would join the cohort as a partition with no variant.
+    for path in inputs:
+        require_bgzf_eof_block(
+            path if path.is_absolute() else project_root / path, what="FreeBayes partition VCF"
+        )
     _run_checked(
         [
             "bcftools",

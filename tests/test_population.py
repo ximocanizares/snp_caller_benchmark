@@ -201,31 +201,6 @@ def test_multisample_vcf_output_validation_rejects_sample_order_mismatch(tmp_pat
     assert raised.value.code == "IBS_OUTPUT_VCF_SAMPLE_ORDER_MISMATCH"
 
 
-def test_multisample_vcf_output_validation_rejects_empty_vcf(tmp_path: Path) -> None:
-    config_path = _write_synthetic_config(tmp_path)
-    config = load_population_config(config_path, project_root=tmp_path)
-    output_vcf = tmp_path / "raw.vcf.gz"
-    with gzip.open(output_vcf, "wt", encoding="utf-8") as handle:
-        handle.write(
-            "##fileformat=VCFv4.2\n"
-            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n"
-        )
-    Path(f"{output_vcf}.tbi").write_text("index\n", encoding="ascii")
-
-    def run_command(command: list[str], check: bool, capture_output: bool, text: bool):
-        if command[:3] == ["bcftools", "query", "-l"]:
-            return subprocess.CompletedProcess(command, 0, "S1\n", "")
-        if command[:2] == ["tabix", "--list-chroms"]:
-            return subprocess.CompletedProcess(command, 0, "chr1\n", "")
-        raise AssertionError(f"Unexpected command: {command}")
-
-    with patch("snp_pipeline.population.subprocess.run", side_effect=run_command):
-        with pytest.raises(InputValidationError) as raised:
-            validate_pop_multisample_vcf_output(config, output_vcf)
-
-    assert raised.value.code == "IBS_OUTPUT_VCF_EMPTY"
-
-
 def test_truth_vcf_genotype_state_validation_accepts_expected_states(tmp_path: Path) -> None:
     config_path = _write_synthetic_config(
         tmp_path,

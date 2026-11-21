@@ -99,8 +99,10 @@ if [[ -n "${SNP_PIPELINE_MEMORY_REPORT:-}" ]]; then
   measure=(python3 /opt/snp-pipeline-measure/measure_command.py "/output/${report#"$output_root"/}" --)
 fi
 
-# Capped so that concurrent jobs cannot each take the whole machine.
+# Capped so that concurrent jobs cannot each take the whole machine. No
+# network: DeepVariant reads its inputs and model from the mounts and the image.
 podman run --rm \
+  --network=none \
   --memory="${DEEPVARIANT_MEMORY_GB:-8}g" \
   --cpus="${DEEPVARIANT_CPUS:-1}" \
   --cidfile="$OUTPUT_DIR/deepvariant.cid" \

@@ -154,6 +154,17 @@ def test_without_a_report_deepvariant_runs_as_before(tmp_path: Path) -> None:
     assert not [part for part in call if "measure_command" in part]
 
 
+def test_deepvariant_runs_with_no_network(tmp_path: Path) -> None:
+    """DeepVariant reads its mounts and writes its output directory; it needs no network."""
+    (tmp_path / "out" / "S1").mkdir(parents=True)
+
+    (call,) = _run(tmp_path, "run_deepvariant.sh", *DEEPVARIANT_ARGUMENTS, report=None)
+
+    image = call.index("docker.io/google/deepvariant:1.10.0")
+    assert call[:2] == ["podman", "run"]
+    assert "--network=none" in call[:image]
+
+
 def test_a_deepvariant_report_outside_its_output_directory_is_refused(tmp_path: Path) -> None:
     """The container mounts only the output directory writable."""
     (tmp_path / "out" / "S1").mkdir(parents=True)

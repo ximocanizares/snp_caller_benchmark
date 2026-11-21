@@ -171,6 +171,38 @@ only a run directory that is absent, empty or holds an earlier dry run, and
 refuses one that holds a real run; still, run it against a scratch study or an
 `--output-dir` of its own, never over results you keep.
 
+### A call with no variants
+
+A caller that runs to the end and finds no variant in the regions writes a
+VCF with its header, the cohort's sample columns and no record. That is a
+result, not a failure: the runner validates, normalizes and records it like
+any other, and its comparison counts every reference allele as
+`reference_only` (missed) and nothing as `query_only`.
+
+The output check cannot tell a caller that failed from one that found
+nothing; the runner does, before it. A caller stage that exits non-zero
+fails its run whatever it left behind, and no run manifest is written.
+FreeBayes is the one caller known to fail and still exit 0: when it cannot
+load an alignment's index, or the alignments' contigs are not the
+reference's, it writes `ERROR(freebayes): Could not SetRegion ...`, a header
+and no record. A FreeBayes partition whose stderr holds `ERROR(freebayes)`
+therefore fails (`IBS_FREEBAYES_PARTITION_FAILED`, with the line as
+`reported_error`); a sound partition leaves its `stderr.log` empty. GATK,
+pvc and DeepVariant exit non-zero in those cases.
+
+A VCF cut short after its header reads as an empty call, and bcftools and
+tabix accept it with a warning. What tells it apart is the BGZF end-of-file
+block bgzip and htslib write last (`IBS_OUTPUT_VCF_TRUNCATED` without it).
+It is required of every partition VCF before freebayes, GATK and
+DeepVariant + GLnexus concatenate them, of every `truth_vcf` before the
+reference merge, and of the final VCF when it has no record (the
+concatenated ones are bcftools', which always writes it; join_per_sample's
+is pvc's own). The output check also refuses a VCF of zero bytes
+(`IBS_OUTPUT_VCF_MISSING`), one without a readable header
+(`IBS_OUTPUT_VCF_SAMPLE_READ_FAILED`), with other samples or in another
+order (`IBS_OUTPUT_VCF_SAMPLE_ORDER_MISMATCH`), and a compressed stream that
+breaks off or is corrupt before its first record (`IBS_OUTPUT_VCF_UNREADABLE`).
+
 ## Reference callset and comparisons
 
 From the study root, after the callers:
@@ -206,6 +238,18 @@ podman exec snp-pipeline-dev uv run python $TK/build_population_bundle.py --conf
 | `build_pop_comparison_summary.py` | `tables/`: compact summaries for the dashboard (all of `comparisons/*` without `--comparison-dir`) |
 | `build_population_structure.py` | `population_structure/<universe>/`: distance metrics and matrix correlations, over the union of alleles or the reference's |
 | `build_population_bundle.py` | `run_manifest.json`, `config/effective_config.yaml`, `tables/runtime.tsv` and `inputs/`; the manifest records the global tables (`tables/sample_accuracy.tsv`, `allele_concordance.tsv`, ...) and Parquet datasets the other stages wrote, with their sizes and fingerprints, but does not write them |
+
+A truth with no variants -- every `truth_vcf` a header and no record, as in a
+control scenario -- is a reference callset like any other: it is merged,
+normalized and tabulated into tables with their header and no row. Compared
+with a call with no variants, every comparison and summary table is a header
+and no row; compared with a call that has variants, every allele is
+`query_only` and every genotype `reference_allele_absent`. A rate whose
+denominator is zero -- `reference_recall` with no reference allele,
+`genotype_concordance` with no genotype compared -- is left blank, never 0.
+The runners' own input validation (`validate_truth_vcf_genotype_states`,
+skipped with `--skip-input-validation`) still requires the 1000 Genomes
+genotype states, and so refuses such a truth.
 
 The reference, comparison, summary and structure stages take `--output-dir`
 to write elsewhere, `--force` to rebuild and `--dry-run`; the reference
@@ -297,7 +341,12 @@ with its motif and have the row's purity), the alignments' read groups (SM is
 the sample; LB must be present -- HipSTR refuses a read group without one, and
 the runner does not invent it), the image's digest and HipSTR's version. After,
 the VCF must hold exactly the table's samples and every record must be one of
-the regions given, with INFO START, END and PERIOD equal to its region's.
+the regions given, with INFO START, END and PERIOD equal to its region's. A
+VCF with the header and no record is accepted: HipSTR genotyped nothing, and
+every locus is counted as not emitted. HipSTR's own VCF is read by
+`bcftools sort` without a check of its BGZF end-of-file block, so a VCF cut
+short by HipSTR is not told from one HipSTR finished; only HipSTR's exit
+status stands between them.
 
 It writes `<outputs.root>/callers/hipstr/`: `hipstr_regions.tsv` (HipSTR's
 region file), `catalog_loci.tsv` (the same loci as a loci list, 0-based

@@ -118,6 +118,8 @@ def test_reference_merge_runs_the_commands_it_fingerprints(tmp_path: Path) -> No
             "snp_pipeline.pop_reference.tempfile.TemporaryDirectory"
         ) as scratch,
         patch("snp_pipeline.pop_reference.subprocess.run", side_effect=_recording_bcftools(calls)),
+        # The truth VCFs here are plain-text stand-ins bcftools never reads.
+        patch("snp_pipeline.pop_reference.require_bgzf_eof_block"),
     ):
         result = _write_reference_raw_vcf(
             config,
@@ -155,6 +157,8 @@ def test_reference_merge_reports_the_callset_path_not_the_scratch_file(
             "snp_pipeline.pop_reference.tempfile.TemporaryDirectory"
         ) as scratch,
         patch("snp_pipeline.pop_reference.subprocess.run", side_effect=_recording_bcftools(calls)),
+        # The truth VCFs here are plain-text stand-ins bcftools never reads.
+        patch("snp_pipeline.pop_reference.require_bgzf_eof_block"),
     ):
         executed = _write_reference_raw_vcf(
             config,

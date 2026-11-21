@@ -21,6 +21,7 @@ from snp_pipeline.population import (
     build_pop_derived_artifact_fingerprint,
     fingerprint_sidecar_path,
     load_population_config,
+    require_bgzf_eof_block,
     reusable_fingerprint,
     validate_pop_multisample_vcf_output,
     write_canonical_normalized_vcf,
@@ -95,7 +96,9 @@ def build_pop_reference_callset(
 ) -> PopReferenceCallsetResult:
     """Build the canonical multisample 1000 Genomes reference callset."""
     truth_dir = output_dir or _configured_output_dir(config.raw)
-    truth_dir.mkdir(parents=True, exist_ok=True)
+    # Relative to the study root, as every path below it is resolved; never to
+    # the working directory.
+    _runtime_path(config.project_root, truth_dir).mkdir(parents=True, exist_ok=True)
 
     if validate_inputs:
         validate_reference_inputs(config)
@@ -253,6 +256,13 @@ def _write_reference_raw_vcf(
             skipped=True,
         )
 
+    # bcftools merge only warns about a truth VCF cut short; cut after its
+    # header, it would merge as a sample with no variant.
+    for sample in config.samples:
+        require_bgzf_eof_block(
+            _runtime_path(config.project_root, sample.truth_vcf),
+            what=f"Truth VCF of {sample.sample_id}",
+        )
     runtime_output = _runtime_path(config.project_root, output_vcf)
     runtime_index = Path(f"{runtime_output}.tbi")
     runtime_output.parent.mkdir(parents=True, exist_ok=True)

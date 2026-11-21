@@ -358,6 +358,28 @@ def test_the_cohort_vcf_is_counted_per_sample() -> None:
     assert summary["genotypes_missing"] == {"S1": 0, "S2": 1}
 
 
+def test_a_cohort_vcf_with_no_records_is_a_result_with_every_locus_not_emitted() -> None:
+    """HipSTR genotyping nothing is a result, as for the other population callers.
+
+    A characterization: the check accepted it before the empty-call change,
+    which did not touch it. It pins that behaviour; it did not fail first.
+    """
+    lines = (VCF_HEADER + "S1\tS2\n").splitlines(keepends=True)
+
+    summary = validate_hipstr_cohort_vcf(lines, samples=["S1", "S2"], loci=LOCI)
+
+    assert summary["vcf_records"] == 0
+    assert summary["loci_not_emitted"] == len(LOCI)
+    assert summary["genotypes_called"] == {"S1": 0, "S2": 0}
+
+
+def test_a_cohort_vcf_with_no_header_is_refused_even_with_no_records() -> None:
+    """A characterization, as the test above: it pins what the check already did."""
+    with pytest.raises(OutputValidationError) as raised:
+        validate_hipstr_cohort_vcf(["##fileformat=VCFv4.2\n"], samples=["S1", "S2"], loci=LOCI)
+    assert raised.value.code == "OUTPUT_VCF_INVALID"
+
+
 @pytest.mark.parametrize(
     ("lines", "code"),
     [

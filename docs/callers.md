@@ -114,7 +114,11 @@ Raw mode takes an input directory (mounted read-only as `/input`), an output
 directory (`/output`), the model type, the reference, reads and output names
 relative to those directories, and any further `run_deepvariant` arguments. The
 container is capped at `DEEPVARIANT_MEMORY_GB` (default 8) and `DEEPVARIANT_CPUS`
-(default 1):
+(default 1), and runs with no network (`--network=none`): its model is in the
+image, its inputs in the mounts. It mounts the input directory read-only, the
+output directory writable, each `;`-separated volume of
+`SNP_PIPELINE_DEEPVARIANT_EXTRA_VOLUME`, and, when a population stage asks for
+DeepVariant's memory, the toolkit's `measure_command.py` read-only:
 
 ```bash
 ../snp_caller_benchmark/scripts/run_deepvariant.sh \

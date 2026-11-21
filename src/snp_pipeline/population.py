@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -100,6 +101,8 @@ CANONICAL_POP_CALLERS = (
 POP_AUTOSOMAL_CONTIG_MIN = 1
 POP_AUTOSOMAL_CONTIG_MAX = 22
 REQUIRED_TRUTH_GENOTYPE_STATES = ("hom_ref", "heterozygous", "hom_alt", "missing")
+# The empty block bgzip and htslib write last (SAM/BAM specification, 4.1.2).
+BGZF_EOF_BLOCK = bytes.fromhex("1f8b08040000000000ff0600424302001b0003000000000000000000")
 
 
 @dataclass(frozen=True)
@@ -150,6 +153,13 @@ class ContigCompatibilityReport:
 
 @dataclass(frozen=True)
 class PopMultisampleVcfOutputReport:
+    """What the output check established.
+
+    ``variant_row_count`` is 0 or 1: the check reads records only until it
+    finds one, so 1 means "at least one", and 0 means the VCF was read to its
+    end and holds none.
+    """
+
     vcf_path: Path
     index_path: Path
     sample_count: int
@@ -785,7 +795,29 @@ def validate_pop_multisample_vcf_output(
     bcftools: str = "bcftools",
     tabix: str = "tabix",
 ) -> PopMultisampleVcfOutputReport:
-    """Validate a caller multisample VCF output against the IBS sample table."""
+    """Validate a caller multisample VCF output against the IBS sample table.
+
+    A VCF with its header, the sample table's columns in its order and no
+    record is a valid output: it is what a caller that ran to the end and
+    found no variant writes, and what a truth without variants merges into.
+    It is compared like any other.
+
+    What only looks like an empty VCF is still refused: zero bytes
+    (``IBS_OUTPUT_VCF_MISSING``), no readable header
+    (``IBS_OUTPUT_VCF_SAMPLE_READ_FAILED``), other samples
+    (``IBS_OUTPUT_VCF_SAMPLE_ORDER_MISMATCH``), a compressed stream that
+    breaks off (``IBS_OUTPUT_VCF_UNREADABLE``), and a VCF without records
+    that does not end with the BGZF end-of-file block
+    (``IBS_OUTPUT_VCF_TRUNCATED``): cut short after its header, it would read
+    as an empty call, and bcftools and tabix accept it with a warning.
+
+    This check does not tell a caller that failed from one that found
+    nothing. The runners do, before it: a caller that exits non-zero fails
+    its stage, and so does FreeBayes when it reports an error and exits 0
+    (``ERROR(freebayes)`` in its stderr). Each partition is required to end
+    with the BGZF end-of-file block before it is concatenated, and each
+    truth VCF before the reference merge.
+    """
     runtime_vcf = _runtime_path(config.project_root, vcf_path)
     runtime_index = Path(f"{runtime_vcf}.tbi")
     _require_existing_non_empty_file(runtime_vcf, "output_vcf", code="IBS_OUTPUT_VCF_MISSING")
@@ -821,11 +853,8 @@ def validate_pop_multisample_vcf_output(
     ]
     variant_row_count = _count_vcf_variant_rows(runtime_vcf, max_rows=1)
     if variant_row_count == 0:
-        raise InputValidationError(
-            "Output VCF contains no variant rows.",
-            code="IBS_OUTPUT_VCF_EMPTY",
-            context={"vcf_path": str(runtime_vcf)},
-        )
+        # Read to its end without a record: believed only if it is whole.
+        require_bgzf_eof_block(runtime_vcf, what="Output VCF with no variant rows")
     return PopMultisampleVcfOutputReport(
         vcf_path=runtime_vcf,
         index_path=runtime_index,
@@ -2720,13 +2749,42 @@ def _count_vcf_variant_rows(path: Path, *, max_rows: int | None = None) -> int:
                 row_count += 1
                 if max_rows is not None and row_count >= max_rows:
                     return row_count
-    except OSError as exc:
+    except (OSError, EOFError, zlib.error) as exc:
         raise InputValidationError(
             f"Unable to read output VCF records from {path}: {exc}",
             code="IBS_OUTPUT_VCF_UNREADABLE",
             context={"vcf_path": str(path)},
         ) from exc
     return row_count
+
+
+def require_bgzf_eof_block(path: Path, *, what: str) -> None:
+    """Refuse a bgzipped VCF that does not end with the BGZF end-of-file block.
+
+    bgzip and htslib write that empty block last, so a file without it was cut
+    short -- which bcftools and tabix only warn about, and which, cut after
+    the header, reads as a VCF with no records. ``what`` names the file in
+    the error (``IBS_OUTPUT_VCF_TRUNCATED``).
+    """
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - len(BGZF_EOF_BLOCK)))
+            tail = handle.read()
+    except OSError as exc:
+        raise InputValidationError(
+            f"Unable to read output VCF records from {path}: {exc}",
+            code="IBS_OUTPUT_VCF_UNREADABLE",
+            context={"vcf_path": str(path)},
+        ) from exc
+    if tail != BGZF_EOF_BLOCK:
+        raise InputValidationError(
+            f"{what} does not end with the BGZF end-of-file block: it may have been cut "
+            f"short: {path}",
+            code="IBS_OUTPUT_VCF_TRUNCATED",
+            context={"vcf_path": str(path), "what": what},
+        )
 
 
 def _open_text(path: Path):
