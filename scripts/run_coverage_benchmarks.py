@@ -19,7 +19,6 @@ import csv
 import hashlib
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -47,6 +46,7 @@ from snp_pipeline.benchmark.coverage_benchmark_config import (
     resolve_coverage_benchmark_plan,
 )
 from snp_pipeline.benchmark.happy import load_happy_summary
+from snp_pipeline.benchmark.happy_run import happy_command, prepare_vcfeval_template
 from snp_pipeline.benchmark.mendelian import (
     VariantQuality,
     load_vcf_qualities,
@@ -100,10 +100,7 @@ from snp_pipeline.reporting.quality import quality_sweep
 # would benchmark that label's archived runs, made by the caller before its
 # 2026-09-15 rewrite; the rewritten caller has no flag to disable BAQ or the
 # complexity filter, so no new runs of that arm exist.)
-RTG_BIN = "/opt/hap.py/libexec/rtg-tools-install/rtg"
 DEFAULT_HAPPY_IMAGE = "docker.io/jmcdani20/hap.py:v0.3.12"
-# Where hap.py's container sees the working directory.
-WORKSPACE_MOUNT = "/workspace"
 DEPENDENCY_MANIFEST_SCHEMA_VERSION = "giab-dependency-manifest-v1"
 QUAL_HISTOGRAM_SCHEMA_VERSION = "giab-qual-histogram-v1"
 # v2: threshold is a bounded grid taken at ranks of the variants, where v1
@@ -704,163 +701,6 @@ def selected_jobs(
                     )
 
 
-def is_ready_sdf(sdf_dir: Path) -> bool:
-    return (
-        sdf_dir.is_dir()
-        and (sdf_dir / "done").exists()
-        and (sdf_dir / "mainIndex").exists()
-    )
-
-
-# Container paths a mounted directory may neither cover nor lie inside: the
-# workspace, and hap.py's own installation, which a mount at /opt would hide.
-RESERVED_CONTAINER_PATHS = (WORKSPACE_MOUNT, "/opt/hap.py")
-
-
-def _inside_workspace(path: Path, workspace: Path) -> bool:
-    """Whether hap.py's container sees this path as given: relative, and not
-    climbing out of the workspace it mounts at /workspace."""
-    if Path(path).is_absolute():
-        return False
-    parts = Path(os.path.normpath(path)).parts
-    return not parts or parts[0] != ".."
-
-
-def _lexically_within(path: str, directory: str) -> bool:
-    relative = Path(os.path.relpath(path, directory))
-    return not relative.parts or relative.parts[0] != os.pardir
-
-
-def container_argument(path: Path, *, workspace: Path) -> str:
-    """The spelling of a path inside hap.py's container.
-
-    A relative path inside the workspace is passed as written, since the
-    container works in /workspace, and so is an absolute one inside it,
-    made relative. Anything else -- a data disk a machine configuration
-    names by absolute path, a relative path that climbs out -- is passed
-    absolute, at the place `container_volumes` mounts it.
-    """
-    if _inside_workspace(path, workspace):
-        return str(path)
-    absolute = os.path.normpath(Path(workspace) / path)
-    if _lexically_within(absolute, os.path.normpath(workspace)):
-        return Path(os.path.relpath(absolute, workspace)).as_posix()
-    return absolute
-
-
-def _directories_to_mount(path: Path, workspace: Path) -> list[str]:
-    """The host directories hap.py's container needs to read or write ``path``.
-
-    Its own directory, when it lies outside the workspace; and, when links
-    lead outside the workspace, the directory of what it resolves to -- as
-    project_config resolves the mounts it declares -- since a link to a disk
-    the container does not see is a missing file inside it.
-    """
-    root = os.path.normpath(workspace)
-    lexical = os.path.normpath(Path(workspace) / path)
-    directories = []
-    if not _lexically_within(lexical, root):
-        directories.append(os.path.dirname(lexical))
-    real = os.path.realpath(lexical)
-    if real != lexical and not _lexically_within(real, os.path.realpath(root)):
-        directories.append(os.path.dirname(real))
-    return directories
-
-
-def _refuse_unmountable(directory: str, path: Path) -> None:
-    def refused(why: str) -> InputValidationError:
-        return InputValidationError(
-            f"hap.py's container cannot mount {directory}, the directory of {path}: {why}. "
-            "Move the file, or name it through a directory the container can mount.",
-            code="CONTAINER_MOUNT_REFUSED",
-            context={"directory": directory, "path": str(path)},
-        )
-
-    if ":" in directory:
-        raise refused("podman --volume cannot pass a path containing ':'")
-    if directory == os.sep:
-        raise refused("the file lies directly under '/', which is never mounted")
-    for reserved in RESERVED_CONTAINER_PATHS:
-        if _lexically_within(directory, reserved) or _lexically_within(reserved, directory):
-            raise refused(f"it would cover or lie inside {reserved}, which the container needs")
-
-
-def container_volumes(
-    *,
-    inputs: Sequence[Path],
-    outputs: Sequence[Path],
-    workspace: Path,
-) -> list[str]:
-    """The `-v` arguments hap.py's container needs to see every path it is given.
-
-    The workspace at /workspace, as always; and each directory a path needs
-    outside it (`_directories_to_mount`), at its own host path -- read-only
-    for an input, writable for an output -- so that index files beside an
-    input are found too. A directory podman cannot pass, '/', or one that
-    would cover the workspace or hap.py's installation is refused.
-    """
-    if ":" in str(workspace):
-        raise InputValidationError(
-            f"hap.py's container cannot mount the workspace {workspace}: podman --volume "
-            "cannot pass a path containing ':'.",
-            code="CONTAINER_MOUNT_REFUSED",
-            context={"workspace": str(workspace)},
-        )
-    modes: dict[str, str] = {}
-    for paths, mode in ((inputs, "ro"), (outputs, "rw")):
-        for path in paths:
-            for directory in _directories_to_mount(path, workspace):
-                _refuse_unmountable(directory, path)
-                if modes.get(directory) != "rw":
-                    modes[directory] = mode
-    volumes = ["-v", f"{workspace}:{WORKSPACE_MOUNT}"]
-    for directory, mode in sorted(modes.items()):
-        volumes.extend(["-v", f"{directory}:{directory}:{mode}"])
-    return volumes
-
-
-def prepare_vcfeval_template(
-    *,
-    happy_image: str,
-    sdf_dir: Path,
-    reference_fasta: Path,
-    force: bool,
-) -> None:
-    if is_ready_sdf(sdf_dir) and not force:
-        print(f"REUSE vcfeval SDF template: {sdf_dir}", flush=True)
-        return
-    if sdf_dir.exists():
-        if not force:
-            raise SystemExit(
-                f"SDF path exists but is not a complete RTG SDF: {sdf_dir}. "
-                "Use --force-sdf to recreate it."
-            )
-        if sdf_dir.is_dir():
-            shutil.rmtree(sdf_dir)
-        else:
-            sdf_dir.unlink()
-    sdf_dir.parent.mkdir(parents=True, exist_ok=True)
-    workspace = Path.cwd()
-    command = [
-        "podman",
-        "run",
-        "--rm",
-        *container_volumes(inputs=(reference_fasta,), outputs=(sdf_dir,), workspace=workspace),
-        "-w",
-        WORKSPACE_MOUNT,
-        happy_image,
-        RTG_BIN,
-        "format",
-        "-o",
-        container_argument(sdf_dir, workspace=workspace),
-        container_argument(reference_fasta, workspace=workspace),
-    ]
-    print("RUN " + " ".join(command), flush=True)
-    subprocess.run(command, check=True)
-    if not is_ready_sdf(sdf_dir):
-        raise SystemExit(f"RTG format did not create a valid SDF at {sdf_dir}")
-
-
 def build_happy_command(
     *,
     plan: CoverageBenchmarkPlan,
@@ -871,40 +711,17 @@ def build_happy_command(
     workspace: Path | None = None,
 ) -> list[str]:
     workspace = Path.cwd() if workspace is None else workspace
-    truth_vcf = plan.truth_vcf(job.sample_id)
-    vcf_path = plan.query_vcf(job.sample_id, job.caller, job.coverage, job.seed)
-    regions_bed = plan.region_bed(job.sample_id)
-    prefix = plan.happy_prefix(job.sample_id, job.caller, job.coverage, job.seed)
-
-    def argument(path: Path) -> str:
-        return container_argument(path, workspace=workspace)
-
-    return [
-        "podman",
-        "run",
-        "--rm",
-        *container_volumes(
-            inputs=(truth_vcf, vcf_path, regions_bed, plan.reference_fasta, sdf_dir),
-            outputs=(prefix,),
-            workspace=workspace,
-        ),
-        "-w",
-        WORKSPACE_MOUNT,
-        happy_image,
-        "/opt/hap.py/bin/hap.py",
-        argument(truth_vcf),
-        argument(vcf_path),
-        "-f",
-        argument(regions_bed),
-        "-r",
-        argument(plan.reference_fasta),
-        "-o",
-        argument(prefix),
-        "--engine=vcfeval",
-        "--engine-vcfeval-template",
-        argument(sdf_dir),
-        f"--threads={threads}",
-    ]
+    return happy_command(
+        truth_vcf=plan.truth_vcf(job.sample_id),
+        query_vcf=plan.query_vcf(job.sample_id, job.caller, job.coverage, job.seed),
+        regions_bed=plan.region_bed(job.sample_id),
+        reference_fasta=plan.reference_fasta,
+        sdf_dir=sdf_dir,
+        prefix=plan.happy_prefix(job.sample_id, job.caller, job.coverage, job.seed),
+        happy_image=happy_image,
+        workspace=workspace,
+        happy_options=(f"--threads={threads}",),
+    )
 
 
 def run_one_happy_job(

@@ -13,14 +13,15 @@
 #   uv run python <toolkit>/scripts/run_pop_freebayes_population.py --config config/<this file>
 #   (likewise run_pop_gatk_population.py, run_pop_deepvariant_glnexus_population.py,
 #    run_pop_join_per_sample_population.py, run_pop_hipstr_population.py, then
-#    the reference, comparison, SSR, structure and bundle stages, which all take
-#    the same --config)
+#    the reference, comparison, hap.py comparison, SSR, structure and bundle
+#    stages, which all take the same --config)
 #
 # Required: benchmark.id, reference.fasta, reference.fai, regions.bed,
 # inputs.sample_table and outputs.root (any runner), runtime and the block of
-# each caller that is run. Everything else is optional, with the default
-# stated beside it. Keys not listed here are not read; they are copied, with
-# the rest, into the bundle's effective_config.yaml.
+# each caller that is run; comparison.happy for the hap.py comparison.
+# Everything else is optional, with the default stated beside it. Keys not
+# listed here are not read; they are copied, with the rest, into the bundle's
+# effective_config.yaml.
 
 benchmark:
   # Required. Recorded in every manifest and fingerprint.
@@ -144,6 +145,21 @@ callers:
       use_unpaired: false
       output_filters: true
       haploid_chrs: []
+
+comparison:
+  happy:
+    # Required by run_pop_happy_comparison.py only: hap.py per sample, for a
+    # cohort whose truth_vcf is an absolute truth. The stage refuses an image
+    # whose digest, measured on the host, differs, or whose `rtg version`
+    # (hap.py's own --version gives no number) is not expected_version.
+    image:
+      repository: docker.io/jmcdani20/hap.py
+      tag: v0.3.12
+      digest: sha256:0812d37e7210011e407914deb3da2094ec8258077b21d3211e694e5ca303b489
+      expected_version: RTG Tools 3.10.1
+    # Each hap.py container's --memory, in whole GB (default 1). At most
+    # runtime.max_total_threads containers run at once, each with --threads=1.
+    memory_gb: 1
 
 outputs:
   # Required. Root of everything the population stages write:

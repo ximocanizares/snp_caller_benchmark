@@ -19,7 +19,7 @@ comes from, where it runs, and how it is pinned.
 | GLnexus | image, `glnexus_cli` from the GLnexus GitHub release | container | 1.4.1 (`GLNEXUS_VERSION`), SHA-256 checked |
 | OpenJDK | image apt | container | 21 (for GATK; Debian package) |
 | Rust toolchain | image, rustup | container | 1.98.0 with rustfmt and clippy (`RUST_TOOLCHAIN`), what pop_var_caller's `rust-toolchain.toml` names; join_per_sample no longer compiles with it |
-| hap.py and RTG vcfeval | `docker.io/jmcdani20/hap.py:v0.3.12` | host podman | tag only |
+| hap.py and RTG vcfeval | `docker.io/jmcdani20/hap.py:v0.3.12` | host podman | coverage benchmark: tag only (`--happy-image`); population benchmark: by digest, with its `rtg version` (RTG Tools 3.10.1), in the run config's `comparison.happy.image` ([population.md](population.md#per-sample-comparison-with-happy)) |
 | DeepVariant | `docker.io/google/deepvariant:1.10.0` | host podman | tag; pull it first: `podman pull docker.io/google/deepvariant:1.10.0` |
 | HipSTR | `quay.io/biocontainers/hipstr:0.7--hcf09f9e_1` | host podman | digest, in the HipSTR run config ([ssr_hipstr.md](ssr_hipstr.md)) |
 | `pvc` (pop_var_caller, join_per_sample) | the image, compiled from `PVC_COMMIT` ([container.md](container.md#pop_var_caller)) | container, run by `run_join_per_sample.sh` | the commit, in `/usr/local/share/snp-caller-benchmark/pvc-commit` and the image label `snp-caller-benchmark.pvc-commit`, which a run checks agree and records; needs an x86-64-v3 CPU |
@@ -44,8 +44,9 @@ bundle.
 - **Host**, from the study root: everything that starts a caller or a
   container -- `run_caller.sh` and the caller wrappers, the coverage robustness
   and repeatability runners, the population runners, hap.py
-  (`run_coverage_benchmarks.py`), HipSTR (`hipstr_matrix`, `run_hipstr`), the
-  HipSTR loci build, the INDEL error trace -- and the dashboard launchers.
+  (`run_coverage_benchmarks.py`, `run_pop_happy_comparison.py`), HipSTR
+  (`hipstr_matrix`, `run_hipstr`), the HipSTR loci build, the INDEL error
+  trace -- and the dashboard launchers.
   The population runners and DeepVariant's managed runs also validate,
   concatenate, normalize and index with the host's samtools, bcftools and
   tabix, which must be on its `PATH`.

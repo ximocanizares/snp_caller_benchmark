@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from snp_pipeline.benchmark import happy_run
 from snp_pipeline.benchmark.accuracy import load_accuracy_tsv
 from snp_pipeline.benchmark.coverage_benchmark_config import (
     CoverageBenchmarkConfig,
@@ -1866,10 +1867,10 @@ def test_a_relative_path_that_climbs_out_of_the_workspace_is_mounted(tmp_path: P
     workspace.mkdir()
     climbing = Path("../disk/truth.vcf.gz")
 
-    assert coverage_benchmarks.container_argument(climbing, workspace=workspace) == str(
+    assert happy_run.container_argument(climbing, workspace=workspace) == str(
         tmp_path / "disk" / "truth.vcf.gz"
     )
-    assert coverage_benchmarks.container_volumes(
+    assert happy_run.container_volumes(
         inputs=(climbing,), outputs=(), workspace=workspace
     ) == ["-v", f"{workspace}:/workspace", "-v", f"{tmp_path / 'disk'}:{tmp_path / 'disk'}:ro"]
 
@@ -1879,10 +1880,10 @@ def test_an_absolute_path_inside_the_workspace_is_not_mounted_again(tmp_path: Pa
     workspace.mkdir()
     inside = workspace / "results" / "x.vcf.gz"
 
-    assert coverage_benchmarks.container_argument(inside, workspace=workspace) == (
+    assert happy_run.container_argument(inside, workspace=workspace) == (
         "results/x.vcf.gz"
     )
-    assert coverage_benchmarks.container_volumes(
+    assert happy_run.container_volumes(
         inputs=(inside,), outputs=(), workspace=workspace
     ) == ["-v", f"{workspace}:/workspace"]
 
@@ -1899,8 +1900,8 @@ def test_a_symlink_out_of_the_workspace_has_its_target_mounted(tmp_path: Path) -
     (workspace / "source").symlink_to(disk)
 
     reference = Path("source/genomes/ref.fa")
-    assert coverage_benchmarks.container_argument(reference, workspace=workspace) == str(reference)
-    assert f"{disk / 'genomes'}:{disk / 'genomes'}:ro" in coverage_benchmarks.container_volumes(
+    assert happy_run.container_argument(reference, workspace=workspace) == str(reference)
+    assert f"{disk / 'genomes'}:{disk / 'genomes'}:ro" in happy_run.container_volumes(
         inputs=(reference,), outputs=(), workspace=workspace
     )
 
@@ -1922,7 +1923,7 @@ def test_a_directory_hap_py_s_container_cannot_mount_is_refused(
     workspace.mkdir()
 
     with pytest.raises(InputValidationError) as raised:
-        coverage_benchmarks.container_volumes(
+        happy_run.container_volumes(
             inputs=(Path(path),), outputs=(), workspace=workspace
         )
 
@@ -1952,9 +1953,9 @@ def test_the_sdf_template_is_built_with_the_reference_s_disk_mounted(
         (sdf / "done").write_text("")
         (sdf / "mainIndex").write_text("")
 
-    monkeypatch.setattr(coverage_benchmarks.subprocess, "run", fake_run)
+    monkeypatch.setattr(happy_run.subprocess, "run", fake_run)
 
-    coverage_benchmarks.prepare_vcfeval_template(
+    happy_run.prepare_vcfeval_template(
         happy_image="image", sdf_dir=sdf, reference_fasta=reference, force=False
     )
 

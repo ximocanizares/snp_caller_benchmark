@@ -548,6 +548,87 @@ def configured_outputs_root(raw: Mapping[str, Any]) -> Path:
     return Path(root)
 
 
+HAPPY_IMAGE_KEYS = ("repository", "tag", "digest", "expected_version")
+HAPPY_DIGEST_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
+DEFAULT_HAPPY_MEMORY_GB = 1
+
+
+@dataclass(frozen=True)
+class HappyComparisonSettings:
+    """``comparison.happy``: hap.py's image, pinned by digest, and each container's memory."""
+
+    repository: str
+    tag: str
+    digest: str
+    expected_version: str
+    memory_gb: int
+
+    @property
+    def pinned_reference(self) -> str:
+        return f"{self.repository}@{self.digest}"
+
+    def image_metadata(self) -> dict[str, str]:
+        return {
+            "repository": self.repository,
+            "tag": self.tag,
+            "digest": self.digest,
+            "expected_version": self.expected_version,
+        }
+
+
+def _happy_block_error(message: str, field: str) -> InputValidationError:
+    return InputValidationError(
+        message, code="IBS_HAPPY_CONFIG_INVALID", context={"field": field}
+    )
+
+
+def happy_comparison_settings(raw: Mapping[str, Any]) -> HappyComparisonSettings:
+    """Read ``comparison.happy``, which only the hap.py comparison stage requires.
+
+    ``image`` names the image as ``callers.hipstr.image`` does: ``repository``,
+    ``tag``, ``digest`` (``sha256:<64 hex>``) and ``expected_version``, what
+    ``rtg version`` inside it reports (``RTG Tools 3.10.1``). ``memory_gb``,
+    a positive whole number of GB (default 1), is each container's
+    ``--memory``.
+    """
+    comparison = raw.get("comparison")
+    block = comparison.get("happy") if isinstance(comparison, Mapping) else None
+    if not isinstance(block, Mapping):
+        raise _happy_block_error(
+            "The run config has no comparison.happy block; the hap.py comparison stage "
+            "refuses to run without the image it pins (see the toolkit's "
+            "config/population_benchmark.example.yaml).",
+            "comparison.happy",
+        )
+    image = block.get("image")
+    if not isinstance(image, Mapping):
+        raise _happy_block_error(
+            "comparison.happy.image must be a mapping.", "comparison.happy.image"
+        )
+    values: dict[str, str] = {}
+    for key in HAPPY_IMAGE_KEYS:
+        value = image.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise _happy_block_error(
+                f"comparison.happy.image.{key} must be a non-empty string.",
+                f"comparison.happy.image.{key}",
+            )
+        values[key] = value.strip()
+    if not HAPPY_DIGEST_PATTERN.fullmatch(values["digest"]):
+        raise _happy_block_error(
+            f"comparison.happy.image.digest must be sha256:<64 hex>, not {values['digest']!r}.",
+            "comparison.happy.image.digest",
+        )
+    memory_gb = block.get("memory_gb", DEFAULT_HAPPY_MEMORY_GB)
+    if type(memory_gb) is not int or memory_gb < 1:
+        raise _happy_block_error(
+            f"comparison.happy.memory_gb must be a positive whole number of GB, not "
+            f"{memory_gb!r}.",
+            "comparison.happy.memory_gb",
+        )
+    return HappyComparisonSettings(memory_gb=memory_gb, **values)
+
+
 def population_project_root(config_path: Path) -> Path:
     """The study root a population run config resolves its paths against.
 

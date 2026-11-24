@@ -15,7 +15,9 @@ callset) and across callers. The `pop_*` modules are this machinery.
 2. Validate the inputs.
 3. Run each population caller.
 4. Build the reference callset and its tables.
-5. Compare each caller with the reference.
+5. Compare each caller with the reference; where each sample's `truth_vcf`
+   is an absolute truth, also sample by sample with hap.py
+   ([Per-sample comparison with hap.py](#per-sample-comparison-with-happy)).
 6. Summarize the comparisons.
 7. Build the population-structure tables, once per allele universe.
 8. Optionally: the CNV context; the block-decomposition audit, for VCFs that
@@ -257,6 +259,95 @@ callset, reference tables and caller comparison also take `--bcftools`. The
 bundle takes only `--config`, `--output-root` and `--created-at`, and its
 `--output-root` is also where it reads `callers/` from.
 
+### Per-sample comparison with hap.py
+
+The comparison above normalizes the truth and a call the same way and compares
+alleles, so it counts one change written two ways as two errors (the truth an
+insertion and a nearby deletion, the call one SNP giving the same haplotype).
+Where each sample's `truth_vcf` is an absolute truth -- a simulated cohort --
+`run_pop_happy_comparison.py` adds hap.py's comparison of reconstructed
+sequences (its vcfeval engine), sample by sample. It replaces nothing: the
+comparison above still gives the population-level tables. From the study root,
+**on the host** (it starts hap.py's image with podman and splits the call with
+the host's bcftools), after the caller ran:
+
+```bash
+for caller in freebayes gatk_combinegvcfs_by_chrom deepvariant_glnexus join_per_sample; do
+  uv run python ../snp_caller_benchmark/scripts/run_pop_happy_comparison.py \
+    --config config/<population>.yaml --caller "$caller"
+done
+```
+
+`--caller` is a canonical caller label; the call is
+`<outputs.root>/callers/<caller>/raw.vcf.gz` unless `--caller-vcf` names
+another, and the outputs go to `<outputs.root>/comparisons/<caller>/` unless
+`--output-dir` names another. `--bcftools` names the host's bcftools.
+
+It reads `comparison.happy` (see the example config): hap.py's image by
+`repository`, `tag`, `digest` and `expected_version`, and `memory_gb` (default
+1), each container's `--memory`. Before anything runs it refuses a config
+without the block (`IBS_HAPPY_CONFIG_INVALID`), an image whose digest measured
+on the host differs (`IBS_HAPPY_IMAGE_DIGEST_MISMATCH`), one whose `rtg
+version` is not `expected_version` (`IBS_HAPPY_VERSION_MISMATCH`; hap.py's own
+`--version` gives no number), a call without a column for a sample of the
+table (`IBS_HAPPY_SAMPLE_MISSING_FROM_CALL`), and a truth that is not one
+sample column named as the sample (`IBS_HAPPY_TRUTH_SAMPLE_MISMATCH`).
+
+For each sample of the table, at most `runtime.max_total_threads` at a time:
+the call reduced to the sample and to FILTER `PASS` or `.` (`bcftools view -f
+PASS,. -s <sample>`, the filter rule of the normalization; hap.py refuses a VCF
+of several samples), in a working directory removed when the stage ends (calls
+and truths in subdirectories of their own); and
+the truth hap.py is given, in the same directory: the sample's `truth_vcf`
+without the records in which the sample carries a symbolic allele, of any type
+(`<DEL>`, `<INS>`, `<DUP:TANDEM>`, `<INV>`, ...). hap.py evaluates no symbolic
+allele -- v0.3.12 rejects a carried `<INS>`, `<DUP:TANDEM>` or `<INV>` as an
+invalid allele and decides a carried `<DEL>` `N` -- so leaving them all out
+changes no `TP`, `FN` or `FP`, and does not depend on which types one hap.py
+accepts. A record that lists a symbolic allele the sample does not carry
+(`0|0`, or carried as `*`) is kept, as hap.py reads it. Everything else is
+given as it is. hap.py runs as
+
+```text
+podman run --rm --network=none --memory=<memory_gb>g --name pop-happy-<random> <volumes> <image@digest>
+  /opt/hap.py/bin/hap.py <truth of the sample> <call of the sample> -f <regions.bed> -r <reference.fasta>
+  -o <output>/happy/<sample> --engine=vcfeval --engine-vcfeval-template <SDF>
+  -l <contigs of regions.bed> --gender=none --threads=1 --no-roc --no-json
+```
+
+`-l` lets a truth with no record (a control scenario) be compared;
+`--gender=none` never treats a contig named X as haploid. The SDF is built once
+per outputs root with `rtg format` in the same image,
+`<outputs.root>/truth/happy_reference.sdf`, and reused while it is complete and
+`happy_reference.sdf.fasta.sha256` beside it holds the SHA-256 of
+`reference.fasta`; an SDF of another FASTA is built again.
+
+It writes, in the output directory:
+
+| File | What it holds |
+| --- | --- |
+| `happy_records.tsv` (`pop-happy-records-v1`) and its `.metadata.json` | one row per record of each side of hap.py's annotated VCF (a line with both a `TRUTH` and a `QUERY` gives two rows), then one per call record whose genotype for the sample is missing (`./.`, `.`), which hap.py leaves out: `schema_version`, `caller`, `sample_id`, `side` (`truth` or `query`), `chrom`, `pos`, `ref`, `alt` and `genotype` as hap.py wrote the line (`alt` holds every allele of the line, the other side's included, and `genotype` indexes it; a no-call row has the call's own `REF` and `ALT`), `decision` (hap.py's `BD`: `TP`, `FN`, `FP`, `N`, `UNK`; `no_call` for a missing genotype), `match` (`BK`: `gm`, `am`, `lm`), `superlocus` (`BS`) and `variant_type` (`BVT`), `.` where hap.py gives none |
+| `happy_manifest.json` | the image (pinned and measured digest, image ID, RTG Tools version), every command, the SHA-256 of the call, the reference, the regions and each `truth_vcf`, and per sample how many truth records were left out for carrying a symbolic allele (`truth_records_dropped`, by allele), how many carried records hap.py need not evaluate (`truth_records_not_required`, by reason: `allele_longer_than_1000_bases`, `contig_not_in_regions`) and the rows by side and decision |
+| `happy/` | hap.py's annotated VCF, its index, `summary.csv` and other files, and its log, per sample |
+
+The stage fails unless the truth rows decided `TP`, `FN` or `UNK` (a record
+outside `regions.bed`) are exactly, by contig and `POS`, the records of the
+truth hap.py is given that the sample carries with an allele other than `*`
+(`IBS_HAPPY_TRUTH_ROWS_MISMATCH`): hap.py does not preprocess the truth, so a
+truth row is one truth record. Not required, as hap.py v0.3.12 does not
+evaluate them: a record carried only as `*` (`N`); one with an allele -- `REF`
+or any `ALT`, carried or not -- longer than 1000 bases, vcfeval's limit (`N`;
+measured: 1000 bases are evaluated, 1001 are not, so gps's explicit structural
+variants of 1000 bp, whose allele has 1001 bases with its anchor, are not); and
+one on a contig `regions.bed` does not name (no row, `-l`). The manifest counts
+the last two. A truth of another sample, cut short or preprocessed fails the
+check. The stage also fails if hap.py does
+(`IBS_HAPPY_FAILED`, naming its log), and on a VCF it cannot read
+(`IBS_HAPPY_VCF_UNREADABLE`) or a record whose `POS` is not a number
+(`IBS_HAPPY_RECORD_UNREADABLE`). Nothing is reused: the table, the manifest
+and `happy/` are removed when the stage starts and written again, and the
+working directory is removed whether the stage succeeds or fails.
+
 ### CNV context
 
 The population's CNV regions as interval tables, with the denominator
@@ -466,8 +557,8 @@ binary.
 Everything built from the normalized VCFs is stale after a caller run or a
 renormalization. Rebuild in the order of
 [Reference callset and comparisons](#reference-callset-and-comparisons):
-reference callset, reference tables, every caller comparison, the comparison
-summary, both population-structure universes, the bundle. The reference
+reference callset, reference tables, every caller comparison (and its hap.py
+comparison), the comparison summary, both population-structure universes, the bundle. The reference
 callset is normalized again by the first command on its own, because its
 fingerprint names the normalization. The block-decomposition audit, if it is
 kept, reads the comparisons' `ploidy_quarantine.tsv` and is rebuilt after

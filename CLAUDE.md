@@ -209,6 +209,11 @@ Known environment drift, worth checking before a real run:
   ones, so it is built locally and lives under `data/`.
 - `tests/test_happy_integration.py` is skipped unless `HAPPY_BIN` points at a
   real hap.py install.
+- `tests/test_pop_happy_integration.py` (the population benchmark's hap.py
+  stage) is skipped unless `SNP_PIPELINE_TEST_HAPPY_IMAGE` names hap.py's
+  image by digest (`docker.io/jmcdani20/hap.py@sha256:0812d37e...`, pulled
+  first), with podman and bcftools on `PATH`; its containers are named
+  `pop-happy-test-*` (`SNP_PIPELINE_TEST_CONTAINER_PREFIX` overrides).
 
 ## Conventions
 
