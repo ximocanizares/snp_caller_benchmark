@@ -315,9 +315,20 @@ podman run --rm --network=none --memory=<memory_gb>g --name pop-happy-<random> <
   -l <contigs of regions.bed> --gender=none --threads=1 --no-roc --no-json
 ```
 
-`-l` lets a truth with no record (a control scenario) be compared;
-`--gender=none` never treats a contig named X as haploid. The SDF is built once
-per outputs root with `rtg format` in the same image,
+`-l` lets a truth with no record (a control scenario) be compared, as long as
+the call keeps one; `--gender=none` never treats a contig named X as haploid.
+A sample with nothing for vcfeval is not given to hap.py: one where, on the
+contigs of `regions.bed`, the truth hap.py is given has no record and the
+sample's call (split and filtered as above) has no record carrying an allele
+other than `REF`, a missing one or `*` -- a control with no variants, whose
+call is `0/0` and `./.`. hap.py v0.3.12 reads every truth record of a listed
+contig (`0|0`, `.|.` and `*` included, decided `N`) and drops those call
+records, so there vcfeval gets no record and fails ("There were no sequence
+names in common between the reference and the supplied variant sets"; measured:
+a truth of one `0|0` record, or a call of one allele over 1000 bases, still
+runs). hap.py would decide nothing on such a sample, so it gets no hap.py row
+(its no-call rows are written as for any other sample), and the manifest
+records why. The SDF is built once per outputs root with `rtg format` in the same image,
 `<outputs.root>/truth/happy_reference.sdf`, and reused while it is complete and
 `happy_reference.sdf.fasta.sha256` beside it holds the SHA-256 of
 `reference.fasta`; an SDF of another FASTA is built again.
@@ -327,8 +338,8 @@ It writes, in the output directory:
 | File | What it holds |
 | --- | --- |
 | `happy_records.tsv` (`pop-happy-records-v1`) and its `.metadata.json` | one row per record of each side of hap.py's annotated VCF (a line with both a `TRUTH` and a `QUERY` gives two rows), then one per call record whose genotype for the sample is missing (`./.`, `.`), which hap.py leaves out: `schema_version`, `caller`, `sample_id`, `side` (`truth` or `query`), `chrom`, `pos`, `ref`, `alt` and `genotype` as hap.py wrote the line (`alt` holds every allele of the line, the other side's included, and `genotype` indexes it; a no-call row has the call's own `REF` and `ALT`), `decision` (hap.py's `BD`: `TP`, `FN`, `FP`, `N`, `UNK`; `no_call` for a missing genotype), `match` (`BK`: `gm`, `am`, `lm`), `superlocus` (`BS`) and `variant_type` (`BVT`), `.` where hap.py gives none |
-| `happy_manifest.json` | the image (pinned and measured digest, image ID, RTG Tools version), every command, the SHA-256 of the call, the reference, the regions and each `truth_vcf`, and per sample how many truth records were left out for carrying a symbolic allele (`truth_records_dropped`, by allele), how many carried records hap.py need not evaluate (`truth_records_not_required`, by reason: `allele_longer_than_1000_bases`, `contig_not_in_regions`) and the rows by side and decision |
-| `happy/` | hap.py's annotated VCF, its index, `summary.csv` and other files, and its log, per sample |
+| `happy_manifest.json` (`pop-happy-manifest-v2`) | the image (pinned and measured digest, image ID, RTG Tools version), every command (per sample `happy_command`, `null` for a sample with nothing for vcfeval, and `happy_not_run`, `null` or the `reason` `nothing_for_vcfeval` with its `explanation`), the SHA-256 of the call, the reference, the regions and each `truth_vcf`, and per sample how many truth records were left out for carrying a symbolic allele (`truth_records_dropped`, by allele), how many carried records hap.py need not evaluate (`truth_records_not_required`, by reason: `allele_longer_than_1000_bases`, `contig_not_in_regions`) and the rows by side and decision |
+| `happy/` | hap.py's annotated VCF, its index, `summary.csv` and other files, and its log, per sample hap.py ran on |
 
 The stage fails unless the truth rows decided `TP`, `FN` or `UNK` (a record
 outside `regions.bed`) are exactly, by contig and `POS`, the records of the

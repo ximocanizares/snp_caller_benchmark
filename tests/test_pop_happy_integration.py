@@ -430,6 +430,107 @@ def test_a_truth_with_no_record_gives_only_call_rows(compared) -> None:
     assert _rows(rows, sample="S2", side="query", pos=case["query_only"][0]) == [("FP", ".")]
 
 
+QUIET_SAMPLES = ("Q1", "Q2", "Q3", "Q4")
+
+
+def _quiet_study(root: Path) -> tuple[Path, dict[str, int]]:
+    """A control-like study: hap.py v0.3.12 fails (vcfeval: "no sequence names in
+    common") on Q1, whose truth hap.py is given has no record -- its only one is
+    carried symbolic -- and whose call carries nothing but REF, missing alleles
+    and *. Q2 has a 0/1 SNP; Q3 only a truth record it does not carry; Q4 only a
+    call allele of 1001 bases, which vcfeval does not evaluate: hap.py runs on
+    those three."""
+    config, _ = _study(root)
+    study = config.parent.parent
+    sequence = _reference()
+    snp, no_call, star, long_deletion = 600, 1200, 1820, 3000
+    _bgzipped(
+        study / "truth" / "Q1.vcf.gz",
+        ["Q1"],
+        [f"chr1\t2500\t.\t{sequence[2499]}\t<INS>\t.\tPASS\tSVTYPE=INS\tGT\t1|0"],
+    )
+    _bgzipped(
+        study / "truth" / "Q2.vcf.gz",
+        ["Q2"],
+        [f"chr1\t{snp}\t.\t{sequence[snp - 1]}\t{_other(sequence[snp - 1])}\t.\tPASS\t.\tGT\t0|1"],
+    )
+    _bgzipped(
+        study / "truth" / "Q3.vcf.gz",
+        ["Q3"],
+        [f"chr1\t{snp}\t.\t{sequence[snp - 1]}\t{_other(sequence[snp - 1])}\t.\tPASS\t.\tGT\t0|0"],
+    )
+    _bgzipped(study / "truth" / "Q4.vcf.gz", ["Q4"], [])
+
+    def call(pos: int, ref: str, alt: str, genotypes: str) -> str:
+        return f"chr1\t{pos}\t.\t{ref}\t{alt}\t50\tPASS\t.\tGT\t{genotypes}"
+
+    snp_ref, snp_alt = sequence[snp - 1], _other(sequence[snp - 1])
+    star_ref = sequence[star - 1]
+    _bgzipped(
+        study / "out" / "callers" / "freebayes" / "raw.vcf.gz",
+        list(QUIET_SAMPLES),
+        [
+            call(snp, snp_ref, snp_alt, "0/0\t0/1\t0/0\t0/0"),
+            call(
+                no_call, sequence[no_call - 1], _other(sequence[no_call - 1]), "./.\t0/0\t0/0\t0/0"
+            ),
+            call(star, star_ref, f"{_other(star_ref)},*", "0/2\t0/0\t0/0\t0/0"),
+            call(
+                long_deletion,
+                sequence[long_deletion - 1 : long_deletion + 1000],
+                sequence[long_deletion - 1],
+                "0/0\t0/0\t0/0\t0/1",
+            ),
+        ],
+    )
+    rows = ["sample_id\tpopulation\tbam\tbam_index\ttruth_vcf\ttruth_vcf_index"]
+    for sample in QUIET_SAMPLES:
+        for name in (f"{sample}.bam", f"{sample}.bam.bai"):
+            (study / "bams" / name).write_text("x\n")
+        rows.append(
+            f"{sample}\tP1\tbams/{sample}.bam\tbams/{sample}.bam.bai\ttruth/{sample}.vcf.gz\t"
+            f"truth/{sample}.vcf.gz.tbi"
+        )
+    (study / "config" / "samples.tsv").write_text("\n".join(rows) + "\n")
+    return config, {"snp": snp, "no_call": no_call, "star": star, "long_deletion": long_deletion}
+
+
+def test_a_sample_with_nothing_for_vcfeval_is_not_given_to_hap_py(tmp_path_factory) -> None:
+    """Without the stage leaving Q1 out, hap.py exits 1 on it and the stage fails
+    (IBS_HAPPY_FAILED). With it, Q1 has its no-call row and nothing of hap.py's,
+    and the other three samples have hap.py's rows."""
+    config_path, pos = _quiet_study(tmp_path_factory.mktemp("pop_happy_quiet"))
+    config = load_population_config(config_path)
+
+    result = pop_happy.run_pop_happy_comparison(
+        config, caller="freebayes", container_name_prefix=CONTAINER_PREFIX
+    )
+
+    with result.table.open(encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle, delimiter="\t"))
+    by_sample = {
+        sample: sorted(
+            (row["side"], int(row["pos"]), row["decision"])
+            for row in rows
+            if row["sample_id"] == sample
+        )
+        for sample in QUIET_SAMPLES
+    }
+    assert by_sample["Q1"] == [("query", pos["no_call"], "no_call")]
+    assert by_sample["Q2"] == [("query", pos["snp"], "TP"), ("truth", pos["snp"], "TP")]
+    assert by_sample["Q3"] == [("truth", pos["snp"], "N")]
+    # hap.py left-aligns the call's deletion before vcfeval leaves it N.
+    assert [(side, decision) for side, _, decision in by_sample["Q4"]] == [("query", "N")]
+    manifest = json.loads(result.manifest.read_text(encoding="utf-8"))
+    assert manifest["samples"]["Q1"]["happy_command"] is None
+    assert manifest["samples"]["Q1"]["happy_not_run"]["reason"] == "nothing_for_vcfeval"
+    for sample in ("Q2", "Q3", "Q4"):
+        assert manifest["samples"][sample]["happy_not_run"] is None
+        assert (result.output_dir / "happy" / f"{sample}.vcf.gz").is_file()
+    assert not list((result.output_dir / "happy").glob("Q1*"))
+    assert _containers_left() == []
+
+
 def test_the_image_is_measured_and_no_container_is_left(compared) -> None:
     config, _, result, _ = compared
 

@@ -424,6 +424,91 @@ def test_a_truth_that_is_not_the_sample_alone_is_refused(samples: list[str]) -> 
     assert raised.value.code == "IBS_HAPPY_TRUTH_SAMPLE_MISMATCH"
 
 
+# -- a sample with nothing for vcfeval ---------------------------------------------------------
+
+
+def _call_record(pos: int, ref: str, alt: str, genotype: str, contig: str = "chr1") -> str:
+    return f"{contig}\t{pos}\t.\t{ref}\t{alt}\t50\tPASS\t.\tGT\t{genotype}"
+
+
+@pytest.mark.parametrize(
+    ("truth", "call", "nothing"),
+    [
+        # hap.py v0.3.12 fails on each of these (vcfeval: "There were no sequence
+        # names in common between the reference and the supplied variant sets").
+        pytest.param([], [], True, id="both_empty"),
+        pytest.param(
+            [],
+            [_call_record(10, "A", "C", "0/0"), _call_record(20, "A", "C", "./.")],
+            True,
+            id="call_hom_ref_and_no_call",
+        ),
+        pytest.param([], [_call_record(10, "A", ".", "0/0")], True, id="call_without_alt"),
+        pytest.param([], [_call_record(10, "A", "C,*", "0/2")], True, id="call_star_only"),
+        pytest.param([], [_call_record(10, "A", "C,*", "2/2")], True, id="call_star_hom"),
+        pytest.param(
+            [], [_call_record(10, "A", "C", "0/1", contig="chr2")], True, id="call_other_contig"
+        ),
+        pytest.param(["chr2\t10\t.\tA\tC\t.\tPASS\t.\tGT\t0|1"], [], True, id="truth_other_contig"),
+        # hap.py v0.3.12 runs on each of these.
+        pytest.param([], [_call_record(10, "A", "C", "0/1")], False, id="call_het"),
+        pytest.param([], [_call_record(10, "A", "C", "./1")], False, id="call_half_call"),
+        pytest.param([], [_call_record(10, "A", "C", "1")], False, id="call_haploid"),
+        pytest.param([], [_call_record(10, "A", "C,*", "1/2")], False, id="call_alt_and_star"),
+        pytest.param(
+            [], [_call_record(10, _long(1001), "A", "0/1")], False, id="call_allele_over_1000"
+        ),
+        pytest.param(
+            [],
+            ["chr1\t10\t.\tA\t<DEL>\t50\tPASS\tEND=20\tGT\t0/1"],
+            False,
+            id="call_symbolic",
+        ),
+        pytest.param([_truth_record(10, "A", "C", "0|1")], [], False, id="truth_het"),
+        pytest.param([_truth_record(10, "A", "C", "0|0")], [], False, id="truth_hom_ref"),
+        pytest.param([_truth_record(10, "A", ".", "0|0")], [], False, id="truth_without_alt"),
+        pytest.param([_truth_record(10, "A", "C", ".|.")], [], False, id="truth_no_call"),
+        pytest.param([_truth_record(10, "A", "C,*", "2|0")], [], False, id="truth_star_only"),
+        pytest.param(
+            [_truth_record(10, _long(1001), "A", "1|0")], [], False, id="truth_allele_over_1000"
+        ),
+        pytest.param(
+            ["chr1\t10\t.\tA\t<INS>\t.\tPASS\t.\tGT\t0|0"], [], False, id="truth_symbolic_hom_ref"
+        ),
+    ],
+)
+def test_nothing_for_vcfeval_is_when_hap_py_hands_it_no_record(
+    truth: list[str], call: list[str], nothing: bool
+) -> None:
+    """Measured with hap.py v0.3.12, -l chr1, on a reference with chr1 and chr2:
+    it reads every truth record of a listed contig, and drops from the call the
+    records that carry nothing but REF, a missing allele or *; with no record
+    left for vcfeval it fails. A truth record counts whatever it carries (hap.py
+    decides it N), and so does a call allele vcfeval does not evaluate."""
+    truth_lines = _vcf(["P1_01"], truth).splitlines()
+    call_lines = _vcf(["P1_01"], call).splitlines()
+
+    found = pop_happy.nothing_for_vcfeval(
+        truth_lines, call_lines, contigs=["chr1"], call_source="c"
+    )
+
+    assert found is nothing
+
+
+def test_nothing_for_vcfeval_refuses_a_call_genotype_outside_its_alleles() -> None:
+    call_lines = _vcf(["P1_01"], [_call_record(10, "A", "C", "0/2")]).splitlines()
+
+    with pytest.raises(InputValidationError) as raised:
+        pop_happy.nothing_for_vcfeval(
+            _vcf(["P1_01"], []).splitlines(),
+            call_lines,
+            contigs=["chr1"],
+            call_source="c",
+        )
+
+    assert raised.value.code == "IBS_HAPPY_CALL_UNREADABLE"
+
+
 def _truth_row(pos: int, decision: str) -> HappyRecord:
     return HappyRecord("c", "s", "truth", "chr1", pos, "A", "C", "0|1", decision, ".", ".", "SNP")
 
@@ -924,6 +1009,94 @@ def test_a_sample_named_as_another_s_truth_copy_gets_its_own_truth(tmp_path, mon
         assert [line.split("\t")[9] for line in truth.splitlines()][0] == genotype
         assert call.splitlines()[0].split("\t")[9] == {"P1_01": "0/1", "P1_01.truth": "1/1"}[sample]
     assert len(seen["P1_01"][0].splitlines()) == 1
+
+
+# P1_02's truth: one record, which it carries symbolic, so hap.py is given none.
+NOTHING_TRUTHS = {
+    "P1_01": TRUTHS["P1_01"],
+    "P1_02": ["chr1\t1500\t.\tG\t<INS>\t.\tPASS\tSVTYPE=INS\tGT\t0|1"],
+}
+# P1_02's call, once split: 0/0, ./. and a record carried only as *; the 0/1 it
+# carries is filtered out (LowQual).
+NOTHING_CALL_RECORDS = [
+    "chr1\t304\t.\tC\tA\t50\tPASS\t.\tGT\t0/1\t0/0\t0/1",
+    "chr1\t1200\t.\tG\tT\t50\t.\t.\tGT\t./.\t./.\t0/0",
+    "chr1\t1210\t.\tG\tT,*\t50\tPASS\t.\tGT\t0/0\t0/2\t0/0",
+    "chr1\t1300\t.\tG\tT\t50\tLowQual\t.\tGT\t0/0\t0/1\t0/0",
+]
+
+
+@needs_bcftools
+def test_a_sample_with_nothing_for_vcfeval_gets_no_hap_py_row_and_no_container(
+    tmp_path, monkeypatch
+) -> None:
+    """hap.py fails on a sample whose truth it is given has no record and whose
+    call carries no allele it keeps (a control with no variants): such a sample
+    is not given to hap.py. What hap.py would decide -- nothing -- is what it
+    gets: no truth or query row of hap.py's, its no-call rows as any sample's,
+    and the manifest says hap.py did not run. Decided after the stage's own
+    preparation: the call split and filtered, the truth without its carried
+    symbolic records."""
+    fake = FakeHappy(monkeypatch, {"P1_01": WINDOW_9809})
+    config = load_population_config(
+        _study(tmp_path, truths=NOTHING_TRUTHS, call_records=NOTHING_CALL_RECORDS)
+    )
+
+    result = pop_happy.run_pop_happy_comparison(config, caller="freebayes")
+
+    assert len(fake.happy) == 1
+    assert fake.happy[0][fake.happy[0].index("-o") + 1].endswith("/happy/P1_01")
+    rows = _table(result.table)
+    assert [(r["sample_id"], r["side"], r["pos"], r["decision"]) for r in rows] == [
+        ("P1_01", "truth", "301", "TP"),
+        ("P1_01", "truth", "303", "TP"),
+        ("P1_01", "query", "304", "TP"),
+        ("P1_01", "query", "1200", "no_call"),
+        ("P1_02", "query", "1200", "no_call"),
+    ]
+    manifest = json.loads(result.manifest.read_text(encoding="utf-8"))
+    assert manifest["schema_version"] == "pop-happy-manifest-v2"
+    skipped = manifest["samples"]["P1_02"]
+    assert skipped["happy_command"] is None
+    assert skipped["happy_not_run"]["reason"] == "nothing_for_vcfeval"
+    assert skipped["counts"] == {"truth": {}, "query": {"no_call": 1}}
+    assert skipped["truth_records_dropped"]["count"] == 1
+    ran = manifest["samples"]["P1_01"]
+    assert ran["happy_not_run"] is None
+    assert ran["happy_command"][ran["happy_command"].index("-o") + 1].endswith("/happy/P1_01")
+    assert manifest["table"]["rows"] == len(rows)
+    assert not [path for path in (result.output_dir / "happy").iterdir() if "P1_02" in path.name]
+    assert not list(result.output_dir.glob(".happy-work-*"))
+
+
+@needs_bcftools
+@pytest.mark.parametrize(
+    ("p1_02_truth", "p1_02_call_genotype"),
+    [
+        # An empty truth, and a half call: hap.py reads it as 0/1.
+        pytest.param([], "./1", id="half_call"),
+        # A truth record the sample does not carry: hap.py reads it (N).
+        pytest.param([_truth_record(900, "A", "C", "0|0")], "0/0", id="truth_hom_ref"),
+    ],
+)
+def test_a_sample_with_something_for_vcfeval_still_runs_hap_py(
+    tmp_path, monkeypatch, p1_02_truth: list[str], p1_02_call_genotype: str
+) -> None:
+    fake = FakeHappy(monkeypatch, {"P1_01": WINDOW_9809, "P1_02": ""})
+    config = load_population_config(
+        _study(
+            tmp_path,
+            truths={"P1_01": TRUTHS["P1_01"], "P1_02": p1_02_truth},
+            call_records=[f"chr1\t304\t.\tC\tA\t50\tPASS\t.\tGT\t0/1\t{p1_02_call_genotype}\t0/0"],
+        )
+    )
+
+    result = pop_happy.run_pop_happy_comparison(config, caller="freebayes")
+
+    assert len(fake.happy) == 2
+    manifest = json.loads(result.manifest.read_text(encoding="utf-8"))
+    assert manifest["samples"]["P1_02"]["happy_not_run"] is None
+    assert manifest["samples"]["P1_02"]["happy_command"] is not None
 
 
 @needs_bcftools

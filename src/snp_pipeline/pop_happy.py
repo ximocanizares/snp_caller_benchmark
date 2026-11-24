@@ -32,11 +32,18 @@ Per sample
       -o <output>/happy/<sample> --engine=vcfeval --engine-vcfeval-template <SDF>
       -l <contigs of regions.bed> --gender=none --threads=1 --no-roc --no-json
 
-  ``-l`` lets a truth with no record be compared; ``--gender=none`` never
-  treats a contig named X as haploid. The SDF is built once per outputs root
-  with ``rtg format`` in the same image, at ``<outputs.root>/truth/
-  happy_reference.sdf``, and reused while it is complete and the SHA-256 of
+  ``-l`` lets a truth with no record be compared when the call keeps one;
+  ``--gender=none`` never treats a contig named X as haploid. The SDF is
+  built once per outputs root with ``rtg format`` in the same image, at
+  ``<outputs.root>/truth/happy_reference.sdf``, and reused while it is complete and the SHA-256 of
   the FASTA beside it (``happy_reference.sdf.fasta.sha256``) is the FASTA's.
+* Not for a sample with nothing for vcfeval (``nothing_for_vcfeval``): no
+  truth record hap.py is given and no call record carrying an allele other
+  than REF, a missing one or ``*``, on a contig of ``-l``. hap.py v0.3.12 exits
+  1 there (vcfeval: "There were no sequence names in common ..."); what it
+  would decide is nothing, so the sample has no hap.py row, its no-call rows
+  as any sample's, and the manifest records ``happy_command`` null and why in
+  ``happy_not_run``.
 
 The table
 ---------
@@ -112,7 +119,9 @@ from snp_pipeline.population import (
 from snp_pipeline.resources import resolve_thread_ceiling
 
 HAPPY_RECORDS_SCHEMA_VERSION = "pop-happy-records-v1"
-HAPPY_MANIFEST_SCHEMA_VERSION = "pop-happy-manifest-v1"
+# v2: a sample with nothing for vcfeval has happy_command null and says why in
+# happy_not_run (null for the samples hap.py ran on).
+HAPPY_MANIFEST_SCHEMA_VERSION = "pop-happy-manifest-v2"
 HAPPY_RECORD_FIELDNAMES = (
     "schema_version",
     "caller",
@@ -148,6 +157,14 @@ OTHER_CONTIG = "contig_not_in_regions"
 MISSING = "."
 STAR_ALLELE = "*"
 PASS_FILTERS = "PASS,."
+# Why the stage leaves a sample out of hap.py (``nothing_for_vcfeval``).
+NOTHING_FOR_VCFEVAL = "nothing_for_vcfeval"
+NOTHING_FOR_VCFEVAL_WHY = (
+    "neither the truth hap.py is given nor the call holds, on a contig of regions.bed (-l), "
+    "a record hap.py hands to vcfeval (any truth record; a call record carrying an allele "
+    "other than REF, a missing one or *); vcfeval then fails ('There were no sequence names "
+    "in common'), and hap.py would decide nothing: the sample has no hap.py row"
+)
 
 TABLE_NAME = "happy_records.tsv"
 MANIFEST_NAME = "happy_manifest.json"
@@ -412,12 +429,18 @@ def _is_symbolic(allele: str) -> bool:
     return allele.startswith("<")
 
 
-def _carried_alleles(fields: list[str], *, source: str, line_number: int) -> list[str]:
-    """The alternate alleles a truth record's single sample carries, as written in ALT."""
+def _carried_alleles(
+    fields: list[str],
+    *,
+    source: str,
+    line_number: int,
+    code: str = "IBS_HAPPY_TRUTH_UNREADABLE",
+) -> list[str]:
+    """The alternate alleles a record's single sample carries, as written in ALT."""
     if len(fields) < 10:
         raise InputValidationError(
             f"{source}:{line_number} has no sample column.",
-            code="IBS_HAPPY_TRUTH_UNREADABLE",
+            code=code,
             context={"path": source, "line_number": line_number},
         )
     alts = fields[4].split(",")
@@ -431,7 +454,7 @@ def _carried_alleles(fields: list[str], *, source: str, line_number: int) -> lis
             raise InputValidationError(
                 f"{source}:{line_number}: genotype allele {allele!r} is not one of "
                 f"ALT {fields[4]}.",
-                code="IBS_HAPPY_TRUTH_UNREADABLE",
+                code=code,
                 context={"path": source, "line_number": line_number},
             ) from exc
     return carried
@@ -532,6 +555,43 @@ def expected_truth_rows(
         else:
             positions[(fields[0], position)] += 1
     return ExpectedTruthRows(positions=positions, not_required=not_required)
+
+
+def nothing_for_vcfeval(
+    truth_lines: Iterable[str],
+    call_lines: Iterable[str],
+    *,
+    contigs: Iterable[str],
+    call_source: str,
+) -> bool:
+    """Whether hap.py would hand vcfeval no record of the sample, and so fail.
+
+    ``truth_lines`` is the truth hap.py is given (``drop_carried_symbolic``),
+    ``call_lines`` the sample's split call and ``contigs`` those of
+    regions.bed, hap.py's ``-l``. Measured with hap.py v0.3.12: it reads every
+    truth record of a listed contig, whatever the sample carries there (``0|0``,
+    ``.|.``, ``*``, an allele vcfeval does not evaluate: decided ``N``), and
+    drops from the call the records whose sample carries nothing but REF,
+    missing alleles or ``*``. When neither side keeps a record on a listed
+    contig, vcfeval exits 1 ("There were no sequence names in common between
+    the reference and the supplied variant sets"), so hap.py does. Its answer
+    would be no row at all: no truth record to decide, no call record kept.
+    A call allele vcfeval does not evaluate (over 1000 bases, symbolic) still
+    counts: hap.py keeps the record and runs.
+    """
+    listed = set(contigs)
+    for _, fields in _data_lines(truth_lines):
+        if fields[0] in listed:
+            return False
+    for line_number, fields in _data_lines(call_lines):
+        if fields[0] not in listed:
+            continue
+        carried = _carried_alleles(
+            fields, source=call_source, line_number=line_number, code="IBS_HAPPY_CALL_UNREADABLE"
+        )
+        if any(allele != STAR_ALLELE for allele in carried):
+            return False
+    return True
 
 
 def check_truth_rows(
@@ -1016,6 +1076,7 @@ def run_pop_happy_comparison(
     per_sample: dict[str, dict[str, Any]] = {}
     records: list[HappyRecord] = []
     try:
+        # The samples hap.py runs on; one with nothing for vcfeval is left out.
         commands: dict[str, list[str]] = {}
         splits: dict[str, Path] = {}
         for sample in config.samples:
@@ -1026,23 +1087,30 @@ def run_pop_happy_comparison(
             truth_commands = _write_truth_copy(
                 bcftools, truths[sample.sample_id], truth, sample_id=sample.sample_id
             )
-            commands[sample.sample_id] = happy_command(
-                truth_vcf=truth,
-                query_vcf=split,
-                regions_bed=config.regions_bed,
-                reference_fasta=config.reference_fasta,
-                sdf_dir=sdf_dir,
-                prefix=happy_dir / sample.sample_id,
-                happy_image=settings.pinned_reference,
-                workspace=project_root,
-                podman_options=(
-                    "--network=none",
-                    f"--memory={settings.memory_gb}g",
-                    "--name",
-                    _container_name(container_name_prefix),
-                ),
-                happy_options=("-l", ",".join(contigs), *HAPPY_OPTIONS),
+            runs = not nothing_for_vcfeval(
+                truths[sample.sample_id],
+                _read_text_lines(split),
+                contigs=contigs,
+                call_source=str(split),
             )
+            if runs:
+                commands[sample.sample_id] = happy_command(
+                    truth_vcf=truth,
+                    query_vcf=split,
+                    regions_bed=config.regions_bed,
+                    reference_fasta=config.reference_fasta,
+                    sdf_dir=sdf_dir,
+                    prefix=happy_dir / sample.sample_id,
+                    happy_image=settings.pinned_reference,
+                    workspace=project_root,
+                    podman_options=(
+                        "--network=none",
+                        f"--memory={settings.memory_gb}g",
+                        "--name",
+                        _container_name(container_name_prefix),
+                    ),
+                    happy_options=("-l", ",".join(contigs), *HAPPY_OPTIONS),
+                )
             per_sample[sample.sample_id] = {
                 "truth_vcf": {"path": str(sample.truth_vcf), "sha256": _sha256(sample.truth_vcf)},
                 "truth_records_dropped": {
@@ -1068,8 +1136,15 @@ def run_pop_happy_comparison(
                 "split_commands": [
                     _recorded(command, work, workspace=project_root) for command in split_commands
                 ],
-                "happy_command": _recorded(
-                    commands[sample.sample_id], work, workspace=project_root
+                "happy_command": (
+                    _recorded(commands[sample.sample_id], work, workspace=project_root)
+                    if runs
+                    else None
+                ),
+                "happy_not_run": (
+                    None
+                    if runs
+                    else {"reason": NOTHING_FOR_VCFEVAL, "explanation": NOTHING_FOR_VCFEVAL_WHY}
                 ),
             }
         with ThreadPoolExecutor(max_workers=jobs) as executor:
@@ -1081,23 +1156,27 @@ def run_pop_happy_comparison(
                     sample_id=sample.sample_id,
                 )
                 for sample in config.samples
+                if sample.sample_id in commands
             ]
             for future in futures:
                 future.result()
         for sample in config.samples:
-            annotated = happy_dir / f"{sample.sample_id}.vcf.gz"
-            if not annotated.is_file():
-                raise ComparisonError(
-                    f"hap.py wrote no {annotated}.",
-                    code="IBS_HAPPY_FAILED",
-                    context={"sample_id": sample.sample_id},
+            decided: list[HappyRecord] = []
+            if sample.sample_id in commands:
+                annotated = happy_dir / f"{sample.sample_id}.vcf.gz"
+                if not annotated.is_file():
+                    raise ComparisonError(
+                        f"hap.py wrote no {annotated}.",
+                        code="IBS_HAPPY_FAILED",
+                        context={"sample_id": sample.sample_id},
+                    )
+                decided = parse_happy_vcf(
+                    _read_text_lines(annotated, error=ComparisonError),
+                    caller=label,
+                    sample_id=sample.sample_id,
+                    source=str(annotated),
                 )
-            decided = parse_happy_vcf(
-                _read_text_lines(annotated, error=ComparisonError),
-                caller=label,
-                sample_id=sample.sample_id,
-                source=str(annotated),
-            )
+            # Without hap.py too: a sample left out has no record to require.
             check_truth_rows(
                 decided,
                 expected[sample.sample_id].positions,
