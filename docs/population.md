@@ -104,6 +104,31 @@ The normalization's reuse fingerprint includes the filter, so a change to the
 list normalizes the run again. The comparison summary reports an accepted
 record's alleles under `filter_category` `FILTERED`.
 
+Each reading looks the list up by a canonical caller label: a runner and
+`renormalize_pop_caller_run.py` by the caller's own, the hap.py comparison by
+its `--caller`, which must be one. The SSR length genotypes read a caller by the
+directory its `--caller` names under `callers/`, which may hold a call under a
+label of its own -- one caller's call with its sample names rotated, say, with
+a minimal run manifest a study writes. Such a manifest names the canonical
+caller the call is of in `canonical_caller`, and the call is read with that
+caller's accepted values:
+
+```json
+{
+  "dry_run": false,
+  "caller": "control-intercambio-deepvariant_glnexus",
+  "canonical_caller": "deepvariant_glnexus",
+  "outputs": {"raw_vcf": "<path from the study root>/raw.vcf.gz"}
+}
+```
+
+Without `canonical_caller` the list is looked up by the label itself, which
+finds none for a label that is not canonical. A `canonical_caller` that is not
+a canonical caller label is refused (`SSR_CANONICAL_CALLER_INVALID`); a
+HipSTR run, whose label is not one, names none. `ssr_manifest.json` records
+it under the call's `inputs` entry (`caller_vcf:<label>`). The keys of
+`comparison.accepted_filters` stay canonical labels.
+
 ### The sample table
 
 `inputs.sample_table` names a tab-separated file with a header row and one row
@@ -537,7 +562,9 @@ length (1 to 6), and every locus lies wholly inside one interval of
 of its own (those of a simulated truth, say) or leave some out.
 
 Each `--caller` is a finished run under `<outputs.root>/callers/<caller>/`
-whose `run_manifest.json` is not a dry run. Its `raw.vcf.gz` (the manifest's
+whose `run_manifest.json` is not a dry run, and whose `caller` is that label
+(a run under a label of its own may name the canonical caller it is of,
+`canonical_caller`: see [Accepted FILTER values](#accepted-filter-values)). Its `raw.vcf.gz` (the manifest's
 `outputs.raw_vcf`) is read, not its normalized VCF: splitting a multiallelic
 record loses which haplotype each allele is on, and the rule reads alleles
 against the reference itself. Records whose FILTER is not `PASS`, `.` or one of

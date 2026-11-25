@@ -28,7 +28,9 @@ and the rule reads every allele from the reference itself. Records whose
 FILTER is not ``PASS``, ``.`` or one of the caller's
 ``comparison.accepted_filters`` contribute nothing, as in the normalization the
 population comparison reads; a missing genotype in a record kept for an
-accepted FILTER is not a no-call either, and is left out. A genotype written as
+accepted FILTER is not a no-call either, and is left out. A run read under a
+label of its own takes the accepted FILTER values of the canonical caller its
+manifest names (``canonical_caller``; see ``resolve_caller_run``). A genotype written as
 a lone ``.`` is a missing diploid genotype. Each sample's truth is the sample table's ``truth_vcf``.
 Samples are paired with a VCF's columns by its header, whatever their order,
 and phased records by their ``PS``. Every record near a locus must have the
@@ -81,6 +83,7 @@ from snp_pipeline.errors import ComparisonError, InputValidationError
 from snp_pipeline.hipstr_loci import parse_bed_intervals, parse_hipstr_regions
 from snp_pipeline.population import (
     ALWAYS_ACCEPTED_FILTERS,
+    CANONICAL_POP_CALLERS,
     PopulationConfig,
     accepted_filters,
     configured_outputs_root,
@@ -116,6 +119,9 @@ HIPSTR_ENGINE = "hipstr"
 HIPSTR_REGIONS_NAME = "hipstr_regions.tsv"
 NOT_A_HIPSTR_REGION = "not_a_hipstr_region"
 DUPLICATE_RECORDS = "duplicate_records"
+# The run manifest's field naming the canonical caller a call read under
+# another label is of (see resolve_caller_run).
+CANONICAL_CALLER_FIELD = "canonical_caller"
 PASS_FILTERS = frozenset(ALWAYS_ACCEPTED_FILTERS)
 LOCI_COLUMNS = ("locus_id", "chrom", "start", "end", "motif", "period")
 COLUMNS = (
@@ -545,10 +551,26 @@ class CallerRun:
     raw_vcf: Path
     manifest: Path
     hipstr_regions: Path | None
+    # The canonical caller label the call is of (CANONICAL_CALLER_FIELD), or
+    # None when the manifest names none: its comparison.accepted_filters are
+    # then looked up by ``label``.
+    canonical_caller: str | None = None
+
+    @property
+    def filters_caller(self) -> str:
+        """The label whose comparison.accepted_filters apply to this call."""
+        return self.canonical_caller or self.label
 
 
 def resolve_caller_run(config: PopulationConfig, label: str) -> CallerRun:
-    """``<outputs.root>/callers/<label>``: a finished, real run and the VCF it names."""
+    """``<outputs.root>/callers/<label>``: a finished, real run and the VCF it names.
+
+    A run read under a label of its own -- a caller's call with its samples
+    renamed, say, which a study writes a minimal manifest for -- names the
+    canonical caller it is of in ``canonical_caller``, so that it is read with
+    that caller's accepted FILTER values. A value that is not a canonical
+    caller label is refused (``SSR_CANONICAL_CALLER_INVALID``).
+    """
     run_dir = config.project_root / configured_outputs_root(config.raw) / "callers" / label
     manifest_path = run_dir / "run_manifest.json"
     try:
@@ -587,6 +609,14 @@ def resolve_caller_run(config: PopulationConfig, label: str) -> CallerRun:
             code="SSR_CALLER_RUN_MISSING",
             context={"caller": label, "path": str(raw_vcf)},
         )
+    canonical = manifest.get(CANONICAL_CALLER_FIELD)
+    if canonical is not None and canonical not in CANONICAL_POP_CALLERS:
+        raise InputValidationError(
+            f"{manifest_path} names {CANONICAL_CALLER_FIELD} {canonical!r}, which is not a "
+            f"canonical caller label ({', '.join(CANONICAL_POP_CALLERS)}).",
+            code="SSR_CANONICAL_CALLER_INVALID",
+            context={"caller": label, "path": str(manifest_path), "value": canonical},
+        )
     engine = str(manifest.get("caller_engine") or "")
     regions = None
     if engine == HIPSTR_ENGINE:
@@ -594,7 +624,7 @@ def resolve_caller_run(config: PopulationConfig, label: str) -> CallerRun:
         regions = Path(named) if Path(named).is_absolute() else config.project_root / named
         if not regions.is_file():
             regions = run_dir / HIPSTR_REGIONS_NAME
-    return CallerRun(label, engine, raw_vcf, manifest_path, regions)
+    return CallerRun(label, engine, raw_vcf, manifest_path, regions, canonical)
 
 
 def _read_lines(path: Path) -> list[str]:
@@ -685,6 +715,8 @@ def build_pop_ssr_genotypes(
             "sha256": _sha256(run.raw_vcf),
             "engine": run.engine,
         }
+        if run.canonical_caller is not None:
+            inputs[f"caller_vcf:{caller}"][CANONICAL_CALLER_FIELD] = run.canonical_caller
         if run.engine == HIPSTR_ENGINE:
             assert run.hipstr_regions is not None
             regions = frozenset(
@@ -710,7 +742,7 @@ def build_pop_ssr_genotypes(
             }
         else:
             by_sample = parse_cohort_records(lines, samples=samples, source=str(run.raw_vcf))
-            extra = accepted_filters(config.raw, caller)
+            extra = accepted_filters(config.raw, run.filters_caller)
             accepted[caller] = list(extra)
             called[caller] = {
                 sample: small_variant_genotypes(

@@ -122,6 +122,7 @@ def _caller(
     engine: str = "freebayes",
     regions: str | None = None,
     samples: tuple[str, ...] = SAMPLES,
+    canonical_caller: str | None = None,
 ) -> None:
     run = tmp_path / "results" / "callers" / label
     _vcf(run / "raw.vcf.gz", samples, records)
@@ -129,12 +130,10 @@ def _caller(
     if regions is not None:
         (run / "hipstr_regions.tsv").write_text(regions, encoding="utf-8")
         outputs["hipstr_regions"] = f"results/callers/{label}/hipstr_regions.tsv"
-    (run / "run_manifest.json").write_text(
-        json.dumps(
-            {"caller": label, "caller_engine": engine, "dry_run": False, "outputs": outputs}
-        ),
-        encoding="utf-8",
-    )
+    manifest = {"caller": label, "caller_engine": engine, "dry_run": False, "outputs": outputs}
+    if canonical_caller is not None:
+        manifest["canonical_caller"] = canonical_caller
+    (run / "run_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
 
 def _rows(tmp_path: Path, callers: list[str], config, loci) -> list[dict[str, str]]:
@@ -571,3 +570,69 @@ def test_a_missing_genotype_on_a_pass_record_is_still_a_no_call_with_the_list(
 
     row = _row(rows, "deepvariant_glnexus", "S2", "L_AC")
     assert (row["status"], row["reason"]) == ("no_call", MISSING_GENOTYPE)
+
+
+SWAPPED = "control-intercambio-deepvariant_glnexus"
+
+
+def _lengths(rows, caller: str) -> list[tuple[str, ...]]:
+    """A caller's rows of the table without its name: what a call read differently changes."""
+    return [
+        tuple(value for key, value in row.items() if key != "caller")
+        for row in rows
+        if row["caller"] == caller
+    ]
+
+
+def test_a_call_under_a_label_of_its_own_is_read_with_the_filters_of_its_canonical_caller(
+    tmp_path: Path,
+) -> None:
+    """The same VCF, a right call on a MONOALLELIC record over L_AC, read as
+    deepvariant_glnexus's, as a rotated call naming deepvariant_glnexus as its
+    canonical_caller, as one naming none (the defect: read without the list), and
+    as one naming freebayes (no list: the record is left out)."""
+    config, loci = _study(tmp_path)
+    config = _accepting(config, "    deepvariant_glnexus: [MONOALLELIC]\n")
+    records = [COHORT_TRUTH[0], MONOALLELIC_AC]
+    _caller(tmp_path, "deepvariant_glnexus", records)
+    _caller(tmp_path, SWAPPED, records, canonical_caller="deepvariant_glnexus")
+    _caller(tmp_path, "control-intercambio-unnamed", records)
+    _caller(tmp_path, "control-intercambio-freebayes", records, canonical_caller="freebayes")
+    callers = [
+        "deepvariant_glnexus",
+        SWAPPED,
+        "control-intercambio-unnamed",
+        "control-intercambio-freebayes",
+    ]
+
+    rows = _rows(tmp_path, callers, config, loci)
+
+    assert _lengths(rows, SWAPPED) == _lengths(rows, "deepvariant_glnexus")
+    assert _lengths(rows, "control-intercambio-unnamed") != _lengths(rows, "deepvariant_glnexus")
+    named = _row(rows, SWAPPED, "S1", "L_AC")
+    assert (named["alleles"], named["exact"]) == ("2,2", "true")
+    for unaccepted in ("control-intercambio-unnamed", "control-intercambio-freebayes"):
+        row = _row(rows, unaccepted, "S1", "L_AC")
+        assert (row["alleles"], row["exact"]) == ("0,0", "false"), unaccepted
+    manifest = json.loads((tmp_path / "results" / "ssr" / "ssr_manifest.json").read_text())
+    assert manifest["accepted_filters"] == {
+        "deepvariant_glnexus": ["MONOALLELIC"],
+        SWAPPED: ["MONOALLELIC"],
+        "control-intercambio-unnamed": [],
+        "control-intercambio-freebayes": [],
+    }
+    assert manifest["inputs"][f"caller_vcf:{SWAPPED}"]["canonical_caller"] == (
+        "deepvariant_glnexus"
+    )
+    assert "canonical_caller" not in manifest["inputs"]["caller_vcf:deepvariant_glnexus"]
+
+
+@pytest.mark.parametrize("named", ["hipstr", "deepvariant", ""])
+def test_a_canonical_caller_that_is_not_one_is_refused(tmp_path: Path, named: str) -> None:
+    config, loci = _study(tmp_path)
+    _caller(tmp_path, SWAPPED, [COHORT_TRUTH[0], MONOALLELIC_AC], canonical_caller=named)
+
+    with pytest.raises(InputValidationError) as raised:
+        build_pop_ssr_genotypes(config, loci_path=loci, callers=[SWAPPED])
+
+    assert raised.value.code == "SSR_CANONICAL_CALLER_INVALID"
