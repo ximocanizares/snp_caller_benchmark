@@ -581,7 +581,12 @@ def _install_fake_callers(
         )
 
     def normalize(
-        config: PopulationConfig, *, raw_vcf: Path, dry_run: bool, force: bool
+        config: PopulationConfig,
+        *,
+        raw_vcf: Path,
+        dry_run: bool,
+        force: bool,
+        accepted_filters: tuple[str, ...] = (),
     ) -> CanonicalVcfNormalizationResult:
         output = raw_vcf.parent / "normalized.vcf.gz"
         output.write_text("normalized\n", encoding="ascii")
@@ -593,6 +598,7 @@ def _install_fake_callers(
             runtime_seconds=0.1,
             commands=(),
             dry_run=dry_run,
+            accepted_filters=accepted_filters,
         )
 
     def concatenate(*, output_vcf: Path, **_: Any) -> None:

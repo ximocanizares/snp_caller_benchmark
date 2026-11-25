@@ -220,3 +220,35 @@ def _write_population_config(
         encoding="utf-8",
     )
     return config
+
+
+ACCEPTED_MONOALLELIC = (
+    "runtime:\n"
+    "  threads_per_job: 2\n"
+    "  max_total_threads: 2\n"
+    "  memory_per_job_gb: 4\n"
+    "  max_memory_gb: 8\n"
+    "comparison:\n"
+    "  accepted_filters:\n"
+    "    deepvariant_glnexus: [MONOALLELIC]\n"
+)
+
+
+def test_deepvariant_glnexus_normalizes_with_its_accepted_filters(tmp_path: Path) -> None:
+    """comparison.accepted_filters for deepvariant_glnexus reaches its normalization:
+    the -f of the first pass and the run manifest's normalization block."""
+    config_path = _write_population_config(tmp_path, runtime_block=ACCEPTED_MONOALLELIC)
+    config = load_population_config(config_path, project_root=tmp_path)
+    output_dir = tmp_path / "results" / "callers" / "deepvariant_glnexus"
+
+    run_deepvariant_glnexus_population(
+        config, output_dir=output_dir, dry_run=True, validate_inputs=False
+    )
+
+    normalization = json.loads((output_dir / "run_manifest.json").read_text(encoding="utf-8"))[
+        "normalization"
+    ]
+    assert normalization["filter"] == "PASS,.,MONOALLELIC"
+    assert normalization["accepted_filters"] == ["MONOALLELIC"]
+    first = normalization["commands"][0]
+    assert first[first.index("-f") + 1] == "PASS,.,MONOALLELIC"

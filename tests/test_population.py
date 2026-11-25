@@ -2922,3 +2922,166 @@ def test_a_thread_ceiling_that_is_not_a_positive_integer_stops_the_normalization
     assert raised.value.code == "IBS_MAX_TOTAL_THREADS_INVALID"
     assert calls == []
 
+
+# -- comparison.accepted_filters -----------------------------------------------------------------
+
+
+def _with_accepted_filters(config_path: Path, block: str) -> Path:
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8") + "comparison:\n" + block, encoding="utf-8"
+    )
+    return config_path
+
+
+def test_accepted_filters_are_empty_unless_configured(tmp_path: Path) -> None:
+    from snp_pipeline.population import accepted_filters, filter_expression
+
+    config = load_population_config(_write_synthetic_config(tmp_path), project_root=tmp_path)
+
+    assert accepted_filters(config.raw, "deepvariant_glnexus") == ()
+    assert filter_expression(accepted_filters(config.raw, "deepvariant_glnexus")) == "PASS,."
+
+
+def test_accepted_filters_are_read_per_caller_label(tmp_path: Path) -> None:
+    from snp_pipeline.population import accepted_filters, filter_expression
+
+    config_path = _with_accepted_filters(
+        _write_synthetic_config(tmp_path),
+        "  accepted_filters:\n    deepvariant_glnexus: [MONOALLELIC]\n",
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+
+    assert accepted_filters(config.raw, "deepvariant_glnexus") == ("MONOALLELIC",)
+    assert accepted_filters(config.raw, "freebayes") == ()
+    assert filter_expression(("MONOALLELIC",)) == "PASS,.,MONOALLELIC"
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        "  accepted_filters: [MONOALLELIC]\n",
+        "  accepted_filters:\n    deepvariant: [MONOALLELIC]\n",
+        "  accepted_filters:\n    hipstr: [MONOALLELIC]\n",
+        "  accepted_filters:\n    deepvariant_glnexus: MONOALLELIC\n",
+        "  accepted_filters:\n    deepvariant_glnexus: ['MONO ALLELIC']\n",
+        "  accepted_filters:\n    deepvariant_glnexus: ['MONOALLELIC,LowQual']\n",
+        "  accepted_filters:\n    deepvariant_glnexus: ['MONOALLELIC;LowQual']\n",
+        "  accepted_filters:\n    deepvariant_glnexus: ['']\n",
+        "  accepted_filters:\n    deepvariant_glnexus: [7]\n",
+        "  accepted_filters:\n    deepvariant_glnexus: [PASS]\n",
+        "  accepted_filters:\n    deepvariant_glnexus: ['.']\n",
+        "  accepted_filters:\n    deepvariant_glnexus: [MONOALLELIC, MONOALLELIC]\n",
+    ],
+)
+def test_an_invalid_accepted_filters_block_is_refused_when_the_config_loads(
+    tmp_path: Path, block: str
+) -> None:
+    config_path = _with_accepted_filters(_write_synthetic_config(tmp_path), block)
+
+    with pytest.raises(InputValidationError) as raised:
+        load_population_config(config_path, project_root=tmp_path)
+
+    assert raised.value.code == "IBS_ACCEPTED_FILTERS_INVALID"
+
+
+_FILTER_REFERENCE = "ACGTACGTAC" * 6
+
+
+def _filter_study(tmp_path: Path, *, accepted: str = "") -> tuple[Path, Path]:
+    """A study whose raw call holds one record per FILTER: PASS, ., MONOALLELIC, LowQual."""
+    (tmp_path / "ref.fa").write_text(f">chr1\n{_FILTER_REFERENCE}\n", encoding="ascii")
+    length = len(_FILTER_REFERENCE)
+    (tmp_path / "ref.fa.fai").write_text(
+        f"chr1\t{length}\t6\t{length}\t{length + 1}\n", encoding="ascii"
+    )
+    (tmp_path / "regions.bed").write_text(f"chr1\t0\t{length}\n", encoding="ascii")
+    for name in ("S1.bam", "S1.bam.bai", "S1.vcf", "S1.vcf.tbi"):
+        (tmp_path / name).write_text("fixture\n", encoding="ascii")
+    (tmp_path / "samples.tsv").write_text(
+        "sample_id\tpopulation\tbam\tbam_index\ttruth_vcf\ttruth_vcf_index\n"
+        f"S1\tIBS\t{tmp_path}/S1.bam\t{tmp_path}/S1.bam.bai\t{tmp_path}/S1.vcf\t"
+        f"{tmp_path}/S1.vcf.tbi\n",
+        encoding="utf-8",
+    )
+    config = tmp_path / "ibs.yaml"
+    config.write_text(
+        "benchmark:\n  id: test_ibs\n"
+        f"reference:\n  fasta: {tmp_path}/ref.fa\n  fai: {tmp_path}/ref.fa.fai\n"
+        f"regions:\n  bed: {tmp_path}/regions.bed\n"
+        f"inputs:\n  sample_table: {tmp_path}/samples.tsv\n"
+        "outputs:\n  root: results\n" + accepted,
+        encoding="utf-8",
+    )
+    plain = tmp_path / "raw.vcf"
+    base = _FILTER_REFERENCE
+    plain.write_text(
+        "##fileformat=VCFv4.2\n"
+        f"##contig=<ID=chr1,length={length}>\n"
+        '##FILTER=<ID=MONOALLELIC,Description="One ALT of a region GLnexus could not merge">\n'
+        '##FILTER=<ID=LowQual,Description="Low quality">\n'
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n"
+        f"chr1\t10\t.\t{base[9]}\tT\t50\tPASS\t.\tGT\t0/1\n"
+        f"chr1\t20\t.\t{base[19]}\tA\t50\t.\t.\tGT\t0/1\n"
+        f"chr1\t30\t.\t{base[29:33]}\t{base[29]}\t50\tMONOALLELIC\t.\tGT\t1/1\n"
+        f"chr1\t40\t.\t{base[39]}\tA\t50\tLowQual\t.\tGT\t0/1\n",
+        encoding="ascii",
+    )
+    raw = tmp_path / "raw.vcf.gz"
+    subprocess.run(["bcftools", "view", "-Oz", "-o", str(raw), str(plain)], check=True)
+    subprocess.run(["bcftools", "index", "-t", "-f", str(raw)], check=True)
+    return config, raw
+
+
+def _positions(vcf: Path) -> list[int]:
+    with gzip.open(vcf, "rt", encoding="utf-8") as handle:
+        return [int(line.split("\t")[1]) for line in handle if not line.startswith("#")]
+
+
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="needs bcftools on PATH")
+def test_the_canonical_normalization_keeps_only_pass_and_unfiltered_by_default(
+    tmp_path: Path,
+) -> None:
+    config_path, raw = _filter_study(tmp_path)
+    config = load_population_config(config_path, project_root=tmp_path)
+
+    result = write_canonical_normalized_vcf(
+        config, raw_vcf=raw, output_vcf=tmp_path / "normalized.vcf.gz", force=True
+    )
+
+    assert _positions(tmp_path / "normalized.vcf.gz") == [10, 20]
+    metadata = result.to_metadata(project_root=tmp_path)
+    assert metadata["filter"] == "PASS,."
+    assert metadata["accepted_filters"] == []
+
+
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="needs bcftools on PATH")
+def test_the_canonical_normalization_keeps_an_accepted_filter_and_no_other(
+    tmp_path: Path,
+) -> None:
+    """The MONOALLELIC deletion is kept with the list, LowQual is still left out,
+    and the manifest block and the reuse fingerprint say which filter ran."""
+    config_path, raw = _filter_study(
+        tmp_path,
+        accepted="comparison:\n  accepted_filters:\n    deepvariant_glnexus: [MONOALLELIC]\n",
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+    output = tmp_path / "normalized.vcf.gz"
+
+    result = write_canonical_normalized_vcf(
+        config, raw_vcf=raw, output_vcf=output, force=True, accepted_filters=("MONOALLELIC",)
+    )
+
+    assert _positions(output) == [10, 20, 30]
+    metadata = result.to_metadata(project_root=tmp_path)
+    assert metadata["filter"] == "PASS,.,MONOALLELIC"
+    assert metadata["accepted_filters"] == ["MONOALLELIC"]
+    assert ["-f", "PASS,.,MONOALLELIC"] == list(result.commands[0][5:7])
+    sidecar = load_dependency_fingerprint(fingerprint_sidecar_path(output), project_root=tmp_path)
+    assert sidecar is not None
+    assert sidecar.payload["parameters"]["filter"] == "PASS,.,MONOALLELIC"
+
+    # Without the list the same output is not reused: the filter is in its fingerprint.
+    again = write_canonical_normalized_vcf(config, raw_vcf=raw, output_vcf=output)
+    assert again.skipped is False
+    assert _positions(output) == [10, 20]

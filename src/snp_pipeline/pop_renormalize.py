@@ -51,6 +51,7 @@ from typing import Any
 from snp_pipeline.dev_container import checkout_state
 from snp_pipeline.errors import CallerExecutionError, InputValidationError
 from snp_pipeline.population import (
+    accepted_filters,
     PopulationConfig,
     caller_execution_lock,
     caller_run_directory,
@@ -185,6 +186,7 @@ def _renormalize(
             bcftools=bcftools,
             force=True,
             staging_dir=staging,
+            accepted_filters=accepted_filters(config.raw, caller),
         )
         assert normalization.staged_vcf is not None
         assert normalization.staged_index is not None

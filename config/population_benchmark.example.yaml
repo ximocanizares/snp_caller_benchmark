@@ -160,6 +160,16 @@ comparison:
     # Each hap.py container's --memory, in whole GB (default 1). At most
     # runtime.max_total_threads containers run at once, each with --threads=1.
     memory_gb: 1
+  # Optional (default {}): per canonical caller label, FILTER values besides
+  # PASS and . whose records every reading of that caller's call keeps -- the
+  # canonical normalization, the hap.py comparison and the SSR length
+  # genotypes. For a filter of representation, not quality: GLnexus writes
+  # MONOALLELIC on one ALT of a region it could not merge into non-overlapping
+  # records, with ./. for the samples whose genotype is in the neighbouring
+  # records (the hap.py comparison writes no no-call row for those). See the
+  # toolkit's docs/population.md, "Accepted FILTER values".
+  accepted_filters:
+    deepvariant_glnexus: [MONOALLELIC]
 
 outputs:
   # Required. Root of everything the population stages write:

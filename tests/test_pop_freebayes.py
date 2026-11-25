@@ -330,3 +330,22 @@ def test_the_sample_reorder_leaves_no_header_line_naming_its_scratch_directory(
         "the reordered VCF's header names a directory the run deleted:\n  "
         + "\n  ".join(named)
     )
+
+
+def test_freebayes_normalizes_with_its_own_accepted_filters(tmp_path: Path) -> None:
+    config_path = _write_population_config(tmp_path)
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8")
+        + "comparison:\n  accepted_filters:\n    freebayes: [LowQual]\n"
+        "    deepvariant_glnexus: [MONOALLELIC]\n",
+        encoding="utf-8",
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+    output_dir = tmp_path / "results" / "callers" / "freebayes"
+
+    run_freebayes_population(config, output_dir=output_dir, dry_run=True, validate_inputs=False)
+
+    normalization = json.loads((output_dir / "run_manifest.json").read_text(encoding="utf-8"))[
+        "normalization"
+    ]
+    assert normalization["filter"] == "PASS,.,LowQual"

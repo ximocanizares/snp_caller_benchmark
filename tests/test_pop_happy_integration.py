@@ -75,6 +75,7 @@ def _other(base: str, avoid: str = "") -> str:
 HEADER = (
     "##fileformat=VCFv4.2\n"
     f"##contig=<ID=chr1,length={LENGTH}>\n"
+    '##FILTER=<ID=MONOALLELIC,Description="One ALT GLnexus could not merge">\n'
     '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
     '##INFO=<ID=SVTYPE,Number=1,Type=String,Description="Structural variant type">\n'
     '##INFO=<ID=END,Number=1,Type=Integer,Description="End position">\n'
@@ -131,6 +132,8 @@ def _study(root: Path) -> tuple[Path, dict[str, object]]:
         "symbolic_hom_ref": (8000, base(8000), "<INS>"),
         "symbolic_with_star": (8100, base(8100), "<INS>,*"),
         "outside_regions": (8800, base(8800), _other(base(8800))),
+        # A right call GLnexus writes on a MONOALLELIC record, ./. for S2.
+        "monoallelic": (7500, bases(7500, 4), base(7500)),
     }
     study = root / "study"
     for directory in ("config", "ref", "truth", "bams", "out/callers/freebayes"):
@@ -172,6 +175,7 @@ def _study(root: Path) -> tuple[Path, dict[str, object]]:
             record(*case["tandem_duplication_1000"], "1|0", "SVTYPE=DUP"),
             record(*case["deletion_999"], "0|1", "SVTYPE=DEL"),
             record(*case["tandem_duplication_999"], "1|0", "SVTYPE=DUP"),
+            record(*case["monoallelic"], "1|1"),
             record(*case["symbolic_hom_ref"], "0|0", "SVTYPE=INS"),
             record(*case["symbolic_with_star"], "2|0", "SVTYPE=INS"),
             record(*case["outside_regions"], "0|1"),
@@ -195,8 +199,15 @@ def _study(root: Path) -> tuple[Path, dict[str, object]]:
             call(deletion[0], deletion[1], deletion[2], "0/1", "0/0"),
             call(q_no_call[0], q_no_call[1], q_no_call[2], "./.", "0/0"),
             call(q_only[0], q_only[1], q_only[2], "0/0", "0/1"),
+            call(*case["monoallelic"], "1/1", "./.", filter_="MONOALLELIC"),
         ],
     )
+    # DeepVariant + GLnexus's run: the same call, under the label that accepts
+    # MONOALLELIC in this config.
+    deepvariant = study / "out" / "callers" / "deepvariant_glnexus"
+    deepvariant.mkdir(parents=True)
+    for name in ("raw.vcf.gz", "raw.vcf.gz.tbi"):
+        shutil.copy(study / "out" / "callers" / "freebayes" / name, deepvariant / name)
     rows = ["sample_id\tpopulation\tbam\tbam_index\ttruth_vcf\ttruth_vcf_index"]
     for sample in SAMPLES:
         for name in (f"{sample}.bam", f"{sample}.bam.bai"):
@@ -224,7 +235,8 @@ def _study(root: Path) -> tuple[Path, dict[str, object]]:
                     "expected_version": EXPECTED_VERSION,
                 },
                 "memory_gb": 1,
-            }
+            },
+            "accepted_filters": {"deepvariant_glnexus": ["MONOALLELIC"]},
         },
     }
     config = study / "config" / "pop.yaml"
@@ -272,6 +284,18 @@ def compared(tmp_path_factory: pytest.TempPathFactory):
     with result.table.open(encoding="utf-8", newline="") as handle:
         rows = list(csv.DictReader(handle, delimiter="\t"))
     return config, case, result, rows
+
+
+@pytest.fixture(scope="module")
+def compared_deepvariant(compared):
+    """The same call compared as deepvariant_glnexus's, which accepts MONOALLELIC."""
+    config = compared[0]
+    result = pop_happy.run_pop_happy_comparison(
+        config, caller="deepvariant_glnexus", container_name_prefix=CONTAINER_PREFIX
+    )
+    with result.table.open(encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle, delimiter="\t"))
+    return result, rows
 
 
 def _rows(rows, *, sample: str, side: str, pos: int) -> list[tuple[str, str]]:
@@ -541,4 +565,42 @@ def test_the_image_is_measured_and_no_container_is_left(compared) -> None:
     written = {path.name for path in (result.output_dir / "happy").iterdir()}
     for sample in SAMPLES:
         assert {f"{sample}{suffix}" for suffix in (".log", ".summary.csv", ".vcf.gz")} <= written
+    assert _containers_left() == []
+
+
+def test_a_right_call_on_a_monoallelic_record_is_found_when_its_caller_accepts_it(
+    compared_deepvariant,
+) -> None:
+    """The case that can fail: read as unfiltered, the MONOALLELIC deletion is
+    hap.py's TP for the truth record and for the call."""
+    result, rows = compared_deepvariant
+    pos = 7500
+
+    assert _rows(rows, sample="S1", side="truth", pos=pos) == [("TP", "gm")]
+    assert _rows(rows, sample="S1", side="query", pos=pos) == [("TP", "gm")]
+    manifest = json.loads(result.manifest.read_text(encoding="utf-8"))
+    assert manifest["pass_filters"] == "PASS,.,MONOALLELIC"
+    assert manifest["accepted_filters"] == ["MONOALLELIC"]
+
+
+def test_a_caller_without_the_list_still_leaves_the_monoallelic_record_out(compared) -> None:
+    """freebayes, given the same VCF with no accepted filter: the truth record is
+    missed and the call has no row."""
+    _, _, result, rows = compared
+    pos = 7500
+
+    assert _rows(rows, sample="S1", side="truth", pos=pos) == [("FN", ".")]
+    assert _rows(rows, sample="S1", side="query", pos=pos) == []
+    assert _rows(rows, sample="S2", side="query", pos=pos) == []
+    manifest = json.loads(result.manifest.read_text(encoding="utf-8"))
+    assert manifest["pass_filters"] == "PASS,."
+
+
+def test_a_missing_genotype_on_an_accepted_record_is_no_no_call_row(compared_deepvariant) -> None:
+    """S2's ./. on the accepted MONOALLELIC record gives no no-call row; S1's ./.
+    on records whose FILTER is PASS still does."""
+    _, rows = compared_deepvariant
+
+    assert _rows(rows, sample="S2", side="query", pos=7500) == []
+    assert sorted(int(row["pos"]) for row in rows if row["decision"] == "no_call") == [1200, 2100]
     assert _containers_left() == []

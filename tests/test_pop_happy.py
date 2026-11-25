@@ -319,6 +319,35 @@ def test_a_missing_genotype_of_the_call_gives_a_no_call_row() -> None:
     ]
 
 
+def test_a_record_kept_for_an_accepted_filter_gives_no_no_call_row() -> None:
+    """GLnexus writes ./. in a MONOALLELIC record for the samples whose genotype is
+    in the neighbouring records: not a no-call. A ./. in a record without a
+    filter still is one, and without the list a MONOALLELIC ./. is too."""
+    lines = _vcf(
+        ["P1_01"],
+        [
+            "chr1\t100\t.\tG\tT\t50\tPASS\t.\tGT\t./.",
+            "chr1\t200\t.\tGTT\tG\t50\tMONOALLELIC\t.\tGT\t./.",
+            "chr1\t300\t.\tG\tT\t50\t.\t.\tGT\t./.",
+            "chr1\t400\t.\tGTT\tG\t50\tMONOALLELIC;LowQual\t.\tGT\t./.",
+        ],
+    ).splitlines()
+
+    accepted = no_call_records(
+        lines,
+        caller="deepvariant_glnexus",
+        sample_id="P1_01",
+        source="x",
+        accepted_filters=("MONOALLELIC",),
+    )
+    not_accepted = no_call_records(
+        lines, caller="deepvariant_glnexus", sample_id="P1_01", source="x"
+    )
+
+    assert [record.pos for record in accepted] == [100, 300]
+    assert [record.pos for record in not_accepted] == [100, 200, 300, 400]
+
+
 def test_the_no_call_rows_read_a_call_of_the_sample_alone() -> None:
     lines = _vcf(["P1_01", "P1_02"], ["chr1\t100\t.\tG\tT\t50\tPASS\t.\tGT\t./.\t0/1"])
 
@@ -861,6 +890,75 @@ def test_the_split_call_holds_the_sample_alone_and_its_passing_records(
         ("600", "0/0"),
         ("1200", "./."),
     ]
+
+
+def _accepting(config: Path, accepted: dict[str, list[str]]) -> Path:
+    raw = yaml.safe_load(config.read_text(encoding="utf-8"))
+    raw["comparison"]["accepted_filters"] = accepted
+    config.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    return config
+
+
+def _split_calls(fake: FakeHappy, monkeypatch, config) -> dict[str, list[tuple[str, str]]]:
+    seen: dict[str, list[tuple[str, str]]] = {}
+
+    def run_happy(command: list[str], log: Path, *, sample_id: str) -> None:
+        query = command[command.index("-f") - 1]
+        result = subprocess.run(
+            ["bcftools", "view", "-H", str(config.project_root / query)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        seen[sample_id] = [
+            (fields[1], fields[9])
+            for fields in (line.split("\t") for line in result.stdout.splitlines())
+        ]
+        FakeHappy.run_happy(fake, command, log, sample_id=sample_id)
+
+    monkeypatch.setattr(pop_happy, "_run_happy", run_happy)
+    return seen
+
+
+@needs_bcftools
+def test_the_caller_s_accepted_filter_reaches_hap_py_without_a_no_call_row(
+    tmp_path, monkeypatch
+) -> None:
+    """freebayes accepts LowQual here: its 1300 record, ./. for P1_01, is in the
+    call hap.py is given, gives no no-call row, and the manifest names the filter.
+    The ./. of 1200, FILTER '.', is still a no-call row."""
+    fake = FakeHappy(monkeypatch, ANNOTATED)
+    config = load_population_config(_accepting(_study(tmp_path), {"freebayes": ["LowQual"]}))
+    seen = _split_calls(fake, monkeypatch, config)
+
+    result = pop_happy.run_pop_happy_comparison(config, caller="freebayes")
+
+    assert seen["P1_01"] == [("304", "0/1"), ("600", "0/0"), ("1200", "./."), ("1300", "./.")]
+    rows = _table(result.table)
+    assert [(r["sample_id"], r["pos"]) for r in rows if r["decision"] == "no_call"] == [
+        ("P1_01", "1200")
+    ]
+    manifest = json.loads(result.manifest.read_text(encoding="utf-8"))
+    assert manifest["pass_filters"] == "PASS,.,LowQual"
+    assert manifest["accepted_filters"] == ["LowQual"]
+    split = manifest["samples"]["P1_01"]["split_commands"][0]
+    assert split[split.index("-f") + 1] == "PASS,.,LowQual"
+
+
+@needs_bcftools
+def test_another_caller_s_accepted_filter_does_not_apply(tmp_path, monkeypatch) -> None:
+    fake = FakeHappy(monkeypatch, ANNOTATED)
+    config = load_population_config(
+        _accepting(_study(tmp_path), {"deepvariant_glnexus": ["LowQual"]})
+    )
+    seen = _split_calls(fake, monkeypatch, config)
+
+    result = pop_happy.run_pop_happy_comparison(config, caller="freebayes")
+
+    assert seen["P1_01"] == [("304", "0/1"), ("600", "0/0"), ("1200", "./.")]
+    manifest = json.loads(result.manifest.read_text(encoding="utf-8"))
+    assert manifest["pass_filters"] == "PASS,."
+    assert manifest["accepted_filters"] == []
 
 
 @needs_bcftools

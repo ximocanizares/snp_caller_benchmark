@@ -20,6 +20,7 @@ from snp_pipeline.pop_caller_provenance import (
     stage_container,
 )
 from snp_pipeline.population import (
+    accepted_filters,
     configured_outputs_root,
     caller_execution_lock,
     caller_run_directory,
@@ -231,6 +232,7 @@ def _run_join_per_sample_population(
         raw_vcf=final_vcf,
         dry_run=dry_run,
         force=force or not final_stage_reused,
+        accepted_filters=accepted_filters(config.raw, caller_key),
     )
     if not dry_run:
         validate_pop_multisample_vcf_output(config, normalization.output_vcf)

@@ -59,6 +59,51 @@ directory of its own.
 The population stages take their paths from the run config, not from the
 machine configuration.
 
+### Accepted FILTER values
+
+Every reading of a caller's call keeps only records whose FILTER is `PASS` or
+`.`: the canonical normalization the comparisons read, the hap.py comparison
+and the SSR length genotypes. `comparison.accepted_filters` names, per
+canonical caller label, other FILTER values whose records those readings keep
+as well. It is optional and empty by default:
+
+```yaml
+comparison:
+  accepted_filters:
+    deepvariant_glnexus: [MONOALLELIC]
+```
+
+It is meant for a filter that says how a record is written, not how good the
+call is. GLnexus, which merges DeepVariant's per-sample calls, writes one ALT of
+a region whose overlapping alleles it could not merge into non-overlapping
+multiallelic records as a record of its own with FILTER `MONOALLELIC`; the
+call in it can be right (the same deletion another caller calls `PASS`). In
+such a record the samples whose genotype GLnexus wrote in the neighbouring
+records are `./.`, which are not calls those samples left out: the hap.py
+comparison gives the record to hap.py but writes no no-call row for it, and the
+SSR length genotypes leave such a `./.` out rather than read the locus as a
+no-call (below). A `./.` in a record whose FILTER is `PASS` or `.` is a
+no-call as before.
+
+Each key must be a canonical caller label (`freebayes`, `gatk_<...>`,
+`deepvariant_glnexus`, `join_per_sample`) and each value a list of distinct
+FILTER IDs -- letters, digits and `_ . + -`, without spaces, commas or
+semicolons -- other than `PASS` and `.`, which are always kept. Any other value
+is refused when the config is loaded (`IBS_ACCEPTED_FILTERS_INVALID`). The
+truth is always read with `PASS` and `.` alone. A record is kept, as bcftools'
+`view -f` keeps it, when any of its FILTER IDs is accepted; the SSR length
+genotypes require its whole FILTER to be one accepted value. Where it is read:
+
+| Reading | Recorded in |
+| --- | --- |
+| the canonical normalization of a caller run (each runner, and `renormalize_pop_caller_run.py`) | the run manifest's `normalization` block: `filter` (`PASS,.,MONOALLELIC`) and `accepted_filters` |
+| the hap.py comparison | `happy_manifest.json`: `pass_filters` and `accepted_filters` |
+| the SSR length genotypes | `ssr_manifest.json`: `accepted_filters`, per caller |
+
+The normalization's reuse fingerprint includes the filter, so a change to the
+list normalizes the run again. The comparison summary reports an accepted
+record's alleles under `filter_category` `FILTERED`.
+
 ### The sample table
 
 `inputs.sample_table` names a tab-separated file with a header row and one row
@@ -294,9 +339,10 @@ table (`IBS_HAPPY_SAMPLE_MISSING_FROM_CALL`), and a truth that is not one
 sample column named as the sample (`IBS_HAPPY_TRUTH_SAMPLE_MISMATCH`).
 
 For each sample of the table, at most `runtime.max_total_threads` at a time:
-the call reduced to the sample and to FILTER `PASS` or `.` (`bcftools view -f
-PASS,. -s <sample>`, the filter rule of the normalization; hap.py refuses a VCF
-of several samples), in a working directory removed when the stage ends (calls
+the call reduced to the sample and to FILTER `PASS`, `.` or one of the caller's
+[accepted FILTER values](#accepted-filter-values) (`bcftools view -f
+PASS,.[,<accepted>] -s <sample>`, the filter rule of the normalization; hap.py
+refuses a VCF of several samples), in a working directory removed when the stage ends (calls
 and truths in subdirectories of their own); and
 the truth hap.py is given, in the same directory: the sample's `truth_vcf`
 without the records in which the sample carries a symbolic allele, of any type
@@ -337,7 +383,7 @@ It writes, in the output directory:
 
 | File | What it holds |
 | --- | --- |
-| `happy_records.tsv` (`pop-happy-records-v1`) and its `.metadata.json` | one row per record of each side of hap.py's annotated VCF (a line with both a `TRUTH` and a `QUERY` gives two rows), then one per call record whose genotype for the sample is missing (`./.`, `.`), which hap.py leaves out: `schema_version`, `caller`, `sample_id`, `side` (`truth` or `query`), `chrom`, `pos`, `ref`, `alt` and `genotype` as hap.py wrote the line (`alt` holds every allele of the line, the other side's included, and `genotype` indexes it; a no-call row has the call's own `REF` and `ALT`), `decision` (hap.py's `BD`: `TP`, `FN`, `FP`, `N`, `UNK`; `no_call` for a missing genotype), `match` (`BK`: `gm`, `am`, `lm`), `superlocus` (`BS`) and `variant_type` (`BVT`), `.` where hap.py gives none |
+| `happy_records.tsv` (`pop-happy-records-v1`) and its `.metadata.json` | one row per record of each side of hap.py's annotated VCF (a line with both a `TRUTH` and a `QUERY` gives two rows), then one per call record whose genotype for the sample is missing (`./.`, `.`), which hap.py leaves out, unless the record was kept for an accepted FILTER value (its `./.` are not no-calls): `schema_version`, `caller`, `sample_id`, `side` (`truth` or `query`), `chrom`, `pos`, `ref`, `alt` and `genotype` as hap.py wrote the line (`alt` holds every allele of the line, the other side's included, and `genotype` indexes it; a no-call row has the call's own `REF` and `ALT`), `decision` (hap.py's `BD`: `TP`, `FN`, `FP`, `N`, `UNK`; `no_call` for a missing genotype), `match` (`BK`: `gm`, `am`, `lm`), `superlocus` (`BS`) and `variant_type` (`BVT`), `.` where hap.py gives none |
 | `happy_manifest.json` (`pop-happy-manifest-v2`) | the image (pinned and measured digest, image ID, RTG Tools version), every command (per sample `happy_command`, `null` for a sample with nothing for vcfeval, and `happy_not_run`, `null` or the `reason` `nothing_for_vcfeval` with its `explanation`), the SHA-256 of the call, the reference, the regions and each `truth_vcf`, and per sample how many truth records were left out for carrying a symbolic allele (`truth_records_dropped`, by allele), how many carried records hap.py need not evaluate (`truth_records_not_required`, by reason: `allele_longer_than_1000_bases`, `contig_not_in_regions`) and the rows by side and decision |
 | `happy/` | hap.py's annotated VCF, its index, `summary.csv` and other files, and its log, per sample hap.py ran on |
 
@@ -494,8 +540,10 @@ Each `--caller` is a finished run under `<outputs.root>/callers/<caller>/`
 whose `run_manifest.json` is not a dry run. Its `raw.vcf.gz` (the manifest's
 `outputs.raw_vcf`) is read, not its normalized VCF: splitting a multiallelic
 record loses which haplotype each allele is on, and the rule reads alleles
-against the reference itself. Records whose FILTER is not `PASS` or `.`
-contribute nothing, as in the normalization the comparisons read; a lone `.`
+against the reference itself. Records whose FILTER is not `PASS`, `.` or one of
+the caller's [accepted FILTER values](#accepted-filter-values) contribute
+nothing, as in the normalization the comparisons read, and a missing genotype
+in a record kept for an accepted value is left out, not read as a no-call; a lone `.`
 genotype is a missing one. The truth is each sample's `truth_vcf`. A VCF's
 samples are paired by its header, in whatever order, and phased records by
 their `PS`. A record near a locus whose REF is not the reference's bases stops

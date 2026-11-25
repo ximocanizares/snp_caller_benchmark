@@ -344,6 +344,8 @@ class CanonicalVcfNormalizationResult:
     staged_vcf: Path | None = None
     staged_index: Path | None = None
     staged_fingerprint: Path | None = None
+    # The FILTER values kept besides PASS and . (comparison.accepted_filters).
+    accepted_filters: tuple[str, ...] = ()
 
     def to_metadata(self, *, project_root: Path) -> dict[str, Any]:
         return {
@@ -356,7 +358,8 @@ class CanonicalVcfNormalizationResult:
             "skipped": self.skipped,
             "dry_run": self.dry_run,
             "restricted_to_regions": True,
-            "filter": "PASS,.",
+            "filter": filter_expression(self.accepted_filters),
+            "accepted_filters": list(self.accepted_filters),
             "split_multiallelics": True,
             "left_aligned": True,
             "atomized": True,
@@ -548,6 +551,97 @@ def configured_outputs_root(raw: Mapping[str, Any]) -> Path:
     return Path(root)
 
 
+# The FILTER values every reading of a call keeps: passed, or not filtered.
+ALWAYS_ACCEPTED_FILTERS = ("PASS", ".")
+# A FILTER ID as the VCF header declares one, and as bcftools' comma-separated
+# `-f` list can carry it: no whitespace, semicolon or comma.
+FILTER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.+\-]*$")
+
+
+def _accepted_filters_error(message: str, field: str, value: object) -> InputValidationError:
+    return InputValidationError(
+        message,
+        code="IBS_ACCEPTED_FILTERS_INVALID",
+        context={"field": field, "value": value},
+    )
+
+
+def configured_accepted_filters(raw: Mapping[str, Any]) -> dict[str, tuple[str, ...]]:
+    """``comparison.accepted_filters``: per canonical caller label, the FILTER values
+    besides ``PASS`` and ``.`` whose records every reading of that caller's call keeps.
+
+    Optional and empty by default: a caller not named keeps only ``PASS`` and
+    ``.``. Meant for a filter that marks how a record is written rather than its
+    quality -- GLnexus's ``MONOALLELIC`` for ``deepvariant_glnexus`` -- and read
+    by the canonical normalization of a caller run, its renormalization, the
+    hap.py comparison and the SSR length genotypes. Each key must be a canonical
+    caller label and each value a list of distinct FILTER IDs, neither ``PASS``
+    nor ``.`` (always kept).
+    """
+    comparison = raw.get("comparison")
+    if comparison is None:
+        return {}
+    if not isinstance(comparison, Mapping):
+        raise _accepted_filters_error("comparison must be a mapping.", "comparison", comparison)
+    block = comparison.get("accepted_filters")
+    if block is None:
+        return {}
+    field = "comparison.accepted_filters"
+    if not isinstance(block, Mapping):
+        raise _accepted_filters_error(
+            f"{field} must map caller labels to lists of FILTER IDs, not {block!r}.",
+            field,
+            block,
+        )
+    accepted: dict[str, tuple[str, ...]] = {}
+    for caller, filters in block.items():
+        caller_field = f"{field}.{caller}"
+        if caller not in CANONICAL_POP_CALLERS:
+            raise _accepted_filters_error(
+                f"{field} names {caller!r}, which is not a canonical caller label "
+                f"({', '.join(CANONICAL_POP_CALLERS)}).",
+                caller_field,
+                caller,
+            )
+        if not isinstance(filters, list):
+            raise _accepted_filters_error(
+                f"{caller_field} must be a list of FILTER IDs, not {filters!r}.",
+                caller_field,
+                filters,
+            )
+        for name in filters:
+            if not isinstance(name, str) or not FILTER_ID_PATTERN.fullmatch(name):
+                raise _accepted_filters_error(
+                    f"{caller_field} holds {name!r}, which is not a FILTER ID (letters, digits "
+                    "and _ . + -, without spaces, commas or semicolons).",
+                    caller_field,
+                    name,
+                )
+            if name in ALWAYS_ACCEPTED_FILTERS:
+                raise _accepted_filters_error(
+                    f"{caller_field} holds {name!r}, which is always accepted; list only the "
+                    "other FILTER values to keep.",
+                    caller_field,
+                    name,
+                )
+        if len(set(filters)) != len(filters):
+            raise _accepted_filters_error(
+                f"{caller_field} lists a FILTER ID twice: {filters!r}.", caller_field, filters
+            )
+        accepted[str(caller)] = tuple(filters)
+    return accepted
+
+
+def accepted_filters(raw: Mapping[str, Any], caller: str) -> tuple[str, ...]:
+    """The FILTER values besides ``PASS`` and ``.`` kept for ``caller`` (empty if none)."""
+    return configured_accepted_filters(raw).get(caller, ())
+
+
+def filter_expression(accepted: Iterable[str] = ()) -> str:
+    """bcftools' ``-f`` list: ``PASS``, ``.`` and the accepted FILTER values."""
+    return ",".join((*ALWAYS_ACCEPTED_FILTERS, *accepted))
+
+
 HAPPY_IMAGE_KEYS = ("repository", "tag", "digest", "expected_version")
 HAPPY_DIGEST_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
 DEFAULT_HAPPY_MEMORY_GB = 1
@@ -703,6 +797,7 @@ def load_population_config(
         )
         sample_table = _resolve_project_path(root, _required_str(raw, ("inputs", "sample_table")))
         configured_outputs_root(raw)
+        configured_accepted_filters(raw)
     except KeyError as exc:
         raise InputValidationError(
             f"IBS population config is missing required field: {'.'.join(exc.args[0])}",
@@ -1016,6 +1111,7 @@ def write_canonical_normalized_vcf(
     dry_run: bool = False,
     force: bool = False,
     staging_dir: Path | None = None,
+    accepted_filters: tuple[str, ...] = (),
 ) -> CanonicalVcfNormalizationResult:
     """Write the project-canonical normalized VCF for IBS caller outputs.
 
@@ -1026,7 +1122,9 @@ def write_canonical_normalized_vcf(
     writes is ready. It always runs, so it needs ``force``.
 
     The canonical representation is restricted to the configured BED, keeps
-    PASS/unfiltered records, decomposes complex variants into single-base
+    PASS/unfiltered records and those whose FILTER is one of
+    ``accepted_filters`` (the caller's ``comparison.accepted_filters``; none for
+    a truth), decomposes complex variants into single-base
     atoms, splits multiallelic records, left-aligns alleles against the
     configured reference, and writes a bgzipped VCF plus TBI index.
 
@@ -1057,6 +1155,7 @@ def write_canonical_normalized_vcf(
             _runtime_path(config.project_root, normalized_vcf), prefix="normalization"
         ),
         bcftools=bcftools,
+        accepted_filters=accepted_filters,
     )
     if dry_run:
         _write_placeholder(normalized_vcf)
@@ -1068,6 +1167,7 @@ def write_canonical_normalized_vcf(
             runtime_seconds=0.0,
             commands=commands,
             dry_run=True,
+            accepted_filters=accepted_filters,
         )
 
     if staging_dir is not None and not force:
@@ -1086,7 +1186,7 @@ def write_canonical_normalized_vcf(
         ),
         parameters={
             "artifact": "canonical_normalized_vcf",
-            "filter": "PASS,.",
+            "filter": filter_expression(accepted_filters),
             "split_multiallelics": True,
             "left_aligned": True,
             "atomized": True,
@@ -1114,6 +1214,7 @@ def write_canonical_normalized_vcf(
             runtime_seconds=reusable.runtime_seconds,
             commands=commands,
             skipped=True,
+            accepted_filters=accepted_filters,
         )
 
     if not raw_path.exists():
@@ -1151,6 +1252,7 @@ def write_canonical_normalized_vcf(
                 index_target=temp_vcf,
             ),
             bcftools=bcftools,
+            accepted_filters=accepted_filters,
         )
         jobs = _normalization_jobs(config)
         for command in executed_commands:
@@ -1178,6 +1280,7 @@ def write_canonical_normalized_vcf(
         staged_vcf=destination_vcf if staged else None,
         staged_index=destination_index if staged else None,
         staged_fingerprint=destination_fingerprint if staged else None,
+        accepted_filters=accepted_filters,
     )
 
 
@@ -3023,6 +3126,7 @@ def _normalization_pass_commands(
     bcftools: str,
     output_type: str,
     index_flags: tuple[str, ...],
+    accepted_filters: tuple[str, ...] = (),
 ) -> tuple[tuple[str, ...], ...]:
     """The IBS canonical normalization, written once: restrict, realign, atomize, split, index.
 
@@ -3050,7 +3154,7 @@ def _normalization_pass_commands(
             "-R",
             str(config.regions_bed),
             "-f",
-            "PASS,.",
+            filter_expression(accepted_filters),
             "-Ou",
             "-o",
             str(workspace.filtered_bcf),
@@ -3100,6 +3204,7 @@ def _normalization_commands(
     raw_vcf: Path,
     workspace: _NormalizationWorkspace,
     bcftools: str,
+    accepted_filters: tuple[str, ...] = (),
 ) -> tuple[tuple[str, ...], ...]:
     return _normalization_pass_commands(
         config=config,
@@ -3108,6 +3213,7 @@ def _normalization_commands(
         bcftools=bcftools,
         output_type="-Oz",
         index_flags=("--force", "--tbi"),
+        accepted_filters=accepted_filters,
     )
 
 

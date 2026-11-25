@@ -649,3 +649,28 @@ def test_a_memory_not_measured_is_a_blank_cell(tmp_path: Path) -> None:
     cells = dict(zip(header.split("\t"), row.split("\t")))
     assert cells["peak_rss_mb"] == ""
     assert cells["mean_cpu_percent"] == ""
+
+
+def test_join_per_sample_normalizes_with_its_own_accepted_filters(tmp_path: Path) -> None:
+    config_path = _write_population_config(tmp_path)
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8")
+        + "comparison:\n  accepted_filters:\n    join_per_sample: [LowQual]\n"
+        "    deepvariant_glnexus: [MONOALLELIC]\n",
+        encoding="utf-8",
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+    output_dir = tmp_path / "results" / "callers" / "join_per_sample"
+
+    run_join_per_sample_population(
+        config,
+        caller_key="join_per_sample",
+        output_dir=output_dir,
+        dry_run=True,
+        validate_inputs=False,
+    )
+
+    normalization = json.loads((output_dir / "run_manifest.json").read_text(encoding="utf-8"))[
+        "normalization"
+    ]
+    assert normalization["filter"] == "PASS,.,LowQual"

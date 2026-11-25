@@ -25,9 +25,11 @@ Each caller's ``raw.vcf.gz``, the multisample VCF its run manifest names
 (``outputs.raw_vcf``), not its normalized one: the normalization splits a
 multiallelic record into records whose haplotypes can no longer be told apart,
 and the rule reads every allele from the reference itself. Records whose
-FILTER is not ``PASS`` or ``.`` contribute nothing, as in the normalization the
-population comparison reads. A genotype written as a lone ``.`` is a missing
-diploid genotype. Each sample's truth is the sample table's ``truth_vcf``.
+FILTER is not ``PASS``, ``.`` or one of the caller's
+``comparison.accepted_filters`` contribute nothing, as in the normalization the
+population comparison reads; a missing genotype in a record kept for an
+accepted FILTER is not a no-call either, and is left out. A genotype written as
+a lone ``.`` is a missing diploid genotype. Each sample's truth is the sample table's ``truth_vcf``.
 Samples are paired with a VCF's columns by its header, whatever their order,
 and phased records by their ``PS``. Every record near a locus must have the
 reference's bases as REF (else ``SSR_RECORD_REF_MISMATCH``), and one record
@@ -78,7 +80,9 @@ from typing import Any
 from snp_pipeline.errors import ComparisonError, InputValidationError
 from snp_pipeline.hipstr_loci import parse_bed_intervals, parse_hipstr_regions
 from snp_pipeline.population import (
+    ALWAYS_ACCEPTED_FILTERS,
     PopulationConfig,
+    accepted_filters,
     configured_outputs_root,
     load_population_config,
 )
@@ -112,7 +116,7 @@ HIPSTR_ENGINE = "hipstr"
 HIPSTR_REGIONS_NAME = "hipstr_regions.tsv"
 NOT_A_HIPSTR_REGION = "not_a_hipstr_region"
 DUPLICATE_RECORDS = "duplicate_records"
-PASS_FILTERS = frozenset({"PASS", "."})
+PASS_FILTERS = frozenset(ALWAYS_ACCEPTED_FILTERS)
 LOCI_COLUMNS = ("locus_id", "chrom", "start", "end", "motif", "period")
 COLUMNS = (
     "schema_version",
@@ -390,8 +394,15 @@ def small_variant_genotypes(
     *,
     placer: EventPlacer,
     label: str,
+    pass_filters: frozenset[str] = PASS_FILTERS,
 ) -> dict[str, LengthGenotype]:
     """Each locus's length genotype from one sample's records (``LENGTH_GENOTYPE_RULE``).
+
+    A record counts when its FILTER is one of ``pass_filters``: ``PASS`` and
+    ``.``, and for a caller the FILTER values it accepts. A record kept for an
+    accepted FILTER whose genotype is missing is left out altogether: its
+    ``./.`` is not a no-call (GLnexus writes ``./.`` in a ``MONOALLELIC``
+    record for the samples whose genotype is in the neighbouring records).
 
     Every record near a locus must have REF equal to the reference's bases
     there: its alleles are read as events against the reference, and a REF
@@ -400,6 +411,12 @@ def small_variant_genotypes(
     -- would add their length twice: the locus is ambiguous, with reason
     ``duplicate_records``.
     """
+    accepted = pass_filters - PASS_FILTERS
+    records = [
+        record
+        for record in records
+        if not (record.filter_value in accepted and all(index is None for index in record.alleles))
+    ]
     checked: set[tuple[str, int, str]] = set()
     genotypes: dict[str, LengthGenotype] = {}
     try:
@@ -430,7 +447,7 @@ def small_variant_genotypes(
                 )
                 continue
             genotypes[locus.locus_id] = small_variant_length_genotype(
-                locus, near, pass_filters=PASS_FILTERS, placer=placer
+                locus, near, pass_filters=pass_filters, placer=placer
             )
     except ComparisonError as error:
         raise ComparisonError(
@@ -657,6 +674,7 @@ def build_pop_ssr_genotypes(
         }
 
     called: dict[str, dict[str, dict[str, LengthGenotype]]] = {}
+    accepted: dict[str, list[str]] = {}
     runs: list[CallerRun] = []
     for caller in callers:
         run = resolve_caller_run(config, caller)
@@ -692,12 +710,15 @@ def build_pop_ssr_genotypes(
             }
         else:
             by_sample = parse_cohort_records(lines, samples=samples, source=str(run.raw_vcf))
+            extra = accepted_filters(config.raw, caller)
+            accepted[caller] = list(extra)
             called[caller] = {
                 sample: small_variant_genotypes(
                     by_sample[sample],
                     loci,
                     placer=placer,
                     label=f"{caller} {sample} ({run.raw_vcf})",
+                    pass_filters=PASS_FILTERS | frozenset(extra),
                 )
                 for sample in samples
             }
@@ -741,6 +762,9 @@ def build_pop_ssr_genotypes(
             f"region; a locus with none is a no-call, {NOT_A_HIPSTR_REGION}"
         ),
         "pass_filters": sorted(PASS_FILTERS),
+        # Per small-variant caller, the FILTER values kept besides pass_filters
+        # (comparison.accepted_filters); the truth keeps pass_filters alone.
+        "accepted_filters": accepted,
         "vcf_read": "each caller's raw.vcf.gz (outputs.raw_vcf), each sample's truth_vcf",
         "samples": samples,
         "callers": list(callers),

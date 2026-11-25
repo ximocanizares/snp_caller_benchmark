@@ -15,10 +15,11 @@ of the truth rows, the table -- then the stage that launches hap.py
 Per sample
 ----------
 
-* The call: ``bcftools view -f PASS,. -s <sample>`` of the caller's VCF (the
-  filter rule of the canonical normalization) with the host's bcftools, into a
-  working directory removed when the stage ends. hap.py refuses a VCF of
-  several samples. A sample of the table missing from the call is an error.
+* The call: ``bcftools view -f PASS,.[,<accepted>] -s <sample>`` of the
+  caller's VCF (the filter rule of the canonical normalization: ``PASS``, ``.``
+  and the caller's ``comparison.accepted_filters``, if any) with the host's
+  bcftools, into a working directory removed when the stage ends. hap.py refuses
+  a VCF of several samples. A sample of the table missing from the call is an error.
 * The truth: the sample table's ``truth_vcf``, which must hold one sample
   column, named as the sample, copied into the working directory without the
   records whose sample carries a symbolic allele (``drop_carried_symbolic``):
@@ -52,7 +53,9 @@ The table
 side of hap.py's annotated VCF, a line with both a ``TRUTH`` and a ``QUERY``
 giving two rows, then one row per call record whose genotype for the sample is
 missing (``./.``, ``.``), which hap.py leaves out, with ``decision`` ``no_call``
-and the call's own ``REF`` and ``ALT``. Columns: ``schema_version``,
+and the call's own ``REF`` and ``ALT`` -- except a record kept for one of the
+caller's ``comparison.accepted_filters``, which hap.py is given but which gives
+no no-call row (``no_call_records``). Columns: ``schema_version``,
 ``caller``, ``sample_id``, ``side`` (``truth`` or ``query``), ``chrom``,
 ``pos``, ``ref``, ``alt`` and ``genotype`` as hap.py wrote the line (``alt``
 holds every allele of the line, the other side's included; ``genotype``
@@ -111,7 +114,9 @@ from snp_pipeline.hipstr import engine_unavailable, inspect_image
 from snp_pipeline.population import (
     HappyComparisonSettings,
     PopulationConfig,
+    accepted_filters,
     configured_outputs_root,
+    filter_expression,
     happy_comparison_settings,
     load_population_config,
     validate_canonical_pop_caller_label,
@@ -156,7 +161,6 @@ TOO_LONG = "allele_longer_than_1000_bases"
 OTHER_CONTIG = "contig_not_in_regions"
 MISSING = "."
 STAR_ALLELE = "*"
-PASS_FILTERS = "PASS,."
 # Why the stage leaves a sample out of hap.py (``nothing_for_vcfeval``).
 NOTHING_FOR_VCFEVAL = "nothing_for_vcfeval"
 NOTHING_FOR_VCFEVAL_WHY = (
@@ -374,13 +378,27 @@ def parse_happy_vcf(
 
 
 def no_call_records(
-    lines: Iterable[str], *, caller: str, sample_id: str, source: str
+    lines: Iterable[str],
+    *,
+    caller: str,
+    sample_id: str,
+    source: str,
+    accepted_filters: Iterable[str] = (),
 ) -> list[HappyRecord]:
     """A row for each record of the sample's call whose genotype is missing.
 
     ``lines`` is the call already reduced to the sample and to FILTER
-    ``PASS`` or ``.``; hap.py leaves these records out of its output.
+    ``PASS``, ``.`` or one the caller accepts; hap.py leaves these records out
+    of its output.
+
+    A record whose FILTER names one of ``accepted_filters`` gives no row: such
+    a filter marks how a record is written, and its missing genotypes are not
+    calls the sample left out. GLnexus writes one ALT of a region it could not
+    merge into non-overlapping records as a ``MONOALLELIC`` record, and the
+    samples whose genotype it writes in the neighbouring records are ``./.``
+    there. hap.py is still given the record.
     """
+    accepted = frozenset(accepted_filters)
     lines = list(lines)
     samples = vcf_sample_columns(lines, source=source)
     if samples != [sample_id]:
@@ -399,6 +417,8 @@ def no_call_records(
             )
         genotype = _sample_value(fields, 9, "GT")
         if not is_missing_genotype(genotype):
+            continue
+        if accepted.intersection(fields[6].split(";")):
             continue
         records.append(
             HappyRecord(
@@ -884,14 +904,16 @@ def _ensure_sdf(
         shutil.rmtree(staging, ignore_errors=True)
 
 
-def _split_call(bcftools: str, caller_vcf: Path, sample_id: str, output: Path) -> list[list[str]]:
+def _split_call(
+    bcftools: str, caller_vcf: Path, sample_id: str, output: Path, *, filters: str
+) -> list[list[str]]:
     commands = [
         [
             bcftools,
             "view",
             "--no-version",
             "-f",
-            PASS_FILTERS,
+            filters,
             "-s",
             sample_id,
             "-Oz",
@@ -1007,6 +1029,8 @@ def run_pop_happy_comparison(
     """
     label = validate_canonical_pop_caller_label(caller)
     settings = happy_comparison_settings(config.raw)
+    accepted = accepted_filters(config.raw, label)
+    filters = filter_expression(accepted)
     root = configured_outputs_root(config.raw)
     project_root = config.project_root
     call = _runtime(
@@ -1081,7 +1105,7 @@ def run_pop_happy_comparison(
         splits: dict[str, Path] = {}
         for sample in config.samples:
             split = work / CALLS_DIRECTORY / f"{sample.sample_id}.vcf.gz"
-            split_commands = _split_call(bcftools, call, sample.sample_id, split)
+            split_commands = _split_call(bcftools, call, sample.sample_id, split, filters=filters)
             splits[sample.sample_id] = split
             truth = work / TRUTHS_DIRECTORY / f"{sample.sample_id}.vcf.gz"
             truth_commands = _write_truth_copy(
@@ -1188,6 +1212,7 @@ def run_pop_happy_comparison(
                 caller=label,
                 sample_id=sample.sample_id,
                 source=str(splits[sample.sample_id]),
+                accepted_filters=accepted,
             )
             sample_records = decided + no_calls
             per_sample[sample.sample_id]["counts"] = decision_counts(sample_records)
@@ -1230,7 +1255,8 @@ def run_pop_happy_comparison(
                 },
                 "memory_gb": settings.memory_gb,
                 "parallel_containers": jobs,
-                "pass_filters": PASS_FILTERS,
+                "pass_filters": filters,
+                "accepted_filters": list(accepted),
                 "caller_vcf": {"path": str(call), "sha256": _sha256(call)},
                 "reference_fasta": {
                     "path": str(config.reference_fasta),

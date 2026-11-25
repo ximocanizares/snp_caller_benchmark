@@ -386,3 +386,32 @@ def _write_population_config(
         encoding="utf-8",
     )
     return config
+
+
+def test_gatk_normalizes_with_the_accepted_filters_of_its_own_label(tmp_path: Path) -> None:
+    """GATK's label is computed from its block; the list of that label applies,
+    and another caller's list does not."""
+    config_path = _write_population_config(
+        tmp_path,
+        runtime_block=(
+            "runtime:\n"
+            "  threads_per_job: 1\n"
+            "  max_total_threads: 2\n"
+            "  memory_per_job_gb: 4\n"
+            "  max_memory_gb: 8\n"
+            "comparison:\n"
+            "  accepted_filters:\n"
+            "    gatk_combinegvcfs_by_chrom: [LowQual]\n"
+            "    deepvariant_glnexus: [MONOALLELIC]\n"
+        ),
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+    output_dir = tmp_path / "results" / "callers" / "gatk_combinegvcfs_by_chrom"
+
+    run_gatk_population(config, output_dir=output_dir, dry_run=True, validate_inputs=False)
+
+    normalization = json.loads((output_dir / "run_manifest.json").read_text(encoding="utf-8"))[
+        "normalization"
+    ]
+    assert normalization["filter"] == "PASS,.,LowQual"
+    assert normalization["accepted_filters"] == ["LowQual"]

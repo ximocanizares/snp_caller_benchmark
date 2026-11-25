@@ -22,6 +22,7 @@ from snp_pipeline.pop_caller_provenance import (
 )
 from snp_pipeline.pop_freebayes import FreeBayesPartition, build_chromosome_partitions
 from snp_pipeline.population import (
+    accepted_filters,
     require_bgzf_eof_block,
     configured_outputs_root,
     caller_execution_lock,
@@ -290,6 +291,7 @@ def _run_deepvariant_glnexus_population(
         raw_vcf=final_vcf,
         dry_run=dry_run,
         force=not dry_run,
+        accepted_filters=accepted_filters(config.raw, "deepvariant_glnexus"),
     )
     if not dry_run:
         validate_pop_multisample_vcf_output(config, normalization.output_vcf)

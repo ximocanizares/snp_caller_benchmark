@@ -492,3 +492,82 @@ def test_the_manifest_records_the_digest_of_every_input(tmp_path: Path) -> None:
         ("loci", loci),
     ):
         assert inputs[key]["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest(), key
+
+
+# -- comparison.accepted_filters ------------------------------------------------------------
+
+
+def _accepting(config, accepted: str):
+    config.config_path.write_text(
+        config.config_path.read_text(encoding="utf-8")
+        + "comparison:\n  accepted_filters:\n"
+        + accepted,
+        encoding="utf-8",
+    )
+    return load_population_config(config.config_path, project_root=config.project_root)
+
+
+# GLnexus's way: S1's +2,+2 at L_AC alone on a MONOALLELIC record, S2 ./. there
+# (its genotype written elsewhere; here, the reference).
+MONOALLELIC_AC = f"chr1\t{AC_START}\t.\t{AC_REF}\tG{'AC' * 7}\t.\tMONOALLELIC\t.\tGT\t1/1\t./."
+
+
+def test_a_monoallelic_record_over_a_microsatellite_counts_for_the_caller_that_accepts_it(
+    tmp_path: Path,
+) -> None:
+    """deepvariant_glnexus accepts MONOALLELIC: S1's +2,+2 at L_AC is called and
+    exact, and S2's ./. on that record is not a no-call (the reference, as its
+    truth). freebayes, given the same VCF without the list, still leaves the
+    record out (S1 reads as the reference) and its ./. still makes S2 a no-call."""
+    config, loci = _study(tmp_path)
+    config = _accepting(config, "    deepvariant_glnexus: [MONOALLELIC]\n")
+    for label in ("deepvariant_glnexus", "freebayes"):
+        _caller(tmp_path, label, [COHORT_TRUTH[0], MONOALLELIC_AC])
+
+    rows = _rows(tmp_path, ["deepvariant_glnexus", "freebayes"], config, loci)
+
+    accepted_s1 = _row(rows, "deepvariant_glnexus", "S1", "L_AC")
+    assert (accepted_s1["status"], accepted_s1["alleles"], accepted_s1["exact"]) == (
+        "called",
+        "2,2",
+        "true",
+    )
+    accepted_s2 = _row(rows, "deepvariant_glnexus", "S2", "L_AC")
+    assert (accepted_s2["status"], accepted_s2["alleles"], accepted_s2["exact"]) == (
+        "called",
+        "0,0",
+        "true",
+    )
+    other_s1 = _row(rows, "freebayes", "S1", "L_AC")
+    assert (other_s1["status"], other_s1["alleles"], other_s1["exact"]) == (
+        "called",
+        "0,0",
+        "false",
+    )
+    other_s2 = _row(rows, "freebayes", "S2", "L_AC")
+    assert (other_s2["status"], other_s2["reason"]) == ("no_call", MISSING_GENOTYPE)
+    manifest = json.loads((tmp_path / "results" / "ssr" / "ssr_manifest.json").read_text())
+    assert manifest["accepted_filters"] == {
+        "deepvariant_glnexus": ["MONOALLELIC"],
+        "freebayes": [],
+    }
+
+
+def test_a_missing_genotype_on_a_pass_record_is_still_a_no_call_with_the_list(
+    tmp_path: Path,
+) -> None:
+    config, loci = _study(tmp_path)
+    config = _accepting(config, "    deepvariant_glnexus: [MONOALLELIC]\n")
+    _caller(
+        tmp_path,
+        "deepvariant_glnexus",
+        [
+            COHORT_TRUTH[0],
+            f"chr1\t{AC_START}\t.\t{AC_REF}\tG{'AC' * 7}\t.\tPASS\t.\tGT\t1/1\t./.",
+        ],
+    )
+
+    rows = _rows(tmp_path, ["deepvariant_glnexus"], config, loci)
+
+    row = _row(rows, "deepvariant_glnexus", "S2", "L_AC")
+    assert (row["status"], row["reason"]) == ("no_call", MISSING_GENOTYPE)

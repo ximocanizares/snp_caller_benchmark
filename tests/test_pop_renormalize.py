@@ -142,6 +142,7 @@ def _bgzip_vcf(path: Path, rows: str, samples: tuple[str, ...] = _SAMPLES) -> No
     plain.write_text(
         "##fileformat=VCFv4.2\n"
         f"##contig=<ID={_CONTIG},length={len(_SEQUENCE)}>\n"
+        '##FILTER=<ID=MONOALLELIC,Description="One ALT GLnexus could not merge">\n'
         '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + "\t".join(samples) + "\n"
         + rows,
@@ -809,3 +810,40 @@ def test_a_staged_json_artifact_fingerprints_as_the_one_written_in_place(tmp_pat
 
     assert text == (tmp_path / "manifest.json").read_text(encoding="utf-8")
     assert staged == written
+
+
+@needs_bcftools
+def test_renormalization_keeps_the_records_of_the_caller_s_accepted_filters(
+    tmp_path: Path,
+) -> None:
+    """deepvariant_glnexus accepts MONOALLELIC and keeps the deletion at 30;
+    freebayes, with no list, renormalizes the same raw VCF without it."""
+    config_path = _write_study(tmp_path)
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8")
+        + "comparison:\n  accepted_filters:\n    deepvariant_glnexus: [MONOALLELIC]\n",
+        encoding="utf-8",
+    )
+    rows = _RAW_ROWS + f"{_CONTIG}\t30\t.\tTT\tT\t50\tMONOALLELIC\t.\tGT\t1/1\t./.\t0/0\n"
+    for caller in ("deepvariant_glnexus", "freebayes"):
+        _write_caller_run(config_path, caller, raw_rows=rows)
+
+    kept = {}
+    for caller in ("deepvariant_glnexus", "freebayes"):
+        result = _renormalize(config_path, caller)
+        manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+        kept[caller] = (
+            manifest["normalization"]["filter"],
+            # The deletion, left-aligned in the run of T; no other record is 1/1.
+            any(
+                len(ref) == 2 and len(alt) == 1 and genotypes[0] == "1/1"
+                for _, ref, alt, genotypes in _records(
+                    result.manifest_path.parent / "normalized.vcf.gz"
+                )
+            ),
+        )
+
+    assert kept == {
+        "deepvariant_glnexus": ("PASS,.,MONOALLELIC", True),
+        "freebayes": ("PASS,.", False),
+    }
