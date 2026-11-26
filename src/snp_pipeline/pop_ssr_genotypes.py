@@ -1,11 +1,12 @@
 """SSR length genotypes in the population benchmark: the truth and every caller, per sample.
 
 The rule is ``snp_pipeline.ssr_genotypes`` (``LENGTH_GENOTYPE_RULE``), the one
-the per-sample SSR benchmark applies: each allele is read as its events and an
-indel counts for a locus when any of its placements overlaps it, so the
-genotype does not depend on how a VCF wrote it. Here it is applied, sample by
-sample, to each sample's truth VCF and to every cohort caller's VCF, over a
-loci list the study gives.
+the per-sample SSR benchmark applies: each copy is rebuilt from the alleles it
+carries in a window around the locus and read once as its events, and an indel
+counts for a locus when any of its placements overlaps it, so the genotype
+does not depend on how a VCF split or joined the changes into records. Here it
+is applied, sample by sample, to each sample's truth VCF and to every cohort
+caller's VCF, over a loci list the study gives.
 
 The loci list
 -------------
@@ -33,7 +34,7 @@ label of its own takes the accepted FILTER values of the canonical caller its
 manifest names (``canonical_caller``; see ``resolve_caller_run``). A genotype written as
 a lone ``.`` is a missing diploid genotype. Each sample's truth is the sample table's ``truth_vcf``.
 Samples are paired with a VCF's columns by its header, whatever their order,
-and phased records by their ``PS``. Every record near a locus must have the
+and phased records by their ``PS``. Every record in a locus's window must have the
 reference's bases as REF (else ``SSR_RECORD_REF_MISMATCH``), and one record
 written twice at a locus makes it ``ambiguous`` (``duplicate_records``) rather
 than count its length twice.
@@ -61,7 +62,9 @@ tract, in bp, smallest first (``-2,0``), blank unless ``status`` is
 and the call are ``called``; blank otherwise, and on truth rows. The tract's
 length is ``end - start``: take it from here, not from a VCF. The manifest
 beside it (``ssr_manifest.json``) records the rule, every input with its
-SHA-256, and the counts of each status per caller.
+SHA-256, the counts of each status per caller, and per caller the loci and
+samples read record by record because the call contradicts itself in the
+locus's window (``read_as_written``).
 """
 
 from __future__ import annotations
@@ -110,7 +113,8 @@ from snp_pipeline.ssr_genotypes import (
 from snp_pipeline.ssr_genotypes import _record_touches as _record_touches
 
 SCHEMA_VERSION = "pop-ssr-length-genotypes-v1"
-MANIFEST_SCHEMA_VERSION = "pop-ssr-manifest-v1"
+# v2: read_as_written, the loci per caller read record by record.
+MANIFEST_SCHEMA_VERSION = "pop-ssr-manifest-v2"
 TABLE_NAME = "ssr_length_genotypes.tsv"
 MANIFEST_NAME = "ssr_manifest.json"
 OUTPUT_SUBDIRECTORY = "ssr"
@@ -410,10 +414,11 @@ def small_variant_genotypes(
     ``./.`` is not a no-call (GLnexus writes ``./.`` in a ``MONOALLELIC``
     record for the samples whose genotype is in the neighbouring records).
 
-    Every record near a locus must have REF equal to the reference's bases
-    there: its alleles are read as events against the reference, and a REF
-    that is not the reference's would place them on other bases. Two records
-    at a locus with the same position, REF and ALT -- one record written twice
+    Each locus reads the records of its window (``RecordIndex.around``): the
+    rule rebuilds each copy from them. Every one of them must have REF equal
+    to the reference's bases there: its alleles are read against the
+    reference, and a REF that is not the reference's would place them on
+    other bases. Two records at a locus with the same position, REF and ALT -- one record written twice
     -- would add their length twice: the locus is ambiguous, with reason
     ``duplicate_records``.
     """
@@ -428,8 +433,8 @@ def small_variant_genotypes(
     try:
         index = RecordIndex(records, placer)
         for locus in loci:
-            near = index.near(locus)
-            for record in near:
+            window_records = index.around(locus)
+            for record in window_records:
                 key = (record.chrom, record.pos, record.ref)
                 if key in checked:
                     continue
@@ -442,7 +447,9 @@ def small_variant_genotypes(
                         context={"source": label, "chrom": record.chrom, "pos": record.pos},
                     )
                 checked.add(key)
-            touching = [record for record in near if _record_touches(record, locus, placer)]
+            touching = [
+                record for record in window_records if _record_touches(record, locus, placer)
+            ]
             written = Counter((record.chrom, record.pos, record.ref, record.alts) for record in touching)
             if any(count > 1 for count in written.values()):
                 genotypes[locus.locus_id] = LengthGenotype(
@@ -453,7 +460,7 @@ def small_variant_genotypes(
                 )
                 continue
             genotypes[locus.locus_id] = small_variant_length_genotype(
-                locus, near, pass_filters=pass_filters, placer=placer
+                locus, window_records, pass_filters=pass_filters, placer=placer
             )
     except ComparisonError as error:
         raise ComparisonError(
@@ -757,16 +764,21 @@ def build_pop_ssr_genotypes(
 
     rows: list[dict[str, object]] = []
     statuses: dict[str, Counter[str]] = {TRUTH: Counter(), **{caller: Counter() for caller in callers}}
+    as_written: dict[str, list[str]] = {TRUTH: [], **{caller: [] for caller in callers}}
     for locus in loci:
         for sample in samples:
             expected = truth[sample][locus.locus_id]
             rows.append(genotype_row(locus, sample, TRUTH, expected, None))
             statuses[TRUTH][expected.status] += 1
+            if expected.read_as_written:
+                as_written[TRUTH].append(f"{locus.locus_id} {sample}")
             for caller in callers:
                 genotype = called[caller][sample][locus.locus_id]
                 row = genotype_row(locus, sample, caller, genotype, expected)
                 rows.append(row)
                 statuses[caller][genotype.status] += 1
+                if genotype.read_as_written:
+                    as_written[caller].append(f"{locus.locus_id} {sample}")
                 if row["exact"] == "true":
                     statuses[caller]["exact"] += 1
 
@@ -805,6 +817,10 @@ def build_pop_ssr_genotypes(
         "status_counts": {
             caller: dict(sorted(counts.items())) for caller, counts in statuses.items()
         },
+        # Per caller, the "locus_id sample_id" pairs whose call contradicts itself
+        # in the locus's window (no orientation rebuilds its copies): read record by
+        # record, each allele's events as written, as rule v2 read every call.
+        "read_as_written": as_written,
         "inputs": inputs,
         "table": {"path": TABLE_NAME, "sha256": _sha256(table), "columns": list(COLUMNS)},
     }

@@ -700,7 +700,7 @@ def test_a_build_writes_every_table_with_a_sidecar_and_a_manifest(tmp_path: Path
     manifest = json.loads((study.tables / "ssr_build_manifest.json").read_text(encoding="utf-8"))
     assert manifest["schema_version"] == "ssr-build-manifest-v1"
     assert (manifest["partial"], manifest["unavailable_runs"]) == (False, [])
-    assert manifest["rules"]["length_genotype"]["version"] == "ssr-length-genotype-v2"
+    assert manifest["rules"]["length_genotype"]["version"] == "ssr-length-genotype-v3"
     assert manifest["loci"][SAMPLE]["pop_var_caller_commit"] == "abc123"
     assert manifest["tables"]["genotypes"]["rows"] == 2 * 2 * 3
     confident = manifest["truth"]["confident_regions"][SAMPLE]

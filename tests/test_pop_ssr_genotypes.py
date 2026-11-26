@@ -363,6 +363,30 @@ def test_the_table_has_the_columns_of_the_contract_and_the_truth_first(tmp_path:
     assert manifest["status_counts"]["truth_copy"] == {"called": 4, "exact": 4}
 
 
+def test_the_manifest_lists_the_calls_read_record_by_record(tmp_path: Path) -> None:
+    # S1's call holds a heterozygous deletion of CGG between the tracts and a
+    # homozygous SNP inside it: no orientation rebuilds both copies, in the
+    # window of either locus, so both are read record by record and listed.
+    config, loci = _study(tmp_path)
+    deletion_pos = A_END + 9  # 1-based, the T before CGG in MIDDLE
+    assert SEQUENCE[deletion_pos - 1 : deletion_pos + 3] == "TCGG"
+    _caller(
+        tmp_path,
+        "contradicted",
+        [
+            *COHORT_TRUTH,
+            f"chr1\t{deletion_pos}\t.\tTCGG\tT\t.\tPASS\t.\tGT\t0/1\t0/0",
+            f"chr1\t{deletion_pos + 2}\t.\tG\tA\t.\tPASS\t.\tGT\t1/1\t0/0",
+        ],
+    )
+    result = build_pop_ssr_genotypes(config, loci_path=loci, callers=["contradicted"])
+    manifest = json.loads(result.manifest.read_text(encoding="utf-8"))
+    assert manifest["schema_version"] == "pop-ssr-manifest-v2"
+    assert manifest["read_as_written"] == {TRUTH: [], "contradicted": ["L_A S1", "L_AC S1"]}
+    # Read as written, the truth's own records still give its lengths.
+    assert manifest["status_counts"]["contradicted"] == {"called": 4, "exact": 4}
+
+
 def _read(text: str, bed: str = "chr1\t0\t80\n"):
     return read_loci_list(
         text, source="loci.tsv", contig_lengths={"chr1": 80}, bed_text=bed, bed_source="r.bed"

@@ -319,8 +319,9 @@ TABLE_DEFINITIONS: dict[str, dict[str, str]] = {
         "placement_crosses_boundary": "A counted indel whose placement range straddles a "
         "locus edge: under a single placement convention it could have fallen outside",
         "extends_beyond_locus": "A counted event with no placement wholly inside the locus",
-        "decomposed_alleles": "Alleles (0-2) that were not one event and were split into "
-        "their events by global alignment",
+        "decomposed_alleles": "Alleles (0-2) -- a HipSTR allele, or a small-variant copy "
+        "rebuilt over the locus window -- with a counted event split out of a sequence of "
+        "several events by global alignment",
         "matching": LENGTH_ONLY_CAVEAT,
     },
     "truth_concordance": {

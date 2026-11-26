@@ -86,6 +86,7 @@ from snp_pipeline.ssr_genotypes import (
     HIPSTR_GENOTYPE_RULE,
     LENGTH_GENOTYPE_RULE,
     LENGTH_GENOTYPE_RULE_VERSION,
+    LENGTH_WINDOW_FLANK,
     STAR_ALLELE,
     EventPlacer,
     GenotypedRecord,
@@ -852,14 +853,29 @@ class RecordIndex:
             self._by_chrom[chrom] = ([item[0] for item in items], items, longest)
 
     def near(self, locus: SsrLocus) -> list[GenotypedRecord]:
-        starts, items, longest = self._by_chrom.get(locus.chrom, ([], [], 0))
-        low = bisect.bisect_left(starts, locus.start - longest - 1)
-        high = bisect.bisect_right(starts, locus.end + 1)
-        return [
-            record
-            for first, last, record in items[low:high]
-            if first <= locus.end and last >= locus.start
-        ]
+        return self._overlapping(locus.chrom, locus.start, locus.end)
+
+    def around(self, locus: SsrLocus) -> list[GenotypedRecord]:
+        """Every record the length rule can read at ``locus``: those of its window.
+
+        The window (``length_window``) is widened by each record found, as the
+        rule widens it, until no record found crosses it; the rule then keeps
+        only the records it reads.
+        """
+        low, high = locus.start - LENGTH_WINDOW_FLANK, locus.end + LENGTH_WINDOW_FLANK
+        while True:
+            found = self._overlapping(locus.chrom, low, high)
+            wider_low = min([low, *(record.reference_span[0] for record in found)])
+            wider_high = max([high, *(record.reference_span[1] for record in found)])
+            if (wider_low, wider_high) == (low, high):
+                return found
+            low, high = wider_low, wider_high
+
+    def _overlapping(self, chrom: str, start: int, end: int) -> list[GenotypedRecord]:
+        starts, items, longest = self._by_chrom.get(chrom, ([], [], 0))
+        low = bisect.bisect_left(starts, start - longest - 1)
+        high = bisect.bisect_right(starts, end + 1)
+        return [record for first, last, record in items[low:high] if first <= end and last >= start]
 
 
 # -- the loci ------------------------------------------------------------------------------
@@ -1241,7 +1257,7 @@ def small_variant_genotypes(
         index = RecordIndex(records, placer)
         return {
             locus.locus_id: small_variant_length_genotype(
-                locus, index.near(locus), pass_filters=pass_filters, placer=placer
+                locus, index.around(locus), pass_filters=pass_filters, placer=placer
             )
             for locus in loci
         }

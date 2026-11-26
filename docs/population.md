@@ -573,7 +573,7 @@ nothing, as in the normalization the comparisons read, and a missing genotype
 in a record kept for an accepted value is left out, not read as a no-call; a lone `.`
 genotype is a missing one. The truth is each sample's `truth_vcf`. A VCF's
 samples are paired by its header, in whatever order, and phased records by
-their `PS`. A record near a locus whose REF is not the reference's bases stops
+their `PS`. A record in a locus's window whose REF is not the reference's bases stops
 the build (`SSR_RECORD_REF_MISMATCH`); one record written twice at a locus
 makes it `ambiguous` (`duplicate_records`). A run with
 `caller_engine: hipstr` is read as HipSTR's: a HipSTR record answers for the
@@ -581,12 +581,73 @@ locus whose span is its region's (1-based START = `start + 1`, END = `end`);
 a locus with no such region is a no-call `not_a_hipstr_region`, a region
 HipSTR wrote nothing for a no-call `not_emitted`.
 
+#### How a length is read
+
+The rule is `snp_pipeline.ssr_genotypes` (`LENGTH_GENOTYPE_RULE`, version
+`ssr-length-genotype-v3`), the same for the truth, every small-variant caller
+and HipSTR. **Each copy's length comes from its haplotype**, not from how a VCF
+splits or joins its changes into records:
+
+- For each orientation of the phase groups (a split multiallelic record, or
+  the phased records of one phase set), each copy is rebuilt from every allele
+  it carries in the locus's **window**: the locus and 40 bases on each side,
+  widened until it covers whole every record that crosses it, and every record
+  whose events can be placed into the locus wherever it is written.
+- The copy's sequence is trimmed against the reference and decomposed once:
+  one deletion, insertion or one-base substitution, or several events found by
+  global alignment whenever both sides remain -- also when they have the same
+  length, since such a block can hold an insertion and a deletion. Among
+  alignments of equal cost, the one whose gaps fall in the locus's **reach** is
+  taken: the locus widened over the bases on each side that continue its
+  repeat (a `C` before `ACACAC`, a ninth `G` before a locus of eight), where a
+  tract indel can also be placed. So a SNP beside a tract does not push an
+  insertion in it out.
+- An event counts for the locus when any of its placements (every position at
+  which the same indel gives the same haplotype) overlaps it; the copy's
+  length difference is the sum of the counted changes.
+
+So the deletion of the C before `GGGGGGG` and `GTGT` inserted at its end, on one
+copy, is `+2` whether written as two records, as a block, or as gps writes it;
+and a block of the same length holding `+1` in one tract and `-1` in the next
+tract is `+1` and `-1`, not a substitution. A deletion of flank bases glued to
+a tract that leaves its bases alone still does not count.
+
+The length is that of the copy **read the cheapest way**: the alignment that
+decomposes it costs a mismatch 4 and a gap 6 plus 1 per base. If the same copy
+carries another indel a few bases from the tract, the two together can be
+cheaper as substitutions, and the tract then counts as unchanged in length.
+The truth and every call are read the same way, so a call with the truth's
+haplotype still gets the truth's length.
+
+Orientations are discarded as before -- two deletions of the same bases on one
+copy, or a star allele of the window on a copy without the deletion it stands
+for -- and so is one in which two changes of a copy claim the same bases. More
+than one remaining genotype is `ambiguous`, with its candidates; without phase,
+two changes that give the truth's length only on one copy stay ambiguous. The
+phase groups are counted over the window, SNPs included: more than 12 that
+differ between their copies make the locus `ambiguous`
+(`too_many_unphased_groups`) without candidates. A call that no orientation
+rebuilds contradicts itself in the window (a homozygous SNP inside a
+heterozygous deletion, say); it is read record by record, as
+`ssr-length-genotype-v2` read every call, and the manifest lists it
+(`read_as_written`). A HipSTR allele is already a sequence over its window,
+and is read through the same decomposition.
+
+No-calls and records written twice are judged on the records whose events
+reach the locus as written, as before, and so are `filtered_records` and
+`source_records` in the per-sample tables. Elsewhere in the window a record
+whose FILTER is not accepted adds nothing, a symbolic allele adds nothing, and
+a genotype with a missing allele is not a no-call: the allele it does carry is
+used (`.|1` on the deletion of the C, with the insertion, is `+2`). A record of
+the window whose genotype is not diploid stops the table
+(`SSR_GENOTYPE_NOT_DIPLOID`).
+
 It writes `<outputs.root>/ssr/` (`--output-dir` to write elsewhere):
 
 | File | What it holds |
 | --- | --- |
 | `ssr_length_genotypes.tsv` | one row per locus and sample for the truth (`caller` = `truth`) and one per locus, sample and caller: `schema_version`, the locus (`locus_id`, `chrom`, `start`, `end`, `motif`, `period`), `sample_id`, `caller`, the length genotype (`status`: `called`, `no_call` or `ambiguous`; `alleles`, the two length differences from the reference tract in bp, smallest first, e.g. `-2,0`, blank unless called; `reason`; `extends_beyond_locus`; `placement_crosses_boundary`) and the comparison with the truth (`exact`, `alleles_matched`, `abs_length_error_bp`, `error_type`), filled only when both are `called` |
-| `ssr_manifest.json` | the rule and its version, the HipSTR matching, every input with its SHA-256, and per caller how many rows had each status and how many were exact |
+| `ssr_manifest.json` (`pop-ssr-manifest-v2`) | the rule and its version, the HipSTR matching, every input with its SHA-256, per caller how many rows had each status and how many were exact, and per caller (and the truth) the `locus_id sample_id` pairs read record by record because the call contradicts itself in the window (`read_as_written`) |
 
 A tract's length is `end - start`: take it from this table, not from a VCF
 (`bcftools merge`, for one, trims long alleles).

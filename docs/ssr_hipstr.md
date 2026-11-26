@@ -113,7 +113,9 @@ podman exec snp-pipeline-dev uv run python ../snp_caller_benchmark/scripts/build
 
 (`python -m snp_pipeline.ssr_benchmark` is the same.) Each locus's length
 genotype is derived from HipSTR and from every small-variant caller by one
-stated overlap rule (`snp_pipeline.ssr_genotypes`) and compared with the
+stated rule (`snp_pipeline.ssr_genotypes`, `ssr-length-genotype-v3`: each
+copy's length comes from its haplotype, as in the population benchmark's
+[SSR length genotypes](population.md#how-a-length-is-read)) and compared with the
 truth, across coverages and between tools; the callers' hap.py accuracy is
 split by the typed-region stratum each variant falls in. The tables and their
 build manifest (`ssr_build_manifest.json`) go to
