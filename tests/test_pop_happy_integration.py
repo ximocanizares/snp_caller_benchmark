@@ -604,3 +604,97 @@ def test_a_missing_genotype_on_an_accepted_record_is_no_no_call_row(compared_dee
     assert _rows(rows, sample="S2", side="query", pos=7500) == []
     assert sorted(int(row["pos"]) for row in rows if row["decision"] == "no_call") == [1200, 2100]
     assert _containers_left() == []
+
+
+GATK = "gatk_combinegvcfs_single_bed"
+AD_WARNING = "too many AD fields"
+
+
+@pytest.fixture(scope="module")
+def compared_gatk(tmp_path_factory: pytest.TempPathFactory):
+    """A GATK call with AD on a star record, the record of the diagnosis.
+
+    GenotypeGVCFs writes ``G>*,C`` with ``AD`` ``0,12,0`` (exogamas.coverage-10.r1,
+    P1_09). hap.py v0.3.12 drops the ``*`` and keeps AD's value for it: it warns
+    "too many AD fields ... max_ad = 2 retrieved: 3" and writes past its buffer,
+    which sometimes aborts it. The warning is written every time; the abort is
+    chance, so nothing here depends on it. What each sample's call held when
+    hap.py was given it is read as the stage hands it over.
+    """
+    root = tmp_path_factory.mktemp("pop_happy_gatk")
+    config_path, _ = _study(root)
+    study = config_path.parent.parent
+    sequence = _reference()
+    star = next(pos for pos in range(1400, 1500) if sequence[pos - 1] == "G")
+    assert sequence[303] == "C"
+    call = study / "out" / "callers" / GATK / "raw.vcf.gz"
+    call.parent.mkdir(parents=True)
+    plain = call.with_name("raw.vcf")
+    plain.write_text(
+        "##fileformat=VCFv4.2\n"
+        f"##contig=<ID=chr1,length={LENGTH}>\n"
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+        '##FORMAT=<ID=AD,Number=R,Type=Integer,Description="Allelic depths">\n'
+        '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Depth">\n'
+        '##FORMAT=<ID=PL,Number=G,Type=Integer,Description="Likelihoods">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n"
+        "chr1\t304\t.\tC\tA\t50\t.\t.\tGT:AD:DP:PL\t0/1:6,6:12:90,0,90\t0/0:12,0:12:0,36,360\n"
+        f"chr1\t{star}\t.\tG\t*,C\t50\t.\t.\tGT:AD:DP:PL\t1/1:0,12,0:12:393,36,0,393,36,393"
+        "\t0/2:6,0,6:12:90,90,90,0,90,90\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["bcftools", "view", "-Oz", "-o", str(call), str(plain)], check=True)
+    subprocess.run(["bcftools", "index", "-t", "-f", str(call)], check=True)
+    plain.unlink()
+    config = load_population_config(config_path)
+    given: dict[str, str] = {}
+    run_happy = pop_happy._run_happy
+
+    def reading_the_call(command: list[str], log: Path, *, sample_id: str) -> None:
+        query = config.project_root / command[command.index("-f") - 1]
+        given[sample_id] = subprocess.run(
+            ["bcftools", "view", str(query)], check=True, capture_output=True, text=True
+        ).stdout
+        run_happy(command, log, sample_id=sample_id)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(pop_happy, "_run_happy", reading_the_call)
+        result = pop_happy.run_pop_happy_comparison(
+            config, caller=GATK, container_name_prefix=CONTAINER_PREFIX
+        )
+    with result.table.open(encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle, delimiter="\t"))
+    return result, rows, given, star
+
+
+def test_hap_py_is_given_each_sample_s_call_with_its_genotype_alone(compared_gatk) -> None:
+    """The case that can fail: the split keeps GT:AD:DP:PL, AD included."""
+    _, _, given, star = compared_gatk
+
+    assert sorted(given) == list(SAMPLES)
+    records = {
+        sample: [line.split("\t") for line in text.splitlines() if not line.startswith("#")]
+        for sample, text in given.items()
+    }
+    assert {fields[8] for lines in records.values() for fields in lines} == {"GT"}
+    assert [(int(f[1]), f[4], f[9]) for f in records["S1"]] == [
+        (304, "A", "0/1"),
+        (star, "*,C", "1/1"),
+    ]
+    assert [(int(f[1]), f[9]) for f in records["S2"]] == [(304, "0/0"), (star, "0/2")]
+    for text in given.values():
+        assert "##FORMAT=<ID=AD" not in text
+
+
+def test_hap_py_does_not_warn_of_too_many_ad_fields(compared_gatk) -> None:
+    """The case that can fail: with AD, every sample's log has the warning,
+    whether hap.py then aborts or not."""
+    result, rows, _, star = compared_gatk
+
+    logs = {sample: (result.output_dir / "happy" / f"{sample}.log") for sample in SAMPLES}
+    for sample, log in logs.items():
+        assert AD_WARNING not in log.read_text(encoding="utf-8"), sample
+    # hap.py compared the call: the window of 9809 is found, S2's C is a false positive.
+    assert _rows(rows, sample="S1", side="query", pos=304) == [("TP", "gm")]
+    assert _rows(rows, sample="S2", side="query", pos=star) == [("FP", ".")]
+    assert _containers_left() == []

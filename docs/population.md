@@ -329,6 +329,43 @@ callset, reference tables and caller comparison also take `--bcftools`. The
 bundle takes only `--config`, `--output-root` and `--created-at`, and its
 `--output-root` is also where it reads `callers/` from.
 
+### One allele on several rows
+
+The canonical normalization atomizes each record and then splits it, so one
+record can leave the same allele (`chrom:pos:ref:alt`) on several rows, each
+reached by some of the record's ALTs (`INFO/IBS_ATOMIZED_FROM`; the record is
+`INFO/IBS_REALIGNED_FROM` when realigning changed it). The reference tables and
+the caller comparison merge those rows into one.
+
+When the rows all come from one record, a sample's dosage is the number of
+positions of its genotype that carry the allele on any row. bcftools writes
+each row with the copies of the ALTs that reach it, each at the position the
+copy holds in the source genotype -- phased or not, half called, haploid or of
+mixed ploidy (measured with bcftools 1.24) -- so this counts the sample's
+copies whose ALT reaches the allele once each, whichever way the rows' ALT sets
+relate. It matters because bcftools gives the carriers of several ALTs an atom
+of one of them (the defect inside one record that `snp_pipeline.pop_atomize`
+describes), and splitting can left-align another atom of one of those ALTs
+onto it: freebayes' `ATTT>AATTT,TTT,TTG,AATTG,ATTG` leaves `AT>A` reached by
+ALTs {1,2,3} and by {3}, and a `0/3`, `0/1` on both rows, has one copy, not
+two; `TTGGGGGGGTTT>TTTGGGGTTT,TTGGGGGAGTTT,TTGGGAGTTT,TTTGGAGTTT` leaves
+`TGG>T` reached by {1,4} and {3,4}, and a `0/4` has one copy, a `1/3` two. A
+sample missing on every row stays missing.
+
+The ploidy guard, which quarantines a coordinate where a sample's ALT dosage
+exceeds its ploidy, reads such rows the same way before it adds anything up,
+so a `3/3` there has two copies and its coordinate is kept.
+
+Rows of different records -- two records left-aligned onto one allele -- or
+without provenance (any VCF the normalization did not write) cannot be read
+together: they are summed only where at most one row gives the sample a copy,
+and a sample with a copy on two rows is refused
+(`IBS_DECOMPOSED_ALLELE_CARRIER_ON_SEVERAL_ROWS`) rather than guessed at.
+
+The rule is versioned (`ibs-decomposed-allele-merge-v3`) and in the
+fingerprint of every table it writes, the ploidy quarantine included, so a
+change rebuilds them.
+
 ### Per-sample comparison with hap.py
 
 The comparison above normalizes the truth and a call the same way and compares
@@ -367,8 +404,12 @@ For each sample of the table, at most `runtime.max_total_threads` at a time:
 the call reduced to the sample and to FILTER `PASS`, `.` or one of the caller's
 [accepted FILTER values](#accepted-filter-values) (`bcftools view -f
 PASS,.[,<accepted>] -s <sample>`, the filter rule of the normalization; hap.py
-refuses a VCF of several samples), in a working directory removed when the stage ends (calls
-and truths in subdirectories of their own); and
+refuses a VCF of several samples) and to its genotype (`bcftools annotate -x
+FORMAT`, every FORMAT field but GT: hap.py compares genotypes alone, and v0.3.12 breaks on AD beside a
+star allele, which GATK writes -- it drops the `*`, keeps AD's value for it,
+warns "too many AD fields" and writes past its buffer, sometimes aborting), in
+a working directory removed when the stage ends (calls and truths in
+subdirectories of their own); and
 the truth hap.py is given, in the same directory: the sample's `truth_vcf`
 without the records in which the sample carries a symbolic allele, of any type
 (`<DEL>`, `<INS>`, `<DUP:TANDEM>`, `<INV>`, ...). hap.py evaluates no symbolic
@@ -409,7 +450,7 @@ It writes, in the output directory:
 | File | What it holds |
 | --- | --- |
 | `happy_records.tsv` (`pop-happy-records-v1`) and its `.metadata.json` | one row per record of each side of hap.py's annotated VCF (a line with both a `TRUTH` and a `QUERY` gives two rows), then one per call record whose genotype for the sample is missing (`./.`, `.`), which hap.py leaves out, unless the record was kept for an accepted FILTER value (its `./.` are not no-calls): `schema_version`, `caller`, `sample_id`, `side` (`truth` or `query`), `chrom`, `pos`, `ref`, `alt` and `genotype` as hap.py wrote the line (`alt` holds every allele of the line, the other side's included, and `genotype` indexes it; a no-call row has the call's own `REF` and `ALT`), `decision` (hap.py's `BD`: `TP`, `FN`, `FP`, `N`, `UNK`; `no_call` for a missing genotype), `match` (`BK`: `gm`, `am`, `lm`), `superlocus` (`BS`) and `variant_type` (`BVT`), `.` where hap.py gives none |
-| `happy_manifest.json` (`pop-happy-manifest-v2`) | the image (pinned and measured digest, image ID, RTG Tools version), every command (per sample `happy_command`, `null` for a sample with nothing for vcfeval, and `happy_not_run`, `null` or the `reason` `nothing_for_vcfeval` with its `explanation`), the SHA-256 of the call, the reference, the regions and each `truth_vcf`, and per sample how many truth records were left out for carrying a symbolic allele (`truth_records_dropped`, by allele), how many carried records hap.py need not evaluate (`truth_records_not_required`, by reason: `allele_longer_than_1000_bases`, `contig_not_in_regions`) and the rows by side and decision |
+| `happy_manifest.json` (`pop-happy-manifest-v3`) | the image (pinned and measured digest, image ID, RTG Tools version), every command (per sample `split_commands`, `truth_commands`, `happy_command`, `null` for a sample with nothing for vcfeval, and `happy_not_run`, `null` or the `reason` `nothing_for_vcfeval` with its `explanation`), the SHA-256 of the call, the reference, the regions and each `truth_vcf`, and per sample how many truth records were left out for carrying a symbolic allele (`truth_records_dropped`, by allele), how many carried records hap.py need not evaluate (`truth_records_not_required`, by reason: `allele_longer_than_1000_bases`, `contig_not_in_regions`) and the rows by side and decision |
 | `happy/` | hap.py's annotated VCF, its index, `summary.csv` and other files, and its log, per sample hap.py ran on |
 
 The stage fails unless the truth rows decided `TP`, `FN` or `UNK` (a record

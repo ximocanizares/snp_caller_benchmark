@@ -582,6 +582,7 @@ def _write_caller_tables(
                 # records and last-wins would drop one row's carriers.
                 pending: dict[str, list[tuple[dict[str, str], list[dict[str, str]]]]] = {}
                 sources: dict[str, list[DecomposedRowSource | None]] = {}
+                indices: dict[str, list[int]] = {}
                 for record in coordinate:
                     for alt_index, alt in enumerate(record.alts, start=1):
                         variant_type = classify_variant_type(record.ref, alt)
@@ -607,11 +608,13 @@ def _write_caller_tables(
                             (allele_summary, genotype_rows)
                         )
                         sources.setdefault(allele_id, []).append(record.source)
+                        indices.setdefault(allele_id, []).append(alt_index)
                 for allele_id, entries in pending.items():
                     allele_summary, genotype_rows = merge_decomposed_allele_rows(
                         entries,
                         allele_id=allele_id,
                         sources=sources[allele_id],
+                        alt_indices=indices[allele_id],
                         quality_merger=_merge_caller_quality,
                         context={
                             "stage": "ibs_caller_tables",

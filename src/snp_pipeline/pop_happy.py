@@ -17,9 +17,12 @@ Per sample
 
 * The call: ``bcftools view -f PASS,.[,<accepted>] -s <sample>`` of the
   caller's VCF (the filter rule of the canonical normalization: ``PASS``, ``.``
-  and the caller's ``comparison.accepted_filters``, if any) with the host's
-  bcftools, into a working directory removed when the stage ends. hap.py refuses
-  a VCF of several samples. A sample of the table missing from the call is an error.
+  and the caller's ``comparison.accepted_filters``, if any), then ``bcftools
+  annotate -x FORMAT`` (every FORMAT field but GT), with the host's bcftools,
+  into a working directory removed when the stage ends. hap.py refuses a VCF
+  of several samples, and breaks on AD beside a star allele (``_split_call``);
+  it compares genotypes alone. A sample of the table missing from the call is
+  an error.
 * The truth: the sample table's ``truth_vcf``, which must hold one sample
   column, named as the sample, copied into the working directory without the
   records whose sample carries a symbolic allele (``drop_carried_symbolic``):
@@ -126,7 +129,9 @@ from snp_pipeline.resources import resolve_thread_ceiling
 HAPPY_RECORDS_SCHEMA_VERSION = "pop-happy-records-v1"
 # v2: a sample with nothing for vcfeval has happy_command null and says why in
 # happy_not_run (null for the samples hap.py ran on).
-HAPPY_MANIFEST_SCHEMA_VERSION = "pop-happy-manifest-v2"
+# v3: each sample's call reaches hap.py with FORMAT/GT alone; split_commands
+# records the annotate step between the split and its index.
+HAPPY_MANIFEST_SCHEMA_VERSION = "pop-happy-manifest-v3"
 HAPPY_RECORD_FIELDNAMES = (
     "schema_version",
     "caller",
@@ -179,6 +184,10 @@ CALLS_DIRECTORY = "calls"
 TRUTHS_DIRECTORY = "truths"
 DEFAULT_CONTAINER_NAME_PREFIX = "pop-happy"
 HAPPY_OPTIONS = ("--gender=none", "--threads=1", "--no-roc", "--no-json")
+# ``bcftools annotate -x``: every FORMAT field of the split call but GT. Not
+# ``^FORMAT/GT``, which bcftools 1.24 refuses ("No matching tag") on a call
+# whose only FORMAT field is GT; on any other it writes the same bytes.
+GENOTYPE_ONLY = "FORMAT"
 VERSION_TIMEOUT_SECONDS = 300
 _RTG_PRODUCT = re.compile(r"^Product:\s*(.+?)\s*$", re.MULTILINE)
 _GENOTYPE_SEPARATOR = re.compile(r"[/|]")
@@ -907,6 +916,16 @@ def _ensure_sdf(
 def _split_call(
     bcftools: str, caller_vcf: Path, sample_id: str, output: Path, *, filters: str
 ) -> list[list[str]]:
+    """The sample's call as hap.py is given it: its passing records, FORMAT/GT alone.
+
+    hap.py compares genotypes, and other FORMAT fields can break it. On a
+    record with a star allele (GATK writes them, with AD) v0.3.12 drops the
+    star, keeps AD's value for it ("too many AD fields") and writes past its
+    buffer -- sometimes aborting, sometimes going on with its memory corrupt;
+    a FORMAT/FT value the header does not declare makes its preprocessing
+    abort. Every FORMAT field but GT goes, so none of them reaches it.
+    """
+    selected = output.with_name(output.name.removesuffix(".vcf.gz") + ".all-fields.bcf")
     commands = [
         [
             bcftools,
@@ -916,10 +935,21 @@ def _split_call(
             filters,
             "-s",
             sample_id,
+            "-Ob",
+            "-o",
+            str(selected),
+            str(caller_vcf),
+        ],
+        [
+            bcftools,
+            "annotate",
+            "--no-version",
+            "-x",
+            GENOTYPE_ONLY,
             "-Oz",
             "-o",
             str(output),
-            str(caller_vcf),
+            str(selected),
         ],
         [bcftools, "index", "-t", "-f", str(output)],
     ]
@@ -930,6 +960,7 @@ def _split_call(
         code="IBS_HAPPY_CALL_SPLIT_FAILED",
         context={"sample_id": sample_id, "caller_vcf": str(caller_vcf)},
     )
+    selected.unlink()
     return commands
 
 

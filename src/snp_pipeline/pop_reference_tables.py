@@ -163,7 +163,10 @@ TRUTH_REFERENCE_CALLSET = "truth_reference"
 # v2: a carrier with a copy on several rows of one allele is summed when the
 # rows' provenance places those copies on distinct haplotypes -- one source
 # record, no ALT of it on two rows -- instead of always being refused.
-POP_DECOMPOSED_ALLELE_MERGE_SCHEMA_VERSION = "ibs-decomposed-allele-merge-v2"
+# v3: rows of one source record are read by the positions of the genotype --
+# a sample's copies are the positions that carry the allele on any row
+# (merged_allele_dosages) -- and the ploidy guard reads them the same way.
+POP_DECOMPOSED_ALLELE_MERGE_SCHEMA_VERSION = "ibs-decomposed-allele-merge-v3"
 
 
 @dataclass(frozen=True)
@@ -204,31 +207,70 @@ def decomposed_row_source(
     return DecomposedRowSource(record=record, alt_indices=alt_indices)
 
 
-def _rows_hold_distinct_haplotypes(
-    sources: Sequence[DecomposedRowSource | None] | None, *, row_count: int
-) -> bool:
-    """Whether no haplotype can reach the allele through more than one of these rows.
+def merged_allele_dosages(
+    genotypes: Sequence[Sequence[str]],
+    alt_indices: Sequence[int] | None,
+    sources: Sequence[DecomposedRowSource | None] | None,
+) -> tuple[int | None, ...] | None:
+    """Each sample's copies of one allele written on several rows, or None.
 
-    True only when every row names one and the same source record and no ALT
-    of it reaches two rows. A haplotype carries one ALT of a record, so it then
-    reaches the allele through exactly one row, and a carrier's copies on
-    several rows are several haplotypes. Two records left-aligned onto one
-    allele name two records -- or, if the caller wrote the same record twice,
-    the same ALT on two rows -- and stay unresolved.
+    ``genotypes[row][sample]`` is a row's GT as written, ``alt_indices[row]``
+    the allele's index in that row's record and ``sources[row]`` its
+    provenance. The rows are read together only when they all name one and the
+    same source record. bcftools then writes each row with the copies whose ALT
+    reaches the row's atom, each at the position of the genotype the source
+    copy held -- phased or not, half called, haploid or of mixed ploidy,
+    measured with bcftools 1.24 through the canonical normalization -- so a
+    sample's copies of the allele are the positions that carry it on any of
+    the rows. That is the source genotype's copies whose ALT is in the union of
+    the rows' ALT sets, whatever the sets are: disjoint, one inside another,
+    overlapping or the same. Atomizing a record, bcftools gives the carriers of
+    several ALTs an atom of one of them (the defect inside one record that
+    snp_pipeline.pop_atomize describes), and splitting can left-align another
+    atom of one of those ALTs onto it: freebayes' ``ATTT>AATTT,TTT,TTG,AATTG,ATTG``
+    gives ``AT>A`` reached by ALTs {1,2,3} and by {3}, a ``0/3`` is ``0/1`` on
+    both rows, and it has one copy, not two.
+
+    A sample's genotype is read on the rows that call it (no missing allele);
+    on none, its dosage is None. None for the whole allele where the rows
+    cannot be read together: rows of more than one record -- two records
+    left-aligned onto one allele, whose positions say nothing of each other --
+    a row without provenance, or no allele indices. The merge and the ploidy
+    guard both read rows through this, so they cannot disagree on them.
     """
+    row_count = len(genotypes)
+    if alt_indices is None or len(alt_indices) != row_count:
+        return None
     if sources is None or len(sources) != row_count:
-        return False
-    if any(source is None for source in sources):
-        return False
+        return None
     known = [source for source in sources if source is not None]
-    if len({source.record for source in known}) != 1:
-        return False
-    seen: set[int] = set()
-    for source in known:
-        if seen & source.alt_indices:
-            return False
-        seen |= source.alt_indices
-    return True
+    if len(known) != row_count or len({source.record for source in known}) != 1:
+        return None
+    dosages: list[int | None] = []
+    for sample_genotypes in zip(*genotypes, strict=True):
+        called = [
+            (alleles, str(alt_index))
+            for alleles, alt_index in (
+                (_parse_gt_alleles(gt), alt_index)
+                for gt, alt_index in zip(sample_genotypes, alt_indices, strict=True)
+            )
+            if alleles and "." not in alleles
+        ]
+        if not called:
+            dosages.append(None)
+            continue
+        width = max(len(alleles) for alleles, _ in called)
+        dosages.append(
+            sum(
+                1
+                for position in range(width)
+                if any(
+                    position < len(alleles) and alleles[position] == allele
+                    for alleles, allele in called
+                )
+            )
+        )
+    return tuple(dosages)
 
 
 @dataclass(frozen=True)
@@ -441,6 +483,8 @@ def _locus_alleles(
     for coordinate in locus:
         key = (coordinate[0].chrom, coordinate[0].pos)
         allele_rows.setdefault(key, 0)
+        # The rows of each allele of the coordinate, as the writers key them.
+        rows_of: dict[tuple[str, str], list[tuple[_ReferenceRecord, int]]] = {}
         for record in coordinate:
             parsed = [_parse_gt_alleles(gt) for gt in record.genotypes]
             called = [bool(gt) and "." not in gt for gt in parsed]
@@ -451,13 +495,33 @@ def _locus_alleles(
                 if classify_variant_type(record.ref, alt) == STAR_ALLELE_VARIANT_TYPE:
                     continue
                 allele_rows[key] += 1
+                rows_of.setdefault((record.ref, alt), []).append((record, index))
+        for (ref, alt), rows in rows_of.items():
+            span = altered_span(int(key[1]), ref, alt)
+            # One allele on several rows of one record is one allele, read as
+            # the merge reads it; rows it cannot read together count apart.
+            merged = (
+                merged_allele_dosages(
+                    [record.genotypes for record, _ in rows],
+                    [index for _, index in rows],
+                    [record.source for record, _ in rows],
+                )
+                if len(rows) > 1
+                else None
+            )
+            if merged is not None:
+                alleles.append(_PublishedAllele(coordinate=key, span=span, dosages=merged))
+                continue
+            for record, index in rows:
                 alleles.append(
                     _PublishedAllele(
                         coordinate=key,
-                        span=altered_span(int(record.pos), record.ref, alt),
+                        span=span,
                         dosages=tuple(
-                            sum(1 for allele in gt if allele == str(index)) if is_called else None
-                            for gt, is_called in zip(parsed, called, strict=True)
+                            sum(1 for allele in gt if allele == str(index))
+                            if gt and "." not in gt
+                            else None
+                            for gt in (_parse_gt_alleles(value) for value in record.genotypes)
                         ),
                     )
                 )
@@ -784,7 +848,14 @@ def build_pop_reference_tables(
         reference_path,
         output_paths=(quarantine_table,),
         artifact_type="ibs_reference_ploidy_quarantine_table",
-        parameters={"schema_version": POP_PLOIDY_QUARANTINE_SCHEMA_VERSION},
+        parameters={
+            "schema_version": POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,
+            # The guard reads an allele on several rows of one record as the
+            # merge does, so the merge rule decides which coordinates go too.
+            "decomposed_allele_merge_schema_version": (
+                POP_DECOMPOSED_ALLELE_MERGE_SCHEMA_VERSION
+            ),
+        },
     )
     can_reuse = (
         should_reuse_fingerprinted_outputs(
@@ -970,6 +1041,7 @@ def _write_reference_tables(
                 # with no duplicate writes exactly the rows it always did.
                 pending: dict[str, list[tuple[dict[str, str], list[dict[str, str]]]]] = {}
                 sources: dict[str, list[DecomposedRowSource | None]] = {}
+                indices: dict[str, list[int]] = {}
                 for record in coordinate:
                     for alt_index, alt in enumerate(record.alts, start=1):
                         variant_type = classify_variant_type(record.ref, alt)
@@ -998,11 +1070,13 @@ def _write_reference_tables(
                             (allele_summary, genotype_rows)
                         )
                         sources.setdefault(allele_id, []).append(record.source)
+                        indices.setdefault(allele_id, []).append(alt_index)
                 for allele_id, entries in pending.items():
                     allele_summary, genotype_rows = merge_decomposed_allele_rows(
                         entries,
                         allele_id=allele_id,
                         sources=sources[allele_id],
+                        alt_indices=indices[allele_id],
                         context={
                             "stage": "pop_reference_tables",
                             "reference_vcf": str(reference_path),
@@ -1106,6 +1180,7 @@ def merge_decomposed_allele_rows(
     *,
     allele_id: str,
     sources: Sequence[DecomposedRowSource | None] | None = None,
+    alt_indices: Sequence[int] | None = None,
     quality_merger: Callable[[Sequence[dict[str, str]]], dict[str, str]] | None = None,
     context: dict[str, str],
 ) -> tuple[dict[str, str], list[dict[str, str]]]:
@@ -1119,7 +1194,7 @@ def merge_decomposed_allele_rows(
     on allele_id with last-wins, so one row's carriers were published as called
     homozygous references.
 
-    Each sample's dosage is the sum of what the rows give it. Missing is no
+    Each sample's dosage comes from the rows that call it. Missing is no
     information rather than a zero: a sample called on one row and missing on
     the other keeps the call, one missing everywhere stays missing. AC follows
     from the merged dosages, but AN, AF and the called and missing counts are
@@ -1129,10 +1204,12 @@ def merge_decomposed_allele_rows(
     the merged allele.
 
     Summing a sample's copies from several rows is sound only when they are
-    several haplotypes. ``sources``, one per entry, are the rows' provenance:
-    when it shows one source record with no ALT on two rows, every copy is a
-    different haplotype and is summed. Otherwise a sample may draw copies from
-    at most one row; see _refuse_carrier_on_several_rows for the rest.
+    several haplotypes. ``sources`` and ``alt_indices``, one per entry, are the
+    rows' provenance and the allele's index in each row's record: when the
+    rows name one source record, a sample's dosage is the positions of its
+    genotype that carry the allele on any row (merged_allele_dosages), which
+    the ploidy guard reads the same way. Otherwise a sample may draw copies
+    from at most one row; see _refuse_carrier_on_several_rows for the rest.
 
     ``quality_merger`` decides the per-sample columns that describe the
     evidence rather than the cohort. It is handed the rows the merged genotype
@@ -1144,26 +1221,31 @@ def merge_decomposed_allele_rows(
     """
     if len(entries) == 1:
         return entries[0]
-    distinct_haplotypes = _rows_hold_distinct_haplotypes(sources, row_count=len(entries))
+    merged_dosages = merged_allele_dosages(
+        [[row["gt"] for row in rows] for _, rows in entries], alt_indices, sources
+    )
     allele_summary = dict(entries[0][0])
     merged_rows: list[dict[str, str]] = []
     ac = 0
     an = 0
     called_genotypes = 0
     missing_genotypes = 0
-    for sample_rows in zip(*(rows for _, rows in entries), strict=True):
+    for sample_index, sample_rows in enumerate(zip(*(rows for _, rows in entries), strict=True)):
         merged = dict(sample_rows[0])
         called = [row for row in sample_rows if row["dosage"] != ""]
-        contributing = [row for row in called if row["dosage"] != "0"]
-        if len(contributing) > 1 and not distinct_haplotypes:
-            raise _refuse_carrier_on_several_rows(
-                sample_rows,
-                contributing=contributing,
-                allele_id=allele_id,
-                sample_id=merged["sample_id"],
-                context=context,
-            )
-        dosage = None if not called else sum(int(row["dosage"]) for row in called)
+        if merged_dosages is None:
+            contributing = [row for row in called if row["dosage"] != "0"]
+            if len(contributing) > 1:
+                raise _refuse_carrier_on_several_rows(
+                    sample_rows,
+                    contributing=contributing,
+                    allele_id=allele_id,
+                    sample_id=merged["sample_id"],
+                    context=context,
+                )
+            dosage = None if not called else sum(int(row["dosage"]) for row in called)
+        else:
+            dosage = merged_dosages[sample_index]
         # The denominator is the widest genotype any row wrote for the sample,
         # which is the rule the ploidy guard already judges a coordinate by.
         ploidy = max((len(_parse_gt_alleles(row["gt"])) for row in called), default=0)
@@ -1212,9 +1294,10 @@ def _refuse_carrier_on_several_rows(
     described twice, and summing would publish it as a homozygote.
 
     The rows' provenance (DecomposedRowSource) tells the two apart, and the
-    merge sums the first. This is what is left: rows from more than one source
-    record, an ALT reaching two rows, or a row with no provenance -- any VCF the
-    canonical normalization did not write. There the sum is taken only where
+    merge reads the first by the positions of the genotype
+    (merged_allele_dosages). This is what is left: rows from more than one
+    source record, or a row with no provenance -- any VCF the canonical
+    normalization did not write. There the sum is taken only where
     at most one row gives the sample a copy, and the cell where it does is
     refused rather than guessed at.
 

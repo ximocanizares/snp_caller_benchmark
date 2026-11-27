@@ -892,6 +892,96 @@ def test_the_split_call_holds_the_sample_alone_and_its_passing_records(
     ]
 
 
+# GATK's call as GenotypeGVCFs writes it: per-allele read counts (AD), the
+# likelihoods (PL) and a star allele. hap.py v0.3.12 drops the star and keeps
+# AD's value for it, and writes past its buffer ("too many AD fields").
+CALL_WITH_READ_COUNTS_HEADER = (
+    "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=3000>\n"
+    '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+    '##FORMAT=<ID=AD,Number=R,Type=Integer,Description="Allelic depths">\n'
+    '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Depth">\n'
+    '##FORMAT=<ID=PL,Number=G,Type=Integer,Description="Likelihoods">\n'
+    '##INFO=<ID=AC,Number=A,Type=Integer,Description="Allele count">\n'
+    "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP1_01\tP1_02\tOTHER\n"
+)
+CALL_WITH_READ_COUNTS = (
+    "chr1\t304\t.\tC\tA\t50\tPASS\tAC=1\tGT:AD:DP:PL\t0/1:6,6:12:90,0,90\t0/0:12,0:12:0,36,360"
+    "\t0/1:5,5:10:80,0,80\n"
+    "chr1\t600\t.\tG\tA\t50\tPASS\tAC=2\tGT:AD:DP:PL\t0/0:12,0:12:0,36,360\t1/1:0,12:12:360,36,0"
+    "\t0/0:9,0:9:0,27,270\n"
+    # The record of the diagnosis (exogamas.coverage-10.r1, P1_09): G>*,C, AD 0,12,0.
+    "chr1\t1400\t.\tA\t*,C\t50\t.\tAC=2,0\tGT:AD:DP:PL\t1/1:0,12,0:12:393,36,0,393,36,393"
+    "\t0/2:6,0,6:12:90,90,90,0,90,90\t0/0:12,0,0:12:0,36,360,36,360,360\n"
+)
+
+
+@needs_bcftools
+def test_the_split_call_hap_py_is_given_holds_the_genotype_alone(tmp_path, monkeypatch) -> None:
+    """hap.py compares genotypes only, and the call's per-allele fields break it.
+
+    GATK writes AD beside its star alleles; hap.py v0.3.12 drops the star and
+    keeps AD's extra value ("too many AD fields"), writing past its buffer --
+    sometimes aborting, sometimes going on with its memory corrupt. Each
+    sample's call is therefore reduced to FORMAT/GT: the split hap.py is given
+    has no other FORMAT field, record or header, and the same genotypes. The
+    manifest records the command.
+    """
+    seen: dict[str, str] = {}
+    beside: dict[str, list[str]] = {}
+
+    def run_happy(command: list[str], log: Path, *, sample_id: str) -> None:
+        query = config.project_root / command[command.index("-f") - 1]
+        seen[sample_id] = subprocess.run(
+            ["bcftools", "view", str(query)], check=True, capture_output=True, text=True
+        ).stdout
+        beside[sample_id] = sorted(path.name for path in query.parent.iterdir())
+        FakeHappy.run_happy(fake, command, log, sample_id=sample_id)
+
+    fake = FakeHappy(monkeypatch, ANNOTATED)
+    monkeypatch.setattr(pop_happy, "_run_happy", run_happy)
+    config_path = _study(tmp_path)
+    call = config_path.parent.parent / "out" / "callers" / "freebayes" / "raw.vcf.gz"
+    with gzip.open(call, "wt", encoding="utf-8") as handle:
+        handle.write(CALL_WITH_READ_COUNTS_HEADER + CALL_WITH_READ_COUNTS)
+    config = load_population_config(config_path)
+
+    result = pop_happy.run_pop_happy_comparison(config, caller="freebayes")
+
+    assert sorted(seen) == list(SAMPLES)
+    # The split's intermediate BCF, with every FORMAT field, is gone before hap.py runs.
+    for names in beside.values():
+        assert names == [f"{s}.vcf.gz{suffix}" for s in SAMPLES for suffix in ("", ".tbi")]
+    for text in seen.values():
+        assert [line for line in text.splitlines() if line.startswith("##FORMAT")] == [
+            '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">'
+        ]
+    body = {
+        sample: [line.split("\t") for line in text.splitlines() if not line.startswith("#")]
+        for sample, text in seen.items()
+    }
+    assert {fields[8] for lines in body.values() for fields in lines} == {"GT"}
+    assert [(f[1], f[4], f[9]) for f in body["P1_01"]] == [
+        ("304", "A", "0/1"),
+        ("600", "A", "0/0"),
+        ("1400", "*,C", "1/1"),
+    ]
+    assert [(f[1], f[9]) for f in body["P1_02"]] == [
+        ("304", "0/0"),
+        ("600", "1/1"),
+        ("1400", "0/2"),
+    ]
+    # INFO stays as `view -s` writes it, AC and AN for the sample: only FORMAT goes.
+    assert [f[7] for f in body["P1_01"]] == ["AC=1;AN=2", "AC=0;AN=2", "AC=2,0;AN=2"]
+    manifest = json.loads(result.manifest.read_text(encoding="utf-8"))
+    annotate = [
+        command
+        for command in manifest["samples"]["P1_01"]["split_commands"]
+        if command[1] == "annotate"
+    ]
+    assert len(annotate) == 1
+    assert annotate[0][annotate[0].index("-x") + 1] == "FORMAT"
+
+
 def _accepting(config: Path, accepted: dict[str, list[str]]) -> Path:
     raw = yaml.safe_load(config.read_text(encoding="utf-8"))
     raw["comparison"]["accepted_filters"] = accepted
@@ -1153,7 +1243,7 @@ def test_a_sample_with_nothing_for_vcfeval_gets_no_hap_py_row_and_no_container(
         ("P1_02", "query", "1200", "no_call"),
     ]
     manifest = json.loads(result.manifest.read_text(encoding="utf-8"))
-    assert manifest["schema_version"] == "pop-happy-manifest-v2"
+    assert manifest["schema_version"] == "pop-happy-manifest-v3"
     skipped = manifest["samples"]["P1_02"]
     assert skipped["happy_command"] is None
     assert skipped["happy_not_run"]["reason"] == "nothing_for_vcfeval"
