@@ -1914,7 +1914,7 @@ _TWO_SOURCE_RECORD_ROWS = (
 
 
 @pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
-def test_caller_tables_refuse_a_copy_summed_from_two_source_records(
+def test_caller_tables_quarantine_a_copy_summed_from_two_source_records(
     tmp_path: Path,
 ) -> None:
     """The merge's premise is checked, because the stream can break it.
@@ -1926,12 +1926,14 @@ def test_caller_tables_refuse_a_copy_summed_from_two_source_records(
     chr1:8 and at chr1:12 inside a (GT)n run both normalize to chr1:8:CGT:C,
     and S1 is heterozygous on each.
 
-    The ploidy guard passes the coordinate and is not a backstop for this: it
+    The ploidy rule passes the coordinate and is not a backstop for this: it
     finds samples pushed above their ploidy, and a heterozygote counted twice
     lands exactly at it -- dosage two on two haplotypes. Without the check the
     writer publishes S1 as a homozygote, which is a genotype no source record
-    contains.
+    contains. The coordinate is quarantined under its own rule, and the rest of
+    the callset -- the SNP at chr1:51 -- is still published.
     """
+    from snp_pipeline import pop_reference_tables as tables
     from snp_pipeline.pop_comparison import _write_caller_tables
     from snp_pipeline.pop_reference_tables import (
         iter_coordinate_groups,
@@ -1949,7 +1951,7 @@ def test_caller_tables_refuse_a_copy_summed_from_two_source_records(
     raw_vcf = tmp_path / "callers" / "freebayes" / "raw.vcf.gz"
     _write_indexed_raw_vcf(
         raw_vcf,
-        _TWO_SOURCE_RECORD_ROWS,
+        _TWO_SOURCE_RECORD_ROWS + "chr1\t51\t.\tG\tA\t500\tPASS\t.\tGT\t0/1\t0/0\n",
         sample_ids=("S1", "S2"),
         contig=_REPEAT_FIXTURE_CONTIG,
         sequence=_REPEAT_CONTIG,
@@ -1981,34 +1983,175 @@ def test_caller_tables_refuse_a_copy_summed_from_two_source_records(
     }
     assert atomized_from == {"chr1|8|CGT|C|1"}
 
-    # And the ploidy guard passes it, which is why this needs its own check.
-    coordinates = list(
-        iter_coordinate_groups(
+    # The screen removes chr1:8, and under its own rule: the ploidy rule alone
+    # would have passed it.
+    verdicts = {
+        (coordinate[0].chrom, coordinate[0].pos): scan_coordinate_for_impossible_ploidy(
+            coordinate, sample_ids=("S1", "S2")
+        )
+        for coordinate in iter_coordinate_groups(
             _iter_reference_records(
                 normalized.output_vcf, expected_samples=("S1", "S2"), bcftools="bcftools"
             ),
             path=normalized.output_vcf,
             context_key="caller_vcf",
         )
-    )
-    assert all(
-        scan_coordinate_for_impossible_ploidy(coordinate, sample_ids=("S1", "S2")) is None
-        for coordinate in coordinates
+    }
+    assert verdicts[("chr1", "51")] is None
+    verdict = verdicts[("chr1", "8")]
+    assert verdict is not None, "the coordinate was not quarantined"
+    assert verdict.rule == tables.CARRIER_ON_SEVERAL_ROWS_QUARANTINE_RULE
+
+    allele_count, genotype_count, quarantine = _write_caller_tables(
+        config,
+        caller="freebayes",
+        caller_vcf=normalized.output_vcf,
+        allele_table=tmp_path / "tables" / "caller_alleles.tsv",
+        genotype_table=tmp_path / "tables" / "caller_genotypes.tsv",
+        bcftools="bcftools",
+        dry_run=False,
     )
 
-    with pytest.raises(InputValidationError) as excinfo:
-        _write_caller_tables(
-            config,
-            caller="freebayes",
-            caller_vcf=normalized.output_vcf,
-            allele_table=tmp_path / "tables" / "caller_alleles.tsv",
-            genotype_table=tmp_path / "tables" / "caller_genotypes.tsv",
-            bcftools="bcftools",
-            dry_run=False,
-        )
+    assert [(entry.chrom, entry.pos) for entry in quarantine.coordinates] == [("chr1", "8")]
+    # S1 is the one sample with a copy on both rows; S2's copy is on one.
+    assert [str(violation) for violation in quarantine.coordinates[0].violations] == [
+        "S1=2/2"
+    ]
+    # The rest of the callset is published: the SNP, and nothing at chr1:8.
+    with (tmp_path / "tables" / "caller_alleles.tsv").open(encoding="utf-8") as handle:
+        published = [row["allele_id"] for row in csv.DictReader(handle, delimiter="\t")]
+    assert published == ["chr1:51:G:A"]
+    assert (allele_count, genotype_count) == (1, 2)
 
-    assert excinfo.value.code == "IBS_DECOMPOSED_ALLELE_CARRIER_ON_SEVERAL_ROWS"
-    assert excinfo.value.context["sample_id"] == "S1"
+
+# pvc at chr1:905-925 of barrido-densidad.snps-1000.r1 (chr1:880-940 of its
+# reference, 905 here 26): a complex record AAG>AACAC that is not the repeat's,
+# and the repeat's own record (AC)x9>(AC)x10 at 908 (29). Normalized, both give
+# chr1:28:G:GAC -- from two source records -- and the first also gives the SNP
+# chr1:28:G:C. pvc writes them unphased, so S1's two copies may be one
+# haplotype or two. The SNP at chr1:50 is a coordinate of its own.
+_PVC_REPEAT_CONTIG = "GGGAACTTACGATGCCCGATCACTGAAGACACACACACACACACACGCGTAGTTTTTATCT"
+_PVC_NEXT_TO_REPEAT = "chr1\t26\t.\tAAG\tAACAC\t50\tPASS\t.\tGT\t{first}\t0/0\n"
+_PVC_REPEAT = (
+    "chr1\t29\t.\tACACACACACACACACAC\tACACACACACACACACACAC\t50\tPASS\t.\tGT\t{second}\t0/1\n"
+)
+_PVC_SNP = "chr1\t50\t.\tT\tC\t50\tPASS\t.\tGT\t0/1\t1/1\n"
+
+
+def _pvc_repeat_caller_tables(tmp_path: Path, *, first: str, second: str):
+    from snp_pipeline.pop_comparison import _write_caller_tables
+
+    config_path = _write_atomization_config(
+        tmp_path, sample_ids=("S1", "S2"), contig="chr1", sequence=_PVC_REPEAT_CONTIG
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+    raw_vcf = tmp_path / "callers" / "pvc" / "raw.vcf.gz"
+    _write_indexed_raw_vcf(
+        raw_vcf,
+        _PVC_NEXT_TO_REPEAT.format(first=first)
+        + _PVC_REPEAT.format(second=second)
+        + _PVC_SNP,
+        sample_ids=("S1", "S2"),
+        contig="chr1",
+        sequence=_PVC_REPEAT_CONTIG,
+    )
+    normalized = write_canonical_normalized_vcf(config, raw_vcf=raw_vcf)
+    tables = tmp_path / "tables"
+    _, _, quarantine = _write_caller_tables(
+        config,
+        caller="join_per_sample",
+        caller_vcf=normalized.output_vcf,
+        allele_table=tables / "caller_alleles.tsv",
+        genotype_table=tables / "caller_genotypes.tsv",
+        bcftools="bcftools",
+        dry_run=False,
+    )
+
+    def read(name: str) -> list[dict[str, str]]:
+        with (tables / name).open(encoding="utf-8") as handle:
+            return list(csv.DictReader(handle, delimiter="\t"))
+
+    return normalized, read("caller_alleles.tsv"), read("caller_genotypes.tsv"), quarantine
+
+
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
+@pytest.mark.parametrize(
+    ("first", "second"),
+    (("0/1", "0/1"), ("0|1", "1|0")),
+    ids=("unphased", "phased_across_records"),
+)
+def test_a_copy_on_rows_of_two_pvc_records_quarantines_the_coordinate(
+    tmp_path: Path, first: str, second: str
+) -> None:
+    """pvc's insertion next to its repeat: one coordinate set aside, not the callset.
+
+    Until ibs-decomposed-allele-merge-v4 the merge refused S1's two copies of
+    chr1:28:G:GAC and the error took the whole table with it. Now the screen
+    quarantines chr1:28 -- the SNP G>C there too, because the coordinate goes
+    whole as it does under the ploidy rule -- and every other coordinate is
+    published. Phase across records is not read: written in trans on one PS it
+    is still two records' positions, and the rule does not guess from them.
+    """
+    from snp_pipeline import pop_reference_tables as reference_tables
+
+    normalized, alleles, genotypes, quarantine = _pvc_repeat_caller_tables(
+        tmp_path, first=first, second=second
+    )
+
+    # The premise: two rows of chr1:28:G:GAC from two source records, S1 a
+    # carrier on both, S2 on one.
+    realigned_from = [
+        value
+        for pos, ref, alt, value in _info_values(normalized.output_vcf, "IBS_REALIGNED_FROM")
+        if (pos, ref, alt) == (28, "G", "GAC")
+    ]
+    assert sorted(realigned_from, key=str) == [
+        "chr1|26|AAG|AACAC",
+        "chr1|29|ACACACACACACACACAC|ACACACACACACACACACAC",
+    ]
+    insertion_genotypes = [
+        entry[3]
+        for entry in _read_normalized_records(normalized.output_vcf)
+        if entry[:3] == (28, "G", "GAC")
+    ]
+    assert [genotypes_[0].count("1") for genotypes_ in insertion_genotypes] == [1, 1]
+    assert sorted(genotypes_[1].count("1") for genotypes_ in insertion_genotypes) == [0, 1]
+
+    assert [(entry.chrom, entry.pos) for entry in quarantine.coordinates] == [("chr1", "28")]
+    entry = quarantine.coordinates[0]
+    assert entry.rule == reference_tables.CARRIER_ON_SEVERAL_ROWS_QUARANTINE_RULE
+    assert [str(violation) for violation in entry.violations] == ["S1=2/2"]
+    # The coordinate's non-star rows in the normalized stream: G>C and G>GAC twice.
+    assert (entry.allele_row_count, entry.genotype_row_count) == (3, 6)
+    # Nothing of chr1:28 is published -- not the ambiguous insertion, and not
+    # the SNP beside it -- and the SNP at chr1:50 is.
+    assert [row["allele_id"] for row in alleles] == ["chr1:50:T:C"]
+    assert {row["allele_id"] for row in genotypes} == {"chr1:50:T:C"}
+
+
+@pytest.mark.skipif(shutil.which("bcftools") is None, reason="bcftools is not installed")
+def test_a_copy_on_one_row_of_two_pvc_records_is_merged_as_before(tmp_path: Path) -> None:
+    """The control: with the repeat's record 0/0, S1's copy is on one row and counts once.
+
+    Nothing about this changed with v4. Two records' rows are still read
+    together where no sample has a copy on more than one of them.
+    """
+    _, alleles, genotypes, quarantine = _pvc_repeat_caller_tables(
+        tmp_path, first="0/1", second="0/0"
+    )
+
+    assert quarantine.coordinates == ()
+    assert [row["allele_id"] for row in alleles] == [
+        "chr1:28:G:C",
+        "chr1:28:G:GAC",
+        "chr1:50:T:C",
+    ]
+    insertion = {
+        row["sample_id"]: (row["gt"], row["dosage"])
+        for row in genotypes
+        if row["allele_id"] == "chr1:28:G:GAC"
+    }
+    assert insertion == {"S1": ("0/1", "1"), "S2": ("0/1", "1")}
 
 
 # The study's FreeBayes record at chr11:123865154, reduced: the (GT)n record

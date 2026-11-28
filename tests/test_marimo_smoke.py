@@ -1332,13 +1332,13 @@ def test_the_population_page_declares_the_quarantine_even_when_it_is_empty(
         _population_page(unchecked_root, tmp_path, "unchecked")
     )
 
-    heading = "Coordinates removed as impossible genotypes"
+    heading = "Coordinates removed as impossible or ambiguous genotypes"
     assert heading in removed
     assert heading in clean
     assert heading in unchecked
 
     assert "chr11:123865154" in removed
-    assert "7 impossible sample genotypes" in removed
+    assert "7 flagged sample genotypes" in removed
 
     assert "checked, no coordinate removed" in clean
     assert "chr11:123865154" not in clean
@@ -2723,7 +2723,7 @@ def test_the_ibs_page_keeps_its_empty_state_notes_in_view(tmp_path: Path) -> Non
             "No FILTER summary rows available.",
             "No GQ source summary rows available.",
             "No distance_matrix_correlation.tsv found under",
-            "Coordinates removed as impossible genotypes",
+            "Coordinates removed as impossible or ambiguous genotypes",
             "No partitioned Parquet exports under",
         ),
     )

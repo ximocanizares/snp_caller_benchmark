@@ -49,7 +49,9 @@ from snp_pipeline.pop_comparison import (
     READABLE_POP_ALLELE_FREQUENCY_SCHEMA_VERSIONS,
 )
 from snp_pipeline.pop_reference_tables import (
+    CARRIER_ON_SEVERAL_ROWS_QUARANTINE_RULE,
     PLOIDY_QUARANTINE_RULE,
+    QUARANTINE_REASONS,
     READABLE_POP_PLOIDY_QUARANTINE_SCHEMA_VERSIONS,
     TRUTH_REFERENCE_CALLSET,
 )
@@ -1234,7 +1236,7 @@ TRUTH_PLOIDY_QUARANTINE_FILENAME = "truth_reference_ploidy_quarantine.tsv"
 # where it is.
 POP_DASHBOARD_QUARANTINE_MAX_NAMED = 25
 
-POP_DASHBOARD_QUARANTINE_HEADING = "### Coordinates removed as impossible genotypes"
+POP_DASHBOARD_QUARANTINE_HEADING = "### Coordinates removed as impossible or ambiguous genotypes"
 
 
 @dataclass(frozen=True)
@@ -1293,10 +1295,13 @@ class PopPloidyQuarantineReport:
             "",
             "Decomposition can write genotypes no sample can carry -- more "
             "alternate alleles over one reference base, or one insertion point, "
-            "than it has haplotypes. Each "
+            f"than it has haplotypes (rule `{PLOIDY_QUARANTINE_RULE}`) -- or "
+            "give a sample a copy of one allele on rows of different source "
+            "records, whose dosage cannot be told without guessing (rule "
+            f"`{CARRIER_ON_SEVERAL_ROWS_QUARANTINE_RULE}`). Each "
             "coordinate below was removed whole from every table on this page, "
             "because the corruption moves allele counts on alleles whose own "
-            f"genotypes look possible. Rule: `{PLOIDY_QUARANTINE_RULE}`.",
+            "genotypes look possible.",
             "",
         ]
         for read in sorted(self.reads, key=lambda read: read.callset):
@@ -1314,7 +1319,7 @@ class PopPloidyQuarantineReport:
             lines.append(
                 f"- **{read.callset}**: {read.coordinate_count} coordinates "
                 f"removed, {read.allele_row_count} allele rows, "
-                f"{read.sample_cell_count} impossible sample genotypes "
+                f"{read.sample_cell_count} flagged sample genotypes "
                 f"({detail}). Full list: `{read.path}`."
             )
         return "\n".join(lines)
@@ -1372,6 +1377,23 @@ def _read_quarantine(path: Path, *, callset: str) -> PopPloidyQuarantineRead:
                     sample_cell_count=0,
                     allele_row_count=0,
                     problem=str(exc),
+                )
+            if row.get("rule") not in QUARANTINE_REASONS:
+                # The same refusal as the reader of a reused run, named as a
+                # problem for the same reason as the version above: counted, it
+                # would be a removal this page cannot say the cause of.
+                return PopPloidyQuarantineRead(
+                    callset=callset,
+                    path=path,
+                    coordinates=(),
+                    sample_cell_count=0,
+                    allele_row_count=0,
+                    problem=(
+                        f"{path} names a quarantine rule this checkout does not "
+                        f"write ({row.get('rule')!r}; known: "
+                        f"{', '.join(sorted(QUARANTINE_REASONS))}), so what it "
+                        "removed cannot be described here."
+                    ),
                 )
             coordinates.append(f"{row.get('chrom', '')}:{row.get('pos', '')}")
             sample_cells += int(row.get("violating_sample_count") or 0)

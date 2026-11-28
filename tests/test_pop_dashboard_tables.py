@@ -1511,6 +1511,7 @@ def test_a_caller_with_no_pair_on_both_sides_cannot_be_lost_by_a_sample(
 def _write_quarantine_table(path: Path, rows: list[dict[str, str]]) -> Path:
     from snp_pipeline.pop_reference_tables import (
         PLOIDY_QUARANTINE_FIELDNAMES,
+        PLOIDY_QUARANTINE_RULE,
         POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,
     )
 
@@ -1525,6 +1526,7 @@ def _write_quarantine_table(path: Path, rows: list[dict[str, str]]) -> Path:
                 {
                     **{name: "" for name in PLOIDY_QUARANTINE_FIELDNAMES},
                     "schema_version": POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,
+                    "rule": PLOIDY_QUARANTINE_RULE,
                     **row,
                 }
             )
@@ -1556,7 +1558,7 @@ def test_the_quarantine_note_names_what_was_removed(tmp_path: Path) -> None:
     assert report.coordinate_count == 1
     assert report.kind == "danger"
     assert "chr11:123865154" in report.markdown
-    assert "7 impossible sample genotypes" in report.markdown
+    assert "7 flagged sample genotypes" in report.markdown
     # The callset that removed nothing is named too, so a reader can tell a
     # callset that was checked from one whose table is not there.
     assert "**truth_reference**: checked, no coordinate removed." in report.markdown
@@ -1578,7 +1580,7 @@ def test_the_quarantine_note_is_written_when_nothing_was_removed(tmp_path: Path)
 
     assert report.coordinate_count == 0
     assert report.kind == "neutral"
-    assert "Coordinates removed as impossible genotypes" in report.markdown
+    assert "Coordinates removed as impossible or ambiguous genotypes" in report.markdown
     assert "**gatk_genomicsdb_by_chrom**: checked, no coordinate removed." in report.markdown
 
 
@@ -1628,6 +1630,61 @@ def test_a_quarantine_table_at_an_unreadable_version_is_not_read_as_zero(
     assert report.coordinate_count == 0
     assert report.kind == "warn"
     assert "ibs-ploidy-quarantine-v0-unreadable" in report.markdown
+
+
+def test_a_quarantine_row_with_an_unknown_rule_is_not_read_as_a_removal(
+    tmp_path: Path,
+) -> None:
+    """A rule this checkout does not write is refused, as the reused-run reader refuses it."""
+    from snp_pipeline.reporting.pop_dashboard_tables import load_pop_ploidy_quarantine
+
+    _write_quarantine_table(
+        tmp_path / "comparisons" / "freebayes" / "ploidy_quarantine.tsv",
+        [{"callset": "freebayes", "chrom": "chr1", "pos": "10", "rule": "some_other_rule"}],
+    )
+
+    report = load_pop_ploidy_quarantine(
+        comparison_root=tmp_path / "comparisons",
+        truth_tables_dir=tmp_path / "truth" / "tables",
+    )
+
+    assert report.coordinate_count == 0
+    assert report.kind == "warn"
+    assert [read.problem is not None for read in report.reads] == [True]
+    assert "some_other_rule" in report.markdown
+
+
+def test_the_quarantine_note_names_both_rules(tmp_path: Path) -> None:
+    """A coordinate removed as ambiguous is not called impossible by the page."""
+    from snp_pipeline.pop_reference_tables import (
+        CARRIER_ON_SEVERAL_ROWS_QUARANTINE_RULE,
+        PLOIDY_QUARANTINE_RULE,
+    )
+    from snp_pipeline.reporting.pop_dashboard_tables import load_pop_ploidy_quarantine
+
+    _write_quarantine_table(
+        tmp_path / "comparisons" / "join_per_sample" / "ploidy_quarantine.tsv",
+        [
+            {
+                "callset": "join_per_sample",
+                "chrom": "chr1",
+                "pos": "907",
+                "rule": CARRIER_ON_SEVERAL_ROWS_QUARANTINE_RULE,
+                "allele_row_count": "6",
+                "violating_sample_count": "1",
+            }
+        ],
+    )
+
+    report = load_pop_ploidy_quarantine(
+        comparison_root=tmp_path / "comparisons",
+        truth_tables_dir=tmp_path / "truth" / "tables",
+    )
+
+    assert report.kind == "danger"
+    assert "chr1:907" in report.markdown
+    assert f"`{CARRIER_ON_SEVERAL_ROWS_QUARANTINE_RULE}`" in report.markdown
+    assert f"`{PLOIDY_QUARANTINE_RULE}`" in report.markdown
 
 
 # ---------------------------------------------------------------------------

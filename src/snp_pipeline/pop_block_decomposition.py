@@ -811,7 +811,10 @@ def _write_manifest(
             ),
             "note": (
                 "The guard removes coordinates from the standard tables over "
-                "impossible genotypes. This audit is about alleles, so a block "
+                "impossible genotypes, or over a sample's copy of one allele on "
+                "rows of several source records whose dosage would be a guess "
+                "(the table's rule column says which). This audit is about "
+                "alleles, so a block "
                 "at such a coordinate is still audited and still flagged -- a "
                 "reader will find no matching row in allele_concordance.tsv."
             ),

@@ -3992,7 +3992,7 @@ def _(
             # the provenance panel for the same reason it has a banner: a
             # reader auditing one of those exports has to be able to reach the
             # list of what was taken out of it.
-            ("ploidy_quarantine.tsv", "Impossible-genotype quarantine"),
+            ("ploidy_quarantine.tsv", "Impossible or ambiguous genotype quarantine"),
         ):
             _source_artifact_rows.append(
                 _source_row(

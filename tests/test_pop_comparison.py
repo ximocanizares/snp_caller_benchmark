@@ -797,20 +797,23 @@ def test_merged_genotype_carries_the_quality_of_the_weakest_row_it_rests_on(
 # Two records that are not one record decomposed. A deletion of one repeat unit
 # written at two offsets inside the repeat left-aligns to one allele_id, and a
 # sample heterozygous on each is one haplotype described twice. Summing would
-# publish it as a homozygote, and the ploidy guard does not catch it: a
-# heterozygote counted twice lands exactly at its ploidy, not above it.
+# publish it as a homozygote, and the ploidy rule does not catch it: a
+# heterozygote counted twice lands exactly at its ploidy, not above it. The SNP
+# at chr1:6 is a coordinate of its own.
 _TWO_SOURCE_RECORD_ROWS = (
     "chr1\t3\t.\tAT\tA\t50\tPASS\t.\tGT:GQ:DP\t"
     "0/1:44:21\t0/0:44:21\t0/0:44:21\t0/0:44:21\t0/0:44:21\t./.:.:21\n"
     "chr1\t3\t.\tAT\tA\t50\tPASS\t.\tGT:GQ:DP\t"
-    "0/1:44:21\t0/0:44:21\t0/0:44:21\t0/0:44:21\t0/0:44:21\t./.:.:21\n"
+    "0/1:44:21\t0/1:44:21\t0/0:44:21\t0/0:44:21\t0/0:44:21\t./.:.:21\n"
+    "chr1\t6\t.\tG\tT\t50\tPASS\t.\tGT:GQ:DP\t"
+    "0/1:44:21\t0/0:44:21\t0/0:44:21\t0/0:44:21\t0/0:44:21\t0/0:44:21\n"
 )
 
 
-def test_caller_tables_refuse_to_sum_a_copy_that_came_from_several_rows(
+def test_caller_tables_quarantine_a_copy_that_came_from_several_rows(
     tmp_path: Path,
 ) -> None:
-    """Where summing would be a guess, it is refused rather than guessed at.
+    """Where summing would be a guess, the coordinate is set aside, not the callset.
 
     Summing assumes the rows of an allele_id hold different haplotypes. Two
     separate source records can left-align onto the same allele, and then a
@@ -818,8 +821,12 @@ def test_caller_tables_refuse_to_sum_a_copy_that_came_from_several_rows(
     normalization writes each row's source record, which tells that apart from
     one record's ALTs reaching the allele on separate rows; this VCF is written
     by hand and carries no provenance, so the two situations are
-    indistinguishable here and the cell is refused.
+    indistinguishable here. Until ibs-decomposed-allele-merge-v4 that refused
+    the whole callset; now chr1:3 is quarantined under its own rule and the
+    comparison is published without it.
     """
+    from snp_pipeline import pop_reference_tables as reference_tables
+
     config_path = _write_population_config(tmp_path, sample_ids=_DUPLICATE_SAMPLES)
     reference_vcf, caller_vcf = _write_duplicate_allele_vcfs(
         tmp_path, caller_rows=_TWO_SOURCE_RECORD_ROWS
@@ -827,16 +834,47 @@ def test_caller_tables_refuse_to_sum_a_copy_that_came_from_several_rows(
     config = load_population_config(config_path, project_root=tmp_path)
     reference = build_pop_reference_tables(config, reference_vcf=reference_vcf)
 
-    with pytest.raises(InputValidationError) as excinfo:
-        build_pop_caller_comparison(
-            config,
-            caller="freebayes",
-            caller_vcf=caller_vcf,
-            reference_alleles=reference.allele_table,
-            reference_genotypes=reference.genotype_table,
-        )
+    result = build_pop_caller_comparison(
+        config,
+        caller="freebayes",
+        caller_vcf=caller_vcf,
+        reference_alleles=reference.allele_table,
+        reference_genotypes=reference.genotype_table,
+    )
 
-    assert excinfo.value.code == "IBS_DECOMPOSED_ALLELE_CARRIER_ON_SEVERAL_ROWS"
-    assert excinfo.value.context["allele_id"] == "chr1:3:AT:A"
-    assert excinfo.value.context["sample_id"] == "S1"
-    assert excinfo.value.context["contributing_row_count"] == "2"
+    quarantine = _read_tsv(result.ploidy_quarantine_table)
+    assert [(row["chrom"], row["pos"]) for row in quarantine] == [("chr1", "3")]
+    row = quarantine[0]
+    assert row["schema_version"] == reference_tables.POP_PLOIDY_QUARANTINE_SCHEMA_VERSION
+    assert row["rule"] == reference_tables.CARRIER_ON_SEVERAL_ROWS_QUARANTINE_RULE
+    assert row["reason"] == reference_tables.CARRIER_ON_SEVERAL_ROWS_QUARANTINE_REASON
+    assert row["reason"] != reference_tables.PLOIDY_QUARANTINE_REASON
+    # S1 has a copy on both rows; S2 on one, which is not ambiguous.
+    assert row["violating_samples"] == "S1=2/2"
+    assert (row["violating_sample_count"], row["max_alt_dosage"]) == ("1", "2")
+    assert (row["allele_row_count"], row["genotype_row_count"]) == ("2", "12")
+
+    # chr1:3 is in neither of the caller's tables, and chr1:6 is. (The truth's
+    # allele there still reaches the concordance tables, as it does at a
+    # coordinate the ploidy rule removes: the quarantine is of the callset.)
+    for table in (result.caller_allele_table, result.caller_genotype_table):
+        published = {(row["chrom"], row["pos"]) for row in _read_tsv(table)}
+        assert ("chr1", "3") not in published, table.name
+    assert [row["allele_id"] for row in _read_tsv(result.caller_allele_table)] == [
+        "chr1:6:G:T"
+    ]
+
+    assert result.quarantined_coordinate_count == 1
+    manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+    block = manifest["ploidy_quarantine"]
+    assert block["coordinates"] == ["chr1:3"]
+    assert block["rules"] == {
+        reference_tables.PLOIDY_QUARANTINE_RULE: {
+            "reason": reference_tables.PLOIDY_QUARANTINE_REASON,
+            "coordinate_count": 0,
+        },
+        reference_tables.CARRIER_ON_SEVERAL_ROWS_QUARANTINE_RULE: {
+            "reason": reference_tables.CARRIER_ON_SEVERAL_ROWS_QUARANTINE_REASON,
+            "coordinate_count": 1,
+        },
+    }

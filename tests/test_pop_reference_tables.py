@@ -352,6 +352,68 @@ def test_reference_tables_keep_every_carrier_of_an_allele_written_on_two_rows(
     assert {row["sample_id"]: row["is_hom_alt"] for row in genotype_rows}["S3"] == "true"
 
 
+def test_reference_tables_quarantine_a_copy_on_rows_of_two_source_records(
+    tmp_path: Path,
+) -> None:
+    """The truth tables set the coordinate aside too, rather than failing.
+
+    pvc's shape at chr1:907 of barrido-densidad.snps-1000.r1, as the canonical
+    normalization writes it: G>C and G>GAC from a complex record next to a
+    repeat, and G>GAC again from the repeat's own record. S1 has a copy of the
+    insertion on both rows, which may be one haplotype or two. The reference
+    writer shares the merge with the caller writer, so it shared the error
+    until ibs-decomposed-allele-merge-v4; now the coordinate is quarantined --
+    the SNP with it -- and chr1:3 is published.
+    """
+    from snp_pipeline import pop_reference_tables as tables
+
+    config_path = _write_population_config(tmp_path)
+    reference_vcf = tmp_path / "truth_reference_cohort.normalized.vcf"
+    next_to_repeat = (
+        "IBS_REALIGNED_FROM=chr1|1|AAG|AACAC;IBS_ATOMIZED_FROM=chr1|2|G|CAC|1"
+    )
+    repeat = (
+        "IBS_REALIGNED_FROM=chr1|4|ACACAC|ACACACAC;IBS_ATOMIZED_FROM=chr1|2|G|GAC|1"
+    )
+    reference_vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##contig=<ID=chr1,length=100>\n"
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n"
+        f"chr1\t2\t.\tG\tC\t50\tPASS\t{next_to_repeat}\tGT\t0/1\t0/0\n"
+        f"chr1\t2\t.\tG\t*\t50\tPASS\t{next_to_repeat}\tGT\t0/0\t0/0\n"
+        f"chr1\t2\t.\tG\tGAC\t50\tPASS\t{next_to_repeat}\tGT\t0/1\t0/0\n"
+        f"chr1\t2\t.\tG\tGAC\t50\tPASS\t{repeat}\tGT\t0/1\t0/1\n"
+        "chr1\t3\t.\tAT\tA\t50\tPASS\t.\tGT\t0/1\t0/0\n",
+        encoding="utf-8",
+    )
+    config = load_population_config(config_path, project_root=tmp_path)
+
+    result = build_pop_reference_tables(config, reference_vcf=reference_vcf)
+
+    quarantine = _read_tsv(result.ploidy_quarantine_table)
+    assert [(row["chrom"], row["pos"]) for row in quarantine] == [("chr1", "2")]
+    row = quarantine[0]
+    assert row["callset"] == tables.TRUTH_REFERENCE_CALLSET
+    assert row["schema_version"] == tables.POP_PLOIDY_QUARANTINE_SCHEMA_VERSION
+    assert row["rule"] == tables.CARRIER_ON_SEVERAL_ROWS_QUARANTINE_RULE
+    assert row["reason"] == tables.CARRIER_ON_SEVERAL_ROWS_QUARANTINE_REASON
+    assert row["violating_samples"] == "S1=2/2"
+    # The coordinate's non-star rows: G>C once and G>GAC twice.
+    assert (row["allele_row_count"], row["genotype_row_count"]) == ("3", "6")
+    assert [row["allele_id"] for row in _read_tsv(result.allele_table)] == ["chr1:3:AT:A"]
+    assert {row["allele_id"] for row in _read_tsv(result.genotype_table)} == {"chr1:3:AT:A"}
+    assert result.quarantined_coordinate_count == 1
+
+    # A run that reuses the tables reads the rule back from the table.
+    reused = build_pop_reference_tables(config, reference_vcf=reference_vcf)
+    assert reused.skipped
+    manifest = json.loads(reused.manifest_path.read_text(encoding="utf-8"))
+    rules = manifest["ploidy_quarantine"]["rules"]
+    assert rules[tables.CARRIER_ON_SEVERAL_ROWS_QUARANTINE_RULE]["coordinate_count"] == 1
+    assert rules[tables.PLOIDY_QUARANTINE_RULE]["coordinate_count"] == 0
+
+
 # ---------------------------------------------------------------------------
 # Where a decomposed row came from: INFO/IBS_REALIGNED_FROM and
 # INFO/IBS_ATOMIZED_FROM, written by the canonical normalization, and the one
@@ -469,17 +531,320 @@ def test_copies_from_two_alts_of_one_record_are_summed() -> None:
     ids=("two_records", "two_records_distinct_alts", "third_row_of_another_record",
          "one_unknown", "none"),
 )
-def test_copies_the_rows_cannot_place_on_one_record_are_refused(sources, s1_rows) -> None:
-    """Positions of a genotype mean something only within one record's rows."""
+def test_copies_the_rows_cannot_place_on_one_record_quarantine_the_coordinate(
+    sources, s1_rows
+) -> None:
+    """Positions of a genotype mean something only within one record's rows.
+
+    Where they cannot be read together and a sample has a copy on more than one
+    of them, its dosage would be a guess. The screen that walks the coordinates
+    ahead of the merge sets the coordinate aside under its own rule, with the
+    sample and the dosage the rows would have summed to; the next coordinate is
+    untouched. Until ibs-decomposed-allele-merge-v4 the merge raised here and
+    the error took the whole table.
+    """
+    from snp_pipeline import pop_reference_tables as tables
+
+    sources = sources or (None,) * len(s1_rows)
+    records = [
+        tables._ReferenceRecord(
+            chrom="chr1",
+            pos="8",
+            ref="CGT",
+            alts=("C",),
+            qual="50",
+            filter_value="PASS",
+            genotypes=(gt, "0/0"),
+            sample_formats=({}, {}),
+            source=source,
+        )
+        for gt, source in zip(s1_rows, sources, strict=True)
+    ] + [
+        tables._ReferenceRecord(
+            chrom="chr1",
+            pos="20",
+            ref="A",
+            alts=("G",),
+            qual="50",
+            filter_value="PASS",
+            genotypes=("0/1", "1/1"),
+            sample_formats=({}, {}),
+        )
+    ]
+
+    verdicts = {
+        (coordinate[0].chrom, coordinate[0].pos): verdict
+        for coordinate, verdict in tables.iter_screened_coordinates(
+            records, sample_ids=("S1", "S2"), path=Path("unit.vcf"), context_key="caller_vcf"
+        )
+    }
+
+    assert verdicts[("chr1", "20")] is None
+    verdict = verdicts[("chr1", "8")]
+    assert verdict is not None, "the coordinate was not quarantined"
+    assert verdict.rule == tables.CARRIER_ON_SEVERAL_ROWS_QUARANTINE_RULE
+    assert [str(violation) for violation in verdict.violations] == ["S1=2/2"]
+    assert verdict.max_alt_dosage == 2
+    assert (verdict.allele_row_count, verdict.genotype_row_count) == (
+        len(s1_rows),
+        2 * len(s1_rows),
+    )
+
+
+def test_rows_of_one_record_with_a_copy_on_each_are_not_quarantined() -> None:
+    """The control: HG01782's 1/2, a copy through each ALT on its own row, is two copies.
+
+    The rows name one source record, so the merge reads them by the positions
+    of the genotype and the screen leaves the coordinate where it was.
+    """
+    from snp_pipeline import pop_reference_tables as tables
+
+    records = [
+        tables._ReferenceRecord(
+            chrom="chr1",
+            pos="8",
+            ref="CGT",
+            alts=("C",),
+            qual="50",
+            filter_value="PASS",
+            genotypes=genotypes,
+            sample_formats=({}, {}),
+            source=source,
+        )
+        for genotypes, source in (
+            (("0/1", "0/0"), _source(_ATOMIZED_FROM, 2)),
+            (("1/0", "0/1"), _source(_ATOMIZED_FROM, 1)),
+        )
+    ]
+
+    assert [
+        verdict
+        for _, verdict in tables.iter_screened_coordinates(
+            records, sample_ids=("S1", "S2"), path=Path("unit.vcf"), context_key="caller_vcf"
+        )
+    ] == [None]
+
+
+# Two source records that left-align one insertion onto chr1:7, as pvc's
+# AAG>AACAC next to its repeat and the repeat's own record do.
+_RECORD_X = "chr1|1|AAG|AACAC"
+_RECORD_Y = "chr1|4|ACAC|ACACAC"
+
+
+def _screened(*rows):
+    """The screen's verdict on each coordinate of (pos, ref, alt, genotypes, record) rows."""
+    from snp_pipeline import pop_reference_tables as tables
+
+    records = [
+        tables._ReferenceRecord(
+            chrom="chr1",
+            pos=str(pos),
+            ref=ref,
+            alts=(alt,),
+            qual="50",
+            filter_value="PASS",
+            genotypes=genotypes,
+            sample_formats=({},) * len(genotypes),
+            source=None if record is None else _source(record, 1),
+        )
+        for pos, ref, alt, genotypes, record in rows
+    ]
+    sample_ids = tuple(f"S{index}" for index in range(1, len(rows[0][3]) + 1))
+    return {
+        coordinate[0].pos: verdict
+        for coordinate, verdict in tables.iter_screened_coordinates(
+            records, sample_ids=sample_ids, path=Path("unit.vcf"), context_key="caller_vcf"
+        )
+    }
+
+
+def _labels(verdicts):
+    return {
+        pos: None if verdict is None else (verdict.rule, [str(v) for v in verdict.violations])
+        for pos, verdict in verdicts.items()
+    }
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    (
+        # The doubted insertion on two rows and a longer one at the same point:
+        # 3 over 2 counting the rows apart, but read as one haplotype written
+        # twice S1 carries GAC on one haplotype and GACAC on the other.
+        (
+            (
+                (7, "G", "GAC", ("0/1", "0/0"), _RECORD_X),
+                (7, "G", "GAC", ("0/1", "0/0"), _RECORD_Y),
+                (7, "G", "GACAC", ("0/1", "0/0"), _RECORD_Y),
+            ),
+            {"7": ["S1=3/2"]},
+        ),
+        # The doubted deletion and a SNP on the base it removes: a deletion on
+        # one haplotype and the SNP on the other. The SNP's coordinate goes with
+        # it, as the ploidy sum drags it, under the same rule.
+        (
+            (
+                (3, "AT", "A", ("0/1", "0/0"), _RECORD_X),
+                (3, "AT", "A", ("0/1", "0/0"), _RECORD_Y),
+                (4, "T", "G", ("0/1", "0/1"), None),
+            ),
+            {"3": ["S1=3/2"], "4": ["S1=3/2"]},
+        ),
+    ),
+    ids=("longer_insertion_at_the_point", "snp_under_the_deletion"),
+)
+def test_a_sum_over_ploidy_only_by_counting_doubted_rows_twice_names_the_second_rule(
+    rows, expected
+) -> None:
+    """The ploidy sum counts the doubted copy twice, so it alone cannot prove impossibility.
+
+    Both coordinates were already removed before v4 -- by the ploidy rule, with
+    the same sum -- and still are; only the label says why. The sample is
+    listed with the sum counting the rows apart.
+    """
+    from snp_pipeline.pop_reference_tables import CARRIER_ON_SEVERAL_ROWS_QUARANTINE_RULE
+
+    assert _labels(_screened(*rows)) == {
+        pos: (CARRIER_ON_SEVERAL_ROWS_QUARANTINE_RULE, samples)
+        for pos, samples in expected.items()
+    }
+
+
+def test_a_sum_over_ploidy_even_counting_doubted_rows_once_names_the_ploidy_rule() -> None:
+    """Copies on two doubted rows plus a homozygote at the same point: impossible either way.
+
+    Counted once, S1's insertions are 1 + 2 = 3 over 2 -- the dosage listed,
+    not the 4 the rows give counted apart.
+    """
+    from snp_pipeline.pop_reference_tables import PLOIDY_QUARANTINE_RULE
+
+    verdicts = _screened(
+        (7, "G", "GAC", ("0/1", "0/0"), _RECORD_X),
+        (7, "G", "GAC", ("0/1", "0/0"), _RECORD_Y),
+        (7, "G", "GACAC", ("1/1", "0/0"), _RECORD_Y),
+    )
+
+    assert _labels(verdicts) == {"7": (PLOIDY_QUARANTINE_RULE, ["S1=3/2"])}
+
+
+def test_every_sample_with_a_copy_on_several_rows_is_listed(tmp_path: Path) -> None:
+    """Two samples flagged at one coordinate, in sample order, as the table writes them."""
+    from snp_pipeline.pop_reference_tables import (
+        PloidyQuarantine,
+        write_ploidy_quarantine_table,
+    )
+
+    verdicts = _screened(
+        (7, "G", "GAC", ("0/1", "0/1", "0/1"), _RECORD_X),
+        (7, "G", "GAC", ("0/1", "1/0", "0/0"), _RECORD_Y),
+    )
+    path = tmp_path / "ploidy_quarantine.tsv"
+    write_ploidy_quarantine_table(
+        path, PloidyQuarantine(callset="pvc", coordinates=(verdicts["7"],))
+    )
+
+    assert [row["violating_samples"] for row in _read_tsv(path)] == ["S1=2/2;S2=2/2"]
+    assert [row["violating_sample_count"] for row in _read_tsv(path)] == ["2"]
+
+
+def test_the_sum_listed_is_the_copies_not_the_rows() -> None:
+    """A triploid with three copies on two doubted rows is S1=3/3, not 2/3.
+
+    In a diploid the two always agree -- more than two copies is the ploidy
+    rule -- so only a wider genotype tells them apart.
+    """
+    from snp_pipeline.pop_reference_tables import CARRIER_ON_SEVERAL_ROWS_QUARANTINE_RULE
+
+    verdicts = _screened(
+        (7, "G", "GAC", ("0/1/1", "0/0/0"), _RECORD_X),
+        (7, "G", "GAC", ("0/0/1", "0/0/0"), _RECORD_Y),
+    )
+
+    assert _labels(verdicts) == {"7": (CARRIER_ON_SEVERAL_ROWS_QUARANTINE_RULE, ["S1=3/3"])}
+
+
+def _quarantine_row(**overrides: str) -> str:
+    from snp_pipeline.pop_reference_tables import (
+        PLOIDY_QUARANTINE_FIELDNAMES,
+        PLOIDY_QUARANTINE_REASON,
+        PLOIDY_QUARANTINE_RULE,
+        POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,
+    )
+
+    row = {
+        "schema_version": POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,
+        "callset": "pvc",
+        "chrom": "chr1",
+        "pos": "7",
+        "rule": PLOIDY_QUARANTINE_RULE,
+        "allele_row_count": "2",
+        "genotype_row_count": "4",
+        "violating_sample_count": "1",
+        "max_alt_dosage": "3",
+        "violating_samples": "S1=3/2",
+        "reason": PLOIDY_QUARANTINE_REASON,
+        **overrides,
+    }
+    return (
+        "\t".join(PLOIDY_QUARANTINE_FIELDNAMES)
+        + "\n"
+        + "\t".join(row[name] for name in PLOIDY_QUARANTINE_FIELDNAMES)
+        + "\n"
+    )
+
+
+def test_the_quarantine_table_is_version_three_and_a_version_two_table_is_not_read(
+    tmp_path: Path,
+) -> None:
+    """A v2 table was written while the second rule failed the callset, so it is refused."""
+    from snp_pipeline.pop_reference_tables import (
+        POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,
+        read_ploidy_quarantine_table,
+    )
+
+    assert POP_PLOIDY_QUARANTINE_SCHEMA_VERSION == "ibs-ploidy-quarantine-v3"
+    current = tmp_path / "v3.tsv"
+    current.write_text(_quarantine_row(), encoding="utf-8")
+    assert read_ploidy_quarantine_table(current, callset="pvc").coordinate_count == 1
+
+    old = tmp_path / "v2.tsv"
+    old.write_text(_quarantine_row(schema_version="ibs-ploidy-quarantine-v2"), encoding="utf-8")
+    with pytest.raises(InputValidationError) as raised:
+        read_ploidy_quarantine_table(old, callset="pvc")
+    assert raised.value.code == "IBS_TABLE_SCHEMA_VERSION_UNSUPPORTED"
+
+
+def test_a_quarantine_row_with_a_rule_this_checkout_does_not_write_is_refused(
+    tmp_path: Path,
+) -> None:
+    """Read back for a reused run, an unknown rule is an error, not a count."""
+    from snp_pipeline.pop_reference_tables import read_ploidy_quarantine_table
+
+    path = tmp_path / "ploidy_quarantine.tsv"
+    path.write_text(_quarantine_row(rule="some_other_rule"), encoding="utf-8")
+
+    with pytest.raises(InputValidationError) as raised:
+        read_ploidy_quarantine_table(path, callset="pvc")
+    assert raised.value.code == "IBS_PLOIDY_QUARANTINE_RULE_UNKNOWN"
+    assert raised.value.context["rule"] == "some_other_rule"
+
+
+def test_the_merge_itself_still_refuses_what_the_screen_sets_aside() -> None:
+    """The merge never guesses, whoever calls it.
+
+    Both writers hand it only coordinates the screen kept, so this is not a
+    path a table reaches; it is what keeps a future caller of the merge that
+    skips the screen from publishing a guessed dosage.
+    """
     from snp_pipeline.pop_reference_tables import merge_decomposed_allele_rows
 
-    entries = _duplicate_entries(*((gt, "0/0") for gt in s1_rows))
+    entries = _duplicate_entries(("0/1", "0/0"), ("1/0", "0/0"))
     with pytest.raises(InputValidationError) as raised:
         merge_decomposed_allele_rows(
             entries,
             allele_id="chr1:8:CGT:C",
-            sources=sources,
-            alt_indices=(1,) * len(entries),
+            sources=(_source("chr1|8|CGT|C", 1), _source("chr1|12|TGT|T", 1)),
+            alt_indices=(1, 1),
             context={"stage": "test"},
         )
 
@@ -583,7 +948,7 @@ def test_the_merge_rule_is_versioned_in_the_tables_fingerprints(tmp_path: Path) 
     """A change to the rule must rebuild the tables it writes."""
     from snp_pipeline.pop_reference_tables import POP_DECOMPOSED_ALLELE_MERGE_SCHEMA_VERSION
 
-    assert POP_DECOMPOSED_ALLELE_MERGE_SCHEMA_VERSION == "ibs-decomposed-allele-merge-v3"
+    assert POP_DECOMPOSED_ALLELE_MERGE_SCHEMA_VERSION == "ibs-decomposed-allele-merge-v4"
     config_path = _write_population_config(tmp_path)
     reference_vcf = tmp_path / "truth_reference_cohort.normalized.vcf"
     _write_reference_vcf(reference_vcf)
@@ -593,7 +958,7 @@ def test_the_merge_rule_is_versioned_in_the_tables_fingerprints(tmp_path: Path) 
 
     for table in (result.allele_table, result.genotype_table):
         fingerprint = json.loads(fingerprint_sidecar_path(table).read_text(encoding="utf-8"))
-        assert "ibs-decomposed-allele-merge-v3" in json.dumps(fingerprint), table.name
+        assert "ibs-decomposed-allele-merge-v4" in json.dumps(fingerprint), table.name
 
 
 # The window of chr1:75060-75200 of barrido-densidad.snps-1000.r2's reference,

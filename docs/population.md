@@ -305,7 +305,7 @@ podman exec snp-pipeline-dev uv run python $TK/build_population_bundle.py --conf
 | Stage | Writes under `outputs.root` |
 | --- | --- |
 | `build_pop_reference_callset.py` | `truth/`: the cohort's reference callset from the sample table's `truth_vcf`s, normalized as the callers are (`truth_reference_cohort.normalized.vcf.gz`) |
-| `build_pop_reference_tables.py` | `truth/tables/`: `truth_reference_alleles.tsv`, `truth_reference_genotypes.tsv` |
+| `build_pop_reference_tables.py` | `truth/tables/`: `truth_reference_alleles.tsv`, `truth_reference_genotypes.tsv`, `truth_reference_ploidy_quarantine.tsv` |
 | `build_pop_caller_comparison.py` | `comparisons/<caller>/`: the caller's alleles and genotypes, allele and genotype concordance, allele frequency, `ploidy_quarantine.tsv`, `comparison_manifest.json` |
 | `build_pop_comparison_summary.py` | `tables/`: compact summaries for the dashboard (all of `comparisons/*` without `--comparison-dir`) |
 | `build_population_structure.py` | `population_structure/<universe>/`: distance metrics and matrix correlations, over the union of alleles or the reference's |
@@ -358,13 +358,69 @@ so a `3/3` there has two copies and its coordinate is kept.
 
 Rows of different records -- two records left-aligned onto one allele -- or
 without provenance (any VCF the normalization did not write) cannot be read
-together: they are summed only where at most one row gives the sample a copy,
-and a sample with a copy on two rows is refused
-(`IBS_DECOMPOSED_ALLELE_CARRIER_ON_SEVERAL_ROWS`) rather than guessed at.
+together: they are summed only where at most one row gives the sample a copy.
+A sample with a copy on two of them may carry one haplotype written twice or
+two, and its dosage is not guessed: the whole coordinate is quarantined, under
+its own rule (below), and the rest of the callset is written. pvc gives the
+plain case: an insertion of one repeat unit that its aligner places just
+outside the repeat goes into a complex record next to the repeat's own record
+(`chr1:905 AAG>AACAC` and `chr1:908 (AC)x9>(AC)x10`), both normalize to
+`chr1:907 G>GAC`, and a sample heterozygous on each, written unphased, is a
+copy on each row. The coordinate goes whole, the SNP `G>C` the first record
+also gives there included, as a coordinate the ploidy rule removes does. Phase
+across records is not read: two records' genotype positions say nothing of
+each other even on one `PS`. Until `ibs-decomposed-allele-merge-v4` the merge
+raised `IBS_DECOMPOSED_ALLELE_CARRIER_ON_SEVERAL_ROWS` instead and the callset
+lost all its tables; the merge still raises it for rows handed to it without
+the screen, which neither writer does.
 
-The rule is versioned (`ibs-decomposed-allele-merge-v3`) and in the
+The rule is versioned (`ibs-decomposed-allele-merge-v4`) and in the
 fingerprint of every table it writes, the ploidy quarantine included, so a
 change rebuilds them.
+
+### The quarantine table
+
+The reference tables and each caller comparison screen the normalized VCF
+coordinate by coordinate before writing anything, and remove a coordinate
+whole -- every allele at it, from the allele and genotype tables and from
+everything built on them -- where one of two rules finds it cannot be
+published as written. `truth_reference_ploidy_quarantine.tsv` and each
+comparison's `ploidy_quarantine.tsv` (`ibs-ploidy-quarantine-v3`) list them,
+one row a coordinate, with the rule in `rule` and its fixed text in `reason`:
+
+| `rule` | When |
+| --- | --- |
+| `alt_dosage_over_altered_reference_above_observed_ploidy` | a sample's ALT dosage over the alleles that alter one reference base, or insert at one point, exceeds its observed ploidy |
+| `copy_of_one_allele_on_rows_not_of_one_source_record` | a sample has a copy of one allele on several rows that cannot be read together (above) |
+
+Which coordinates go and which rule a row names are two decisions. The ploidy
+sum counts rows that cannot be read together apart, so it counts twice the
+very copy whose duplication is in doubt: a sample `0/1` on two such rows of
+`G>GAC` and `0/1` on `G>GACAC` at the same point sums to 3 over 2, yet read as
+one haplotype written twice it carries one insertion on each haplotype. Every
+coordinate either rule finds goes, as before. A row names the ploidy rule only
+where the sum still exceeds the ploidy with each copy a sample has on such rows
+counted once (its largest dosage on any of them); otherwise it names the
+second rule -- the neighbour the ploidy sum drags out of the same locus
+included, such as a SNP on the base a doubted deletion removes.
+
+`violating_samples` lists the samples the rule flagged as `SAMPLE=SUM/PLOIDY`,
+the sample's observed ploidy (its widest genotype in the locus) after the
+slash. Under the ploidy rule they are the samples whose sum exceeds the ploidy
+with those copies counted once, each with that sum: an impossible dosage
+however the rows are read (for a coordinate with no such rows, the plain sum,
+as before). Under the second rule they are the samples with a copy on several
+of the rows, each with the copies those rows would have summed to -- the
+dosage the merge would not publish, often just the ploidy (`S1=2/2`) -- and
+the samples whose sum exceeds the ploidy only when the rows count apart, each
+with that sum (`S1=3/2` above); a sample in both gets the larger.
+`max_alt_dosage` is the largest such sum, and `allele_row_count` and
+`genotype_row_count` count the coordinate's non-star rows as the normalized VCF
+has them -- before any merge -- and those times the samples. A table with no rows still has its
+header, and the manifests' `ploidy_quarantine` block keeps `rule` and `reason`
+for the ploidy rule and lists both under `rules`, each with its reason and how
+many coordinates it removed. A table of version `ibs-ploidy-quarantine-v2`,
+written when the second rule failed the callset instead, is not read.
 
 ### Per-sample comparison with hap.py
 

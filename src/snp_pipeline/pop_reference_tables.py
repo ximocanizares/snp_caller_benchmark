@@ -120,12 +120,26 @@ GENOTYPE_FIELDNAMES = (
 # loci -- consecutive coordinates whose alleles can reach each other's
 # reference -- and every coordinate holding an allele that counts toward an
 # impossible sum is removed whole.
+#
+# The same screen applies a second rule, which is not about ploidy. One allele
+# can reach a coordinate on rows of more than one source record -- pvc's
+# chr1:905 AAG>AACAC next to its (AC)n record at 908 both normalize to
+# chr1:907 G>GAC -- or on rows with no provenance. Their genotype positions say
+# nothing of each other, so a sample with a copy on more than one of them may
+# carry one haplotype written twice or two, and the merge cannot know its
+# dosage (see merge_decomposed_allele_rows). Until
+# ibs-decomposed-allele-merge-v4 the merge raised there and the callset lost
+# all its tables; now the coordinate is removed whole, as the ploidy rule
+# removes one, and the table says which rule removed it.
 # ---------------------------------------------------------------------------
 
 # v2: the rule judges dosage over altered reference, not over a position. No
 # column moves, but which coordinates a table holds does, and v1 tables were
 # judged by the other rule, so they are not read as if they were these.
-POP_PLOIDY_QUARANTINE_SCHEMA_VERSION = "ibs-ploidy-quarantine-v2"
+# v3: the table carries a second rule, CARRIER_ON_SEVERAL_ROWS_QUARANTINE_RULE,
+# in the same columns. A v2 table never holds it -- the callset failed instead
+# -- so a v2 table is not read as if it had been screened by both.
+POP_PLOIDY_QUARANTINE_SCHEMA_VERSION = "ibs-ploidy-quarantine-v3"
 READABLE_POP_PLOIDY_QUARANTINE_SCHEMA_VERSIONS = (POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,)
 # Named rather than spelled out at each writer, because the tables, the two
 # manifests and the dashboard all print it and three wordings would be three
@@ -136,6 +150,26 @@ PLOIDY_QUARANTINE_REASON = (
     "or insert at one point between two, exceeds the sample's observed ploidy, "
     "which no genotype can do"
 )
+# The second rule. Its row reads the same columns another way: the sample list
+# is the samples with a copy of one allele on more than one of the rows that
+# cannot be read together, each as SAMPLE=SUM/PLOIDY -- the copies those rows
+# would have summed to over the sample's observed ploidy -- and the samples
+# whose ploidy sum is exceeded only when those rows count apart, each with that
+# sum (screen_locus_for_impossible_ploidy decides the label). The first sum is
+# what the merge refused to publish, not an impossible dosage: it is often
+# exactly the ploidy. max_alt_dosage is the largest such sum; allele_row_count
+# and genotype_row_count count the coordinate's rows as for the ploidy rule.
+CARRIER_ON_SEVERAL_ROWS_QUARANTINE_RULE = "copy_of_one_allele_on_rows_not_of_one_source_record"
+CARRIER_ON_SEVERAL_ROWS_QUARANTINE_REASON = (
+    "a sample has a copy of one allele on several decomposed rows that do not all "
+    "name one source record, so one haplotype written twice cannot be told from "
+    "two, and the dosage is not guessed"
+)
+# Every rule a quarantine row can carry, with the reason printed beside it.
+QUARANTINE_REASONS = {
+    PLOIDY_QUARANTINE_RULE: PLOIDY_QUARANTINE_REASON,
+    CARRIER_ON_SEVERAL_ROWS_QUARANTINE_RULE: CARRIER_ON_SEVERAL_ROWS_QUARANTINE_REASON,
+}
 PLOIDY_QUARANTINE_FIELDNAMES = (
     "schema_version",
     "callset",
@@ -166,7 +200,10 @@ TRUTH_REFERENCE_CALLSET = "truth_reference"
 # v3: rows of one source record are read by the positions of the genotype --
 # a sample's copies are the positions that carry the allele on any row
 # (merged_allele_dosages) -- and the ploidy guard reads them the same way.
-POP_DECOMPOSED_ALLELE_MERGE_SCHEMA_VERSION = "ibs-decomposed-allele-merge-v3"
+# v4: where the rows cannot be read together and a sample has a copy on more
+# than one, the coordinate is quarantined (CARRIER_ON_SEVERAL_ROWS_QUARANTINE_RULE)
+# instead of the merge failing the whole table.
+POP_DECOMPOSED_ALLELE_MERGE_SCHEMA_VERSION = "ibs-decomposed-allele-merge-v4"
 
 
 @dataclass(frozen=True)
@@ -273,9 +310,26 @@ def merged_allele_dosages(
     return tuple(dosages)
 
 
+def has_copy_on_several_rows(row_dosages: Sequence[int | None]) -> bool:
+    """Whether a sample's copies of one allele come from more than one row.
+
+    ``row_dosages`` is the sample's dosage on each row, None where the row does
+    not call it. Read only where merged_allele_dosages cannot read the rows
+    together: there such a sample's dosage would be a sum of rows that may
+    describe one haplotype twice. The screen quarantines the coordinate and the
+    merge refuses the cell by this one test, so they cannot disagree on it.
+    """
+    return sum(1 for dosage in row_dosages if dosage) > 1
+
+
 @dataclass(frozen=True)
 class PloidyViolation:
-    """One sample's impossible arithmetic at one coordinate."""
+    """One sample's flagged dosage at one coordinate, over its observed ploidy.
+
+    Under the ploidy rule an impossible sum; under
+    CARRIER_ON_SEVERAL_ROWS_QUARANTINE_RULE the sum of the rows the merge could
+    not read together, which is what it refused to publish.
+    """
 
     sample_id: str
     alt_dosage: int
@@ -294,10 +348,13 @@ class QuarantinedCoordinate:
     one of them carried the impossible sample, so dropping that cell would
     leave a corrupted allele frequency on the other two -- published, and
     looking clean. The rows counted here are the rows the tables did not get.
+
+    ``rule`` is the rule that removed it, a key of QUARANTINE_REASONS.
     """
 
     chrom: str
     pos: str
+    rule: str
     allele_row_count: int
     genotype_row_count: int
     violations: tuple[PloidyViolation, ...]
@@ -338,6 +395,9 @@ class PloidyQuarantine:
     @property
     def max_alt_dosage(self) -> int:
         return max((entry.max_alt_dosage for entry in self.coordinates), default=0)
+
+    def coordinate_count_of(self, rule: str) -> int:
+        return sum(1 for entry in self.coordinates if entry.rule == rule)
 
 
 def iter_coordinate_groups(
@@ -474,12 +534,31 @@ class _PublishedAllele:
     dosages: tuple[int | None, ...]
 
 
+@dataclass(frozen=True)
+class _LocusAlleles:
+    # Every allele as the ploidy rule sums it: rows the merge cannot read
+    # together count apart.
+    alleles: list[_PublishedAllele]
+    # The same, with each group of such rows read as one allele whose dosage is
+    # the sample's largest on any of them -- every copy it has on them counted
+    # once, as if the rows were one haplotype written twice. The most
+    # favourable reading, which only decides a quarantined coordinate's label.
+    counted_once: list[_PublishedAllele]
+    ploidy: dict[str, int]
+    allele_rows: dict[tuple[str, str], int]
+    # Per coordinate, the samples with a copy of one allele on several rows the
+    # merge cannot read together, and the largest sum of those rows.
+    several_rows: dict[tuple[str, str], dict[str, int]]
+
+
 def _locus_alleles(
     locus: Sequence[Sequence[_ReferenceRecord]], *, sample_ids: tuple[str, ...]
-) -> tuple[list[_PublishedAllele], dict[str, int], dict[tuple[str, str], int]]:
+) -> _LocusAlleles:
     alleles: list[_PublishedAllele] = []
+    counted_once: list[_PublishedAllele] = []
     ploidy = dict.fromkeys(sample_ids, 0)
     allele_rows: dict[tuple[str, str], int] = {}
+    several_rows: dict[tuple[str, str], dict[str, int]] = {}
     for coordinate in locus:
         key = (coordinate[0].chrom, coordinate[0].pos)
         allele_rows.setdefault(key, 0)
@@ -511,21 +590,46 @@ def _locus_alleles(
             )
             if merged is not None:
                 alleles.append(_PublishedAllele(coordinate=key, span=span, dosages=merged))
+                counted_once.append(alleles[-1])
                 continue
-            for record, index in rows:
-                alleles.append(
-                    _PublishedAllele(
-                        coordinate=key,
-                        span=span,
-                        dosages=tuple(
-                            sum(1 for allele in gt if allele == str(index))
-                            if gt and "." not in gt
-                            else None
-                            for gt in (_parse_gt_alleles(value) for value in record.genotypes)
-                        ),
-                    )
+            row_dosages = [
+                tuple(
+                    sum(1 for allele in gt if allele == str(index))
+                    if gt and "." not in gt
+                    else None
+                    for gt in (_parse_gt_alleles(value) for value in record.genotypes)
                 )
-    return alleles, ploidy, allele_rows
+                for record, index in rows
+            ]
+            for dosages in row_dosages:
+                alleles.append(_PublishedAllele(coordinate=key, span=span, dosages=dosages))
+            counted_once.append(
+                _PublishedAllele(
+                    coordinate=key,
+                    span=span,
+                    dosages=tuple(
+                        max((dosage for dosage in sample if dosage is not None), default=None)
+                        for sample in zip(*row_dosages, strict=True)
+                    ),
+                )
+            )
+            if len(rows) < 2:
+                continue
+            for sample_index, sample_id in enumerate(sample_ids):
+                sample_dosages = [dosages[sample_index] for dosages in row_dosages]
+                if has_copy_on_several_rows(sample_dosages):
+                    by_sample = several_rows.setdefault(key, {})
+                    by_sample[sample_id] = max(
+                        by_sample.get(sample_id, 0),
+                        sum(dosage or 0 for dosage in sample_dosages),
+                    )
+    return _LocusAlleles(
+        alleles=alleles,
+        counted_once=counted_once,
+        ploidy=ploidy,
+        allele_rows=allele_rows,
+        several_rows=several_rows,
+    )
 
 
 def _covers(span: AlteredSpan, point: tuple[str, int]) -> bool:
@@ -545,7 +649,7 @@ def screen_locus_for_impossible_ploidy(
     *,
     sample_ids: tuple[str, ...],
 ) -> dict[tuple[str, str], QuarantinedCoordinate]:
-    """Every coordinate of a locus the rule removes, keyed by (chrom, pos).
+    """Every coordinate of a locus the two rules remove, keyed by (chrom, pos).
 
     For each sample and each reference base or insertion point some allele
     alters, the sample's ALT dosage over the alleles that alter it. Above the
@@ -554,8 +658,75 @@ def screen_locus_for_impossible_ploidy(
     counts toward it goes. Star alleles are not summed: a star is the absence
     of an allele, both writers skip it, and counting it would make a carrier of
     one deletion look as if it carried two.
+
+    A coordinate also goes where one of its alleles is on rows the merge cannot
+    read together and a sample has a copy on more than one of them
+    (CARRIER_ON_SEVERAL_ROWS_QUARANTINE_RULE): the merge would have to guess
+    that sample's dosage.
+
+    The rules decide which coordinates go; the label is a separate question,
+    because the ploidy sum counts such rows apart and so counts twice the very
+    copy whose duplication is in doubt. A removed coordinate is labelled with
+    the ploidy rule only where the sum still exceeds the ploidy with every copy
+    a sample has on those rows counted once (its largest dosage on any of
+    them, as if they were one haplotype written twice): that arithmetic is
+    impossible however the rows are read. Its samples are then the ones
+    impossible on that reading, each with that sum. Otherwise -- the
+    impossibility was only the doubt counted twice, or there was none -- the
+    coordinate carries the second rule, a neighbour dragged out of the same
+    locus included, and its samples are those flagged by either: a copy on
+    several of those rows, or a ploidy sum exceeded only when they count
+    apart, each with the largest dosage counting them apart gives it. Which
+    coordinates go does not depend on the label.
     """
-    alleles, ploidy, allele_rows = _locus_alleles(locus, sample_ids=sample_ids)
+    found = _locus_alleles(locus, sample_ids=sample_ids)
+    ploidy = found.ploidy
+    worst = _impossible_sums(found.alleles, ploidy=ploidy, sample_ids=sample_ids)
+    worst_counted_once = _impossible_sums(
+        found.counted_once, ploidy=ploidy, sample_ids=sample_ids
+    )
+    quarantined: dict[tuple[str, str], QuarantinedCoordinate] = {}
+    for coordinate in locus:
+        key = (coordinate[0].chrom, coordinate[0].pos)
+        if key in worst_counted_once:
+            rule, flagged = PLOIDY_QUARANTINE_RULE, worst_counted_once[key]
+        elif key in worst or key in found.several_rows:
+            rule = CARRIER_ON_SEVERAL_ROWS_QUARANTINE_RULE
+            flagged = dict(found.several_rows.get(key, {}))
+            for sample_id, total in worst.get(key, {}).items():
+                flagged[sample_id] = max(flagged.get(sample_id, 0), total)
+        else:
+            continue
+        quarantined[key] = QuarantinedCoordinate(
+            chrom=key[0],
+            pos=key[1],
+            rule=rule,
+            allele_row_count=found.allele_rows[key],
+            genotype_row_count=found.allele_rows[key] * len(sample_ids),
+            violations=tuple(
+                PloidyViolation(
+                    sample_id=sample_id,
+                    alt_dosage=flagged[sample_id],
+                    observed_ploidy=ploidy[sample_id],
+                )
+                for sample_id in sample_ids
+                if sample_id in flagged
+            ),
+        )
+    return quarantined
+
+
+def _impossible_sums(
+    alleles: Sequence[_PublishedAllele],
+    *,
+    ploidy: dict[str, int],
+    sample_ids: tuple[str, ...],
+) -> dict[tuple[str, str], dict[str, int]]:
+    """Per coordinate, each sample whose sum over some altered reference exceeds its ploidy.
+
+    The value is the sample's largest such sum among those the coordinate's
+    alleles count toward.
+    """
     points: set[tuple[str, int]] = set()
     for allele in alleles:
         if allele.span.is_insertion:
@@ -580,27 +751,7 @@ def screen_locus_for_impossible_ploidy(
             for allele in carried:
                 by_sample = worst.setdefault(allele.coordinate, {})
                 by_sample[sample_id] = max(by_sample.get(sample_id, 0), total)
-    quarantined: dict[tuple[str, str], QuarantinedCoordinate] = {}
-    for coordinate in locus:
-        key = (coordinate[0].chrom, coordinate[0].pos)
-        if key not in worst:
-            continue
-        quarantined[key] = QuarantinedCoordinate(
-            chrom=key[0],
-            pos=key[1],
-            allele_row_count=allele_rows[key],
-            genotype_row_count=allele_rows[key] * len(sample_ids),
-            violations=tuple(
-                PloidyViolation(
-                    sample_id=sample_id,
-                    alt_dosage=worst[key][sample_id],
-                    observed_ploidy=ploidy[sample_id],
-                )
-                for sample_id in sample_ids
-                if sample_id in worst[key]
-            ),
-        )
-    return quarantined
+    return worst
 
 
 def scan_coordinate_for_impossible_ploidy(
@@ -672,7 +823,7 @@ def write_ploidy_quarantine_table(path: Path, quarantine: PloidyQuarantine) -> N
                     "callset": quarantine.callset,
                     "chrom": entry.chrom,
                     "pos": entry.pos,
-                    "rule": PLOIDY_QUARANTINE_RULE,
+                    "rule": entry.rule,
                     "allele_row_count": str(entry.allele_row_count),
                     "genotype_row_count": str(entry.genotype_row_count),
                     "violating_sample_count": str(len(entry.violations)),
@@ -680,7 +831,7 @@ def write_ploidy_quarantine_table(path: Path, quarantine: PloidyQuarantine) -> N
                     "violating_samples": ";".join(
                         str(violation) for violation in entry.violations
                     ),
-                    "reason": PLOIDY_QUARANTINE_REASON,
+                    "reason": QUARANTINE_REASONS[entry.rule],
                 }
             )
 
@@ -704,10 +855,22 @@ def read_ploidy_quarantine_table(path: Path, *, callset: str) -> PloidyQuarantin
                 table="ploidy_quarantine",
                 readable=READABLE_POP_PLOIDY_QUARANTINE_SCHEMA_VERSIONS,
             )
+            if row.get("rule") not in QUARANTINE_REASONS:
+                raise InputValidationError(
+                    f"Quarantine table {path} names a rule this checkout does not "
+                    f"write: {row.get('rule')!r}.",
+                    code="IBS_PLOIDY_QUARANTINE_RULE_UNKNOWN",
+                    context={
+                        "ploidy_quarantine_table": str(path),
+                        "rule": row.get("rule"),
+                        "known_rules": sorted(QUARANTINE_REASONS),
+                    },
+                )
             coordinates.append(
                 QuarantinedCoordinate(
                     chrom=row["chrom"],
                     pos=row["pos"],
+                    rule=row["rule"],
                     allele_row_count=int(row["allele_row_count"]),
                     genotype_row_count=int(row["genotype_row_count"]),
                     violations=_parse_violations(row["violating_samples"]),
@@ -739,11 +902,22 @@ def ploidy_quarantine_metadata(quarantine: PloidyQuarantine) -> dict[str, Any]:
     ``checked`` is not decoration. A manifest with no block at all is what a
     checkout without this guard writes, and a reader has to be able to tell
     that apart from a run that checked and found nothing.
+
+    ``rule`` and ``reason`` name the ploidy rule, as they did before the table
+    carried a second one; ``rules`` names every rule the table can carry, with
+    its reason and how many of the coordinates it removed.
     """
     return {
         "checked": True,
         "rule": PLOIDY_QUARANTINE_RULE,
         "reason": PLOIDY_QUARANTINE_REASON,
+        "rules": {
+            rule: {
+                "reason": reason,
+                "coordinate_count": quarantine.coordinate_count_of(rule),
+            }
+            for rule, reason in QUARANTINE_REASONS.items()
+        },
         "schema_version": POP_PLOIDY_QUARANTINE_SCHEMA_VERSION,
         "coordinate_count": quarantine.coordinate_count,
         "allele_row_count": quarantine.allele_row_count,
@@ -1209,7 +1383,10 @@ def merge_decomposed_allele_rows(
     rows name one source record, a sample's dosage is the positions of its
     genotype that carry the allele on any row (merged_allele_dosages), which
     the ploidy guard reads the same way. Otherwise a sample may draw copies
-    from at most one row; see _refuse_carrier_on_several_rows for the rest.
+    from at most one row. A coordinate where one does not is set aside before
+    it gets here, by the screen both writers run
+    (CARRIER_ON_SEVERAL_ROWS_QUARANTINE_RULE); a caller that skips the screen
+    gets the refusal of _refuse_carrier_on_several_rows rather than a guess.
 
     ``quality_merger`` decides the per-sample columns that describe the
     evidence rather than the cohort. It is handed the rows the merged genotype
@@ -1234,8 +1411,10 @@ def merge_decomposed_allele_rows(
         merged = dict(sample_rows[0])
         called = [row for row in sample_rows if row["dosage"] != ""]
         if merged_dosages is None:
-            contributing = [row for row in called if row["dosage"] != "0"]
-            if len(contributing) > 1:
+            if has_copy_on_several_rows(
+                [None if row["dosage"] == "" else int(row["dosage"]) for row in sample_rows]
+            ):
+                contributing = [row for row in called if row["dosage"] != "0"]
                 raise _refuse_carrier_on_several_rows(
                     sample_rows,
                     contributing=contributing,
@@ -1301,9 +1480,12 @@ def _refuse_carrier_on_several_rows(
     at most one row gives the sample a copy, and the cell where it does is
     refused rather than guessed at.
 
-    The ploidy guard does not catch this and is not a backstop for it: it finds
+    The ploidy rule does not catch this and is not a backstop for it: it finds
     samples pushed *above* their ploidy, and a heterozygote counted twice lands
-    exactly at it.
+    exactly at it. The screen's second rule does: since
+    ibs-decomposed-allele-merge-v4 both writers quarantine such a coordinate
+    before merging, so this refusal is reached only by a caller of the merge
+    that did not screen what it hands it.
     """
     return InputValidationError(
         f"Merging the decomposed rows of {allele_id} would sum a copy of the "
@@ -1311,7 +1493,8 @@ def _refuse_carrier_on_several_rows(
         "one haplotype per row only if the rows came from one source record "
         "decomposing, and two source records can left-align onto the same "
         "allele; the normalized stream does not say which, so the dosage is "
-        "refused rather than guessed.",
+        "refused rather than guessed. The writers' screen quarantines such a "
+        "coordinate before merging; this merge was handed one it did not screen.",
         code="IBS_DECOMPOSED_ALLELE_CARRIER_ON_SEVERAL_ROWS",
         context={
             **context,
