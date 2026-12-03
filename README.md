@@ -1,5 +1,10 @@
 # snp-caller-benchmark
 
+> **Status: under development.** Experimental software, provided "as is",
+> without warranty of any kind (see [LICENSE](LICENSE)). Its interfaces,
+> configuration, outputs and metrics may change without notice. Validate it
+> yourself before relying on it for any published analysis.
+
 A toolkit for benchmarking germline SNP/INDEL callers — FreeBayes, GATK,
 DeepVariant + GLnexus and `join_per_sample` — against truth callsets and
 against each other.
